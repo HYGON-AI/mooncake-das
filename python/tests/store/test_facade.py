@@ -34,6 +34,9 @@ def _run_python(
 
 _CPP_PUBLIC_NAMES = {
     "RangedReadSnapshot",
+    "ReadComponent",
+    "ReadKeyMapping",
+    "ReadLayout",
     "ObjectDataType",
     "SoftPinAction",
     "ReplicateConfig",
