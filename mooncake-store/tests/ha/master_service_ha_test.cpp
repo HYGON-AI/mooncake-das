@@ -980,12 +980,6 @@ class MasterServiceHATest : public ::testing::Test {
         return MasterServiceTestPeer::NeedMemEviction(service).load();
     }
 
-    static void ClearInvalidHandlesForTesting(
-        MasterService& service,
-        const std::unordered_set<UUID, boost::hash<UUID>>& alive_clients) {
-        MasterServiceTestPeer(service).ClearInvalidHandles(alive_clients);
-    }
-
     static void ClearInvalidHandlesForTesting(MasterService& service) {
         MasterServiceTestPeer(service).ClearInvalidHandles();
     }
@@ -4201,7 +4195,7 @@ TEST_F(MasterServiceHATest,
     ASSERT_TRUE(old_buffer);
     ASSERT_TRUE(old_buffer->isAvailable());
     const auto replacement = std::make_shared<ClientLivenessRecord>(
-        ClientLivenessRecord::Clock::now());
+        owner, ClientLivenessRecord::Clock::now());
     {
         std::unique_lock lock(MasterServiceTestPeer::ClientMutex(service));
         MasterServiceTestPeer::ClientLivenessRecords(service).at(owner) =
@@ -4210,9 +4204,8 @@ TEST_F(MasterServiceHATest,
     const auto second = MakeSegment("current_session", 0x400000000);
     ASSERT_TRUE(service.MountSegment(second, owner));
     ASSERT_TRUE(service.ReMountSegment({second}, owner));
-    // This version mutates the registration's liveness binding in place.
-    // Existing buffers continue to hold the original liveness record.
-    EXPECT_NE(old_buffer->getClientLiveness(), replacement);
+    // The original buffer remains bound to the retired incarnation.
+    EXPECT_NE(old_buffer->getClientSession(), replacement);
     {
         auto access = manager.getAllocatorAccess();
         allocators = access.SnapshotAllocatorManager();
@@ -4220,7 +4213,7 @@ TEST_F(MasterServiceHATest,
     auto new_buffer =
         allocators.getAllocators(first.name)->front()->Allocate(1024);
     ASSERT_TRUE(new_buffer);
-    EXPECT_EQ(new_buffer->getClientLiveness(), replacement);
+    EXPECT_EQ(new_buffer->getClientSession(), replacement);
 }
 
 TEST_F(MasterServiceHATest, RemountRejectsMismatchedExistingSegmentIdentity) {
