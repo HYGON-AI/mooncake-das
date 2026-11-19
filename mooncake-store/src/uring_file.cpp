@@ -7,6 +7,7 @@
 #include <climits>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -29,10 +30,19 @@ namespace mooncake {
 // Each thread-local ring picks up the registration lazily on first I/O.
 // ============================================================================
 struct GlobalBufInfo {
-    std::atomic<void*> base{nullptr};
-    std::atomic<size_t> size{0};
+    std::mutex mutex;
+    void* base = nullptr;
+    size_t size = 0;
+    std::atomic<uint64_t> generation{0};
 };
 static GlobalBufInfo g_buf;
+
+static void PublishGlobalBuffer(void* buffer, size_t length) {
+    std::lock_guard lock(g_buf.mutex);
+    g_buf.base = buffer;
+    g_buf.size = length;
+    g_buf.generation.fetch_add(1, std::memory_order_release);
+}
 
 // ============================================================================
 // SharedUringRing — per-thread io_uring ring.
@@ -73,11 +83,15 @@ class SharedUringRing {
     // Register a buffer on THIS thread's ring.  Called lazily from each
     // thread before the first fixed-buffer I/O.
     bool ensure_buf_registered() {
-        if (buf_registered_) return true;
-        if (buf_register_failed_) return false;  // don't retry after failure
         if (!initialized_) return false;
-        void* b = g_buf.base.load(std::memory_order_acquire);
-        size_t s = g_buf.size.load(std::memory_order_acquire);
+        // Rings in long-lived worker threads may outlive the staging arena.
+        if (buf_generation_ == g_buf.generation.load(std::memory_order_acquire))
+            return buf_registered_;
+        std::lock_guard lock(g_buf.mutex);
+        unregister_buf_local();
+        buf_generation_ = g_buf.generation.load(std::memory_order_relaxed);
+        void* b = g_buf.base;
+        size_t s = g_buf.size;
         if (!b || !s) return false;
         struct iovec iov{b, s};
         int ret = io_uring_register_buffers(&ring_, &iov, 1);
@@ -88,7 +102,6 @@ class SharedUringRing {
                          << " buf=" << b << " size=" << s
                          << " pages=" << (s >> 12)
                          << " — falling back to non-fixed-buffer I/O";
-            buf_register_failed_ = true;
             return false;
         }
         buf_registered_ = true;
@@ -244,6 +257,7 @@ class SharedUringRing {
         io_uring_queue_exit(&ring_);
         initialized_ = false;
         buf_registered_ = false;
+        buf_generation_ = 0;
         buf_base_ = nullptr;
         buf_size_ = 0;
     }
@@ -566,7 +580,7 @@ class SharedUringRing {
     bool initialized_ = false;
 
     bool buf_registered_ = false;
-    bool buf_register_failed_ = false;  // set on first failure; skip retries
+    uint64_t buf_generation_ = 0;
     void* buf_base_ = nullptr;
     size_t buf_size_ = 0;
     uint64_t op_id_ = 0;  // monotonic ID for stale CQE filtering
@@ -994,8 +1008,7 @@ bool UringFile::register_global_buffer(void* buffer, size_t length) {
             << " failed errno=" << errno << " (" << strerror(errno)
             << ") — continuing anyway";
     }
-    g_buf.base.store(buffer, std::memory_order_release);
-    g_buf.size.store(length, std::memory_order_release);
+    PublishGlobalBuffer(buffer, length);
     bool ok = SharedUringRing::instance().ensure_buf_registered();
     if (ok) {
         LOG(INFO) << "[UringFile::register_global_buffer] registered"
@@ -1012,9 +1025,21 @@ bool UringFile::register_global_buffer(void* buffer, size_t length) {
 }
 
 void UringFile::unregister_global_buffer() {
-    g_buf.base.store(nullptr, std::memory_order_release);
-    g_buf.size.store(0, std::memory_order_release);
-    SharedUringRing::instance().unregister_buf_local();
+    unregister_global_buffer(nullptr);
+}
+
+void UringFile::unregister_global_buffer(void* buffer) {
+    {
+        std::lock_guard lock(g_buf.mutex);
+        // A second store may already have published its own staging arena.
+        if (!buffer || g_buf.base == buffer) {
+            g_buf.base = nullptr;
+            g_buf.size = 0;
+            g_buf.generation.fetch_add(1, std::memory_order_release);
+        }
+    }
+    auto& ring = SharedUringRing::instance();
+    if (!buffer || ring.buffer_base() == buffer) ring.unregister_buf_local();
 }
 
 bool UringFile::register_buffer(void* buffer, size_t length) {
@@ -1033,8 +1058,7 @@ bool UringFile::register_buffer(void* buffer, size_t length) {
         }
     }
     // Publish globally; each thread-local ring registers lazily on first I/O.
-    g_buf.base.store(buffer, std::memory_order_release);
-    g_buf.size.store(length, std::memory_order_release);
+    PublishGlobalBuffer(buffer, length);
     // Register on the calling thread's ring immediately.
     bool ok = SharedUringRing::instance().ensure_buf_registered();
     LOG(INFO) << "[UringFile::register_buffer] addr=" << buffer
@@ -1042,13 +1066,7 @@ bool UringFile::register_buffer(void* buffer, size_t length) {
     return ok;
 }
 
-void UringFile::unregister_buffer() {
-    // Clear the global state so no new thread picks it up.
-    g_buf.base.store(nullptr, std::memory_order_release);
-    g_buf.size.store(0, std::memory_order_release);
-    // Unregister on the calling thread's ring.
-    SharedUringRing::instance().unregister_buf_local();
-}
+void UringFile::unregister_buffer() { unregister_global_buffer(); }
 
 bool UringFile::is_buffer_registered() const {
     return SharedUringRing::instance().is_buffer_registered();
