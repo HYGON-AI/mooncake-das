@@ -157,6 +157,7 @@ struct GlobalConfig {
     bool use_ipv6 = false;
     size_t fragment_limit = slice_size / 4;
     bool enable_dest_device_affinity = true;
+    bool rdma_write_prefer_dest_nic = false;
     bool enable_hca_peer_affinity = false;
     std::unordered_map<std::string, std::vector<std::string>> nic_peer_affinity;
     bool log_rdma_slice_affinity = false;
