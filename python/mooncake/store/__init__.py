@@ -10,6 +10,10 @@ _CPP_EXPORTS = frozenset(
     {
         "check_dfs_mount",
         "DfsOptions",
+        "ClientOptions",
+        "TransferEngineOptions",
+        "get_dfs_read_trace",
+        "set_dfs_read_trace",
         "DistributedStorageConfig",
         "DfsAllocatorType",
         "StorageBackendType",

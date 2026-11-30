@@ -3500,6 +3500,48 @@ TEST_F(RealClientTest, TestPutGetSessionRanges) {
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
 }
 
+TEST_F(RealClientTest, ExplicitReadPlanFlagsOverrideEnvironment) {
+    ScopedEnvVar adaptive_env("MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE", "0");
+    ScopedEnvVar pipeline_env("MOONCAKE_READ_PLAN_PIPELINE", "1");
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_EQ(py_client_->setup_real("localhost:17817", "P2PHANDSHAKE",
+                                     16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
+                                     "", master_.master_address()),
+              0);
+    const std::string key = "explicit_read_plan";
+    const std::string source = "abcdefgh";
+    std::string destination(source.size(), '?');
+    ASSERT_EQ(py_client_->put(key, source), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(destination.data(), destination.size()), 0);
+    ASSERT_EQ(py_client_->batch_get_session_start({key})[0], 0);
+    const auto make_layouts = [&] {
+        return std::vector<ReadLayout>{ReadLayout{
+            std::vector<std::string>{key}, std::vector<size_t>{0}, true,
+            std::vector<std::vector<ReadComponent>>{
+                {{reinterpret_cast<size_t>(destination.data()), 0, 4, 0}},
+                {{reinterpret_cast<size_t>(destination.data()) + 4, 0, 4,
+                  4}}}}};
+    };
+    for (bool adaptive : {true, false}) {
+        setenv("MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE", adaptive ? "0" : "1", 1);
+        std::fill(destination.begin(), destination.end(), '?');
+        ReadPlan plan(py_client_, make_layouts(), 2, false, true, true,
+                      adaptive, false);
+        ASSERT_NO_THROW(plan.run());
+        EXPECT_EQ(destination, source);
+        EXPECT_EQ(plan.stats()[0], adaptive ? 2u : 1u);
+    }
+    setenv("MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE", "0", 1);
+    std::fill(destination.begin(), destination.end(), '?');
+    ReadPlan defaults(py_client_, make_layouts(), 2, false, true, true);
+    ASSERT_NO_THROW(defaults.run());
+    EXPECT_EQ(destination, source);
+    EXPECT_EQ(defaults.stats()[0], 2u);
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+}
+
 TEST_F(RealClientTest, ReadPlanBorrowsGetSession) {
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
     master_address_ = master_.master_address();

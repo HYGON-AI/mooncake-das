@@ -147,11 +147,12 @@ int TransferEngine::init(const std::string& metadata_conn_string,
                          const std::string& local_server_name,
                          const std::string& ip_or_host_name, uint64_t rpc_port,
                          const std::string& protocol,
-                         const std::string& metadata_cluster_id) {
+                         const std::string& metadata_cluster_id,
+                         const TransferEngineOptions& options) {
     impl_->applyProtocolHint(protocol);
     const int result =
         impl_->init(metadata_conn_string, local_server_name, ip_or_host_name,
-                    rpc_port, metadata_cluster_id);
+                    rpc_port, metadata_cluster_id, options);
     if (result == 0) metadata_conn_string_ = metadata_conn_string;
     return result;
 }
@@ -691,12 +692,13 @@ int TransferEngine::init(const std::string& metadata_conn_string,
                          const std::string& local_server_name,
                          const std::string& ip_or_host_name, uint64_t rpc_port,
                          const std::string& protocol,
-                         const std::string& metadata_cluster_id) {
+                         const std::string& metadata_cluster_id,
+                         const TransferEngineOptions& options) {
     if (!use_tent_) {
         impl_->applyProtocolHint(protocol);
-        const int result =
-            impl_->init(metadata_conn_string, local_server_name,
-                        ip_or_host_name, rpc_port, metadata_cluster_id);
+        const int result = impl_->init(metadata_conn_string, local_server_name,
+                                       ip_or_host_name, rpc_port,
+                                       metadata_cluster_id, options);
         if (result == 0) metadata_conn_string_ = metadata_conn_string;
         return result;
     } else {

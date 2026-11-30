@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "client_options.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -216,7 +217,8 @@ class Client {
         const std::shared_ptr<TransferEngine>& transfer_engine,
         std::map<std::string, std::string> labels, const std::string& tenant_id,
         std::shared_ptr<NVMeoFInitiator> nof_initiator,
-        const std::string& metadata_cluster_id, const DfsOptions& options);
+        const std::string& metadata_cluster_id, const DfsOptions& options,
+        const std::optional<ClientOptions>& client_options = std::nullopt);
 
     // Test-only seam: when set, Client::Create builds the default NoF
     // initiator from this factory instead of CreateNofRuntime() whenever the
@@ -1172,10 +1174,12 @@ class Client {
            const std::string& metadata_connstring, const std::string& protocol,
            const std::map<std::string, std::string>& labels = {},
            const std::string& tenant_id = "default");
-    Client(const std::string& local_hostname,
-           const std::string& metadata_connstring, const std::string& protocol,
-           const std::map<std::string, std::string>& labels,
-           const std::string& tenant_id, const DfsOptions& options);
+    Client(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::map<std::string, std::string>& labels,
+        const std::string& tenant_id, const DfsOptions& options,
+        const ClientOptions& client_options = ClientOptions::FromEnvironment());
 
     /**
      * @brief Prepare and use the storage backend for persisting data.
@@ -1544,6 +1548,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::string master_dfs_root_dir_;
+    const ClientOptions client_options_;
     const DfsOptions dfs_options_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     // Registration may race the already-running storage heartbeat.

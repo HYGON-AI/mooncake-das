@@ -25,6 +25,7 @@
 #include "read_plan.h"
 #include "storage/distributed/dfs_mount_health.h"
 #include "version.h"
+#include "runtime_log_config.h"
 #include "device/accelerator_registry.h"
 #include "device/cuda_ipc_buffer.h"
 
@@ -2355,6 +2356,23 @@ PYBIND11_MODULE(_store, m) {
         .def_readwrite("posix_write_context_enabled",
                        &DistributedStorageConfig::posix_write_context_enabled);
 
+    py::class_<TransferEngineOptions>(m, "TransferEngineOptions")
+        .def(py::init<>())
+        .def_readwrite("disable_hip", &TransferEngineOptions::disable_hip)
+        .def_readwrite("disable_hylink", &TransferEngineOptions::disable_hylink)
+        .def_readwrite("disable_maca", &TransferEngineOptions::disable_maca)
+        .def_readwrite("disable_musa", &TransferEngineOptions::disable_musa)
+        .def_static("from_environment",
+                    &TransferEngineOptions::FromEnvironment);
+    py::class_<ClientOptions>(m, "ClientOptions")
+        .def(py::init<>())
+        .def_readwrite("memcpy_enabled", &ClientOptions::memcpy_enabled)
+        .def_readwrite("transfer_engine", &ClientOptions::transfer_engine)
+        .def_static("from_environment", &ClientOptions::FromEnvironment);
+    m.def("get_dfs_read_trace", &GetDfsReadTraceEnabled);
+    m.def("set_dfs_read_trace", &SetDfsReadTraceEnabled, py::arg("enabled"),
+          "Set process-wide DFS read tracing; affects every Client.");
+
     py::class_<DfsOptions>(m, "DfsOptions")
         .def(py::init<>())
         .def_static("from_environment",
@@ -2651,6 +2669,16 @@ PYBIND11_MODULE(_store, m) {
                  return self.register_->set_unregister_by_endpoint(
                      nqn, nsid, traddr, trsvcid, master_server_addr);
              });
+    // Worker environment defaults are captured once when the module loads.
+    const char *read_plan_adaptive_env =
+        std::getenv("MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE");
+    const char *read_plan_pipeline_env =
+        std::getenv("MOONCAKE_READ_PLAN_PIPELINE");
+    const bool read_plan_adaptive_default =
+        !read_plan_adaptive_env || std::string(read_plan_adaptive_env) == "1";
+    const bool read_plan_pipeline_default =
+        read_plan_pipeline_env && std::string(read_plan_pipeline_env) == "1";
+
     // Create a wrapper that exposes DistributedObjectStore with Python-specific
     // methods
     py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")
@@ -2680,7 +2708,8 @@ PYBIND11_MODULE(_store, m) {
                     "master_server_addr", "engine", "enable_ssd_offload",
                     "ssd_offload_path", "tenant_id", "enable_client_http_server",
                     "client_http_port", "enable_dfs_prefetch",
-                    "enable_embedded_master", "metadata_cluster_id", "dfs_options"};
+                    "enable_embedded_master", "metadata_cluster_id", "dfs_options",
+                    "client_options"};
                 return result;
             },
             "Describe optional local APIs and setup parameters without an RPC. "
@@ -2722,7 +2751,8 @@ PYBIND11_MODULE(_store, m) {
                bool enable_dfs_prefetch = true,
                bool enable_embedded_master = false,
                const std::string &metadata_cluster_id = "",
-               const std::optional<DfsOptions> &dfs_options = std::nullopt) {
+               const std::optional<DfsOptions> &dfs_options = std::nullopt,
+               const std::optional<ClientOptions> &client_options = std::nullopt) {
                 auto real_client = self.init_real_client();
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
@@ -2740,7 +2770,7 @@ PYBIND11_MODULE(_store, m) {
                         enable_ssd_offload, true, ssd_offload_path, tenant_id,
                         enable_client_http_server, client_http_port,
                         enable_dfs_prefetch, enable_embedded_master,
-                        metadata_cluster_id, dfs_options);
+                        metadata_cluster_id, dfs_options, client_options);
                     ret = result.has_value() ? 0
                                              : static_cast<int>(result.error());
                 }
@@ -2757,11 +2787,13 @@ PYBIND11_MODULE(_store, m) {
             py::arg("enable_dfs_prefetch") = true, py::kw_only(),
             py::arg("enable_embedded_master") = false,
             py::arg("metadata_cluster_id") = "",
-            py::arg("dfs_options") = py::none())
+            py::arg("dfs_options") = py::none(),
+            py::arg("client_options") = py::none())
         .def(
             "setup",
             [](MooncakeStorePyWrapper &self, const py::dict &config_dict,
-               const std::optional<DfsOptions> &dfs_options) {
+               const std::optional<DfsOptions> &dfs_options,
+               const std::optional<ClientOptions> &client_options) {
                 auto real_client = self.init_real_client();
 
                 // Convert py::dict to ConfigDict (all values as strings)
@@ -2776,7 +2808,7 @@ PYBIND11_MODULE(_store, m) {
                 {
                     py::gil_scoped_release release;
                     auto result =
-                        real_client->setup_internal(config, dfs_options);
+                        real_client->setup_internal(config, dfs_options, client_options);
                     ret = result.has_value() ? 0
                                              : static_cast<int>(result.error());
                 }
@@ -2784,6 +2816,7 @@ PYBIND11_MODULE(_store, m) {
             },
             py::arg("config"), py::kw_only(),
             py::arg("dfs_options") = py::none(),
+            py::arg("client_options") = py::none(),
             "Setup the store with a configuration dictionary.\n"
             "dfs_options: Explicit DfsOptions (DFS ignores process env); "
             "None keeps legacy environment defaults.\n"
@@ -3644,7 +3677,7 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                std::vector<mooncake::ReadLayout> layouts, int num_groups,
                bool reuse_ranges, py::object buffer_owners, bool page_wise,
-               bool borrowed_sessions) {
+               bool borrowed_sessions, bool adaptive_source, bool pipeline) {
                 if (!self.is_client_initialized())
                     throw std::runtime_error("Client is not initialized");
                 std::shared_ptr<mooncake::ReadPlan> plan;
@@ -3652,7 +3685,7 @@ PYBIND11_MODULE(_store, m) {
                     py::gil_scoped_release release;
                     plan = std::make_shared<mooncake::ReadPlan>(
                         self.store_, std::move(layouts), num_groups, reuse_ranges,
-                        page_wise, borrowed_sessions);
+                        page_wise, borrowed_sessions, adaptive_source, pipeline);
                 }
                 auto object = py::cast(plan);
                 object.attr("_buffer_owners") = std::move(buffer_owners);
@@ -3660,11 +3693,15 @@ PYBIND11_MODULE(_store, m) {
             }, py::arg("layouts"), py::arg("num_groups"),
             py::arg("reuse_ranges") = false, py::arg("buffer_owners") = py::none(),
             py::arg("page_wise") = false, py::arg("borrowed_sessions") = false,
+            py::arg("adaptive_source").noconvert() = read_plan_adaptive_default,
+            py::arg("pipeline").noconvert() = read_plan_pipeline_default,
             py::keep_alive<0, 1>(),
             "Create ordered range reads; retain registered destination memory "
             "until run completes. By default the plan starts and ends get "
             "sessions; borrowed_sessions=True requires the caller to keep "
-            "sessions for all keys active until run completes.")
+            "sessions for all keys active until run completes. Boolean "
+            "adaptive_source/pipeline defaults are captured from the "
+            "environment when the module loads.")
         .def(
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,

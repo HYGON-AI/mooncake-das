@@ -853,12 +853,14 @@ class RealClient : public PyClient {
         bool enable_client_http_server, int client_http_port,
         bool enable_dfs_prefetch, bool enable_embedded_master,
         const std::string &metadata_cluster_id,
-        const std::optional<DfsOptions> &options);
+        const std::optional<DfsOptions> &options,
+        const std::optional<ClientOptions> &client_options = std::nullopt);
 
     // Overload that accepts a configuration dictionary
     tl::expected<void, ErrorCode> setup_internal(const ConfigDict &config);
     tl::expected<void, ErrorCode> setup_internal(
-        const ConfigDict &config, const std::optional<DfsOptions> &options);
+        const ConfigDict &config, const std::optional<DfsOptions> &options,
+        const std::optional<ClientOptions> &client_options = std::nullopt);
 
     tl::expected<void, ErrorCode> initAll_internal(
         const std::string &protocol, const std::string &device_name,
@@ -1605,7 +1607,8 @@ class RealClient : public PyClient {
         bool enable_client_http_server, int client_http_port,
         bool enable_dfs_prefetch, bool enable_embedded_master,
         const std::string &metadata_cluster_id = {},
-        const std::optional<DfsOptions> &options = std::nullopt);
+        const std::optional<DfsOptions> &options = std::nullopt,
+        const std::optional<ClientOptions> &client_options = std::nullopt);
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;

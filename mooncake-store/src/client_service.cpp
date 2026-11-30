@@ -755,7 +755,8 @@ Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
                const std::string& protocol,
                const std::map<std::string, std::string>& labels,
-               const std::string& tenant_id, const DfsOptions& options)
+               const std::string& tenant_id, const DfsOptions& options,
+               const ClientOptions& client_options)
     : client_id_(generate_uuid()),
       metrics_(ClientMetric::Create(merge_labels(labels))),
       master_client_(client_id_,
@@ -779,6 +780,7 @@ Client::Client(const std::string& local_hostname,
       pinned_buffer_pool_(
           std::make_shared<PinnedBufferPool>(options.dfs_pinned_pool_bytes)),
       write_thread_pool_(options.dfs_write_threads),
+      client_options_(client_options),
       dfs_options_(options),
       task_thread_pool_(4) {
     if (!options.Validate(false)) {
@@ -1374,13 +1376,11 @@ ErrorCode Client::InitTransferEngine(
         }
     }
     auto [hostname, port] = parseHostNameWithPort(local_hostname);
-    // Preserve the original transport selection when no namespace is set.
-    int rc = metadata_cluster_id.empty()
-                 ? transfer_engine_->init(metadata_connstring, local_hostname,
-                                          hostname, port)
-                 : transfer_engine_->init(metadata_connstring, local_hostname,
-                                          hostname, port, protocol,
-                                          metadata_cluster_id);
+    // Keep the protocol already selected by setAutoDiscover().
+    int rc = transfer_engine_->init(
+        metadata_connstring, local_hostname, hostname, port, "",
+        metadata_cluster_id,
+        client_options_.transfer_engine.value_or(TransferEngineOptions{}));
     if (rc != 0) {
         LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
         return ErrorCode::INTERNAL_ERROR;
@@ -1553,7 +1553,7 @@ void Client::InitTransferSubmitter() {
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
-        nof_initiator_, nof_metric);
+        nof_initiator_, nof_metric, client_options_.memcpy_enabled);
 }
 
 void Client::SetDefaultNofInitiatorFactoryForTesting(
@@ -1598,11 +1598,19 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
     std::shared_ptr<NVMeoFInitiator> nof_initiator,
-    const std::string& metadata_cluster_id, const DfsOptions& options) {
+    const std::string& metadata_cluster_id, const DfsOptions& options,
+    const std::optional<ClientOptions>& client_options) {
     if (transfer_engine && !metadata_cluster_id.empty()) {
         LOG(ERROR) << "Explicit metadata namespace requires a dedicated engine";
         return std::nullopt;
     }
+    if (transfer_engine && client_options && client_options->transfer_engine) {
+        LOG(ERROR)
+            << "Explicit transfer_engine options require a Client-owned engine";
+        return std::nullopt;
+    }
+    const auto runtime =
+        client_options ? *client_options : ClientOptions::FromEnvironment();
     if (!options.Validate(false)) return std::nullopt;
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
@@ -1612,7 +1620,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
             : metadata_connstring;
     auto client = std::shared_ptr<Client>(
         new Client(local_hostname, resolved_metadata, protocol, labels,
-                   tenant_id, options));
+                   tenant_id, options, runtime));
     if (!nof_initiator) {
         // nullptr means "use the process default", not "disable NoF" —
         // existing callers keep the pre-parameter behavior. Explicit disable

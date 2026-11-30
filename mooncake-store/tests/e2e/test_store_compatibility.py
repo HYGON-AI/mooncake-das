@@ -11,6 +11,10 @@ import unittest
 from uuid import uuid4
 
 from mooncake.store import (
+    ClientOptions,
+    TransferEngineOptions,
+    get_dfs_read_trace,
+    set_dfs_read_trace,
     DfsAllocatorType,
     DfsOptions,
     MooncakeDistributedStore,
@@ -20,6 +24,48 @@ from mooncake.store import (
 
 
 class StoreCapabilitiesTest(unittest.TestCase):
+    def test_public_execution_options_use_type_defaults_despite_environment(self):
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "MC_STORE_MEMCPY": "0",
+                "MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE": "0",
+                "MC_DISABLE_HIP": "1",
+            },
+        ):
+            client = ClientOptions()
+            self.assertIsNone(client.memcpy_enabled)
+            self.assertIsNone(client.transfer_engine)
+            self.assertFalse(TransferEngineOptions().disable_hip)
+            legacy = ClientOptions.from_environment()
+            self.assertFalse(legacy.memcpy_enabled)
+            self.assertTrue(legacy.transfer_engine.disable_hip)
+
+    def test_read_plan_accepts_execution_flags_without_an_options_object(self):
+        store = MooncakeDistributedStore()
+        for flags in (
+            {},
+            {"adaptive_source": True, "pipeline": False},
+            {"adaptive_source": False, "pipeline": True},
+        ):
+            with self.subTest(flags=flags), self.assertRaisesRegex(
+                RuntimeError, "Client is not initialized"
+            ):
+                store.create_read_plan([], 1, **flags)
+        for name in ("adaptive_source", "pipeline"):
+            with self.subTest(name=name), self.assertRaises(TypeError):
+                store.create_read_plan([], 1, **{name: None})
+
+    def test_public_dfs_trace_accessors_reuse_process_setting(self):
+        saved = get_dfs_read_trace()
+        try:
+            set_dfs_read_trace(not saved)
+            self.assertIs(get_dfs_read_trace(), not saved)
+        finally:
+            set_dfs_read_trace(saved)
+
     def test_embedded_metrics_snapshot_is_unavailable_before_setup(self):
         self.assertIsNone(MooncakeDistributedStore().get_client_metrics())
 
@@ -46,7 +92,7 @@ class StoreCapabilitiesTest(unittest.TestCase):
         )
         self.assertIn("enable_dfs_prefetch", capabilities["setup_parameters"])
         self.assertIn("dfs_options", capabilities["setup_parameters"])
-        self.assertNotIn("client_options", capabilities["setup_parameters"])
+        self.assertIn("client_options", capabilities["setup_parameters"])
         self.assertIn("tenant_id", capabilities["setup_parameters"])
         capabilities["features"]["read_plan"] = False
         capabilities["setup_parameters"].clear()

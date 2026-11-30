@@ -1125,7 +1125,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_dfs_prefetch, bool enable_embedded_master,
     const std::string &metadata_cluster_id,
-    const std::optional<DfsOptions> &options) {
+    const std::optional<DfsOptions> &options,
+    const std::optional<ClientOptions> &client_options) {
     return setup_internal(EgmStorePoolConfig{}, local_hostname, metadata_server,
                           global_segment_size, local_buffer_size, protocol,
                           rdma_devices, master_server_addr, transfer_engine,
@@ -1133,7 +1134,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                           start_offload_rpc_server, ssd_offload_path, tenant_id,
                           enable_client_http_server, client_http_port,
                           enable_dfs_prefetch, enable_embedded_master,
-                          metadata_cluster_id, options);
+                          metadata_cluster_id, options, client_options);
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
@@ -1148,7 +1149,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_dfs_prefetch, bool enable_embedded_master,
     const std::string &metadata_cluster_id,
-    const std::optional<DfsOptions> &dfs_options) {
+    const std::optional<DfsOptions> &dfs_options,
+    const std::optional<ClientOptions> &client_options) {
     // Preserve the full legacy config and resolve DFS fields from that
     // snapshot.
     auto legacy_config =
@@ -1272,7 +1274,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
             {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
-            metadata_cluster_id, options);
+            metadata_cluster_id, options, client_options);
         if (!client_opt) {
             LOG(ERROR) << "Failed to create client";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1304,7 +1306,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
                 {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
-                metadata_cluster_id, options);
+                metadata_cluster_id, options, client_options);
             if (client_opt) {
                 client_ = *client_opt;
                 success = true;
@@ -1940,7 +1942,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
-    const ConfigDict &config, const std::optional<DfsOptions> &options) {
+    const ConfigDict &config, const std::optional<DfsOptions> &options,
+    const std::optional<ClientOptions> &client_options) {
     // Extract required parameters (no defaults)
     std::string local_hostname = get_config(config, CONFIG_KEY_LOCAL_HOSTNAME);
     std::string metadata_server =
@@ -2064,7 +2067,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             nullptr, ipc_socket_path, 50052, enable_ssd_offload, true,
             ssd_offload_path, tenant_id, enable_client_http_server,
             client_http_port, enable_dfs_prefetch, enable_embedded_master,
-            metadata_cluster_id, options);
+            metadata_cluster_id, options, client_options);
         if (!result && egm_config->enabled) {
             (void)tearDownAll_internal();
         }

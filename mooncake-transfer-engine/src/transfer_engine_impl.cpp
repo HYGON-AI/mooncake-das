@@ -121,7 +121,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port,
-                             const std::string& metadata_cluster_id) {
+                             const std::string& metadata_cluster_id,
+                             const TransferEngineOptions& options) {
     TransferMetadata::RpcMetaDesc desc;
     std::string rpc_binding_method;
 
@@ -238,11 +239,11 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #ifdef USE_ASCEND
     std::string mutable_server_name =
         local_server_name_ + ":npu_" + std::to_string(devicePhyId);
-    multi_transports_ =
-        std::make_shared<MultiTransport>(metadata_, mutable_server_name);
+    multi_transports_ = std::make_shared<MultiTransport>(
+        metadata_, mutable_server_name, options);
 #else
-    multi_transports_ =
-        std::make_shared<MultiTransport>(metadata_, local_server_name_);
+    multi_transports_ = std::make_shared<MultiTransport>(
+        metadata_, local_server_name_, options);
 #endif
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;

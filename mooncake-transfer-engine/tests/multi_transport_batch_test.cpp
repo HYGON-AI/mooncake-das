@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <optional>
+#include <cstdlib>
 
 #include "common.h"
 #include "config.h"
@@ -171,5 +173,47 @@ TEST_F(BatchRouting, MixedProtocolSameTargetStillRoutesByAddress) {
     EXPECT_EQ(tcp->addresses, (std::vector<uint64_t>{300, 316}));
 }
 #endif
+
+#ifdef ENABLE_MULTI_PROTOCOL
+TEST_F(BatchRouting, ExplicitHipPriorityOverridesEnvironmentPerInstance) {
+    const char *previous = std::getenv("MC_DISABLE_HIP");
+    const std::optional<std::string> saved =
+        previous ? std::make_optional<std::string>(previous) : std::nullopt;
+    setenv("MC_DISABLE_HIP", "1", 1);
+    auto desc = add(8, "hip,rdma");
+    desc->name = local;
+    for (const auto &protocol : {"hip", "rdma"}) {
+        TransferMetadata::BufferDesc buffer;
+        buffer.addr = 1000;
+        buffer.length = 64;
+        buffer.protocol = protocol;
+        desc->buffers.push_back(buffer);
+    }
+    for (bool disable : {false, true}) {
+        TransferEngineOptions options;
+        options.disable_hip = disable;
+        MultiTransport candidate(md, local, options);
+        auto hip = std::make_shared<RecordingTransport>();
+        auto rdma = std::make_shared<RecordingTransport>();
+        MultiTransportBatchTestPeer::install(candidate, "hip", hip);
+        MultiTransportBatchTestPeer::install(candidate, "rdma", rdma);
+        auto batch = candidate.allocateBatchID(1);
+        Transport::TransferRequest request{};
+        request.target_id = 8;
+        request.target_offset = 1000;
+        request.length = 16;
+        EXPECT_TRUE(candidate.submitTransfer(batch, {request}).ok());
+        EXPECT_EQ(hip->addresses.size(), disable ? 0u : 1u);
+        EXPECT_EQ(rdma->addresses.size(), disable ? 1u : 0u);
+        EXPECT_TRUE(candidate.freeBatchID(batch).ok());
+    }
+    EXPECT_TRUE(TransferEngineOptions::FromEnvironment().disable_hip);
+    if (saved)
+        setenv("MC_DISABLE_HIP", saved->c_str(), 1);
+    else
+        unsetenv("MC_DISABLE_HIP");
+}
+#endif
+
 }  // namespace
 }  // namespace mooncake
