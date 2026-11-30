@@ -2895,6 +2895,8 @@ PYBIND11_MODULE(_store, m) {
             "Supported keys:\n"
             "  local_hostname (required): Local hostname.\n"
             "  metadata_server (required): Metadata server address.\n"
+            "  metadata_cluster_id: Optional classic TE metadata namespace "
+            "(empty uses MC_METADATA_CLUSTER_ID).\n"
             "  global_segment_size: Global segment size (default 16MB).\n"
             "  local_buffer_size: Local buffer size (default 16MB).\n"
             "  protocol: Transfer protocol (default 'tcp').\n"

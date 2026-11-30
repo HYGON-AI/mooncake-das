@@ -703,9 +703,8 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         return result;
     } else {
         if (!metadata_cluster_id.empty()) {
-            LOG(ERROR)
-                << "Per-engine metadata namespace is unsupported by TENT";
-            return -1;
+            LOG(ERROR) << "metadata_cluster_id is unsupported by TENT";
+            return ERR_NOT_IMPLEMENTED;
         }
         auto config = buildTentConfig(metadata_conn_string, local_server_name);
         if (protocol == "tcp") {

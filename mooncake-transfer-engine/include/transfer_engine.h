@@ -128,8 +128,9 @@ class TransferEngine {
              const std::string& ip_or_host_name, uint64_t rpc_port,
              const std::string& protocol);
 
-    // Explicit per-engine metadata namespace; empty retains the environment
-    // default.
+    // An empty metadata_cluster_id uses MC_METADATA_CLUSTER_ID.
+    // Classic P2P handshakes ignore it. TENT rejects nonempty IDs.
+    // The five-argument overload above retains the existing DAS C++ ABI.
     int init(const std::string& metadata_conn_string,
              const std::string& local_server_name,
              const std::string& ip_or_host_name, uint64_t rpc_port,

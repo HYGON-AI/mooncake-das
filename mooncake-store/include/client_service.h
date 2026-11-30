@@ -215,6 +215,9 @@ class Client {
         const std::string& tenant_id = "default",
         std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr);
 
+    // Metadata namespace applies only when creating a classic engine.
+    // A caller-owned engine keeps its existing namespace and configuration.
+    // The overload above retains the existing DAS C++ ABI.
     static std::optional<std::shared_ptr<Client>> Create(
         const std::string& local_hostname,
         const std::string& metadata_connstring, const std::string& protocol,

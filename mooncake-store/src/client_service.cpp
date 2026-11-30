@@ -1648,10 +1648,6 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     std::shared_ptr<NVMeoFInitiator> nof_initiator,
     const std::string& metadata_cluster_id, const DfsOptions& options,
     const std::optional<ClientOptions>& client_options) {
-    if (transfer_engine && !metadata_cluster_id.empty()) {
-        LOG(ERROR) << "Explicit metadata namespace requires a dedicated engine";
-        return std::nullopt;
-    }
     if (transfer_engine && client_options && client_options->transfer_engine) {
         LOG(ERROR)
             << "Explicit transfer_engine options require a Client-owned engine";
