@@ -3717,6 +3717,22 @@ PYBIND11_MODULE(_store, m) {
             "multiple "
             "keys")
         .def(
+            "batch_put_from_multi_buffers_with_policy",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
+               const std::vector<std::vector<size_t>> &all_sizes,
+               const ReplicateConfig &config) {
+                if (!self.is_client_initialized()) {
+                    return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+                }
+                py::gil_scoped_release release;
+                return self.store_->batch_put_from_multi_buffers_with_policy(
+                    keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes, config);
+            },
+            py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
+            py::arg("config"))
+        .def(
             "batch_get_into_multi_buffers",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,

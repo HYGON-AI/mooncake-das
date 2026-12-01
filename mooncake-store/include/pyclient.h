@@ -461,6 +461,14 @@ class PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
+    virtual std::vector<int> batch_put_from_multi_buffers_with_policy(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> & /*all_buffers*/,
+        const std::vector<std::vector<size_t>> & /*all_sizes*/,
+        const ReplicateConfig & /*config*/) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED));
+    }
+
     // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient
     // overrides with the real implementations.
     virtual std::vector<int> batch_get_session_start(

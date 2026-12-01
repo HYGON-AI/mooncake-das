@@ -7511,6 +7511,27 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
     return ToPyResults(internal_results);
 }
 
+std::vector<int> RealClient::batch_put_from_multi_buffers_with_policy(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &sizes,
+    const ReplicateConfig &config) {
+    return execute_timed_operation<std::vector<int>>(
+        [&] {
+            return ToPyResults(BatchWriteFromMultiBuffers(
+                client_, keys, all_buffers, sizes, config,
+                client_buffer_allocator_, false,
+                &Client::BatchPutWithPolicy));
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &results) {
+            client_->ObserveTransferOperation(
+                TransferOperationKind::kWrite,
+                "batch_put_from_multi_buffers_with_policy",
+                sum_successful_nested_sizes(results, sizes), latency_us);
+        });
+}
+
 std::vector<int> RealClient::batch_get_session_start(
     const std::vector<std::string> &keys) {
     return batch_get_session_start_with_sources(keys).codes;

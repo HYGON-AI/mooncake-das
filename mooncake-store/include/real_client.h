@@ -323,6 +323,12 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config, bool stage_nonlocal);
 
+    std::vector<int> batch_put_from_multi_buffers_with_policy(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config) override;
+
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
 

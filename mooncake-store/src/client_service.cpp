@@ -5056,6 +5056,87 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     return CollectResults(ops);
 }
 
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
+    const bool l3 = config.replica_num == 1;
+    const bool l4 = config.dfs_replica_num == 1;
+    if ((!l3 && !l4) || config.replica_num > 1 || config.dfs_replica_num > 1 ||
+        config.nof_replica_num != 0 || keys.size() != batched_slices.size() ||
+        !config.ValidSessionIds(keys.size()) ||
+        !config.HasValidKeyHints(keys.size())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (l4 && (!dfs_storage_backend_ || !DfsWriteAllowed())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    }
+
+    ReplicateConfig client_cfg = config;
+    client_cfg.supports_dfs_only_fallback = true;
+    if (!host_id_.empty()) {
+        client_cfg.host_id = host_id_;
+    }
+    if (protocol_ == "cxl") {
+        client_cfg.preferred_segment = local_hostname_;
+    }
+    if (client_cfg.prefer_alloc_in_same_node) {
+        if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
+            return std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::unexpected(*err));
+        }
+    }
+    auto ops = CreatePutOperations(keys, batched_slices, client_cfg);
+    for (auto& op : ops) {
+        if (op.IsResolved()) continue;
+        if (op.slices.empty() || std::any_of(op.slices.begin(), op.slices.end(),
+                                             [](const Slice& slice) {
+                                                 return slice.ptr == nullptr;
+                                             })) {
+            op.SetTerminalError(ErrorCode::INVALID_PARAMS,
+                                PutOperationState::TRANSFER_FAILED,
+                                "Invalid explicit write buffers");
+        }
+    }
+    ComputeBatchObjectChecksums(ops);
+    StartBatchPut(ops, client_cfg);
+    for (auto& op : ops) {
+        if (op.IsResolved()) continue;
+        if (std::any_of(op.replicas.begin(), op.replicas.end(),
+                        [this](const Replica::Descriptor& replica) {
+                            return CanUseLocalMemcpy(replica);
+                        })) {
+            op.SetTerminalError(
+                ErrorCode::NOT_SUPPORTED, PutOperationState::TRANSFER_FAILED,
+                "Local memcpy is not supported for replica-policy writes");
+        }
+    }
+    StageWriteBuffersForRemoteReplicas(ops, stager);
+
+    const auto start = std::chrono::steady_clock::now();
+    SubmitTransfers(ops,
+                    group_by_target || client_cfg.prefer_alloc_in_same_node);
+    WaitForTransfers(ops);
+    if (l4) {
+        SubmitDfsWrites(ops);
+    }
+    if (metrics_) {
+        metrics_->transfer_metric.batch_put_latency_us.observe(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+    }
+    RecordBatchServiceDualWriteMetrics(ops);
+    const bool allow_memory_only_fallback =
+        dfs_storage_backend_ &&
+        dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
+    FinalizeBatchPut(ops, allow_memory_only_fallback);
+    return CollectResults(ops);
+}
+
 // Defined after PutOperation: std::vector<PutOperation> must be instantiated
 // on a complete type (clang-based compilers diagnose this; GCC defers it).
 std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(

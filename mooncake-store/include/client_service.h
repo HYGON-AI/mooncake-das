@@ -447,6 +447,13 @@ class Client {
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target = false);
+    // Explicit per-call replica counts. BUCKET writes may complete
+    // asynchronously.
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithPolicy(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
