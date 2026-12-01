@@ -3609,6 +3609,54 @@ TEST_F(RealClientTest, TestPutGetSessionRanges) {
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
 }
 
+TEST_F(RealClientTest, ExplicitWriteRecordsSuccessfulBytesPerCall) {
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar metrics_enabled("MC_STORE_CLIENT_METRIC", "1");
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    std::string source(8, 'W');
+    std::string destination(source.size(), '?');
+    ASSERT_EQ(py_client_->register_buffer(source.data(), source.size()), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(destination.data(), destination.size()), 0);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 0;
+    const auto first =
+        py_client_->batch_put_from_multi_buffers_with_policy(
+            {"policy_present"}, {{source.data()}}, {{source.size()}}, config);
+    ASSERT_EQ(first, (std::vector<int>{0}));
+    const auto second =
+        py_client_->batch_put_from_multi_buffers_with_policy(
+            {"policy_present", "policy_new"},
+            {{source.data()}, {source.data()}},
+            {{source.size()}, {source.size()}}, config);
+    ASSERT_EQ(second, (std::vector<int>{0, 0}));
+    EXPECT_EQ(py_client_->batch_get_into_multi_buffers(
+                  {"policy_new"}, {{destination.data()}},
+                  {{destination.size()}}, false),
+              (std::vector<int>{static_cast<int>(source.size())}));
+    EXPECT_EQ(destination, source);
+    auto metrics = py_client_->client_->SerializeMetrics();
+    ASSERT_TRUE(metrics);
+    const auto value = [&](const std::string& name) {
+        size_t pos = metrics->find(name + "{");
+        while (pos != std::string::npos) {
+            const auto line =
+                metrics->substr(pos, metrics->find('\n', pos) - pos);
+            if (line.find("op_name=\"batch_put_from_multi_buffers_with_"
+                          "policy\"") != std::string::npos) {
+                return std::stod(line.substr(line.rfind('}') + 1));
+            }
+            pos = metrics->find(name + "{", pos + 1);
+        }
+        return -1.0;
+    };
+    EXPECT_DOUBLE_EQ(value("mooncake_transfer_write_operation_count"), 2.0);
+    EXPECT_DOUBLE_EQ(value("mooncake_transfer_write_operation_bytes"), 24.0);
+    EXPECT_EQ(py_client_->unregister_buffer(source.data()), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+}
+
 TEST_F(RealClientTest, ExplicitReadPlanFlagsOverrideEnvironment) {
     ScopedEnvVar adaptive_env("MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE", "0");
     ScopedEnvVar pipeline_env("MOONCAKE_READ_PLAN_PIPELINE", "1");
