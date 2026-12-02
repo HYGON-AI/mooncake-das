@@ -1,3 +1,4 @@
+#include "metadata/namespace.h"
 #include "metadata/object_route.h"
 #include "object_test_helpers.h"
 
@@ -71,7 +72,6 @@ TEST(ObjectRouteTest, PublishMakesTheObjectReachableUnderItsKey) {
         // The guard that published now holds the object it published.
         ASSERT_TRUE(guard.has_object());
         EXPECT_EQ(guard.generation(), generation);
-        EXPECT_EQ(guard.metadata().user_key, "k1");
         EXPECT_FALSE(guard.state().HasWorkInFlight());
     }
     EXPECT_NE(generation, 0u);
@@ -584,7 +584,6 @@ TEST(ObjectRouteTest, ReadCursorVisitsEveryObjectOnce) {
         // The cursor names the publication it stands on.
         EXPECT_EQ(object.ref().key, object.key());
         EXPECT_EQ(object.ref().generation, object.generation());
-        EXPECT_EQ(object.metadata().user_key, object.key());
         keys.push_back(object.key());
     }
     for (const auto& ref : published) {
@@ -762,21 +761,6 @@ TEST(ObjectRouteDeathTest, PublishOverAnObjectAborts) {
             (void)test::PublishEnvelope(guard);
         },
         "already holds an object");
-}
-
-TEST(ObjectRouteDeathTest, PublishOfAnotherKeysMetadataAborts) {
-    ObjectRoute route;
-    const auto write_time =
-        std::chrono::system_clock::time_point(std::chrono::seconds(1));
-    EXPECT_DEATH(
-        {
-            auto guard = route.WriteKey("k1");
-            (void)guard.Publish(UUID{1, 2}, write_time, 128,
-                                std::vector<Replica>{}, std::nullopt, false,
-                                ObjectDataType::UNKNOWN, std::string(),
-                                TenantId(), std::string("k2"));
-        },
-        "of an object keyed k2");
 }
 
 TEST(ObjectRouteDeathTest, TearDownOfAnEmptyKeyAborts) {
@@ -1069,8 +1053,7 @@ TEST(ObjectRouteTest, ChurnKeepsTheRouteAndTheGroupConsistent) {
             std::this_thread::yield();
             std::vector<std::string> visited;
             for (auto object : route.ReadCursor()) {
-                if (object.generation() == 0 ||
-                    object.metadata().user_key != object.key()) {
+                if (object.generation() == 0) {
                     violation();
                 }
                 visited.push_back(object.key());
@@ -1122,6 +1105,98 @@ TEST(ObjectRouteTest, ChurnKeepsTheRouteAndTheGroupConsistent) {
     }
     EXPECT_TRUE(route.Empty());
     EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+}
+
+template <typename T>
+concept SupportsOperatorNew = requires(std::size_t n) { T::operator new(n); };
+
+template <typename T>
+concept SupportsArrayOperatorNew =
+    requires(std::size_t n) { T::operator new[](n); };
+
+template <typename Ns, typename Arg>
+concept SupportsNamespaceView = requires(Ns&& n, Arg&& a) {
+    std::forward<Ns>(n).View(std::forward<Arg>(a));
+};
+
+TEST(ObjectRouteTest, NamespaceViewBindsAuthoritativeIdentity) {
+    static_assert(!std::is_copy_constructible_v<metadata::ObjectView>);
+    static_assert(!std::is_copy_assignable_v<metadata::ObjectView>);
+    static_assert(!std::is_move_constructible_v<metadata::ObjectView>);
+    static_assert(!std::is_move_assignable_v<metadata::ObjectView>);
+    static_assert(!SupportsOperatorNew<metadata::ObjectView>);
+    static_assert(!SupportsArrayOperatorNew<metadata::ObjectView>);
+    static_assert(SupportsNamespaceView<const metadata::Namespace&,
+                                        const route::WriteGuard&>);
+    static_assert(!SupportsNamespaceView<const metadata::Namespace&,
+                                         route::WriteGuard&&>);
+    static_assert(!SupportsNamespaceView<metadata::Namespace&&,
+                                         const route::WriteGuard&>);
+    static_assert(
+        !SupportsNamespaceView<metadata::Namespace&&, route::WriteGuard&&>);
+    static_assert(SupportsNamespaceView<const metadata::Namespace&,
+                                        const route::ReadGuard&>);
+    static_assert(
+        !SupportsNamespaceView<const metadata::Namespace&, route::ReadGuard&&>);
+    static_assert(
+        !SupportsNamespaceView<metadata::Namespace&&, const route::ReadGuard&>);
+    static_assert(
+        !SupportsNamespaceView<metadata::Namespace&&, route::ReadGuard&&>);
+    static_assert(SupportsNamespaceView<
+                  const metadata::Namespace&,
+                  const route::ObjectRoute::Cursor<LockMode::kRead>::Object&>);
+    static_assert(SupportsNamespaceView<
+                  const metadata::Namespace&,
+                  route::ObjectRoute::Cursor<LockMode::kRead>::Object&&>);
+    static_assert(!SupportsNamespaceView<
+                  metadata::Namespace&&,
+                  const route::ObjectRoute::Cursor<LockMode::kRead>::Object&>);
+    static_assert(SupportsNamespaceView<
+                  const metadata::Namespace&,
+                  const route::ObjectRoute::Cursor<LockMode::kWrite>::Object&>);
+    static_assert(!SupportsNamespaceView<
+                  metadata::Namespace&&,
+                  const route::ObjectRoute::Cursor<LockMode::kWrite>::Object&>);
+
+    const TenantId tenant("tenant-view");
+    metadata::Namespace ns(tenant);
+    metadata::Namespace other_ns(TenantId("other-tenant"));
+    {
+        auto guard = ns.objects.WriteKey("k1");
+        ASSERT_NE(test::PublishEnvelope(guard), 0u);
+        EXPECT_TRUE(guard.BelongsTo(ns.objects));
+        EXPECT_FALSE(guard.BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(guard);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &guard.metadata());
+    }
+    {
+        auto guard = ns.objects.Read("k1");
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_TRUE(guard->BelongsTo(ns.objects));
+        EXPECT_FALSE(guard->BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(*guard);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &guard->metadata());
+    }
+    for (auto object : ns.objects.WriteCursor()) {
+        EXPECT_TRUE(object.BelongsTo(ns.objects));
+        EXPECT_FALSE(object.BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(object);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &object.metadata());
+    }
+    for (auto object : ns.objects.ReadCursor()) {
+        EXPECT_TRUE(object.BelongsTo(ns.objects));
+        EXPECT_FALSE(object.BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(object);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &object.metadata());
+    }
 }
 
 }  // namespace
