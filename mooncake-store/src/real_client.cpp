@@ -153,6 +153,21 @@ void FillLoggingResponse(HttpLoggingResponse* response) {
     response->dfs_read_trace = config.dfs_read_trace;
 }
 
+async_simple::coro::Lazy<void> KeepRpcExecutorAlive() {
+    using RpcContext = coro_rpc::coro_connection::connection_lazy_ctx<
+        coro_rpc::protocol::coro_rpc_protocol>;
+    auto *context =
+        co_await async_simple::coro::CurrentLazyLocals<RpcContext>{};
+    if (!context) co_return;  // Direct C++ calls have no RPC response.
+
+    // coro_io::post runs on the global blocking pool without retaining work
+    // on the RPC executor. Keep that executor running through YLT's response
+    // callback, not just the handler body, so server.stop() drains both.
+    auto work = asio::make_work_guard(co_await coro_io::get_current_executor());
+    context->info_->set_complete_handler(
+        [work = std::move(work)](const std::error_code &, std::size_t) {});
+}
+
 size_t DivideRoundUp(size_t value, size_t divisor) {
     return value / divisor + (value % divisor != 0);
 }
@@ -6560,6 +6575,7 @@ RealClient::batch_get_into_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, int32_t device_id,
     const UUID &client_id) {
+    co_await KeepRpcExecutorAlive();
     // Hold shared_lock for the entire operation to prevent SHM from being
     // unmapped while batch_get_into_internal is using the translated buffers.
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
@@ -9700,6 +9716,7 @@ tl::expected<QueryTaskResponse, ErrorCode> RealClient::query_task(
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
 RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                                      const std::vector<int64_t> &sizes) {
+    co_await KeepRpcExecutorAlive();
     RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
     if (!inflight.ok()) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -9737,6 +9754,7 @@ RealClient::batch_get_offload_object_ranges(
     const std::vector<std::string> &keys, const std::vector<int64_t> &offsets,
     const std::vector<int64_t> &sizes,
     const std::vector<int64_t> &object_sizes) {
+    co_await KeepRpcExecutorAlive();
     RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
     if (!inflight.ok()) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -9817,6 +9835,7 @@ bool RealClient::prefetch_offload_object(const std::vector<std::string> &keys,
 
 async_simple::coro::Lazy<tl::expected<VerifyDiskReplicaResponse, ErrorCode>>
 RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
+    co_await KeepRpcExecutorAlive();
     RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
     if (!inflight.ok()) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
