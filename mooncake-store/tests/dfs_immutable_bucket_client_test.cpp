@@ -1788,6 +1788,19 @@ TEST_F(DfsBucketMemcpyClientTest, ExplicitWriteRejectsOnlyLocalMemcpy) {
     ASSERT_TRUE(dfs[0]);
     ASSERT_TRUE(WaitForDfsReplica(dfs_key));
     ExpectDfsValue(dfs_key, values[0]);
+
+    // A rejected local-memcpy L3 backfill must revoke only MEMORY and keep L4.
+    ReplicateConfig l3_only;
+    l3_only.replica_num = 1;
+    const auto rejected_backfill =
+        provider_->BatchPutWithPolicy({dfs_key}, slices, l3_only, {}, false);
+    ASSERT_EQ(rejected_backfill.size(), 1u);
+    ASSERT_FALSE(rejected_backfill[0]);
+    EXPECT_EQ(rejected_backfill[0].error(), ErrorCode::NOT_SUPPORTED);
+    auto after_revoke = QueryDfsOnly(dfs_key);
+    ASSERT_TRUE(after_revoke.has_value());
+    ASSERT_EQ(after_revoke->replicas.size(), 1u);
+    EXPECT_TRUE(after_revoke->replicas[0].is_dfs_replica());
 }
 
 TEST_F(DfsBucketClientTest, ExplicitMemoryPutKeepsOtherKeysWithAnInvalidSlice) {
@@ -2739,6 +2752,97 @@ TEST_F(DfsBucketClientTest, ConcurrentBatchPutsFromMultipleThreads) {
             ExpectDfsValue(all_keys[t][i], all_values[t][i]);
         }
     }
+}
+
+TEST_F(DfsBucketClientTest, ExplicitWriteBackfillsMissingL3OrL4Replicas) {
+    const std::string l4_first_key = "backfill_l4_then_l3";
+    const std::string l3_first_key = "backfill_l3_then_l4";
+    std::vector<std::string> values{std::string(4096, 'B')};
+    auto slices = MakeSlices(values);
+
+    auto l4_only = DfsConfig();
+    l4_only.replica_num = 0;
+    auto l3_only = ReplicateConfig();
+    l3_only.replica_num = 1;
+    auto dual = DfsConfig();
+    dual.replica_num = 1;
+
+    // 1. Existing L4 -> backfill L3 via dual (1, 1) and verify both tiers.
+    auto r1 = writer_->BatchPutWithPolicy({l4_first_key}, slices, l4_only, {},
+                                          false);
+    ASSERT_EQ(r1.size(), 1u);
+    ASSERT_TRUE(r1[0]);
+    ASSERT_TRUE(WaitForDfsReplica(l4_first_key));
+
+    auto r2 =
+        writer_->BatchPutWithPolicy({l4_first_key}, slices, dual, {}, false);
+    ASSERT_EQ(r2.size(), 1u);
+    ASSERT_TRUE(r2[0]);
+
+    auto q1 = writer_->Query(l4_first_key);
+    ASSERT_TRUE(q1);
+    EXPECT_EQ(q1->replicas.size(), 2u);
+    EXPECT_TRUE(std::any_of(q1->replicas.begin(), q1->replicas.end(),
+                            [](const auto& r) { return r.is_memory_replica(); }));
+    EXPECT_TRUE(std::any_of(q1->replicas.begin(), q1->replicas.end(),
+                            [](const auto& r) { return r.is_dfs_replica(); }));
+
+    // 2. Existing L3 -> backfill L4 via (0, 1) and verify both tiers.
+    auto r3 = writer_->BatchPutWithPolicy({l3_first_key}, slices, l3_only, {},
+                                          false);
+    ASSERT_EQ(r3.size(), 1u);
+    ASSERT_TRUE(r3[0]);
+
+    auto r4 = writer_->BatchPutWithPolicy({l3_first_key}, slices, l4_only, {},
+                                          false);
+    ASSERT_EQ(r4.size(), 1u);
+    ASSERT_TRUE(r4[0]);
+    ASSERT_TRUE(WaitForDfsReplica(l3_first_key));
+    ExpectDfsValue(l3_first_key, values[0]);
+
+    auto q2 = writer_->Query(l3_first_key);
+    ASSERT_TRUE(q2);
+    EXPECT_EQ(q2->replicas.size(), 2u);
+
+    // 3. Size mismatch on backfill fails instead of returning OK.
+    std::vector<std::string> wrong_values{std::string(8192, 'W')};
+    auto wrong_slices = MakeSlices(wrong_values);
+    auto bad_size = writer_->BatchPutWithPolicy({l3_first_key}, wrong_slices,
+                                                dual, {}, false);
+    ASSERT_EQ(bad_size.size(), 1u);
+    ASSERT_FALSE(bad_size[0]);
+    EXPECT_EQ(bad_size[0].error(), ErrorCode::INVALID_PARAMS);
+
+    // 4. Both tiers already present stays idempotent OK.
+    auto repeat =
+        writer_->BatchPutWithPolicy({l3_first_key}, slices, dual, {}, false);
+    ASSERT_EQ(repeat.size(), 1u);
+    EXPECT_TRUE(repeat[0]);
+
+    // 5. Transfer-stage failure during L3 backfill revokes only MEMORY (no
+    // INVALID_WRITE) and keeps the existing L4 replica intact.
+    const std::string fail_transfer_key = "backfill_l3_transfer_fail";
+    auto r5 = writer_->BatchPutWithPolicy({fail_transfer_key}, slices, l4_only,
+                                          {}, false);
+    ASSERT_EQ(r5.size(), 1u);
+    ASSERT_TRUE(r5[0]);
+    ASSERT_TRUE(WaitForDfsReplica(fail_transfer_key));
+
+    const Client::WriteBufferStager bad_len_stager =
+        [](const std::vector<Slice>& input)
+        -> tl::expected<std::vector<Slice>, ErrorCode> {
+        return std::vector<Slice>{{input[0].ptr, input[0].size - 1}};
+    };
+    auto r6 = writer_->BatchPutWithPolicy({fail_transfer_key}, slices, l3_only,
+                                          bad_len_stager, false);
+    ASSERT_EQ(r6.size(), 1u);
+    ASSERT_FALSE(r6[0]);
+    EXPECT_EQ(r6[0].error(), ErrorCode::TRANSFER_FAIL);
+
+    auto q3 = QueryDfsOnly(fail_transfer_key);
+    ASSERT_TRUE(q3.has_value());
+    ASSERT_EQ(q3->replicas.size(), 1u);
+    EXPECT_TRUE(q3->replicas[0].is_dfs_replica());
 }
 
 }  // namespace mooncake::test

@@ -4487,6 +4487,21 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
         }
     };
 
+    auto allocated_revoke_type = [](const ReplicaTransferSummary& summary) {
+        const size_t types =
+            static_cast<size_t>(summary.allocated_memory_replicas > 0) +
+            static_cast<size_t>(summary.allocated_nof_replicas > 0) +
+            static_cast<size_t>(summary.allocated_dfs_replicas > 0);
+        if (types != 1) {
+            return ReplicaType::ALL;
+        }
+        if (summary.allocated_memory_replicas > 0) {
+            return ReplicaType::MEMORY;
+        }
+        return summary.allocated_nof_replicas > 0 ? ReplicaType::NOF_SSD
+                                                  : ReplicaType::DFS;
+    };
+
     for (size_t i = 0; i < ops.size(); ++i) {
         auto& op = ops[i];
         if (op.IsResolved()) {
@@ -4494,7 +4509,8 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
                 terminal_errors[i] = op.result.has_value()
                                          ? ErrorCode::INTERNAL_ERROR
                                          : op.result.error();
-                add_finalize_action(ReplicaType::ALL, false, op.key, i);
+                add_finalize_action(allocated_revoke_type(op.transfer_summary),
+                                    false, op.key, i);
             }
             continue;
         }
@@ -4512,7 +4528,12 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
         should_succeed[i] = finalize_decision.success;
         terminal_errors[i] = finalize_decision.error;
         add_finalize_action(finalize_decision.end_type, true, op.key, i);
-        add_finalize_action(finalize_decision.revoke_type, false, op.key, i);
+        const auto revoke_type =
+            finalize_decision.revoke_type == ReplicaType::ALL
+                ? std::optional<ReplicaType>(
+                      allocated_revoke_type(op.transfer_summary))
+                : finalize_decision.revoke_type;
+        add_finalize_action(revoke_type, false, op.key, i);
     }
 
     auto process_end_group = [&](BatchFinalizeGroup& group,
@@ -5073,6 +5094,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
 
     ReplicateConfig client_cfg = config;
     client_cfg.supports_dfs_only_fallback = true;
+    client_cfg.backfill_missing_replicas = true;
     if (!host_id_.empty()) {
         client_cfg.host_id = host_id_;
     }
