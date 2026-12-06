@@ -170,6 +170,9 @@ struct ReplicateConfig {
     // publishing nothing). Set by the client when it builds the request, never
     // by the caller.
     struct_pack::compatible<bool, 5> supports_dfs_only_fallback;
+    // Allows PutStart/BatchPutStart to allocate missing replica tiers onto an
+    // existing published object instead of returning OBJECT_ALREADY_EXISTS.
+    struct_pack::compatible<bool, 6> backfill_missing_replicas;
 
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&

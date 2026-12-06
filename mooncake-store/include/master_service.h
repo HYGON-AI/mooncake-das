@@ -1683,6 +1683,17 @@ class MasterService {
         std::string group_id;
         std::string residency_affinity_id;
     };
+    auto BackfillExistingObject(
+        MetadataAccessorRW& accessor, const UUID& client_id,
+        uint64_t slice_length, const ReplicateConfig& config,
+        const WriteStartPlan& plan,
+        const std::chrono::system_clock::time_point& now,
+        bool has_weight_group_lock, bool* dfs_allocation_failed,
+        const std::optional<DfsBatchReservation>& preallocated_dfs,
+        bool skip_dfs_replica, std::optional<ErrorCode>& dfs_fallback_reason,
+        std::optional<bool> dfs_allocation_allowed_snapshot,
+        bool allow_dfs_only_fallback)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
