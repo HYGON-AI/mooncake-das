@@ -39,6 +39,11 @@ struct RpcNameTraits<&WrappedMasterService::BatchExistKey> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchExistKeyWithPolicy> {
+    static constexpr const char* value = "BatchExistKeyWithPolicy";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::BatchExistKeyByReplicaType> {
     static constexpr const char* value = "BatchExistKeyByReplicaType";
 };
@@ -662,12 +667,18 @@ tl::expected<bool, ErrorCode> MasterClient::ExistKey(
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
-    const std::vector<std::string>& object_keys) {
+    const std::vector<std::string>& object_keys, ReadSourcePolicy policy) {
     ScopedVLogTimer timer(1, "MasterClient::BatchExistKey");
     timer.LogRequest("keys_count=", object_keys.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchExistKey, bool>(
-        object_keys.size(), object_keys, tenant_id_.value());
+    auto result =
+        policy == ReadSourcePolicy::DEFAULT
+            ? invoke_batch_rpc<&WrappedMasterService::BatchExistKey, bool>(
+                  object_keys.size(), object_keys, tenant_id_.value())
+            : invoke_batch_rpc<&WrappedMasterService::BatchExistKeyWithPolicy,
+                               bool>(object_keys.size(), object_keys,
+                                     tenant_id_.value(),
+                                     static_cast<uint8_t>(policy));
     timer.LogResponse("result=", result.size(), " keys");
     return result;
 }

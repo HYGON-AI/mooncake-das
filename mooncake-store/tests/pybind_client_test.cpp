@@ -432,6 +432,45 @@ TEST_F(RealClientTest, SessionRefreshUsesCallersSourcePolicy) {
     EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
 }
 
+TEST_F(RealClientTest, ExistOptionsReadPolicyAlignsWithSessionStart) {
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    const std::string key = "exist_mem_only";
+    ASSERT_EQ(py_client_->put(key, std::string(128, 'M')), 0);
+
+    ExistOptions mem_opts;
+    mem_opts.read_policy = ReadSourcePolicy::MEMORY_ONLY;
+    EXPECT_EQ(py_client_->isExist(key, mem_opts), 1);
+    EXPECT_EQ(py_client_->batchIsExist({key, "missing"}, mem_opts),
+              (std::vector<int>{1, 0}));
+
+    ExistOptions dfs_opts;
+    dfs_opts.read_policy = ReadSourcePolicy::DFS_ONLY;
+    EXPECT_EQ(py_client_->isExist(key, dfs_opts), 0);
+    EXPECT_EQ(py_client_->batchIsExist({key}, dfs_opts), std::vector<int>{0});
+    EXPECT_EQ(
+        py_client_->batch_get_session_start_with_policy(
+            {key}, ReadSourcePolicy::DFS_ONLY)
+            .codes,
+        std::vector<int>{toInt(ErrorCode::REPLICA_IS_NOT_READY)});
+
+    ExistOptions invalid_opts;
+    invalid_opts.read_policy = static_cast<ReadSourcePolicy>(3);
+    EXPECT_EQ(py_client_->isExist(key, invalid_opts),
+              toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(py_client_->batchIsExist({key}, invalid_opts),
+              std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)});
+
+    // When DFS reads are tripped on the client, DFS_ONLY returns 0 without
+    // RPC, while DEFAULT falls back to MEMORY_ONLY and grants a read lease.
+    py_client_->client_->SetDfsAccessPolicy(false, true);
+    EXPECT_EQ(py_client_->batchIsExist({key}, dfs_opts), std::vector<int>{0});
+    EXPECT_EQ(py_client_->batchIsExist({key}, ExistOptions{}),
+              std::vector<int>{1});
+    const auto removal = master_.service()->Remove(key, false, "default");
+    ASSERT_FALSE(removal);
+    EXPECT_EQ(removal.error(), ErrorCode::OBJECT_HAS_LEASE);
+}
+
 TEST_F(RealClientTest, SessionRangesReadDfs) {
     ScopedEnvVar unified_buffer(
         "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "8589934592");

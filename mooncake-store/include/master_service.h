@@ -301,7 +301,8 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
-        const std::vector<std::string>& keys, const TenantId& tenant_id);
+        const std::vector<std::string>& keys, const TenantId& tenant_id,
+        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     // Read-only typed existence check. Unlike BatchExistKey, this does not
     // grant object/group leases, update get/cache-hit metrics, or trigger
@@ -1272,7 +1273,7 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyImpl(
         const std::vector<std::string>& keys, const TenantId& tenant_id,
-        bool grant_lease);
+        bool grant_lease, ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     // One pool-wide round of memory eviction (see eviction::Evictor), after
     // the housekeeping that frees expired writes and deferred releases. Each
@@ -2104,7 +2105,9 @@ class MasterService {
 
     // What ExistKey answers for an object: whether it has a replica to read,
     // granting it a read lease if it does and `grant_lease` is set.
-    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease) const;
+    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease,
+                       ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT)
+        const;
     void UpdateDfsAccess(const std::string& key,
                          const std::vector<Replica::Descriptor>& replicas);
     // A client read of an object: its readable replicas, after the read's

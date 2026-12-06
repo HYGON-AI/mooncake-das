@@ -3363,13 +3363,27 @@ int RealClient::isExist(const std::string &key) {
 }
 
 int RealClient::isExist(const std::string &key, const ExistOptions &options) {
-    auto result = isExist_internal(key);
+    if (!IsValidReadSourcePolicy(options.read_policy)) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+    tl::expected<bool, ErrorCode> result;
+    if (options.read_policy == ReadSourcePolicy::DEFAULT) {
+        result = isExist_internal(key);
+    } else {
+        auto batch =
+            batchIsExistWithPolicy_internal({key}, options.read_policy);
+        if (batch.size() != 1) {
+            return toInt(ErrorCode::INTERNAL_ERROR);
+        }
+        result = std::move(batch.front());
+    }
 
     if (result.has_value()) {
         // Best-effort SSD prefetch: synchronous part is a throttle dedup plus
         // a pool enqueue; no RPC is added to the exist path.
-        if (options.prefetch_to_memory && *result && enable_ssd_prefetch_ &&
-            prefetcher_) {
+        if (options.prefetch_to_memory &&
+            options.read_policy == ReadSourcePolicy::DEFAULT && *result &&
+            enable_ssd_prefetch_ && prefetcher_) {
             prefetcher_->TriggerPrefetch({key});
         }
         return *result ? 1 : 0;  // 1 if exists, 0 if not
@@ -3385,12 +3399,15 @@ std::vector<int> RealClient::batchIsExist(
 
 std::vector<int> RealClient::batchIsExist(const std::vector<std::string> &keys,
                                           const ExistOptions &options) {
-    auto internal_results = batchIsExist_internal(keys);
+    auto internal_results =
+        batchIsExistWithPolicy_internal(keys, options.read_policy);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
     const bool maybe_prefetch =
-        options.prefetch_to_memory && enable_ssd_prefetch_ && prefetcher_;
+        options.prefetch_to_memory &&
+        options.read_policy == ReadSourcePolicy::DEFAULT &&
+        enable_ssd_prefetch_ && prefetcher_;
     std::vector<std::string> prefetch_candidates;
     for (size_t i = 0; i < internal_results.size(); ++i) {
         const auto &result = internal_results[i];
@@ -7391,6 +7408,12 @@ RealClient::batch_get_into_internal(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     const std::vector<std::string> &keys) {
+    return batchIsExistWithPolicy_internal(keys, ReadSourcePolicy::DEFAULT);
+}
+
+std::vector<tl::expected<bool, ErrorCode>>
+RealClient::batchIsExistWithPolicy_internal(const std::vector<std::string> &keys,
+                                            ReadSourcePolicy source_policy) {
     std::shared_lock<std::shared_mutex> dfs_read_lock(
         dfs_read_lifecycle_mutex_);
     if (closed_.load(std::memory_order_acquire) ||
@@ -7400,16 +7423,27 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
+    if (!IsValidReadSourcePolicy(source_policy)) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
     if (keys.empty()) {
         LOG(WARNING) << "Empty keys vector provided to batchIsExist_internal";
         return std::vector<tl::expected<bool, ErrorCode>>();
     }
 
-    if (client_->DfsReadAllowed()) {
-        return client_->BatchIsExist(keys);
+    if (!client_->DfsReadAllowed()) {
+        if (source_policy == ReadSourcePolicy::DFS_ONLY) {
+            return std::vector<tl::expected<bool, ErrorCode>>(keys.size(),
+                                                              false);
+        }
+        if (source_policy == ReadSourcePolicy::DEFAULT) {
+            return client_->BatchIsExist(keys, ReadSourcePolicy::MEMORY_ONLY);
+        }
     }
 
-    return client_->BatchIsExistByReplicaType(keys, ReplicaType::MEMORY);
+    return client_->BatchIsExist(keys, source_policy);
 }
 
 tl::expected<bool, ErrorCode> RealClient::probeKey_internal(

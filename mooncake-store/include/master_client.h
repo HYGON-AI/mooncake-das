@@ -172,7 +172,8 @@ class MasterClient {
      * @return Vector containing existence status for each key
      */
     [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
-        const std::vector<std::string>& object_keys);
+        const std::vector<std::string>& object_keys,
+        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     // Read-only typed existence check; does not grant leases, update
     // get/cache-hit metrics, or trigger promotion or dynamic replication.

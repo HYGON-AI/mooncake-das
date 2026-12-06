@@ -677,7 +677,8 @@ class Client {
      * @return Vector of existence results for each key
      */
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
-        const std::vector<std::string>& keys);
+        const std::vector<std::string>& keys,
+        ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
     // Read-only typed existence check; does not grant leases, update
     // get/cache-hit metrics, or trigger promotion or dynamic replication.
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExistByReplicaType(

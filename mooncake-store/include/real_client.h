@@ -1552,6 +1552,8 @@ class RealClient : public PyClient {
         size_t local_buffer_size);
 
    private:
+    std::vector<tl::expected<bool, ErrorCode>> batchIsExistWithPolicy_internal(
+        const std::vector<std::string> &keys, ReadSourcePolicy source_policy);
     GetSessionStartResult StartGetSessions(
         const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
         const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results);

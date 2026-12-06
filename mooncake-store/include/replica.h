@@ -324,6 +324,23 @@ enum class ReplicaWriteMode {
     RELIABLE_MULTI_REPLICA,
 };
 
+// DEFAULT preserves the existing Master statistics and DFS access tracking.
+enum class ReadSourcePolicy : uint8_t {
+    DEFAULT = 0,
+    MEMORY_ONLY = 1,
+    DFS_ONLY = 2,
+};
+
+constexpr bool IsValidReadSourcePolicy(ReadSourcePolicy policy) {
+    switch (policy) {
+        case ReadSourcePolicy::DEFAULT:
+        case ReadSourcePolicy::MEMORY_ONLY:
+        case ReadSourcePolicy::DFS_ONLY:
+            return true;
+    }
+    return false;
+}
+
 /**
  * @brief Options for is_exist / batch_is_exist.
  *
@@ -336,10 +353,13 @@ enum class ReplicaWriteMode {
  */
 struct ExistOptions {
     bool prefetch_to_memory = false;
+    ReadSourcePolicy read_policy = ReadSourcePolicy::DEFAULT;
     friend std::ostream& operator<<(std::ostream& os,
                                     const ExistOptions& options) noexcept {
         os << "ExistOptions: { prefetch_to_memory: "
-           << options.prefetch_to_memory << " }";
+           << options.prefetch_to_memory
+           << ", read_policy: " << static_cast<int>(options.read_policy)
+           << " }";
         return os;
     }
 };

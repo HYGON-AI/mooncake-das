@@ -5698,8 +5698,12 @@ tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
-    const std::vector<std::string>& keys) {
-    auto response = master_client_.BatchExistKey(keys);
+    const std::vector<std::string>& keys, ReadSourcePolicy source_policy) {
+    if (!IsValidReadSourcePolicy(source_policy)) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    auto response = master_client_.BatchExistKey(keys, source_policy);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
