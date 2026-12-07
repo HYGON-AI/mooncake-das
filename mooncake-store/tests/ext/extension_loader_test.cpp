@@ -32,6 +32,9 @@ using mooncake::ext::DfeProvider;
 void PrepareEnv() {
     ::unsetenv("MOONCAKE_EXT_DIR");
     ::unsetenv("FAKE_DFE_BAD_ABI");
+    ::unsetenv("FAKE_DFE_BAD_INIT");
+    ::unsetenv("FAKE_DFE_NO_INITIALIZE");
+    ::unsetenv("FAKE_DFE_PROBE");
     ::unsetenv("MOONCAKE_ENABLE_EXT");
 }
 
@@ -96,18 +99,7 @@ void LoadedScenario() {
                 MOONCAKE_EXT_STATUS_INVALID_ARGUMENT);
     CHILD_CHECK(provider.SealBucket("bucket") == MOONCAKE_EXT_STATUS_OK);
 
-    // The admission policy is fully owned by the provider.
-    mooncake_ext_buffer_policy_query query{};
-    query.capacity_bytes = 1u << 20;
-    query.read_chunk_bytes = 4096;
-    query.write_chunk_bytes = 4096;
-    mooncake_ext_buffer_policy policy{};
-    CHILD_CHECK(provider.BufferPolicy(query, &policy));
-    CHILD_CHECK(policy.read_min_protection_bytes == 3 * 4096);
-    CHILD_CHECK(policy.write_min_protection_bytes == 2 * 4096);
-    CHILD_CHECK(policy.prefetch_limit_bytes == (1u << 20) / 3);
-    CHILD_CHECK(policy.high_watermark_numerator == 7);
-    CHILD_CHECK(policy.high_watermark_denominator == 10);
+    // Bucket lifecycle hooks forward the provider status verbatim.
 }
 
 // A legacy override must not load a provider when the package has none.
@@ -134,10 +126,45 @@ void AbsentScenario() {
                 MOONCAKE_EXT_STATUS_UNAVAILABLE);
     CHILD_CHECK(provider.SealBucket("bucket") ==
                 MOONCAKE_EXT_STATUS_UNAVAILABLE);
+}
 
-    mooncake_ext_buffer_policy_query query{};
-    mooncake_ext_buffer_policy policy{};
-    CHILD_CHECK(!provider.BufferPolicy(query, &policy));
+// initialize() rejecting the configuration must disable the provider without
+// publishing it, so the caller keeps its baseline behavior.
+void InvalidConfigurationScenario() {
+    PrepareEnv();
+    ::setenv("FAKE_DFE_BAD_INIT", "1", 1);
+    const DfeProvider& provider = DfeProvider::Instance();
+    CHILD_CHECK(!provider.available());
+    CHILD_CHECK(provider.state() == "invalid_configuration");
+
+    mooncake_ext_io_request request{};
+    mooncake_ext_io_result result{};
+    mooncake_ext_iovec iovec{};
+    request.iovecs = &iovec;
+    request.iovec_count = 1;
+    CHILD_CHECK(!provider.IoBatch(&request, &result, 1));
+}
+
+// The host must forward its environment through the ABI getter, not only
+// through the provider's own getenv: the fake echoes a variable back and fails
+// initialization when the value it sees differs.
+void EnvironmentForwardedScenario() {
+    PrepareEnv();
+    ::setenv("FAKE_DFE_PROBE", "forwarded-value", 1);
+    const DfeProvider& provider = DfeProvider::Instance();
+    CHILD_CHECK(provider.available());
+    CHILD_CHECK(provider.state() == "loaded");
+}
+
+// A provider that handshakes but leaves a required callback unset must be
+// rejected as missing_required_callback rather than used with a null slot.
+void MissingRequiredCallbackScenario() {
+    PrepareEnv();
+    ::setenv("FAKE_DFE_NO_INITIALIZE", "1", 1);
+    const DfeProvider& provider = DfeProvider::Instance();
+    CHILD_CHECK(!provider.available());
+    CHILD_CHECK(provider.state() == "abi_mismatch");
+    CHILD_CHECK(provider.detail() == "missing_required_callback");
 }
 
 void DisabledScenario() {
@@ -162,6 +189,18 @@ TEST(ExtensionLoaderTest, LoadedProviderSatisfiesContract) {
 
 TEST(ExtensionLoaderTest, MissingLibraryFallsBackCleanly) {
     EXPECT_EQ(RunInChild(&AbsentScenario), 0);
+}
+
+TEST(ExtensionLoaderTest, InvalidConfigurationDisablesProvider) {
+    EXPECT_EQ(RunInChild(&InvalidConfigurationScenario), 0);
+}
+
+TEST(ExtensionLoaderTest, EnvironmentIsForwardedToProvider) {
+    EXPECT_EQ(RunInChild(&EnvironmentForwardedScenario), 0);
+}
+
+TEST(ExtensionLoaderTest, MissingRequiredCallbackIsRejected) {
+    EXPECT_EQ(RunInChild(&MissingRequiredCallbackScenario), 0);
 }
 
 TEST(ExtensionLoaderTest, DisabledByEnvironment) {

@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define MOONCAKE_DFE_ABI_VERSION 5u
+#define MOONCAKE_DFE_ABI_VERSION 7u
 #define MOONCAKE_AHE_ABI_VERSION 1u
 
 enum {
@@ -120,29 +120,56 @@ typedef struct mooncake_ext_io_result {
 } mooncake_ext_io_result;
 
 /**
- * Capacity and chunk sizes of the unified DFS buffer the caller is about to
- * configure. The caller only reports the resources it owns; how much of that
- * capacity each class of traffic may hold back is the provider's decision.
+ * Public-side raw environment accessor. The provider owns parsing, validation,
+ * defaults, and diagnostics for its private-only variables. The pointer is
+ * valid only during the initialization call.
+ *
+ * `log` is the only diagnostics channel back into the host; a null `log` means
+ * the provider must stay silent. `get` returning null means "not set", which is
+ * distinct from "set to an invalid value"; the provider reports the latter
+ * through `log` and keeps its own default.
  */
-typedef struct mooncake_ext_buffer_policy_query {
-    uint64_t capacity_bytes;
-    uint64_t read_chunk_bytes;
-    uint64_t write_chunk_bytes;
-    uint64_t reserved;
-} mooncake_ext_buffer_policy_query;
+/* Diagnostics levels passed to mooncake_ext_log. */
+enum {
+    MOONCAKE_EXT_LOG_INFO = 0,
+    MOONCAKE_EXT_LOG_WARNING = 1,
+    MOONCAKE_EXT_LOG_ERROR = 2,
+};
+
+typedef const char* (*mooncake_ext_env_get)(void* context, const char* name);
+typedef void (*mooncake_ext_log)(void* context, uint32_t level,
+                                 const char* message);
 
 /**
- * Admission budgets for the unified buffer. All byte values are absolute and
- * clamped by the caller to the capacity above; `high_watermark` is the
- * utilization fraction that raises the high-usage warning.
+ * The host passes this struct by pointer during `initialize` only.
+ *
+ * It carries no `struct_size`, so any change to its layout (including appending
+ * a field) also requires bumping MOONCAKE_DFE_ABI_VERSION; the top-level struct
+ * size alone cannot detect a mismatch here.
  */
-typedef struct mooncake_ext_buffer_policy {
-    uint64_t read_min_protection_bytes;
-    uint64_t write_min_protection_bytes;
-    uint64_t prefetch_limit_bytes;
-    uint32_t high_watermark_numerator;
-    uint32_t high_watermark_denominator;
-} mooncake_ext_buffer_policy;
+typedef struct mooncake_ext_env {
+    mooncake_ext_env_get get;
+    mooncake_ext_log log;
+    void* context;
+} mooncake_ext_env;
+
+/**
+ * Provider-owned configuration initialized once after the ABI handshake.
+ *
+ * The caller must invoke `initialize` exactly once, after a successful
+ * handshake and before any other callback. It must not be called concurrently
+ * with itself. The provider must copy whatever it needs; neither the env
+ * struct nor the pointers it carries stay valid after the call returns.
+ *
+ * The provider returns OK when the configuration it will actually use is
+ * established (its own defaults included) and INVALID_ARGUMENT when the
+ * handshake or the environment it was given is unusable; the caller then
+ * disables the whole extension and keeps its baseline behavior. Until
+ * `initialize` succeeds, the provider's other callbacks must return
+ * MOONCAKE_EXT_STATUS_UNAVAILABLE rather than acting on uninitialized defaults.
+ */
+typedef int (*mooncake_ext_initialize)(void* user_data,
+                                       const mooncake_ext_env* env);
 
 /**
  * @brief DFS data-plane extension.
@@ -150,11 +177,19 @@ typedef struct mooncake_ext_buffer_policy {
  * The provider must implement the complete DFS data-plane contract exposed by
  * this ABI. Optional behavior is selected by the provider's status returns;
  * a loader must reject an extension with any required function pointer unset.
+ *
+ * New callbacks are only ever appended to this struct. The loader fills in the
+ * abi_version and struct_size it compiled against; the provider compares both
+ * exactly before publishing itself, so a provider built against a different
+ * layout is rejected instead of being called with a shifted pointer.
  */
 typedef struct mooncake_dfe_ext {
     uint32_t abi_version;
     uint32_t struct_size;
     void* user_data;
+
+    /** Initialize and validate provider-owned environment configuration. */
+    mooncake_ext_initialize initialize;
 
     /** Batched read/write. `requests[i].op` selects the direction. */
     int (*io_batch)(void* user_data, const mooncake_ext_io_request* requests,
@@ -199,15 +234,6 @@ typedef struct mooncake_dfe_ext {
      */
     int (*seal_bucket)(void* user_data, const char* bucket_path);
 
-    /**
-     * Derive the unified DFS buffer admission budgets. The provider owns the
-     * protection depth, the prefetch cap and the high-watermark fraction; the
-     * caller only supplies the capacity and the size of one aligned chunk.
-     * Returns MOONCAKE_EXT_STATUS_OK on success.
-     */
-    int (*buffer_policy)(void* user_data,
-                         const mooncake_ext_buffer_policy_query* query,
-                         mooncake_ext_buffer_policy* result);
 } mooncake_dfe_ext;
 
 /**

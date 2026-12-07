@@ -184,7 +184,6 @@ TEST_F(DfsConfigTest, MasterOverridesLegacyEnvironmentSnapshot) {
     SetEnv("MOONCAKE_DFS_FS_ADAPTER", "hf3fs");
     SetEnv("MOONCAKE_DFS_ALLOCATOR_TYPE", "shard");
     SetEnv("MOONCAKE_DFS_ALIGNMENT", "512");
-    SetEnv("MOONCAKE_DFS_BATCH_READ_THREADS", "3");
     const auto local = DfsOptions::FromEnvironment();
     EXPECT_EQ(local.distributed_storage_config.fsdir, local_root);
     EXPECT_EQ(local.distributed_storage_config.fs_adapter_type, "hf3fs");
@@ -195,7 +194,6 @@ TEST_F(DfsConfigTest, MasterOverridesLegacyEnvironmentSnapshot) {
     Configure(master_root, "8192");
     SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
     SetEnv("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
-    SetEnv("MOONCAKE_DFS_BATCH_READ_THREADS", "8");
     EmbeddedMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
     auto client = Create(master, local);
@@ -207,11 +205,6 @@ TEST_F(DfsConfigTest, MasterOverridesLegacyEnvironmentSnapshot) {
     EXPECT_EQ(effective.distributed_storage_config.allocator_type,
               DfsAllocatorType::BUCKET);
     EXPECT_EQ(effective.distributed_storage_config.alignment, 8192);
-    EXPECT_EQ(effective.distributed_storage_config.batch_read_threads, 3);
-    EXPECT_EQ((*client)
-                  ->GetInputDfsOptions()
-                  .distributed_storage_config.batch_read_threads,
-              3);
     EXPECT_EQ((*client)->GetDfsRootIdentity(), effective.root_identity);
     EXPECT_EQ(effective.descriptor_root_dir, master_root);
     FileStorageConfig base;

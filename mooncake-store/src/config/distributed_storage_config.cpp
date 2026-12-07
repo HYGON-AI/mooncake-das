@@ -16,8 +16,7 @@
 
 namespace mooncake {
 namespace {
-// Bound parallel bucket staging buffers and background preallocation workers.
-constexpr int kMaxBatchReadThreads = 256;
+// Bound background preallocation workers.
 constexpr int kMaxBucketCreateConcurrency = 8;
 constexpr int kMaxBucketDeleteConcurrency = 32;
 
@@ -264,11 +263,6 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.bucket_allocation_timeout_ms =
         Environ::ReadOr(Variables::MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS,
                         config.bucket_allocation_timeout_ms);
-    config.batch_read_threads = Environ::ReadOr(
-        Variables::MOONCAKE_DFS_BATCH_READ_THREADS, config.batch_read_threads);
-    config.batch_read_merge_enabled = Environ::ReadOr(
-        Variables::MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED,
-        config.batch_read_merge_enabled);
     config.direct_read_enabled = Environ::ReadOr(
         Variables::MOONCAKE_DFS_DIRECT_READ_ENABLED, config.direct_read_enabled);
     config.direct_write_enabled = Environ::ReadOr(
@@ -314,8 +308,6 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", bucket_delete_concurrency=" << bucket_delete_concurrency
         << ", eviction_concurrency=" << eviction_concurrency
         << ", bucket_allocation_timeout_ms=" << bucket_allocation_timeout_ms
-        << ", batch_read_threads=" << batch_read_threads
-        << ", batch_read_merge_enabled=" << batch_read_merge_enabled
         << ", direct_read_enabled=" << direct_read_enabled
         << ", direct_write_enabled=" << direct_write_enabled
         << ", batch_get_timeout_ms=" << batch_get_timeout_ms
@@ -404,13 +396,6 @@ bool DistributedStorageConfig::ValidateForBucketAllocator() const {
                "in [0, "
             << kMaxBucketDeleteConcurrency
             << "], bucket_delete_concurrency=" << bucket_delete_concurrency;
-        return false;
-    }
-    if (batch_read_threads < 1 || batch_read_threads > kMaxBatchReadThreads) {
-        LOG(ERROR) << "DistributedStorageConfig: batch_read_threads must be in "
-                      "[1, "
-                   << kMaxBatchReadThreads
-                   << "], batch_read_threads=" << batch_read_threads;
         return false;
     }
     return true;

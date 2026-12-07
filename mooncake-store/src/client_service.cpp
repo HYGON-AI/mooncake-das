@@ -633,6 +633,9 @@ DfsOptions::DfsOptions() {
     dfs_read_arena_wait_ms = defaults.dfs_read_arena_wait_ms;
     read_chunk_size = defaults.read_chunk_size;
     write_chunk_size = defaults.write_chunk_size;
+    prefetch_capacity_ratio = defaults.prefetch_capacity_ratio;
+    read_protection_chunks = defaults.read_protection_chunks;
+    write_protection_chunks = defaults.write_protection_chunks;
 }
 
 FileStorageConfig DfsOptions::BuildFileStorageConfig(
@@ -642,6 +645,9 @@ FileStorageConfig DfsOptions::BuildFileStorageConfig(
     config.dfs_read_arena_wait_ms = dfs_read_arena_wait_ms;
     config.read_chunk_size = read_chunk_size;
     config.write_chunk_size = write_chunk_size;
+    config.prefetch_capacity_ratio = prefetch_capacity_ratio;
+    config.read_protection_chunks = read_protection_chunks;
+    config.write_protection_chunks = write_protection_chunks;
     config.storage_backend_type = storage_backend_type;
     config.distributed_storage_config.reset();
     if (storage_backend_type == StorageBackendType::kDistributed) {
@@ -684,6 +690,9 @@ DfsOptions DfsOptions::FromEnvironment(const FileStorageConfig& config) {
     options.dfs_read_arena_wait_ms = config.dfs_read_arena_wait_ms;
     options.read_chunk_size = config.read_chunk_size;
     options.write_chunk_size = config.write_chunk_size;
+    options.prefetch_capacity_ratio = config.prefetch_capacity_ratio;
+    options.read_protection_chunks = config.read_protection_chunks;
+    options.write_protection_chunks = config.write_protection_chunks;
     // Capture legacy defaults once; Client resolves Master-owned fields
     // separately after connecting.
     options.distributed_storage_config =
@@ -716,6 +725,19 @@ bool DfsOptions::Validate(bool validate_storage_resources) const {
         return false;
     }
     if (write_chunk_size <= 0) return false;
+    if (!std::isfinite(prefetch_capacity_ratio) ||
+        prefetch_capacity_ratio < 0.0 || prefetch_capacity_ratio > 1.0) {
+        LOG(ERROR) << "Invalid Client DFS prefetch capacity ratio: "
+                   << prefetch_capacity_ratio;
+        return false;
+    }
+    if (read_protection_chunks < 1 || write_protection_chunks < 1) {
+        LOG(ERROR) << "Invalid Client DFS buffer protection chunks: "
+                      "read="
+                   << read_protection_chunks
+                   << ", write=" << write_protection_chunks;
+        return false;
+    }
     if (!validate_storage_resources) return true;
     if (local_buffer_size <= 0 || read_chunk_size <= 0 ||
         dfs_read_arena_wait_ms < 0 || unified_buffer_size < 0) {

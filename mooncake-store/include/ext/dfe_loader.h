@@ -49,14 +49,6 @@ class DfeProvider {
     /** Returns MOONCAKE_EXT_STATUS_* or UNAVAILABLE without a provider. */
     int SealBucket(const std::string& bucket_path) const;
 
-    /**
-     * Derive the unified DFS buffer admission budgets. Returns false when no
-     * provider is available, in which case the caller applies its own
-     * baseline policy.
-     */
-    bool BufferPolicy(const mooncake_ext_buffer_policy_query& query,
-                      mooncake_ext_buffer_policy* result) const;
-
    private:
     DfeProvider();
     DfeProvider(const DfeProvider&) = delete;

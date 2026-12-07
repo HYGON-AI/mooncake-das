@@ -71,14 +71,6 @@ struct DistributedStorageConfig {
     // Tune against healthy pool-wait/create latency; must be positive. Direct
     // synchronous creation (ready_bucket_target == 0) is not interruptible.
     int bucket_allocation_timeout_ms = 25000;
-    // BUCKET mode only: number of threads for parallel batch reads across
-    // buckets. Set to 1 to disable parallelism. Must be in
-    // [1, kMaxBatchReadThreads].
-    int batch_read_threads = 128;
-    // When true, BatchRead keeps the legacy flow that groups reads by bucket
-    // and merges contiguous entries. When false (default), every key is read
-    // directly on its own with batch_read_threads concurrency.
-    bool batch_read_merge_enabled = false;
     // When true (default), BatchRead reads through dedicated direct handles
     // (page-cache-bypassing where the adapter supports it, e.g. O_DIRECT on
     // POSIX). When false, reads go through the regular cached handles.

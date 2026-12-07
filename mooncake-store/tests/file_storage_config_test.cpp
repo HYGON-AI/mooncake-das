@@ -1,7 +1,9 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -51,6 +53,12 @@ struct FileStorageEnvironment {
         "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES"};
     ScopedEnvVar read_chunk_size{"MC_STORE_DFS_READ_CHUNK_SIZE_BYTES"};
     ScopedEnvVar write_chunk_size{"MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES"};
+    ScopedEnvVar read_protection_chunks{
+        "MC_STORE_DFS_READ_PROTECTION_CHUNKS"};
+    ScopedEnvVar write_protection_chunks{
+        "MC_STORE_DFS_WRITE_PROTECTION_CHUNKS"};
+    ScopedEnvVar prefetch_capacity_ratio{
+        "MC_STORE_DFS_PREFETCH_CAPACITY_RATIO"};
     ScopedEnvVar scanmeta_iterator_keys_limit{
         "MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT"};
     ScopedEnvVar legacy_scanmeta_iterator_keys_limit{
@@ -84,6 +92,9 @@ void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
     EXPECT_EQ(config.unified_buffer_size, 12LL * 1024 * 1024 * 1024);
     EXPECT_EQ(config.read_chunk_size, 1LL * 1024 * 1024 * 1024);
     EXPECT_EQ(config.write_chunk_size, 1LL * 1024 * 1024 * 1024);
+    EXPECT_EQ(config.read_protection_chunks, 4);
+    EXPECT_EQ(config.write_protection_chunks, 1);
+    EXPECT_DOUBLE_EQ(config.prefetch_capacity_ratio, 0.5);
     EXPECT_EQ(config.scanmeta_iterator_keys_limit, 20000);
     EXPECT_EQ(config.total_keys_limit, 10'000'000);
     EXPECT_EQ(config.total_size_limit, 2ULL * 1024 * 1024 * 1024 * 1024);
@@ -251,6 +262,77 @@ TEST_F(FileStorageConfigTest, PreservesInvalidPreferredAliasBehavior) {
     EXPECT_DOUBLE_EQ(config.disk_eviction_high_watermark_ratio, 0.90);
     EXPECT_DOUBLE_EQ(config.disk_eviction_low_watermark_ratio, 0.80);
     EXPECT_FALSE(config.use_uring);
+}
+
+TEST_F(FileStorageConfigTest, BufferAdmissionPolicyFromEnvironment) {
+    env.read_protection_chunks.Set("2");
+    env.write_protection_chunks.Set("3");
+    env.prefetch_capacity_ratio.Set("0.25");
+
+    const auto config = FileStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.read_protection_chunks, 2);
+    EXPECT_EQ(config.write_protection_chunks, 3);
+    EXPECT_DOUBLE_EQ(config.prefetch_capacity_ratio, 0.25);
+}
+
+TEST_F(FileStorageConfigTest, NonPositiveProtectionChunksUseDefaults) {
+    env.read_protection_chunks.Set("0");
+    env.write_protection_chunks.Set("-1");
+
+    const auto config = FileStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.read_protection_chunks, 4);
+    EXPECT_EQ(config.write_protection_chunks, 1);
+}
+
+TEST_F(FileStorageConfigTest, InvalidPrefetchRatioKeepsDefault) {
+    for (const char* value : {"abc", "1.5", "-0.1", "nan"}) {
+        SCOPED_TRACE(value);
+        env.prefetch_capacity_ratio.Set(value);
+        EXPECT_DOUBLE_EQ(FileStorageConfig::FromEnvironment()
+                             .prefetch_capacity_ratio,
+                         0.5);
+    }
+}
+
+TEST_F(FileStorageConfigTest, ValidateRejectsBadBufferAdmissionPolicy) {
+    // Use the fixture's real directory so Validate() reaches the buffer checks
+    // instead of failing early on a missing storage path.
+    FileStorageConfig valid;
+    valid.storage_filepath = data_path.string();
+    ASSERT_TRUE(valid.Validate());
+
+    auto config = valid;
+    config.prefetch_capacity_ratio = -0.1;
+    EXPECT_FALSE(config.Validate());
+
+    config = valid;
+    config.prefetch_capacity_ratio = std::nan("");
+    EXPECT_FALSE(config.Validate());
+
+    config = valid;
+    config.prefetch_capacity_ratio =
+        std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(config.Validate());
+
+    config = valid;
+    config.prefetch_capacity_ratio = 1.5;
+    EXPECT_FALSE(config.Validate());
+
+    config = valid;
+    config.read_protection_chunks = -1;
+    EXPECT_FALSE(config.Validate());
+
+    config = valid;
+    config.read_protection_chunks = 0;
+    EXPECT_FALSE(config.Validate());
+
+    config = valid;
+    config.write_protection_chunks = -1;
+    EXPECT_FALSE(config.Validate());
+
+    config = valid;
+    config.write_protection_chunks = 0;
+    EXPECT_FALSE(config.Validate());
 }
 
 TEST_F(FileStorageConfigTest, InvalidValuesUseDefaultsAndPreserveDiagnostics) {
