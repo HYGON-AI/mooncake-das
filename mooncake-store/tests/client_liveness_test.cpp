@@ -14,7 +14,7 @@ namespace {
 using namespace std::chrono_literals;
 
 TEST(ClientLivenessRecordTest, ConsumerDoesNotRequireMetadataCleanup) {
-    ClientLivenessRecord record(ClientLivenessRecord::Clock::now());
+    ClientLivenessRecord record(UUID{}, ClientLivenessRecord::Clock::now());
     EXPECT_EQ(record.MaxMemorySegmentBytes(), 0u);
     EXPECT_FALSE(record.NeedsMetadataCleanup());
     record.RecordMemorySegmentSize(0);
@@ -22,7 +22,7 @@ TEST(ClientLivenessRecordTest, ConsumerDoesNotRequireMetadataCleanup) {
 }
 
 TEST(ClientLivenessRecordTest, MemoryOwnershipHistoryCannotBeResetByEmptyRemount) {
-    ClientLivenessRecord record(ClientLivenessRecord::Clock::now());
+    ClientLivenessRecord record(UUID{}, ClientLivenessRecord::Clock::now());
     record.RecordMemorySegmentSize(4096);
     record.RecordMemorySegmentSize(0);
     record.RecordMemorySegmentSize(1024);
@@ -31,7 +31,7 @@ TEST(ClientLivenessRecordTest, MemoryOwnershipHistoryCannotBeResetByEmptyRemount
 }
 
 TEST(ClientLivenessRecordTest, DiskOrRestoredOwnerRequiresCleanupWithoutMemory) {
-    ClientLivenessRecord record(ClientLivenessRecord::Clock::now());
+    ClientLivenessRecord record(UUID{}, ClientLivenessRecord::Clock::now());
     record.RequireMetadataCleanup();
     EXPECT_EQ(record.MaxMemorySegmentBytes(), 0u);
     EXPECT_TRUE(record.NeedsMetadataCleanup());

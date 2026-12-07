@@ -10476,7 +10476,7 @@ void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
     auto last_discard_time = std::chrono::system_clock::now();
-    auto next_dfs_eviction_time = std::chrono::steady_clock::now();
+    auto next_kvcs_refresh_time = std::chrono::steady_clock::now();
     while (eviction_running_) {
         // RFC #4700 slice 1: eviction, tenant watermark eviction, DFS/NoF
         // eviction, expired-processing discard and promotion retry all
@@ -10542,22 +10542,11 @@ void MasterService::EvictionThreadFunc() {
         }
 #endif
 
-        if ((dfs_allocator_ && dfs_allocator_->IsEvictionEnabled()) ||
-            dfs_kvcs_capacity_provider_) {
-            const auto steady_now = std::chrono::steady_clock::now();
-            if (steady_now >= next_dfs_eviction_time) {
-                const auto interval =
-                    dfs_kvcs_capacity_provider_
-                        ? dfs_kvcs_capacity_check_interval_
-                        : dfs_allocator_->GetEvictionCheckInterval();
-                if (dfs_kvcs_capacity_provider_) {
-                    kvcs_capacity_refresh_worker_.Schedule();
-                } else {
-                    // Filesystem DFS runs on its dedicated worker.
-                }
-                next_dfs_eviction_time =
-                    std::chrono::steady_clock::now() + interval;
-            }
+        if (dfs_kvcs_capacity_provider_ &&
+            std::chrono::steady_clock::now() >= next_kvcs_refresh_time) {
+            kvcs_capacity_refresh_worker_.Schedule();
+            next_kvcs_refresh_time = std::chrono::steady_clock::now() +
+                                     dfs_kvcs_capacity_check_interval_;
         }
 
         if (!promotion_candidates_.Empty()) {

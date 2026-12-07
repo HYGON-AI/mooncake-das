@@ -2055,15 +2055,16 @@ TEST_F(MasterServiceHATest, RestoreWithChangedEndpointGetsFreshAllocator) {
                                              "standby_rebind_second"));
 }
 
-TEST_F(MasterServiceHATest, RestoreRejectsDfsMode) {
+TEST_F(MasterServiceHATest, RestoreAllowsDfsMode) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
     EnableDfsForTesting(service);
 
     auto result = service.RestoreFromStandbySnapshot({}, 0, {});
 
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(service.GetRestoreLifecycleState(),
+              MasterService::RestoreLifecycleState::kReady);
 }
 
 TEST_F(MasterServiceHATest, RestoreFromStandbyRebuildsTenantQuotaAccounting) {

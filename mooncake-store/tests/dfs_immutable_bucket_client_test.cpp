@@ -711,7 +711,7 @@ class DfsBucketClientTest : public ::testing::Test {
             return tl::make_unexpected(ErrorCode::INVALID_REPLICA);
         }
         return QueryResult(std::move(replicas), query->lease_timeout,
-                           query->object_checksum);
+                           query->object_checksum, query->resolved_tenant_id);
     }
 
     // The DFS write is asynchronous in bucket mode, so wait for the replica to
@@ -1218,7 +1218,7 @@ TEST_F(DfsBucketClientTest, StaleDfsReadRetryAllowsExistenceFilteredDfs) {
     replicas[0].get_dfs_descriptor().master_epoch = UUID{};
     std::vector<QueryResult> queries;
     queries.emplace_back(std::move(replicas), query->lease_timeout,
-                         query->object_checksum);
+                         query->object_checksum, query->resolved_tenant_id);
 
     ASSERT_TRUE(master_.service()->SetDfsFilterMode(1));
     std::string output(value.size(), '?');
@@ -2528,6 +2528,7 @@ TEST_F(DfsBucketClientTest, UpsertKeepsSynchronousDfsSemantics) {
     ASSERT_TRUE(initial_query.has_value());
     const auto initial_descriptor =
         initial_query->replicas[0].get_dfs_descriptor();
+    std::this_thread::sleep_until(initial_query->lease_timeout);
 
     // Upsert stays synchronous, so the new value is readable as soon as it
     // returns, but it must use a newly appended range.
@@ -2551,7 +2552,14 @@ TEST_F(DfsBucketClientTest, BatchUpsertKeepsSynchronousDfsSemantics) {
     auto put_results = writer_->BatchPut(keys, initial_slices, DfsConfig());
     ASSERT_EQ(put_results.size(), keys.size());
     for (const auto& result : put_results) ASSERT_TRUE(result.has_value());
-    for (const auto& key : keys) ASSERT_TRUE(WaitForDfsReplica(key));
+    auto last_lease = std::chrono::steady_clock::time_point{};
+    for (const auto& key : keys) {
+        ASSERT_TRUE(WaitForDfsReplica(key));
+        auto query = QueryDfsOnly(key);
+        ASSERT_TRUE(query);
+        last_lease = std::max(last_lease, query->lease_timeout);
+    }
+    std::this_thread::sleep_until(last_lease);
 
     std::vector<std::string> updated{std::string(4096, 'E'),
                                      std::string(4096, 'F')};

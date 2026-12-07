@@ -5899,23 +5899,8 @@ TEST_F(MasterServiceTest, DfsReadFilterDoesNotBackfillMemoryReplica) {
 }
 
 TEST_F(MasterServiceTest, BackfillMissingReplicasL3AndL4) {
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_backfill_tiers_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
-    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
-    ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
-    ScopedEnvVar allocator_type("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
-    ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
-    ScopedEnvVar bucket_capacity("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
-    ScopedEnvVar max_bucket_count("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
-    ScopedEnvVar shard_count("MOONCAKE_DFS_SHARD_COUNT", "1");
-    ScopedEnvVar shard_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "1048576");
-    ScopedEnvVar alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
-    ScopedEnvVar eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
-    ScopedEnvVar deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
-    ScopedEnvVar single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+    const auto dfs_root = MakeDfsTestRoot("backfill_tiers");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
 
     {
         MasterService service;

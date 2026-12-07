@@ -779,14 +779,14 @@ TEST_F(DfsBucketBackendTest,
     const std::string old_value(4096, 'O');
     const std::string new_value(4096, 'N');
     auto desc = WriteObject(key, old_value);
-    const auto bucket_name = std::filesystem::path(desc.file_path).filename();
+    const std::filesystem::path bucket_path = BucketDataFile(desc.shard_idx);
+    const auto bucket_name = bucket_path.filename();
     BucketTempDir replacement("dfs_bucket_symlink_replacement");
     BucketTempDir links("dfs_bucket_symlink_links");
     const auto alias = links.file("current");
     std::filesystem::create_directory_symlink(tmp_->path(), alias);
     std::filesystem::copy_file(
-        desc.file_path,
-        std::filesystem::path(replacement.path()) / bucket_name);
+        bucket_path, std::filesystem::path(replacement.path()) / bucket_name);
     const auto new_identity =
         SerializeDfsRootIdentity("dfs_backend_test", UUID{7, 8});
     WriteTestDfsRootIdentity(replacement.path(), new_identity);
@@ -805,7 +805,6 @@ TEST_F(DfsBucketBackendTest,
     backend_->SetMasterEpochProvider(
         [&]() -> tl::expected<UUID, ErrorCode> { return epoch; });
     ASSERT_TRUE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
-    desc.file_path = (std::filesystem::path(alias) / bucket_name).string();
     desc.master_epoch = epoch;
     auto write = [&](const DistributedFSDescriptor& target,
                      const std::string& value) {
