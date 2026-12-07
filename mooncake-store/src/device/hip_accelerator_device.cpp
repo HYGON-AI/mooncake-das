@@ -27,11 +27,6 @@ hipError_t AllocateHipPinnedHost(void **addr, size_t size,
     return hipHostMalloc(addr, size, flags);
 }
 
-hipError_t GetHipHostDevicePointer(void **device_addr, void *host_addr) {
-    std::unique_lock<std::shared_mutex> lock(HipRuntimeStateMutex());
-    return hipHostGetDevicePointer(device_addr, host_addr, 0);
-}
-
 void FreeHipPinnedHost(void *addr) {
     std::unique_lock<std::shared_mutex> lock(HipRuntimeStateMutex());
     (void)hipHostFree(addr);
@@ -140,46 +135,32 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
     }
 
     PinnedHostBuffer AllocateMappedPinnedHost(size_t size) const override {
-        // The extension owns the mapped-allocation policy (and therefore the
-        // matching free). When it is absent the baseline below still produces
-        // a mapped buffer with the runtime directly.
+        // A mapped buffer is only produced through the accelerator extension,
+        // which owns both allocation and the matching free. A provider that
+        // cannot serve mapped memory yields an empty buffer so the caller sees
+        // "mapped unavailable" instead of silently getting pinned memory with
+        // no device alias; this keeps the no-AHE baseline identical to the
+        // pre-extension behavior.
         auto &ahe = ext::AheProvider::Instance();
-        if (ahe.available()) {
-            int device_id = -1;
-            {
-                std::shared_lock<std::shared_mutex> lock(
-                    HipRuntimeStateMutex());
-                if (hipGetDevice(&device_id) != hipSuccess) {
-                    hipGetLastError();
-                    device_id = -1;
-                }
-            }
-            if (device_id >= 0) {
-                void *host = nullptr;
-                void *device_addr = nullptr;
-                if (ahe.AllocMapped(device_id, size, &host, &device_addr) &&
-                    host != nullptr && device_addr != nullptr) {
-                    return PinnedHostBuffer(host, size, FreeAheMappedHost,
-                                            device_addr);
-                }
+        if (!ahe.mapped_available()) return PinnedHostBuffer();
+
+        int device_id = -1;
+        {
+            std::shared_lock<std::shared_mutex> lock(HipRuntimeStateMutex());
+            if (hipGetDevice(&device_id) != hipSuccess) {
+                hipGetLastError();
+                return PinnedHostBuffer();
             }
         }
+        if (device_id < 0) return PinnedHostBuffer();
 
-        void *addr = nullptr;
-        if (AllocateHipPinnedHost(&addr, size, hipHostMallocMapped) !=
-            hipSuccess) {
-            hipGetLastError();
-            return PinnedHostBuffer();
-        }
-
+        void *host = nullptr;
         void *device_addr = nullptr;
-        if (GetHipHostDevicePointer(&device_addr, addr) != hipSuccess) {
-            hipGetLastError();
-            FreeHipPinnedHost(addr);
+        if (!ahe.AllocMapped(device_id, size, &host, &device_addr) ||
+            host == nullptr || device_addr == nullptr) {
             return PinnedHostBuffer();
         }
-        return PinnedHostBuffer(addr, size, FreeHipPinnedHostBuffer,
-                                device_addr);
+        return PinnedHostBuffer(host, size, FreeAheMappedHost, device_addr);
     }
 };
 

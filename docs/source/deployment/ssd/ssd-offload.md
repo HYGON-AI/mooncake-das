@@ -138,6 +138,9 @@ Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_
 | `MC_STORE_DFS_READ_ARENA_WAIT_MS` | `10000` | Maximum time a DFS read staging allocation waits for unified-buffer space before falling back to the ordinary client buffer; `0` disables the wait |
 | `MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES` | `1073741824` (1 GiB) | DFS write chunk size; values `<= 0` use the default |
 | `MC_STORE_DFS_WRITE_ARENA_WAIT_MS` | `10000` | Maximum time DFS write staging waits for unified-buffer space |
+| `MC_STORE_DFS_READ_PROTECTION_CHUNKS` | `4` | Read protection depth in aligned read chunks; values `<= 0` use the default |
+| `MC_STORE_DFS_WRITE_PROTECTION_CHUNKS` | `1` | Write protection depth in aligned write chunks; values `<= 0` use the default |
+| `MC_STORE_DFS_PREFETCH_CAPACITY_RATIO` | `0.5` | Prefetch budget as a fraction of the buffer, in `[0, 1]` |
 | `MC_STORE_DFS_WRITE_THREADS` | `8` | Number of client threads performing asynchronous DFS writes; values `<= 0` use the default |
 | `MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT` | `20000` | Max keys processed per iteration when scanning existing SSD metadata on startup |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | `2199023255552` (2 TB) | Maximum disk usage |
@@ -152,7 +155,7 @@ Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_
 
 The `MOONCAKE_OFFLOAD_*` watermark names are preferred. Short aliases `MOONCAKE_DISK_EVICTION_HIGH_WATERMARK_RATIO` and `MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO` are also accepted. The high watermark must be greater than the low watermark.
 
-The unified DFS buffer is created when DFS is enabled and its configured size is positive. It is shared by DFS reads, prefetch, and writes; io_uring and local memcpy settings do not disable its creation. On HYGON, a mapped pinned allocation is preferred and falls back to ordinary pinned host memory if the device-visible alias cannot be created. If the configured unified buffer cannot be allocated, client setup fails with `DFS_SERVICE_UNAVAILABLE` instead of degrading at request time.
+The unified DFS buffer is created when DFS is enabled and its configured size is positive. It is shared by DFS reads, prefetch, and writes; io_uring and local memcpy settings do not disable its creation. On HYGON, a mapped pinned allocation is preferred; it is produced only by the accelerator extension, which owns the mapped allocation and its matching free. When the extension is absent or cannot serve mapped memory, the unified buffer is allocated as ordinary pinned host memory instead (never pinned twice), and DFS keeps working without the device-visible alias. If the configured unified buffer cannot be allocated, client setup fails with `DFS_SERVICE_UNAVAILABLE` instead of degrading at request time.
 
 On a machine without pinned memory the only way to start is `MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES=0`. That disables the unified buffer entirely, and DFS writes lose their staging space: the asynchronous bucket path fails every chunk with `allocator_unavailable` and keeps only the memory replicas, a synchronous write of an object containing GPU slices returns `NO_AVAILABLE_HANDLE` for the DFS replica, and only a synchronous write of a pure host object can still reach DFS. A warning is logged at setup when DFS is enabled with a zero-sized buffer, because that configuration silently degrades DFS writes to memory-only.
 
@@ -166,7 +169,7 @@ The unified buffer is not physically partitioned; three byte budgets are enforce
 | Write protection | A number of aligned write chunks, capped by the space left after the read protection | Carved out of the prefetch budget, so admission always reserves room for this many write chunks when prefetch is admitted |
 | Prefetch limit | A fraction of the buffer, truncated to `buffer − read protection − write protection` | Prefetch never retains more than this |
 
-The three budgets are resolved once at startup. An optional provider, when deployed, owns the protection depth, the prefetch fraction and the high-usage watermark. Without it the built-in baseline holds back two read chunks and one write chunk, caps prefetch at half the buffer and warns above four fifths utilization.
+The three budgets are resolved once at startup from `MC_STORE_DFS_READ_PROTECTION_CHUNKS`, `MC_STORE_DFS_WRITE_PROTECTION_CHUNKS` and `MC_STORE_DFS_PREFETCH_CAPACITY_RATIO`, regardless of whether a private provider is deployed: whole numbers default to 4 read chunks and 1 write chunk, the fraction to 0.5, and utilization is warned above four fifths.
 
 The prefetch limit is `min(fraction × buffer, buffer − read protection − write protection)`; when the fraction asks for more, the limit is silently truncated and a warning records both values. If the two protections consume the whole buffer, the prefetch limit becomes `0`, prefetch is disabled, and a warning says so — raise `MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES` or reduce the chunk sizes. Write protection is a configuration-time reservation only: writes wait for space, bounded by `MC_STORE_DFS_WRITE_ARENA_WAIT_MS` (default 10 s), rather than failing immediately, so a write proceeds as soon as reads release memory. Per-request admission therefore does not re-check the write protection.
 

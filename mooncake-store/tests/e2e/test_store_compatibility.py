@@ -139,8 +139,6 @@ class StoreCapabilitiesTest(unittest.TestCase):
         self.assertEqual(options.descriptor_root_dir, "/descriptor-root")
         for name, value in (
             ("enable_health_check", True),
-            ("batch_read_threads", 2),
-            ("batch_read_merge_enabled", True),
             ("direct_read_enabled", False),
             ("direct_write_enabled", False),
             ("batch_get_timeout_ms", 1234),

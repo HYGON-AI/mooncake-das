@@ -839,6 +839,35 @@ TEST(ImmutableBucketAllocatorTest, BatchAllocateIsContiguous) {
     }
 }
 
+// With no private DFS extension available, bucket placement must stay compact
+// for the whole batch: no gaps between entries and no batch-boundary padding.
+// A stale MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT in the environment must not bring
+// that padding back, because the boundary now belongs to the provider.
+TEST(ImmutableBucketAllocatorTest, BatchAllocateStaysCompactWithoutProvider) {
+    TempDir tmp("bucket_batch_no_provider");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+
+    setenv("MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT", "524288", 1);
+    std::vector<BatchAllocateRequest> requests;
+    for (int i = 0; i < 6; ++i) {
+        // 100 bytes rounds up to kAlignment, so a compact batch packs entries
+        // back to back with no intermediate padding.
+        requests.push_back({"compact_key_" + std::to_string(i), 100});
+    }
+    const auto results = alloc.BatchAllocate(requests);
+    unsetenv("MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT");
+
+    ASSERT_EQ(results.size(), requests.size());
+    uint64_t expected_start = 0;
+    for (size_t i = 0; i < results.size(); ++i) {
+        ASSERT_TRUE(results[i].success) << "entry " << i;
+        const uint64_t entry_start = EntryStartOf(results[i].descriptor);
+        EXPECT_EQ(entry_start, expected_start) << "entry " << i;
+        expected_start = entry_start + results[i].descriptor.aligned_size;
+    }
+}
+
 TEST(ImmutableBucketAllocatorTest, ConcurrentBatchesDoNotInterleave) {
     TempDir tmp("bucket_batch_concurrent");
     ImmutableBucketAllocator alloc;
@@ -2486,10 +2515,10 @@ TEST(ImmutableBucketAllocatorTest,
 TEST(ImmutableBucketAllocatorTest, ConcurrentFreeAndUpdateAccessAreSafe) {
     TempDir tmp("bucket_concurrent_free");
     ImmutableBucketAllocator alloc;
-    // With the default 512 KiB batch boundary a 1 MiB bucket holds only two
-    // entries, so 64 keys would exhaust `max_bucket_count` before the test
-    // reaches the concurrency section. Use a larger bucket; the test is about
-    // Free/UpdateAccess interleaving, not capacity.
+    // The test runs without a private DFS extension, so batch placement stays
+    // compact. Use a bucket large enough that 64 keys never exhaust
+    // `max_bucket_count` before the test reaches the concurrency section; the
+    // test is about Free/UpdateAccess interleaving, not capacity.
     ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 4 * 1024 * 1024, 16)));
 
     constexpr int kKeys = 64;

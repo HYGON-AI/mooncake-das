@@ -1246,7 +1246,6 @@ TEST_F(FileStorageTest,
     first.distributed_storage_config.alignment = 8192;
     first.distributed_storage_config.allocator_type = DfsAllocatorType::BUCKET;
     first.distributed_storage_config.bucket_capacity = 1024 * 1024;
-    first.distributed_storage_config.batch_read_threads = 1;
     first.local_buffer_size = 1024 * 1024;
     first.unified_buffer_size = 0;
     first.dfs_read_arena_wait_ms = 17;
@@ -1429,6 +1428,34 @@ TEST_F(FileStorageTest, DfsOptionsProjectOnlyDfsFieldsAndIgnoreEnvironment) {
     EXPECT_EQ(local_config.total_keys_limit, 123);
     EXPECT_FALSE(local_config.distributed_storage_config);
     EXPECT_EQ(DfsOptions::FromEnvironment().write_chunk_size, 8192);
+}
+
+TEST_F(FileStorageTest, DfsOptionsCarryPublicBufferAdmissionPolicy) {
+    DfsOptionsEnvGuard env;
+    env.Set("MC_STORE_DFS_READ_PROTECTION_CHUNKS", "2");
+    env.Set("MC_STORE_DFS_WRITE_PROTECTION_CHUNKS", "3");
+    env.Set("MC_STORE_DFS_PREFETCH_CAPACITY_RATIO", "0.25");
+
+    const auto options = DfsOptions::FromEnvironment();
+    EXPECT_EQ(options.read_protection_chunks, 2);
+    EXPECT_EQ(options.write_protection_chunks, 3);
+    EXPECT_DOUBLE_EQ(options.prefetch_capacity_ratio, 0.25);
+
+    // The explicit entry must reach the same values the legacy entry sees.
+    const auto config = options.BuildFileStorageConfig();
+    EXPECT_EQ(config.read_protection_chunks, 2);
+    EXPECT_EQ(config.write_protection_chunks, 3);
+    EXPECT_DOUBLE_EQ(config.prefetch_capacity_ratio, 0.25);
+
+    // A default-constructed DfsOptions keeps the FileStorageConfig defaults.
+    const FileStorageConfig defaults;
+    const DfsOptions explicit_options;
+    EXPECT_EQ(explicit_options.read_protection_chunks,
+              defaults.read_protection_chunks);
+    EXPECT_EQ(explicit_options.write_protection_chunks,
+              defaults.write_protection_chunks);
+    EXPECT_DOUBLE_EQ(explicit_options.prefetch_capacity_ratio,
+                     defaults.prefetch_capacity_ratio);
 }
 
 TEST_F(FileStorageTest, DfsOptionsSelectBackendFromDescriptorNotAdapter) {

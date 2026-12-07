@@ -105,6 +105,11 @@ struct DfsOptions {
     int64_t dfs_read_arena_wait_ms;
     int64_t read_chunk_size;
     int64_t write_chunk_size;
+    // Public unified-buffer admission policy. Mirrors FileStorageConfig so the
+    // explicit DfsOptions entry sees the same values as the legacy one.
+    double prefetch_capacity_ratio;
+    int64_t read_protection_chunks;
+    int64_t write_protection_chunks;
     // Local backend input. Master-owned identity and layout are resolved into
     // Client's effective DFS config after connection.
     DistributedStorageConfig distributed_storage_config{

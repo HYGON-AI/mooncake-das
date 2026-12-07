@@ -625,6 +625,33 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::chrono::steady_clock::time_point deadline,
         uint64_t allocation_alignment, int64_t batch_timeout_ms);
 
+    // Asks the private DFS extension where this batch should start and applies
+    // the answer. The provider owns every placement rule; this side only
+    // validates that the returned offset stays inside the bucket, keeps the
+    // entry alignment, and leaves room for the object. Without a provider, or
+    // when the provider roll is unusable, the compact append offset is kept.
+    tl::expected<BucketPtr, ErrorCode> ApplyBatchPlacementLocked(
+        std::unique_lock<std::mutex>& lock, BucketPtr bucket,
+        uint64_t object_size, std::chrono::steady_clock::time_point deadline,
+        int64_t batch_timeout_ms);
+
+    // A boundary ActiveBucketHasSpaceLocked can honor: a power of two at least
+    // as large as the entry alignment, no larger than the bucket, and an exact
+    // divisor of the bucket capacity. Any other value would make the active
+    // bucket look permanently full.
+    bool IsUsableBatchAlignment(uint64_t placement_alignment) const;
+
+    /**
+     * Record what the extension reported, once per process.
+     *
+     * `reported_alignment` is the boundary the provider answered with, which
+     * may be a configured value it could not apply. `applied` says whether
+     * placement actually padded to it. An unusable boundary is reported as a
+     * warning that names the geometry, because in that case the provider keeps
+     * compact placement and the value never takes effect.
+     */
+    void ReportBatchAlignmentLocked(uint64_t reported_alignment, bool applied);
+
     void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
     void RemoveFromLruLocked(int64_t bucket_id);
     bool IsLowUtilizationLocked(const BucketState& bucket,
@@ -655,20 +682,16 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     uint64_t UsedBytesLocked() const;
 
-    // The batch boundary is a private-extension placement hint now, so it has to
-    // be validated against the bucket geometry the same way the pre-change
-    // bucket_batch_alignment config was.
-    bool IsBatchBoundaryCompatible(uint64_t boundary, uint64_t capacity) const;
-
     std::string fsdir_;
     std::string fs_adapter_type_;
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
 
     uint64_t bucket_capacity_ = 0;
     uint64_t alignment_ = 4096;
-    // Batch boundary reported by the private extension and validated against the
-    // bucket geometry at Init(). Zero keeps the baseline per-key layout.
-    uint64_t dfe_batch_alignment_ = 0;
+    // One-shot report for the batch boundary: the first non-zero boundary the
+    // extension reports is logged, either as applied or as unusable. A busy
+    // master does not repeat it.
+    bool batch_alignment_logged_ = false;
     int64_t max_bucket_count_ = 0;
     size_t ready_bucket_target_ = 4;
     size_t bucket_create_concurrency_ = 2;

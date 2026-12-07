@@ -190,13 +190,6 @@ std::string ImmutableBucketAllocator::BucketMetaPath(int64_t bucket_id) const {
            kBucketMetaSuffix;
 }
 
-bool ImmutableBucketAllocator::IsBatchBoundaryCompatible(uint64_t boundary,
-                                                         uint64_t capacity) const {
-    return boundary != 0 && IsValidBucketAlignment(boundary) &&
-           boundary >= alignment_ && boundary % alignment_ == 0 &&
-           boundary <= capacity && capacity % boundary == 0;
-}
-
 std::string ImmutableBucketAllocator::ResolveFilePath(int shard_idx) const {
     if (shard_idx < 0 || fsdir_.empty()) {
         return {};
@@ -221,34 +214,6 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     fs_adapter_type_ = config.fs_adapter_type;
     bucket_capacity_ = config.bucket_capacity;
     alignment_ = config.alignment;
-    // The batch boundary used to come from bucket_batch_alignment and was
-    // validated once here. It is now a private-extension placement hint, so the
-    // same validation must still run against this bucket geometry: a boundary
-    // the geometry cannot honor would make every allocation roll to a fresh
-    // bucket. Incompatible boundaries are disabled with a warning instead of
-    // failing Init(), matching the pre-change behaviour.
-    dfe_batch_alignment_ = 0;
-    if (fs_adapter_type_ == "posix") {
-        const auto& dfe = mooncake::ext::DfeProvider::Instance();
-        uint64_t probe_start = 0;
-        uint64_t probe_boundary = 0;
-        bool probe_fits = false;
-        if (dfe.available() &&
-            dfe.AlignBatchOffset(0, bucket_capacity_, 1, &probe_start,
-                                 &probe_boundary, &probe_fits) &&
-            probe_boundary != 0) {
-            if (IsBatchBoundaryCompatible(probe_boundary, bucket_capacity_)) {
-                dfe_batch_alignment_ = probe_boundary;
-            } else {
-                LOG(WARNING)
-                    << "DFS bucket batch alignment is incompatible with the "
-                       "bucket geometry; disabling batch alignment, "
-                    << "batch_alignment=" << probe_boundary
-                    << ", alignment=" << alignment_
-                    << ", bucket_capacity=" << bucket_capacity_;
-            }
-        }
-    }
     max_bucket_count_ = config.max_bucket_count;
     ready_bucket_target_ = static_cast<size_t>(config.ready_bucket_target);
     bucket_create_concurrency_ =
@@ -473,7 +438,6 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     LOG(INFO) << "DFS bucket allocator initialized, fsdir=" << fsdir_
               << ", bucket_capacity=" << bucket_capacity_
               << ", alignment=" << alignment_
-              << ", bucket_batch_alignment=" << dfe_batch_alignment_
               << ", max_bucket_count=" << max_bucket_count_
               << ", ready_bucket_target=" << ready_bucket_target_
               << ", bucket_create_concurrency=" << bucket_create_concurrency_
@@ -1353,6 +1317,151 @@ ImmutableBucketAllocator::EnsureActiveBucket(
     }
 }
 
+tl::expected<ImmutableBucketAllocator::BucketPtr, ErrorCode>
+ImmutableBucketAllocator::ApplyBatchPlacementLocked(
+    std::unique_lock<std::mutex>& lock, BucketPtr bucket, uint64_t object_size,
+    std::chrono::steady_clock::time_point deadline, int64_t batch_timeout_ms) {
+    // Bucket placement is a private-extension policy and only the POSIX data
+    // plane consumes it; the DFE IO path is selected for POSIX buckets alone.
+    // Other adapters would pay padding with no benefit, so keep them compact
+    // and never load the provider from this path. The provider lookup is
+    // lock-free and cheap, so re-checking per placement is fine.
+    if (fs_adapter_type_ != "posix") return bucket;
+    const auto& dfe = mooncake::ext::DfeProvider::Instance();
+    if (!dfe.available()) return bucket;
+
+    uint64_t placement_offset = bucket->append_offset;
+    uint64_t placement_alignment = 0;
+    bool placement_fits = false;
+    if (!dfe.AlignBatchOffset(bucket->append_offset, bucket->capacity,
+                              object_size, &placement_offset,
+                              &placement_alignment, &placement_fits)) {
+        // The provider declined this roll: keep compact placement.
+        return bucket;
+    }
+    // The provider reports its configured boundary even when this bucket cannot
+    // honor it, and then keeps the compact offset. Only a boundary that passes
+    // the geometry check is ever applied, so an unusable one is reported as a
+    // warning right here instead of being logged later as if it were in effect.
+    // Bucket geometry is fixed for the lifetime of this allocator, so the
+    // answer cannot change and one report is enough.
+    const bool alignment_usable = IsUsableBatchAlignment(placement_alignment);
+    if (placement_alignment != 0 && !alignment_usable) {
+        ReportBatchAlignmentLocked(placement_alignment, /*applied=*/false);
+    }
+
+    // `fits == 0` means the object does not fit at the provider's chosen start,
+    // so out_offset is not a usable placement. The provider still reported the
+    // boundary to use when asking for a replacement bucket.
+    if (!placement_fits) {
+        // A boundary ActiveBucketHasSpaceLocked cannot evaluate would make
+        // the active bucket look permanently full and roll until timeout, so
+        // an unusable alignment keeps this bucket and the compact placement.
+        if (!alignment_usable) return bucket;
+        // Ask for a bucket that also has room after the boundary. EnsureActive
+        // Bucket publishes the replacement before sealing the old active
+        // bucket, so a failed creation leaves the old bucket available for
+        // smaller allocations. Do not seal here: sealing first would drop a
+        // bucket that still fits smaller objects when creation fails.
+        auto bucket_result =
+            EnsureActiveBucket(lock, object_size, deadline, placement_alignment,
+                               batch_timeout_ms);
+        if (!bucket_result) return tl::make_unexpected(bucket_result.error());
+        bucket = bucket_result.value();
+
+        uint64_t retry_offset = bucket->append_offset;
+        // The replacement already has room after the boundary, so its reported
+        // alignment is not needed again; only the offset is applied.
+        uint64_t ignored_alignment = 0;
+        bool retry_fits = false;
+        if (!dfe.available() ||
+            !dfe.AlignBatchOffset(bucket->append_offset, bucket->capacity,
+                                  object_size, &retry_offset,
+                                  &ignored_alignment, &retry_fits)) {
+            return bucket;
+        }
+        const bool retry_valid =
+            retry_fits && IsValidBucketAlignment(alignment_) &&
+            retry_offset >= bucket->append_offset &&
+            retry_offset % alignment_ == 0 &&
+            retry_offset <= bucket->capacity &&
+            object_size <= bucket->capacity - retry_offset;
+        // The replacement was requested so the aligned start fits; if it still
+        // does not, fill this bucket compactly instead of asking for a third.
+        if (!retry_valid) return bucket;
+        placement_offset = retry_offset;
+    } else {
+        // An unusable boundary means the provider kept the compact offset, so
+        // nothing was aligned even though the object fits.
+        if (!alignment_usable) return bucket;
+        // alignment_ is validated to a power of two by Init(), so the modulo
+        // below cannot divide by zero.
+        const bool offset_valid =
+            IsValidBucketAlignment(alignment_) &&
+            placement_offset >= bucket->append_offset &&
+            placement_offset % alignment_ == 0 &&
+            placement_offset <= bucket->capacity &&
+            object_size <= bucket->capacity - placement_offset;
+        if (!offset_valid) {
+            static DfsLogLimiter log_limiter;
+            if (auto suppressed = log_limiter.ShouldLog()) {
+                LOG(WARNING) << "DFS extension returned an unusable bucket "
+                                "placement; falling back to compact placement, "
+                             << "bucket_id=" << bucket->bucket_id
+                             << ", offset=" << placement_offset
+                             << ", append_offset=" << bucket->append_offset
+                             << ", object_size=" << object_size
+                             << ", capacity=" << bucket->capacity
+                             << ", suppressed=" << *suppressed;
+            }
+            return bucket;
+        }
+    }
+
+    if (placement_offset > bucket->append_offset) {
+        // Keep this padding if the batch later fails. EnsureActiveBucket may
+        // release mutex_ while creating the next bucket, allowing another batch
+        // to append and commit entries in this bucket; the padding cannot then
+        // be safely distinguished from that batch's state during rollback.
+        total_used_bytes_ += placement_offset - bucket->append_offset;
+        bucket->append_offset = placement_offset;
+    }
+    // Only reached after the offset was validated, so the boundary really is in
+    // effect. Use the applied value rather than the provider's configured one.
+    ReportBatchAlignmentLocked(placement_alignment, /*applied=*/true);
+    return bucket;
+}
+
+bool ImmutableBucketAllocator::IsUsableBatchAlignment(
+    uint64_t placement_alignment) const {
+    return placement_alignment != 0 &&
+           IsValidBucketAlignment(placement_alignment) &&
+           placement_alignment >= alignment_ &&
+           placement_alignment <= bucket_capacity_ &&
+           bucket_capacity_ % placement_alignment == 0;
+}
+
+void ImmutableBucketAllocator::ReportBatchAlignmentLocked(
+    uint64_t reported_alignment, bool applied) {
+    // Zero means the provider switched placement off; nothing to report.
+    if (reported_alignment == 0 || batch_alignment_logged_) return;
+    batch_alignment_logged_ = true;
+    if (applied) {
+        LOG(INFO) << "DFS batch placement from extension, batch_alignment="
+                  << reported_alignment << ", alignment=" << alignment_
+                  << ", bucket_capacity=" << bucket_capacity_;
+        return;
+    }
+    // The provider reported a boundary it cannot apply here, so every bucket
+    // stays compact. Say so explicitly: the value in the log is the configured
+    // one, not the effective one.
+    LOG(WARNING) << "DFS bucket batch alignment is incompatible with the "
+                    "bucket geometry; disabling batch alignment, "
+                 << "batch_alignment=" << reported_alignment
+                 << ", alignment=" << alignment_
+                 << ", bucket_capacity=" << bucket_capacity_;
+}
+
 void ImmutableBucketAllocator::TouchLruLocked(int64_t bucket_id, int64_t now_ns) {
     auto index_it = lru_index_.find(bucket_id);
     if (index_it != lru_index_.end()) {
@@ -1672,7 +1781,8 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
     reserved.reserve(requests.size());
     size_t already_exists_count = 0;
     // Track the bucket in which this batch last reserved an entry. A batch
-    // re-aligns only when it enters a different bucket.
+    // asks the private provider for placement only when it enters a different
+    // bucket; without the provider, the normal per-entry alignment is used.
     int64_t aligned_bucket_id = -1;
 
     // Mark every not-yet-resolved request as a generic failure so a later break
@@ -1687,11 +1797,9 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
         }
     };
 
-    // Append-pack in request order. Keys inside one batch keep the normal
-    // per-key alignment; a batch that enters a new bucket first re-aligns its
-    // start to the batch boundary validated in Init(). If a later key rolls to
-    // a new bucket, offset zero naturally starts the continuation on the same
-    // boundary.
+    // Append-pack in request order. The private provider owns any batch
+    // placement policy. The allocator only validates the returned start and
+    // applies it; without a provider, this loop keeps compact baseline layout.
     for (size_t index = 0; index < requests.size(); ++index) {
         const auto& request = requests[index];
         // Dedup right before the reserve, under the same lock hold. A key can
@@ -1740,58 +1848,18 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
             break;
         }
         auto bucket = bucket_result.value();
-        if (dfe_batch_alignment_ != 0 &&
-            bucket->bucket_id != aligned_bucket_id) {
-            // Entering a new bucket for this batch: re-align its start to the
-            // batch boundary validated in Init(). Placement correctness belongs
-            // to the allocator, not the provider: the extension only supplies
-            // the boundary value, never the decision of whether the object
-            // fits. If the aligned start does not fit in this bucket, roll to
-            // a fresh one and re-align there, matching the pre-change
-            // bucket_batch_alignment policy. Applying this per bucket instead
-            // of once per batch is what allows the whole-batch mutex to be
-            // dropped.
-            auto aligned_start =
-                CheckedAlignUp(bucket->append_offset, dfe_batch_alignment_);
-            if (!aligned_start || *aligned_start > bucket->capacity ||
-                object_layout->aligned_size >
-                    bucket->capacity - *aligned_start) {
-                // Ask EnsureActiveBucket for a bucket that also has room after
-                // the batch boundary. It publishes the replacement before
-                // sealing the old active bucket, so a failed creation leaves
-                // the old bucket available for smaller allocations.
-                bucket_result = EnsureActiveBucket(
-                    lock, object_layout->aligned_size, deadline,
-                    dfe_batch_alignment_, batch_timeout_ms);
-                if (!bucket_result) {
-                    results[index].success = false;
-                    results[index].descriptor = DistributedFSDescriptor{};
-                    results[index].error = bucket_result.error();
-                    fail_remaining(index + 1);
-                    break;
-                }
-                bucket = bucket_result.value();
-                aligned_start = CheckedAlignUp(bucket->append_offset,
-                                               dfe_batch_alignment_);
-            }
-            if (!aligned_start || *aligned_start > bucket->capacity ||
-                object_layout->aligned_size >
-                    bucket->capacity - *aligned_start) {
+        if (bucket->bucket_id != aligned_bucket_id) {
+            auto placed = ApplyBatchPlacementLocked(
+                lock, bucket, object_layout->aligned_size, deadline,
+                batch_timeout_ms);
+            if (!placed) {
                 results[index].success = false;
                 results[index].descriptor = DistributedFSDescriptor{};
-                results[index].error = ErrorCode::NO_AVAILABLE_HANDLE;
+                results[index].error = placed.error();
                 fail_remaining(index + 1);
                 break;
             }
-            if (*aligned_start != bucket->append_offset) {
-                // Keep this padding if the batch later fails. EnsureActiveBucket
-                // may release mutex_ while creating the next bucket, allowing
-                // another batch to append and commit entries in this bucket;
-                // the padding cannot then be safely distinguished from that
-                // batch's state during rollback.
-                total_used_bytes_ += *aligned_start - bucket->append_offset;
-                bucket->append_offset = *aligned_start;
-            }
+            bucket = placed.value();
             aligned_bucket_id = bucket->bucket_id;
         }
         auto descriptor =
