@@ -69,8 +69,10 @@ class OpLogApplier {
     /**
      * @brief Apply PUT_END operation
      * @param entry OpLog entry
+     * @return true on success, false if a non-empty payload fails to decode
+     *         or metadata persistence fails
      */
-    void ApplyPutEnd(const OpLogEntry& entry);
+    bool ApplyPutEnd(const OpLogEntry& entry);
 
     /**
      * @brief Apply PUT_REVOKE operation

@@ -9,20 +9,25 @@
 
 namespace mooncake {
 
+// Upper bounds accepted by the runtime tuning endpoint. Startup configuration
+// is only required to be positive; these caps exist because the values feed
+// steady_clock deadline arithmetic (a huge value overflows) and because an
+// unbounded wait budget or maintenance interval is not a useful operating
+// point. The admin handler and the allocator both validate against these, so
+// keep them in one place instead of duplicating literals.
+inline constexpr int64_t kMaxDfsRuntimeBucketAllocationTimeoutMs =
+    10 * 60 * 1000;
+inline constexpr int64_t kMaxDfsRuntimeEvictionIntervalSeconds = 60 * 60;
+
+inline constexpr uint64_t kDefaultDfsAlignment = 4096;
+
 struct DistributedStorageConfig {
     std::string fsdir = "/mnt/3fs/mooncake";
     std::string fs_adapter_type = "hf3fs";
     bool enable_health_check = false;
     int shard_count = 64;
     uint64_t shard_capacity = 4ULL * 1024 * 1024 * 1024;
-    uint64_t alignment = 4096;
-    // BUCKET mode only: align the first allocation of each BatchPutStart
-    // segment to this boundary. The same rule also applies to single-key
-    // PutStart allocations because they use BatchAllocate internally. Zero
-    // preserves the existing per-key allocation behavior. Padding before the
-    // boundary is reserved space, so nonzero values can reduce usable capacity
-    // by up to one boundary per bucket segment.
-    uint64_t bucket_batch_alignment = 512 * 1024;
+    uint64_t alignment = kDefaultDfsAlignment;
     bool single_tenant = true;
     bool eviction_enabled = true;
     double eviction_high_watermark = 0.9;
@@ -78,6 +83,11 @@ struct DistributedStorageConfig {
     // (page-cache-bypassing where the adapter supports it, e.g. O_DIRECT on
     // POSIX). When false, reads go through the regular cached handles.
     bool direct_read_enabled = true;
+    // When true (default), POSIX bucket writes use O_DIRECT handles so a
+    // returned write cannot sit in the page cache that a node restart would
+    // drop. If direct I/O is unsupported, the write fails and the log
+    // instructs the operator to set this to false and restart the client.
+    bool direct_write_enabled = true;
     // Baseline for the size-scaled DFS BatchGet deadline. Zero disables it.
     uint64_t batch_get_timeout_ms = 10000;
     // Fixed budget added after size scaling. Shared with BatchPut through
@@ -93,13 +103,6 @@ struct DistributedStorageConfig {
     bool allocator_type_valid = true;
 
     std::string object_storage_config_path;
-
-    // POSIX adapter only: when enabled, bucket write handles skip per-write
-    // mtime updates while retaining range locks. File size remains maintained
-    // by the storage stack, and the master refreshes bucket mtime at seal time.
-    // Requires a filesystem that implements the write-context ioctl; otherwise
-    // writes keep the previous behavior. Enabled by default for POSIX buckets.
-    bool posix_write_context_enabled = true;
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||

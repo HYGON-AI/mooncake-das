@@ -316,7 +316,9 @@ tl::expected<DistributedFSDescriptor, ErrorCode> ShardAllocator::Allocate(
             std::make_shared<OffsetAllocationHandle>(std::move(*handle));
         shard.offset_to_handle[alloc_offset] = {key, std::move(alloc_handle),
                                                 reserved_bytes};
-        return DistributedFSDescriptor{shard.path, alloc_offset, size,
+        return DistributedFSDescriptor{{},
+                                       alloc_offset,
+                                       size,
                                        aligned_size,
                                        static_cast<int>(shard_idx)};
     }
@@ -394,6 +396,17 @@ uint64_t ShardAllocator::GetTotalCapacity() const {
 
 uint64_t ShardAllocator::GetFileCount() const {
     return static_cast<uint64_t>(GetShardCount());
+}
+
+std::string ShardAllocator::ResolveFilePath(int shard_idx) const {
+    if (shard_idx < 0 || !IsInitialized()) {
+        return {};
+    }
+    const auto* shards = shards_.load(std::memory_order_acquire);
+    if (!shards || static_cast<size_t>(shard_idx) >= shards->size()) {
+        return {};
+    }
+    return (*shards)[static_cast<size_t>(shard_idx)]->path;
 }
 
 void ShardAllocator::Free(uint64_t offset, uint64_t /*aligned_size*/,

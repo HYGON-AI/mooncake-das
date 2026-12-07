@@ -1,4 +1,7 @@
 #include "storage/distributed/immutable_bucket_allocator.h"
+
+#include "ext/dfe_loader.h"
+#include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/dfs_log_limiter.h"
 
 #include <glog/logging.h>
@@ -7,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
@@ -19,7 +23,9 @@
 
 #include <ylt/struct_pb.hpp>
 
+#include "common/shrink_buckets.h"
 #include "crc32c.h"
+#include "bool_parser.h"
 #include "master_metric_manager.h"
 #include "config/distributed_storage_config.h"
 #include "storage/distributed/posix_fs_adapter.h"
@@ -184,6 +190,20 @@ std::string ImmutableBucketAllocator::BucketMetaPath(int64_t bucket_id) const {
            kBucketMetaSuffix;
 }
 
+bool ImmutableBucketAllocator::IsBatchBoundaryCompatible(uint64_t boundary,
+                                                         uint64_t capacity) const {
+    return boundary != 0 && IsValidBucketAlignment(boundary) &&
+           boundary >= alignment_ && boundary % alignment_ == 0 &&
+           boundary <= capacity && capacity % boundary == 0;
+}
+
+std::string ImmutableBucketAllocator::ResolveFilePath(int shard_idx) const {
+    if (shard_idx < 0 || fsdir_.empty()) {
+        return {};
+    }
+    return BucketDataPath(static_cast<int64_t>(shard_idx));
+}
+
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     const DistributedStorageConfig& config) {
     if (initialized_.load(std::memory_order_acquire)) return {};
@@ -201,27 +221,33 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     fs_adapter_type_ = config.fs_adapter_type;
     bucket_capacity_ = config.bucket_capacity;
     alignment_ = config.alignment;
-    bucket_batch_alignment_ = config.bucket_batch_alignment;
-    // The batch boundary exists to keep each client write inside one 512 KiB
-    // filesystem range-lock unit, which only the POSIX write context relies on.
-    // Other adapters gain nothing from it and would only pay the padding cost.
-    if (fs_adapter_type_ != "posix") {
-        bucket_batch_alignment_ = 0;
-    } else if (bucket_batch_alignment_ != 0 &&
-               (!IsValidBucketAlignment(bucket_batch_alignment_) ||
-                bucket_batch_alignment_ < alignment_ ||
-                bucket_batch_alignment_ % alignment_ != 0 ||
-                bucket_batch_alignment_ > bucket_capacity_ ||
-                bucket_capacity_ % bucket_batch_alignment_ != 0)) {
-        // The batch boundary is a master-side placement hint only. A value that
-        // the current bucket geometry cannot honor must not stop the master, so
-        // fall back to the legacy per-key allocation instead of failing Init().
-        LOG(WARNING) << "DFS bucket batch alignment is incompatible with the "
-                        "bucket geometry; disabling batch alignment, "
-                     << "batch_alignment=" << bucket_batch_alignment_
-                     << ", alignment=" << alignment_
-                     << ", bucket_capacity=" << bucket_capacity_;
-        bucket_batch_alignment_ = 0;
+    // The batch boundary used to come from bucket_batch_alignment and was
+    // validated once here. It is now a private-extension placement hint, so the
+    // same validation must still run against this bucket geometry: a boundary
+    // the geometry cannot honor would make every allocation roll to a fresh
+    // bucket. Incompatible boundaries are disabled with a warning instead of
+    // failing Init(), matching the pre-change behaviour.
+    dfe_batch_alignment_ = 0;
+    if (fs_adapter_type_ == "posix") {
+        const auto& dfe = mooncake::ext::DfeProvider::Instance();
+        uint64_t probe_start = 0;
+        uint64_t probe_boundary = 0;
+        bool probe_fits = false;
+        if (dfe.available() &&
+            dfe.AlignBatchOffset(0, bucket_capacity_, 1, &probe_start,
+                                 &probe_boundary, &probe_fits) &&
+            probe_boundary != 0) {
+            if (IsBatchBoundaryCompatible(probe_boundary, bucket_capacity_)) {
+                dfe_batch_alignment_ = probe_boundary;
+            } else {
+                LOG(WARNING)
+                    << "DFS bucket batch alignment is incompatible with the "
+                       "bucket geometry; disabling batch alignment, "
+                    << "batch_alignment=" << probe_boundary
+                    << ", alignment=" << alignment_
+                    << ", bucket_capacity=" << bucket_capacity_;
+            }
+        }
     }
     max_bucket_count_ = config.max_bucket_count;
     ready_bucket_target_ = static_cast<size_t>(config.ready_bucket_target);
@@ -229,8 +255,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         static_cast<size_t>(config.bucket_create_concurrency);
     bucket_delete_concurrency_ =
         static_cast<size_t>(config.bucket_delete_concurrency);
-    bucket_allocation_timeout_ =
-        std::chrono::milliseconds(config.bucket_allocation_timeout_ms);
+    bucket_allocation_timeout_ms_.store(config.bucket_allocation_timeout_ms,
+                                       std::memory_order_release);
     eviction_enabled_ = config.eviction_enabled;
     eviction_high_watermark_ = config.eviction_high_watermark;
     eviction_low_watermark_ = config.eviction_low_watermark;
@@ -238,12 +264,18 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
                                   config.low_utilization_threshold < 1.0)
                                      ? config.low_utilization_threshold
                                      : 0.0;
-    eviction_check_interval_ = config.eviction_check_interval;
-    // The mtime refresh ioctl exists only on the POSIX adapter. Other adapters
-    // never receive a write context from the client, so they still update it
-    // themselves and the master must not touch it.
-    mtime_refresh_on_seal_ = config.posix_write_context_enabled &&
-                             config.fs_adapter_type == "posix";
+    eviction_check_interval_seconds_.store(
+        config.eviction_check_interval.count(), std::memory_order_release);
+    provider_seal_notification_enabled_ =
+        config.fs_adapter_type == "posix" &&
+        mooncake::ext::DfeProvider::Instance().available() &&
+        ([] {
+            const char* raw =
+                std::getenv("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED");
+            if (raw == nullptr || *raw == '\0') return true;
+            const auto parsed = TryParseBool(raw);
+            return parsed.value_or(true);
+        })();
     bucket_recovery_enabled_ = config.bucket_recovery_enabled;
 
     std::error_code ec;
@@ -318,6 +350,11 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
                 bucket_create_workers_.emplace_back(
                     &ImmutableBucketAllocator::BucketCreateWorker, this);
             }
+            // Publish only after every worker started, so a runtime tuning
+            // update can never re-enable the background path on a half-built
+            // pool.
+            bucket_create_worker_count_.store(bucket_create_workers_.size(),
+                                              std::memory_order_release);
         } catch (const std::system_error& e) {
             LOG(ERROR) << "Failed to start DFS bucket creation workers: "
                        << e.what();
@@ -436,7 +473,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     LOG(INFO) << "DFS bucket allocator initialized, fsdir=" << fsdir_
               << ", bucket_capacity=" << bucket_capacity_
               << ", alignment=" << alignment_
-              << ", bucket_batch_alignment=" << bucket_batch_alignment_
+              << ", bucket_batch_alignment=" << dfe_batch_alignment_
               << ", max_bucket_count=" << max_bucket_count_
               << ", ready_bucket_target=" << ready_bucket_target_
               << ", bucket_create_concurrency=" << bucket_create_concurrency_
@@ -473,8 +510,8 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         }
         ready_bucket_ids_.clear();
         delete_queue_.clear();
-        buckets_.clear();
         key_index_.clear();
+        buckets_.clear();
         lru_list_.clear();
         lru_index_.clear();
         low_utilization_buckets_.clear();
@@ -563,7 +600,7 @@ void ImmutableBucketAllocator::SealActiveBucketLocked() {
     // metadata becomes worth persisting and its master-owned mtime must be
     // refreshed. Both I/O operations happen later, outside mutex_.
     if (bucket_recovery_enabled_) bucket.meta_dirty = true;
-    if (mtime_refresh_on_seal_) bucket.mtime_dirty = true;
+    if (MtimeRefreshOnSeal()) bucket.mtime_dirty = true;
     TrackLowUtilizationLocked(bucket);
 }
 
@@ -812,6 +849,10 @@ void ImmutableBucketAllocator::StopBucketWorkers() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_bucket_workers_ = true;
+        // Clear the published worker count together with the stop flag so a
+        // concurrent tuning update cannot re-enable the ready pool while the
+        // workers are shutting down.
+        bucket_create_worker_count_.store(0, std::memory_order_release);
         initialization_creations_remaining_ = 0;
         while (!delete_queue_.empty()) {
             auto& pending = delete_queue_.front();
@@ -1157,7 +1198,7 @@ tl::expected<ImmutableBucketAllocator::BucketPtr, ErrorCode>
 ImmutableBucketAllocator::EnsureActiveBucket(
     std::unique_lock<std::mutex>& lock, uint64_t required,
     std::chrono::steady_clock::time_point deadline,
-    uint64_t allocation_alignment) {
+    uint64_t allocation_alignment, int64_t batch_timeout_ms) {
     if (required > bucket_capacity_) {
         // Refuse rather than spill across buckets: the caller asked for one
         // contiguous region and no bucket can ever satisfy it.
@@ -1169,12 +1210,13 @@ ImmutableBucketAllocator::EnsureActiveBucket(
 
     std::optional<std::chrono::steady_clock::time_point> rollover_started;
     bool pool_exhaustion_recorded = false;
+    const int64_t timeout_ms = batch_timeout_ms;
     const auto timed_out = [&]() {
         static DfsLogLimiter timeout_log_limiter;
         if (auto suppressed = timeout_log_limiter.ShouldLog()) {
             LOG(WARNING) << "DFS bucket allocation wait timed out, timeout_ms="
-                         << bucket_allocation_timeout_.count()
-                         << ", ready_count=" << ready_bucket_ids_.size()
+                         << timeout_ms << ", ready_count="
+                         << ready_bucket_ids_.size()
                          << ", in_flight=" << bucket_creations_in_flight_
                          << ", waiting_allocators=" << waiting_allocators_
                          << ", suppressed=" << *suppressed;
@@ -1424,21 +1466,22 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
 
-    bucket.entries[key] = entry;
+    auto [entry_it, inserted] = bucket.entries.insert_or_assign(key, entry);
+    (void)inserted;
     total_used_bytes_ += layout->end() - bucket.append_offset;
     bucket.append_offset = layout->end();
     bucket.live_bytes += layout->aligned_size;
     ++bucket.pending_entries;
-    key_index_[key] = bucket.bucket_id;
+    key_index_.insert_or_assign(std::string_view(entry_it->first),
+                                bucket.bucket_id);
 
     // Reservations in the active bucket touch no file at all. A reservation in
     // an already sealed bucket cannot happen (it accepts no allocations), but
     // marking it keeps the invariant local instead of implicit.
     MarkMetaDirtyLocked(bucket);
 
-    auto descriptor = MakeBucketDescriptor(BucketDataPath(bucket.bucket_id),
-                                          *layout, bucket.bucket_id,
-                                          entry.generation);
+    auto descriptor =
+        MakeBucketDescriptor(*layout, bucket.bucket_id, entry.generation);
     return descriptor;
 }
 
@@ -1474,11 +1517,16 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     // rewritten without this entry.
     MarkMetaDirtyLocked(bucket);
 
-    bucket.entries.erase(entry_it);
-
     auto index_it = key_index_.find(key);
-    if (index_it != key_index_.end() && index_it->second == bucket.bucket_id) {
+    const bool erased_index =
+        index_it != key_index_.end() && index_it->second == bucket.bucket_id;
+    if (erased_index) {
         key_index_.erase(index_it);
+    }
+
+    bucket.entries.erase(entry_it);
+    if (erased_index) {
+        ShrinkBucketsIfSparse(key_index_);
     }
 }
 
@@ -1557,8 +1605,13 @@ ImmutableBucketAllocator::Allocate(const std::string& key, uint64_t size) {
 std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
     const std::vector<BatchAllocateRequest>& requests) {
     // Never restart the wait budget on wakeup, a new key, or bucket rollover.
-    const auto deadline =
-        std::chrono::steady_clock::now() + bucket_allocation_timeout_;
+    // The timeout is snapshotted once, so a concurrent tuning update only
+    // affects the next BatchAllocate call, and the timeout log reports the
+    // value this batch actually used.
+    const int64_t batch_timeout_ms =
+        bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(batch_timeout_ms);
     std::vector<BatchAllocateResult> results;
     results.reserve(requests.size());
     for (const auto& request : requests) {
@@ -1634,10 +1687,11 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
         }
     };
 
-    // Append-pack in request order. The first actual reservation in this batch
-    // starts at bucket_batch_alignment_ when configured; keys inside the batch
-    // keep the normal per-key alignment. If a later key rolls to a new bucket,
-    // offset zero naturally starts the continuation on the same boundary.
+    // Append-pack in request order. Keys inside one batch keep the normal
+    // per-key alignment; a batch that enters a new bucket first re-aligns its
+    // start to the batch boundary validated in Init(). If a later key rolls to
+    // a new bucket, offset zero naturally starts the continuation on the same
+    // boundary.
     for (size_t index = 0; index < requests.size(); ++index) {
         const auto& request = requests[index];
         // Dedup right before the reserve, under the same lock hold. A key can
@@ -1665,8 +1719,9 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
             fail_remaining(index + 1);
             break;
         }
-        auto bucket_result =
-            EnsureActiveBucket(lock, object_layout->aligned_size, deadline);
+        auto bucket_result = EnsureActiveBucket(
+            lock, object_layout->aligned_size, deadline,
+            /*allocation_alignment=*/0, batch_timeout_ms);
         if (!bucket_result) {
             // Global failure: no active bucket can be created or found, so
             // remaining keys will fail the same way. Mark them and stop.
@@ -1685,15 +1740,19 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
             break;
         }
         auto bucket = bucket_result.value();
-        if (bucket_batch_alignment_ != 0 &&
+        if (dfe_batch_alignment_ != 0 &&
             bucket->bucket_id != aligned_bucket_id) {
             // Entering a new bucket for this batch: re-align its start to the
-            // configured batch boundary. This also covers a bucket that another
-            // batch packed into while this batch was rolling over. Applying the
-            // padding per bucket instead of once per batch is what allows the
-            // whole-batch mutex to be dropped.
+            // batch boundary validated in Init(). Placement correctness belongs
+            // to the allocator, not the provider: the extension only supplies
+            // the boundary value, never the decision of whether the object
+            // fits. If the aligned start does not fit in this bucket, roll to
+            // a fresh one and re-align there, matching the pre-change
+            // bucket_batch_alignment policy. Applying this per bucket instead
+            // of once per batch is what allows the whole-batch mutex to be
+            // dropped.
             auto aligned_start =
-                CheckedAlignUp(bucket->append_offset, bucket_batch_alignment_);
+                CheckedAlignUp(bucket->append_offset, dfe_batch_alignment_);
             if (!aligned_start || *aligned_start > bucket->capacity ||
                 object_layout->aligned_size >
                     bucket->capacity - *aligned_start) {
@@ -1701,9 +1760,9 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
                 // the batch boundary. It publishes the replacement before
                 // sealing the old active bucket, so a failed creation leaves
                 // the old bucket available for smaller allocations.
-                bucket_result =
-                    EnsureActiveBucket(lock, object_layout->aligned_size,
-                                       deadline, bucket_batch_alignment_);
+                bucket_result = EnsureActiveBucket(
+                    lock, object_layout->aligned_size, deadline,
+                    dfe_batch_alignment_, batch_timeout_ms);
                 if (!bucket_result) {
                     results[index].success = false;
                     results[index].descriptor = DistributedFSDescriptor{};
@@ -1713,7 +1772,7 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
                 }
                 bucket = bucket_result.value();
                 aligned_start = CheckedAlignUp(bucket->append_offset,
-                                               bucket_batch_alignment_);
+                                               dfe_batch_alignment_);
             }
             if (!aligned_start || *aligned_start > bucket->capacity ||
                 object_layout->aligned_size >
@@ -1865,7 +1924,9 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     }
     TrackLowUtilizationLocked(*bucket);
     auto index_it = key_index_.find(key);
-    if (index_it != key_index_.end() && index_it->second == bucket->bucket_id) {
+    const bool erased_index =
+        index_it != key_index_.end() && index_it->second == bucket->bucket_id;
+    if (erased_index) {
         key_index_.erase(index_it);
     }
     // The tombstone must survive a restart so the key cannot come back, but the
@@ -1878,6 +1939,9 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     // revives COMMITTED entries, and the master's own metadata (which no longer
     // references the key) is the authority on visibility.
     MarkMetaDirtyLocked(*bucket);
+    if (erased_index) {
+        ShrinkBucketsIfSparse(key_index_);
+    }
 }
 
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
@@ -1906,7 +1970,8 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
             // Recovery is enabled here (the early return above), so a dirty
             // sealed bucket always owes a `.meta` write.
             const bool write_metadata = bucket->meta_dirty;
-            const bool touch_mtime = bucket->mtime_dirty;
+            const bool touch_mtime =
+                bucket_recovery_enabled_ && bucket->mtime_dirty;
             if (!bucket->sealed || (!write_metadata && !touch_mtime) ||
                 bucket->evicting) {
                 continue;
@@ -1972,9 +2037,9 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
     }
 
     // Phase 2: refresh mtime on the sealed data files, one open per bucket.
-    // This runs outside metadata_io_mutex_ and never blocks `.meta` writes. The
-    // mtime ioctl is best-effort: on failure log once and drop the request
-    // instead of retrying.
+    // This runs outside metadata_io_mutex_ and never blocks `.meta` writes.
+    // Each sealed bucket is attempted once. A failure is best-effort and is
+    // not retried by later flushes, matching the baseline behavior.
     for (const auto& item : mtime_items) {
         bool still_ours = true;
         {
@@ -1988,15 +2053,30 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
         // attempted; leave the flag cleared so it is not retried.
         if (!still_ours) continue;
 
-        auto updated = fs_adapter_->UpdateFileMtime(
+        const int status = mooncake::ext::DfeProvider::Instance().SealBucket(
             BucketDataPath(item.bucket_id));
-        if (!updated) {
+        if (status != MOONCAKE_EXT_STATUS_OK) {
+            if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
+                status == MOONCAKE_EXT_STATUS_DISABLED ||
+                status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED) {
+                // Stop issuing seal notifications once the provider reports the
+                // capability is gone. No sidecar is published: clients decide
+                // their own write-context ioctl, and bucket mtime is unused.
+                if (!provider_seal_notification_enabled_.exchange(
+                        false, std::memory_order_acq_rel)) {
+                    break;
+                }
+            }
             static DfsLogLimiter log_limiter;
             if (auto suppressed = log_limiter.ShouldLog()) {
-                LOG(WARNING) << "Failed to refresh DFS bucket mtime, bucket_id="
-                             << item.bucket_id
-                             << ", error=" << updated.error()
-                             << ", not retrying, suppressed=" << *suppressed;
+                LOG(WARNING) << "Failed to finalize DFS bucket, bucket_id="
+                             << item.bucket_id << ", status=" << status
+                             << ", suppressed=" << *suppressed;
+            }
+            if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
+                status == MOONCAKE_EXT_STATUS_DISABLED ||
+                status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED) {
+                break;
             }
         }
     }
@@ -2039,7 +2119,14 @@ uint64_t ImmutableBucketAllocator::GetUsedBytes() const {
     return UsedBytesLocked();
 }
 
-int64_t ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
+tl::expected<ImmutableBucketAllocator::MaxBucketCountResult, ErrorCode>
+ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
+    if (new_max_bucket_count < 0 ||
+        (new_max_bucket_count > 0 &&
+         static_cast<uint64_t>(new_max_bucket_count) >
+             std::numeric_limits<uint64_t>::max() / bucket_capacity_)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     std::vector<int64_t> removed_ready_buckets;
     int64_t old = 0;
     {
@@ -2047,7 +2134,9 @@ int64_t ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count
         old = max_bucket_count_;
         max_bucket_count_ = new_max_bucket_count;
 
-        while (ready_bucket_ids_.size() > EffectiveReadyTargetLocked()) {
+        while (new_max_bucket_count > 0 &&
+               buckets_.size() > static_cast<size_t>(new_max_bucket_count) &&
+               !ready_bucket_ids_.empty()) {
             const int64_t bucket_id = ready_bucket_ids_.back();
             ready_bucket_ids_.pop_back();
             auto it = buckets_.find(bucket_id);
@@ -2064,14 +2153,172 @@ int64_t ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count
         UpdateBucketPoolMetricsLocked();
     }
 
-    for (const int64_t bucket_id : removed_ready_buckets) {
-        DeleteBucketFiles(bucket_id);
-    }
     bucket_pool_cv_.notify_all();
-    LOG(INFO) << "Dynamic max_bucket_count changed from " << old << " to "
-              << new_max_bucket_count
-              << ", removed_ready_buckets=" << removed_ready_buckets.size();
-    return old;
+    return MaxBucketCountResult{old, std::move(removed_ready_buckets)};
+}
+
+ImmutableBucketAllocator::RuntimeTuning
+ImmutableBucketAllocator::GetRuntimeTuning() const {
+    RuntimeTuning tuning;
+    std::lock_guard<std::mutex> lock(mutex_);
+    tuning.ready_bucket_target = static_cast<int64_t>(ready_bucket_target_);
+    tuning.bucket_allocation_timeout_ms =
+        bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+    tuning.eviction_high_watermark = eviction_high_watermark_;
+    tuning.eviction_low_watermark = eviction_low_watermark_;
+    tuning.eviction_check_interval_seconds =
+        eviction_check_interval_seconds_.load(std::memory_order_acquire);
+    return tuning;
+}
+
+tl::expected<ImmutableBucketAllocator::RuntimeTuningResult, ErrorCode>
+ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuningUpdate& update,
+                                             std::string* error_message) {
+    const auto invalid = [error_message](std::string message) {
+        if (error_message != nullptr) *error_message = message;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    };
+    if (update.ready_bucket_target.has_value() &&
+        *update.ready_bucket_target <= 0) {
+        return invalid("ready_bucket_target must be positive");
+    }
+    if (update.bucket_allocation_timeout_ms.has_value() &&
+        (*update.bucket_allocation_timeout_ms <= 0 ||
+         *update.bucket_allocation_timeout_ms >
+             kMaxDfsRuntimeBucketAllocationTimeoutMs)) {
+        return invalid("bucket_allocation_timeout_ms must be in [1, 600000]");
+    }
+    if (update.eviction_check_interval_seconds.has_value() &&
+        (*update.eviction_check_interval_seconds <= 0 ||
+         *update.eviction_check_interval_seconds >
+             kMaxDfsRuntimeEvictionIntervalSeconds)) {
+        return invalid(
+            "eviction_check_interval_seconds must be in [1, 3600]");
+    }
+    const auto valid_watermark = [](double value) {
+        return value >= 0.0 && value <= 1.0;
+    };
+    if (update.eviction_high_watermark.has_value() &&
+        !valid_watermark(*update.eviction_high_watermark)) {
+        return invalid("eviction_high_watermark must be in [0, 1]");
+    }
+    if (update.eviction_low_watermark.has_value() &&
+        !valid_watermark(*update.eviction_low_watermark)) {
+        return invalid("eviction_low_watermark must be in [0, 1]");
+    }
+    RuntimeTuning previous;
+    RuntimeTuning applied;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_.load(std::memory_order_acquire)) {
+            if (error_message != nullptr) {
+                *error_message = "bucket allocator is not initialized";
+            }
+            return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        previous.ready_bucket_target =
+            static_cast<int64_t>(ready_bucket_target_);
+        previous.bucket_allocation_timeout_ms =
+            bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+        previous.eviction_high_watermark = eviction_high_watermark_;
+        previous.eviction_low_watermark = eviction_low_watermark_;
+        previous.eviction_check_interval_seconds =
+            eviction_check_interval_seconds_.load(std::memory_order_acquire);
+
+        const double next_high = update.eviction_high_watermark.value_or(
+            eviction_high_watermark_);
+        const double next_low =
+            update.eviction_low_watermark.value_or(eviction_low_watermark_);
+        // Cross-field validation uses the merged result, so updating only one
+        // side is checked against the other side's current value.
+        if (!(next_low >= 0.0 && next_low < next_high && next_high <= 1.0)) {
+            return invalid("eviction_low_watermark must be less than "
+                           "eviction_high_watermark");
+        }
+
+        const size_t previous_ready_target = ready_bucket_target_;
+        // max_bucket_count_ <= 0 means unlimited, so it cannot bound the
+        // ready target. Only a positive cap imposes a ceiling.
+        if (update.ready_bucket_target.has_value() &&
+            max_bucket_count_ > 0 &&
+            *update.ready_bucket_target > max_bucket_count_) {
+            return invalid("ready_bucket_target cannot exceed "
+                           "max_bucket_count");
+        }
+        if (update.ready_bucket_target.has_value() &&
+            *update.ready_bucket_target > 0 &&
+            (bucket_create_worker_count_.load(std::memory_order_acquire) == 0 ||
+             stop_bucket_workers_)) {
+            // Keep the worker-availability check under mutex_:
+            // StopBucketWorkers changes both flags under this lock, so a
+            // concurrent update cannot enable a ready pool after its workers
+            // have started shutting down.
+            if (error_message != nullptr) {
+                *error_message =
+                    "ready_bucket_target requires active bucket creation "
+                    "workers";
+            }
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+        }
+        if (update.ready_bucket_target.has_value()) {
+            ready_bucket_target_ =
+                static_cast<size_t>(*update.ready_bucket_target);
+        }
+        if (update.bucket_allocation_timeout_ms.has_value()) {
+            bucket_allocation_timeout_ms_.store(
+                *update.bucket_allocation_timeout_ms,
+                std::memory_order_release);
+        }
+        if (update.eviction_high_watermark.has_value()) {
+            eviction_high_watermark_ = *update.eviction_high_watermark;
+        }
+        if (update.eviction_low_watermark.has_value()) {
+            eviction_low_watermark_ = *update.eviction_low_watermark;
+        }
+        if (update.eviction_check_interval_seconds.has_value()) {
+            eviction_check_interval_seconds_.store(
+                *update.eviction_check_interval_seconds,
+                std::memory_order_release);
+        }
+        // A larger ready target needs worker wakeups; a cleared creation
+        // backoff lets them run on the next refill request.
+        if (ready_bucket_target_ > previous_ready_target) {
+            bucket_creation_retry_after_ =
+                std::chrono::steady_clock::time_point::min();
+        }
+        UpdateBucketPoolMetricsLocked();
+        applied.ready_bucket_target =
+            static_cast<int64_t>(ready_bucket_target_);
+        applied.bucket_allocation_timeout_ms =
+            bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+        applied.eviction_high_watermark = eviction_high_watermark_;
+        applied.eviction_low_watermark = eviction_low_watermark_;
+        applied.eviction_check_interval_seconds =
+            eviction_check_interval_seconds_.load(std::memory_order_acquire);
+    }
+
+    bucket_pool_cv_.notify_all();
+    LOG(INFO) << "Dynamic DFS bucket tuning applied"
+              << ", ready_bucket_target=" << previous.ready_bucket_target << "->"
+              << applied.ready_bucket_target
+              << ", bucket_allocation_timeout_ms="
+              << previous.bucket_allocation_timeout_ms << "->"
+              << applied.bucket_allocation_timeout_ms
+              << ", eviction_high_watermark="
+              << previous.eviction_high_watermark << "->"
+              << applied.eviction_high_watermark
+              << ", eviction_low_watermark=" << previous.eviction_low_watermark
+              << "->" << applied.eviction_low_watermark
+              << ", eviction_check_interval_seconds="
+              << previous.eviction_check_interval_seconds << "->"
+              << applied.eviction_check_interval_seconds;
+    return RuntimeTuningResult{std::move(previous), std::move(applied)};
+}
+
+void ImmutableBucketAllocator::DeleteBucketFilesForRuntimeTuning(
+    int64_t bucket_id) {
+    DeleteBucketFiles(bucket_id);
 }
 
 size_t ImmutableBucketAllocator::GetBucketCount() const {
@@ -2204,6 +2451,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
         const BucketPtr& victim = bucket_it->second;
         if (victim->pending_entries != 0) return pending;
 
+        const std::string data_path = BucketDataPath(bucket_id);
         std::vector<DfsAllocatorInterface::EvictionCandidate> candidates;
         candidates.reserve(victim->entries.size() > victim->tombstones
                                ? victim->entries.size() - victim->tombstones
@@ -2223,8 +2471,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
             candidate.shard_idx = static_cast<int>(bucket_id);
             candidate.offset = layout->offset;
             candidate.descriptor =
-                MakeBucketDescriptor(std::string{}, *layout,
-                                     bucket_id, entry.generation);
+                MakeBucketDescriptor(*layout, bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
 
@@ -2234,7 +2481,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
         if (!victim->sealed) {
             victim->sealed = true;
             if (bucket_recovery_enabled_) victim->meta_dirty = true;
-            if (mtime_refresh_on_seal_) victim->mtime_dirty = true;
+            if (provider_seal_notification_enabled_) victim->mtime_dirty = true;
         }
         if (was_active) {
             active_bucket_id_ = -1;
@@ -2368,6 +2615,7 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
         }
         if (!victim) return pending;
 
+        const std::string data_path = BucketDataPath(victim->bucket_id);
         std::vector<DfsAllocatorInterface::EvictionCandidate> candidates;
         candidates.reserve(victim->entries.size() > victim->tombstones
                                ? victim->entries.size() - victim->tombstones
@@ -2388,11 +2636,10 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             candidate.key = key;
             candidate.shard_idx = static_cast<int>(victim->bucket_id);
             candidate.offset = layout->offset;
-            // Omit file_path on eviction candidates to avoid per-key heap
-            // allocations; integer layout fields uniquely identify the slot.
-            candidate.descriptor =
-                MakeBucketDescriptor(std::string{}, *layout,
-                                     victim->bucket_id, entry.generation);
+            // Byte-identical to what Allocate handed out, so the master can
+            // match replica metadata field by field.
+            candidate.descriptor = MakeBucketDescriptor(
+                *layout, victim->bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
 
@@ -2405,7 +2652,7 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
         if (!victim->sealed) {
             victim->sealed = true;
             if (bucket_recovery_enabled_) victim->meta_dirty = true;
-            if (mtime_refresh_on_seal_) victim->mtime_dirty = true;
+            if (provider_seal_notification_enabled_) victim->mtime_dirty = true;
         }
 
         pending.owner_ = this;
@@ -2453,6 +2700,7 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
     bucket.bucket_id_ = pending.bucket_id_;
     bucket.identity_ = std::move(pending.bucket_identity_);
     pending.owner_ = nullptr;
+    ShrinkBucketsIfSparse(key_index_);
     return bucket;
 }
 
@@ -2997,7 +3245,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 }
                 continue;
             }
-            key_index_[key] = bucket_id;
+            key_index_.insert_or_assign(std::string_view(key), bucket_id);
 
             auto layout = RebuildBucketEntryLayout(
                 entry.entry_offset, entry.value_size, alignment_);
@@ -3009,8 +3257,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             // from it could address a different allocation of the same key in
             // the same slot.
             recovered_replicas_.push_back(RecoveredReplica{
-                key, MakeBucketDescriptor(BucketDataPath(bucket_id), *layout,
-                                          bucket_id, entry.generation)});
+                key,
+                MakeBucketDescriptor(*layout, bucket_id, entry.generation)});
         }
     }
 

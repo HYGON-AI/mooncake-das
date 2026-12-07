@@ -19,16 +19,16 @@
 
 #include <glog/logging.h>
 
-#include "storage/distributed/posix_storage_ioctl.h"
+#include "ext/dfe_loader.h"
 
 namespace mooncake {
 
 namespace {
 
 // O_DIRECT alignment assumed for direct reads: offset, buffer address and
-// length must all be multiples of the filesystem block size. 4096 covers the
-// common 512-byte and 4K-block cases.
-constexpr uint64_t kDirectIoAlignment = 4096;
+// length must all be multiples of the filesystem block size. The shared DFS
+// adapter contract uses the common 4 KiB alignment.
+constexpr uint64_t kDirectIoAlignment = kDfsDirectIoAlignment;
 
 // Single pread chunk cap so a large window never overflows ssize_t.
 constexpr uint64_t kDirectIoMaxChunk = 1ULL << 30;
@@ -37,6 +37,7 @@ constexpr uint64_t kDirectIoMaxChunk = 1ULL << 30;
 // read fan-out so a fully busy pool is the common steady state; beyond this a
 // read falls back to a transient allocation rather than blocking on a slot.
 constexpr size_t kMaxDirectStagingBuffers = 128;
+constexpr size_t kMaxDirectStagingBytes = 512ULL * 1024 * 1024;
 
 tl::expected<void, ErrorCode> ValidateIov(const iovec* iov, int iovcnt) {
     if (iovcnt < 0 || (iovcnt > 0 && iov == nullptr)) {
@@ -269,68 +270,6 @@ tl::expected<void, ErrorCode> PosixFsAdapter::CloseFile(int fd) {
     return {};
 }
 
-tl::expected<void, ErrorCode> PosixFsAdapter::SetBucketWriteContext(
-    int fd, uint64_t max_write_bytes) {
-#if defined(__linux__)
-    if (fd < 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-
-    storage_ioctl::WriteContext context{};
-    // The client does not own the file's time update: the master refreshes the
-    // mtime when the bucket is sealed. File size is still maintained by the
-    // storage stack, so kWriteStageSkipSize is not set.
-    context.is_iorank = 0;
-    context.size = max_write_bytes;
-    context.stage_flags = storage_ioctl::kWriteStageSkipTime |
-                          storage_ioctl::kWriteStageNoExtendLock;
-
-    if (::ioctl(fd, STORAGE_MPIO_SET_WRCONTEXT, &context) == 0) return {};
-
-    // Return only the error code: the caller owns the process-wide "give up"
-    // state and the rate-limited logging; a per-open probe must not log here.
-    const int saved_errno = errno;
-    if (saved_errno == ENOTTY || saved_errno == EINVAL ||
-        saved_errno == EOPNOTSUPP) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-    return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
-#else
-    (void)fd;
-    (void)max_write_bytes;
-    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-#endif
-}
-
-tl::expected<void, ErrorCode> PosixFsAdapter::UpdateFileMtime(
-    const std::string& path) {
-#if defined(__linux__)
-    // A write handle that skips the mtime update cannot refresh it, so the
-    // master does it once when the bucket is sealed. This is best-effort: the
-    // caller logs and does not retry on failure.
-    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT) return {};
-        return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
-    }
-    // The ABI encodes an unsigned-int payload. The value is not interpreted,
-    // but passing valid storage is required for kernels that validate the _IOW
-    // argument (ad_ofs.c passes NULL).
-    unsigned int arg = 0;
-    const int rc = ::ioctl(fd, STORAGE_UPDATE_TIME, &arg);
-    const int saved_errno = errno;
-    ::close(fd);
-    if (rc >= 0) return {};
-    if (saved_errno == ENOENT) return {};
-    if (saved_errno == ENOTTY || saved_errno == EINVAL ||
-        saved_errno == EOPNOTSUPP) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
-#else
-    (void)path;
-    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-#endif
-}
-
 tl::expected<void, ErrorCode> PosixFsAdapter::PreallocateFile(
     const std::string& path, uint64_t size) {
     if (size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
@@ -368,6 +307,91 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::WriteAt(int fd,
     } while (ret < 0 && errno == EINTR);
     if (ret < 0) {
         scope.MarkSuccess(false);
+        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
+    scope.MarkSuccess(true);
+    return static_cast<size_t>(ret);
+}
+
+tl::expected<int, ErrorCode>
+PosixFsAdapter::OpenFileDirectReadWrite(const std::string& path) {
+#ifdef O_DIRECT
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_DIRECT |
+                                      O_CLOEXEC,
+                    0644);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) return fd;
+    if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    return tl::make_unexpected(ReadOpenError());
+#else
+    (void)path;
+    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+#endif
+}
+
+tl::expected<int, ErrorCode>
+PosixFsAdapter::OpenFileDirectReadWriteExisting(const std::string& path) {
+#ifdef O_DIRECT
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_RDWR | O_DIRECT | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) return fd;
+    if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    return tl::make_unexpected(ReadOpenError());
+#else
+    (void)path;
+    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+#endif
+}
+
+tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectWriteAt(
+    int fd, const iovec* iov, int iovcnt, int64_t offset) {
+    if (fd < 0 || offset < 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto valid = ValidateIov(iov, iovcnt);
+    if (!valid) return tl::make_unexpected(valid.error());
+    if (iovcnt == 0) return size_t{0};
+
+    uint64_t total_length = 0;
+    // The backend only routes 4 KiB-aligned bucket entries here. An unaligned
+    // offset/iov is a caller bug (not a filesystem capability limit), so it
+    // fails loudly instead of masquerading as an unsupported adapter.
+    if (static_cast<uint64_t>(offset) % kDirectIoAlignment != 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len > std::numeric_limits<uint64_t>::max() - total_length) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        total_length += iov[i].iov_len;
+        if (iov[i].iov_len == 0) continue;
+        if (reinterpret_cast<uintptr_t>(iov[i].iov_base) % kDirectIoAlignment != 0 ||
+            iov[i].iov_len % kDirectIoAlignment != 0) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+    if (total_length == 0) return size_t{0};
+
+    IoScope scope(this, /*write=*/true, FsIoPath::kDirect, total_length);
+    ssize_t ret;
+    do {
+        ret = ::pwritev(fd, iov, iovcnt, static_cast<off_t>(offset));
+    } while (ret < 0 && errno == EINTR);
+    if (ret < 0) {
+        const int saved_errno = errno;
+        scope.MarkSuccess(false);
+        if (saved_errno == EINVAL || saved_errno == EOPNOTSUPP ||
+            saved_errno == ENOTSUP) {
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
     scope.MarkSuccess(true);
@@ -457,9 +481,11 @@ PosixFsAdapter::DirectStaging* PosixFsAdapter::AcquireDirectStaging(
                 return slot.get();
             }
         }
-        if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers) {
-            // Pool exhausted; caller uses a transient allocation instead of
-            // blocking a worker thread on a sibling read.
+        if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers ||
+            direct_staging_bytes_ >= kMaxDirectStagingBytes ||
+            size > kMaxDirectStagingBytes - direct_staging_bytes_) {
+            // Pool exhausted or capped by retained bytes; use a transient
+            // allocation instead of retaining another large bounce buffer.
             return nullptr;
         }
     }
@@ -478,13 +504,16 @@ PosixFsAdapter::DirectStaging* PosixFsAdapter::AcquireDirectStaging(
     std::lock_guard<std::mutex> lock(direct_staging_mutex_);
     // Re-check the cap under the lock: a concurrent reader may have appended
     // while we were allocating.
-    if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers) {
-        // ~DirectStaging frees the buffer as `fresh` goes out of scope; the
-        // caller falls back to a transient allocation.
+    if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers ||
+        size > kMaxDirectStagingBytes ||
+        direct_staging_bytes_ > kMaxDirectStagingBytes - size) {
+        // The pool cap may have been reached while allocation was in flight;
+        // let the transient owner free this buffer instead.
         return nullptr;
     }
     DirectStaging* slot = fresh.get();
     direct_staging_pool_.push_back(std::move(fresh));
+    direct_staging_bytes_ += size;
     return slot;
 }
 
@@ -546,7 +575,10 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
     int fd, iovec* iov, int iovcnt, int64_t offset) {
     // Every direct-I/O constraint has already been checked, so preadv can
     // scatter straight into the caller's buffers without a bounce or memcpy.
-    const ssize_t ret = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
+    ssize_t ret;
+    do {
+        ret = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
+    } while (ret < 0 && errno == EINTR);
     if (ret < 0) {
         const int saved_errno = errno;
         if (saved_errno == EFAULT) {
@@ -624,9 +656,11 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtStaged(
     ErrorCode error = ErrorCode::OK;
     while (done < need) {
         const uint64_t left = std::min(window_size - done, kDirectIoMaxChunk);
-        const ssize_t ret =
-            ::pread(fd, window + done, static_cast<size_t>(left),
-                    static_cast<off_t>(window_start + done));
+        ssize_t ret;
+        do {
+            ret = ::pread(fd, window + done, static_cast<size_t>(left),
+                          static_cast<off_t>(window_start + done));
+        } while (ret < 0 && errno == EINTR);
         if (ret < 0) {
             const int saved_errno = errno;
             error = saved_errno == ENOENT ? ErrorCode::FILE_NOT_FOUND

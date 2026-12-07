@@ -357,9 +357,9 @@ class Guard {
     // arguments, and wires its group membership and the group's shared lease;
     // the state starts empty. Returns the new publication's generation.
     //
-    // Two caller bugs abort in every build rather than corrupt the route: a
-    // key that already holds an object, whose group membership and count the
-    // new one would strand, and metadata whose user_key is not this key.
+    // A caller bug aborts in every build rather than corrupt the route: a key
+    // that already holds an object, whose group membership and count the new
+    // one would strand.
     //
     // Nobody else can reach the object until the guard is released, so the
     // caller finishes setting it up through metadata() and state().
@@ -571,7 +571,9 @@ class ObjectRoute {
     mutable std::atomic<uint32_t> live_cursors_{0};
     mutable std::array<Stripe, kStripeCount> stripes_;
     // Group membership and the one shared Lease per group.
-    GroupIndex groups_;
+    // Membership is removed before its slot can be erased. The table is
+    // destroyed before the stripes holding the key bytes.
+    StripedGroupIndex<64, std::string_view> groups_;
 };
 
 // --- Guard ------------------------------------------------------------------
@@ -861,24 +863,22 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
     ObjectMetadata& metadata =
         slot.record_.emplace(generation, std::forward<Args>(metadata_args)...)
             .metadata;
+    if (metadata.IsGrouped()) {
+        try {
+            metadata.BindGroupLease(
+                groups_.AddMember(metadata.GroupId(), slot.key()));
+        } catch (...) {
+            slot.record_.reset();
+            throw;
+        }
+    }
     slot.state_.fetch_or(KeySlot::kOccupied, std::memory_order_relaxed);
-    if (metadata.user_key != slot.key()) {
-        LOG(FATAL) << "Publish under key " << slot.key()
-                   << " of an object keyed " << metadata.user_key;
-    }
-    if (!metadata.group_id.empty()) {
-        // AddMember returns null only for an empty group_id.
-        auto lease = groups_.AddMember(metadata.group_id, slot.key());
-        assert(lease != nullptr);
-        SpinLocker locker(&metadata.lock);
-        metadata.lease_ = std::move(lease);
-    }
     object_count_.fetch_add(1, std::memory_order_relaxed);
     return generation;
 }
 
 inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
-    const std::string& group_id = slot.record_->metadata.group_id;
+    const std::string& group_id = slot.record_->metadata.GroupId();
     if (!group_id.empty()) {
         (void)groups_.RemoveMember(group_id, slot.key());
     }
@@ -905,7 +905,7 @@ inline void ObjectRoute::RebuildGroupState() {
         }
         const auto deadline = metadata.EvictionDeadline();
         auto [it, inserted] =
-            max_deadline_by_group.try_emplace(metadata.group_id, deadline);
+            max_deadline_by_group.try_emplace(metadata.GroupId(), deadline);
         if (!inserted) {
             it->second = std::max(it->second, deadline);
         }
@@ -913,7 +913,7 @@ inline void ObjectRoute::RebuildGroupState() {
     // The group index is a leaf under a slot lock, so the loop body registers
     // membership itself.
     for (auto object : WriteCursor()) {
-        const std::string& group_id = object.metadata().group_id;
+        const std::string& group_id = object.metadata().GroupId();
         if (group_id.empty()) {
             continue;
         }
@@ -923,8 +923,7 @@ inline void ObjectRoute::RebuildGroupState() {
         if (it != max_deadline_by_group.end()) {
             lease->ExtendTo(it->second);
         }
-        SpinLocker locker(&object.metadata().lock);
-        object.metadata().lease_ = std::move(lease);
+        object.metadata().BindGroupLease(std::move(lease));
     }
 }
 

@@ -85,7 +85,7 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
     bool applied = true;
     switch (entry.op_type) {
         case OpType::PUT_END:
-            ApplyPutEnd(entry);
+            applied = ApplyPutEnd(entry);
             break;
         case OpType::PUT_REVOKE:
             ApplyPutRevoke(entry);
@@ -157,55 +157,44 @@ void OpLogApplier::Recover(uint64_t last_applied_sequence_id) {
               << expected_sequence_id_.load();
 }
 
-void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
-    // Payload contains serialized metadata (replicas, size, etc.) in JSON
-    // format. Deserialize the payload immediately and store structured
-    // metadata. This allows Standby to serve requests immediately after
-    // promotion.
-
+bool OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
+    // Payload contains serialized metadata (replicas, size, etc.).
+    // Deserialize the payload immediately and store structured metadata.
+    // This allows Standby to serve requests immediately after promotion.
+    StandbyObjectMetadata metadata;
     if (entry.payload.empty()) {
         // No payload - create empty metadata (legacy compatibility)
         LOG(WARNING) << "OpLogApplier: PUT_END without payload, key="
                      << entry.object_key
                      << ", sequence_id=" << entry.sequence_id;
-        StandbyObjectMetadata empty_metadata;
-        if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                          empty_metadata)) {
-            LOG(ERROR) << "OpLogApplier: failed to PutMetadata key="
+    } else {
+        // Deserialize payload using struct_pack (msgpack binary format)
+        MetadataPayload payload;
+        auto result = struct_pack::deserialize_to(payload, entry.payload);
+        if (result != struct_pack::errc::ok) {
+            LOG(ERROR) << "OpLogApplier: failed to deserialize payload for key="
                        << entry.object_key
-                       << ", sequence_id=" << entry.sequence_id;
+                       << ", sequence_id=" << entry.sequence_id
+                       << ", payload_size=" << entry.payload.size()
+                       << ", error_code=" << static_cast<int>(result);
+            return false;
         }
-        return;
+        metadata = payload.ToStandbyMetadata();
     }
-
-    // Deserialize payload using struct_pack (msgpack binary format)
-    MetadataPayload payload;
-    auto result = struct_pack::deserialize_to(payload, entry.payload);
-    if (result != struct_pack::errc::ok) {
-        LOG(ERROR) << "OpLogApplier: failed to deserialize payload for key="
-                   << entry.object_key << ", sequence_id=" << entry.sequence_id
-                   << ", payload_size=" << entry.payload.size()
-                   << ", error_code=" << static_cast<int>(result);
-        // Fallback to empty metadata if parsing fails
-        StandbyObjectMetadata empty_metadata;
-        metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                     empty_metadata);
-        return;
-    }
-
-    // Convert to StandbyObjectMetadata and store
-    StandbyObjectMetadata metadata = payload.ToStandbyMetadata();
 
     if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
                                       metadata)) {
         LOG(ERROR) << "OpLogApplier: failed to PutMetadata key="
                    << entry.object_key << ", sequence_id=" << entry.sequence_id;
-    } else {
+        return false;
+    }
+    if (!entry.payload.empty()) {
         VLOG(1) << "OpLogApplier: applied PUT_END, key=" << entry.object_key
                 << ", sequence_id=" << entry.sequence_id
                 << ", replicas=" << metadata.replicas.size()
                 << ", size=" << metadata.size;
     }
+    return true;
 }
 
 void OpLogApplier::ApplyPutRevoke(const OpLogEntry& entry) {

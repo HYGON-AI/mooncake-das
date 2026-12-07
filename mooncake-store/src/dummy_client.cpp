@@ -2212,6 +2212,11 @@ std::vector<int> DummyClient::probe_dfs_health() {
     return std::move(result.value());
 }
 
+int DummyClient::get_dfs_enabled() {
+    auto result = invoke_rpc<&RealClient::get_dfs_enabled, int>();
+    return result ? result.value() : toInt(result.error());
+}
+
 int DummyClient::probe_dfs_read() {
     auto result = invoke_rpc<&RealClient::probe_dfs_read_rpc, int>();
     return result ? result.value() : toInt(result.error());

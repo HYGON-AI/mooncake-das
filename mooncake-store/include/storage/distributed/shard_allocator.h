@@ -115,6 +115,8 @@ class ShardAllocator final : public DfsAllocatorInterface {
     uint64_t GetTotalCapacity() const override;
     uint64_t GetFileCount() const override;
 
+    std::string ResolveFilePath(int shard_idx) const override;
+
     static std::string FormatShardIdx(int idx, int shard_count);
 
    private:

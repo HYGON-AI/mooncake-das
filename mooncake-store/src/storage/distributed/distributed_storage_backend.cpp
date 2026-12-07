@@ -20,6 +20,7 @@
 #include <unordered_set>
 
 #include "environ.h"
+#include "ext/dfe_loader.h"
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
@@ -147,9 +148,10 @@ DistributedStorageBackend::DistributedStorageBackend(
       object_storage_adapter_(std::move(object_storage_adapter)),
       distributed_config_(distributed_config),
       batch_timeout_fixed_ms_(distributed_config.batch_timeout_fixed_ms),
-      expected_root_identity_(std::move(expected_root_identity)),
+      root_binding_(std::make_shared<const DfsRootBinding>(
+          DfsRootBinding{std::move(expected_root_identity), {}})),
       root_dir_(distributed_config.fsdir),
-      descriptor_root_dir_(distributed_config.fsdir) {
+      bucket_epoch_identity_(root_binding_->identity) {
     CHECK((fs_adapter_ != nullptr) != (object_storage_adapter_ != nullptr))
         << "DistributedStorageBackend: exactly one I/O adapter is required";
     if (object_storage_adapter_) {
@@ -185,7 +187,6 @@ DistributedStorageBackend::~DistributedStorageBackend() {
         bucket_id_direct_cache_.clear();
         bucket_id_read_cache_.clear();
     }
-    batch_read_pool_.reset();
     if (fs_adapter_) fs_adapter_->Shutdown();
 }
 
@@ -229,11 +230,15 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::InitLocked() {
     // Initialization is serialized and no batch I/O can run until it succeeds.
     // Retry the control plane when DFS was disabled at client startup, without
     // adding RPCs to business I/O or trusting the local marker as authority.
-    if (expected_root_identity_.empty() && root_identity_provider_) {
+    auto binding = std::atomic_load(&root_binding_);
+    if (binding->identity.empty() && root_identity_provider_) {
         auto identity = root_identity_provider_();
         if (identity && !identity->empty() &&
             identity->size() <= kMaxDfsRootIdentitySize) {
-            expected_root_identity_ = std::move(*identity);
+            std::atomic_compare_exchange_strong(
+                &root_binding_, &binding,
+                std::make_shared<const DfsRootBinding>(
+                    DfsRootBinding{std::move(*identity), {}}));
         }
     }
     auto identity_result = ValidateRootIdentity();
@@ -256,23 +261,11 @@ tl::expected<DistributedStorageBackend::ResolvedTarget, ErrorCode>
 DistributedStorageBackend::ResolveTarget(
     const DistributedFSDescriptor& descriptor, const std::string& key,
     bool for_read, bool prefer_direct) {
-    // BUCKET mode: the descriptor carries an allocator-chosen path, so it must
-    // be validated before it is used to open anything.
+    // BUCKET mode: validate the bucket id and offset/size layout directly and
+    // resolve the handle through the bucket fd cache.
     if (descriptor.shard_idx < 0) {
         LOG(ERROR) << "Invalid DFS bucket id " << descriptor.shard_idx
                    << " for key " << key;
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    const std::string expected_path =
-        descriptor_root_dir_ + "/" + kBucketFilePrefix +
-        ImmutableBucketAllocator::FormatBucketId(descriptor.shard_idx) +
-        kBucketDataSuffix;
-    // The master's mount path may not exist on this client.
-    if (std::filesystem::path(descriptor.file_path).lexically_normal() !=
-        std::filesystem::path(expected_path).lexically_normal()) {
-        LOG(ERROR) << "DFS bucket path mismatch for key " << key
-                   << ", descriptor=" << descriptor.file_path
-                   << ", expected=" << expected_path;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!IsBucketDescriptorRangeValid(descriptor, key, distributed_config_)) {
@@ -302,12 +295,11 @@ DistributedStorageBackend::ResolveTarget(
         }
     }
     if (!handle) {
-        // Only the POSIX adapter implements the write context, so only there
-        // must a read avoid the write fd. Other adapters keep sharing one fd
-        // even if the flag is set by mistake.
+        // Buffered reads get their own handle: the write handle may carry the
+        // write-context ioctl whose per-fd effects must not leak into reads.
+        // Direct reads already opened their own fd above.
         const bool separate_read =
-            for_read && distributed_config_.posix_write_context_enabled &&
-            distributed_config_.fs_adapter_type == "posix";
+            for_read && distributed_config_.fs_adapter_type == "posix";
         handle = separate_read
                      ? GetOrOpenBucketForRead(descriptor.shard_idx, epoch)
                      : GetOrOpenBucket(descriptor.shard_idx, epoch);
@@ -317,7 +309,7 @@ DistributedStorageBackend::ResolveTarget(
     // BUCKET mode needs no per-fd lock: the allocator hands each object a
     // unique, non-overlapping on-disk range, so concurrent writers and readers
     // never touch the same bytes.
-    return ResolvedTarget{shared->fd, nullptr, direct_read, shared};
+    return ResolvedTarget{shared->fd, nullptr, direct_read, shared->direct_write, shared};
 }
 
 tl::expected<int64_t, ErrorCode> DistributedStorageBackend::BatchOffload(
@@ -592,15 +584,6 @@ DistributedStorageBackend::BatchWriteBlocking(
                        tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
         return results;
     }
-    auto initialized = ValidateRootIdentity();
-    if (!initialized) {
-        LOG(ERROR) << "DistributedStorageBackend is unavailable: "
-                   << initialized.error();
-        results.assign(requests.size(),
-                       tl::make_unexpected(initialized.error()));
-        return results;
-    }
-
     // Build validated entry payloads first, including the reserved zero
     // padding, then issue one write per contiguous bounded-size run. SHARD
     // keeps the original one-request path because its allocator does not
@@ -621,7 +604,18 @@ DistributedStorageBackend::BatchWriteBlocking(
             results.assign(requests.size(), tl::make_unexpected(guard.error()));
             return results;
         }
+        auto validated = ValidateRootIdentity(epoch);
+        if (!validated) {
+            results.assign(requests.size(),
+                           tl::make_unexpected(validated.error()));
+            return results;
+        }
         return BatchWriteBucket(requests);
+    }
+    auto validated = ValidateRootIdentity();
+    if (!validated) {
+        results.assign(requests.size(), tl::make_unexpected(validated.error()));
+        return results;
     }
     return BatchWriteShard(requests);
 }
@@ -801,7 +795,17 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchReadS
         // that window would report success. Reject the read when the file no
         // longer holds the whole value, without reading the tail.
         if (request.range_read) {
-            auto file_size = fs_adapter_->GetFileSize(desc.file_path);
+            auto shard = GetOrOpenShard(desc, false);
+            if (!shard) {
+                results[i] = tl::make_unexpected(shard.error());
+                continue;
+            }
+            std::string shard_path;
+            {
+                std::lock_guard shard_lock((*shard)->mutex);
+                shard_path = (*shard)->path;
+            }
+            auto file_size = fs_adapter_->GetFileSize(shard_path);
             if (!file_size) {
                 results[i] = tl::make_unexpected(file_size.error());
                 continue;
@@ -917,16 +921,15 @@ DistributedStorageBackend::BatchReadBlocking(
                   tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
         return results;
     }
-    auto initialized = ValidateRootIdentity();
-    if (!initialized) {
-        LOG(ERROR) << "DistributedStorageBackend is unavailable: "
-                   << initialized.error();
-        std::fill(results.begin(), results.end(),
-                  tl::make_unexpected(initialized.error()));
-        return results;
+    if (!IsBucketMode()) {
+        auto validated = ValidateRootIdentity();
+        if (!validated) {
+            std::fill(results.begin(), results.end(),
+                      tl::make_unexpected(validated.error()));
+            return results;
+        }
+        return BatchReadShard(requests);
     }
-
-    if (!IsBucketMode()) return BatchReadShard(requests);
 
     if (requests.empty()) return results;
     const auto epoch = requests.front().descriptor.MasterEpoch();
@@ -943,6 +946,13 @@ DistributedStorageBackend::BatchReadBlocking(
     if (!guard) {
         std::fill(results.begin(), results.end(),
                   tl::make_unexpected(guard.error()));
+        return results;
+    }
+
+    auto validated = ValidateRootIdentity(epoch);
+    if (!validated) {
+        std::fill(results.begin(), results.end(),
+                  tl::make_unexpected(validated.error()));
         return results;
     }
 
@@ -1302,6 +1312,37 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ScanMeta(
     return {};
 }
 
+tl::expected<std::string, ErrorCode>
+DistributedStorageBackend::ResolveShardFilePath(int shard_idx) {
+    if (shard_idx < 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const std::string default_path =
+        root_dir_ + "/dfs_shard_" +
+        ShardAllocator::FormatShardIdx(shard_idx, 0) + ".data";
+    auto exists = fs_adapter_->FileExists(default_path);
+    if (!exists) return tl::make_unexpected(exists.error());
+    if (*exists) return default_path;
+
+    auto files = fs_adapter_->ListFiles(root_dir_);
+    if (!files) return tl::make_unexpected(files.error());
+    std::string matched;
+    for (const auto& name : *files) {
+        const auto parsed = ParseShardFileName(name);
+        if (!parsed || *parsed != shard_idx) continue;
+        if (!matched.empty()) {
+            LOG(ERROR) << "Ambiguous DFS shard files for shard_idx="
+                       << shard_idx << " under " << root_dir_;
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        matched = root_dir_ + "/" + name;
+    }
+    if (matched.empty()) {
+        return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
+    }
+    return matched;
+}
+
 tl::expected<DistributedStorageBackend::ShardFile*, ErrorCode>
 DistributedStorageBackend::GetOrOpenShard(
     const DistributedFSDescriptor& descriptor, bool write) {
@@ -1317,24 +1358,11 @@ DistributedStorageBackend::GetOrOpenShard(
     }
     if (shard) {
         std::lock_guard shard_lock(shard->mutex);
-        // Only the exact path validated when this fd was opened can bypass
-        // normalization. Aliases and changed descriptors take the full
-        // validation path below. Cache entries live until backend teardown.
-        if ((write ? shard->write_fd.load() : shard->read_fd) >= 0 &&
-            shard->path == descriptor.file_path) {
+        // Cache entries live until backend teardown. Once opened for the
+        // requested mode, return the cached handle with zero path work.
+        if ((write ? shard->write_fd.load() : shard->read_fd) >= 0) {
             return shard;
         }
-    }
-
-    const auto path =
-        std::filesystem::path(descriptor.file_path).lexically_normal();
-    auto root = std::filesystem::path(root_dir_).lexically_normal();
-    if (root.filename().empty()) root = root.parent_path();
-    auto parent = path.parent_path();
-    if (parent.empty()) parent = ".";
-    const auto index = ParseShardFileName(path.filename().string());
-    if (!index || *index != descriptor.shard_idx || parent != root) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
     if (!shard) {
@@ -1353,22 +1381,24 @@ DistributedStorageBackend::GetOrOpenShard(
     // shard's initialization and non-batched I/O, leaving other cached shards
     // available.
     std::lock_guard shard_lock(shard->mutex);
-    auto file_path = path.string();
-    if (!shard->path.empty() && shard->path != file_path) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
     if ((write ? shard->write_fd.load() : shard->read_fd) >= 0) {
-        if (shard->path != file_path) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
         return shard;
+    }
+
+    std::string file_path = shard->path;
+    if (file_path.empty()) {
+        auto resolved = ResolveShardFilePath(descriptor.shard_idx);
+        if (!resolved) return tl::make_unexpected(resolved.error());
+        file_path = std::move(*resolved);
     }
 
     auto fd = ValidateAndOpenShardFile(file_path, !write);
     if (!fd) return tl::make_unexpected(fd.error());
     // Failed attempts keep fd == -1 so a later request can retry
     // initialization.
-    shard->path = std::move(file_path);
+    if (shard->path.empty()) {
+        shard->path = std::move(file_path);
+    }
     if (write) {
         shard->write_fd.store(*fd);
         if (shard->read_fd < 0) shard->read_fd = *fd;

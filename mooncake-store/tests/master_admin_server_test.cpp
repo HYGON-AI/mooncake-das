@@ -24,6 +24,7 @@
 #include "common/network.h"
 #include "ha/ha_types.h"
 #include "master_admin_service.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
 #include "rpc_service.h"
@@ -65,6 +66,30 @@ struct HttpDfsShardCountResponse {
 };
 YLT_REFL(HttpDfsShardCountResponse, success, shard_count);
 
+// Mirrors the wire shape produced by MasterAdminServer for
+// /api/v1/dfs/bucket_tuning. The server-side structs live in an anonymous
+// namespace, so the test keeps its own copy and parses the JSON itself.
+struct HttpDfsBucketTuningResponse {
+    bool success{true};
+    int64_t ready_bucket_count{0};
+    int64_t bucket_allocation_timeout_ms{0};
+    double eviction_high_watermark{0.0};
+    double eviction_low_watermark{0.0};
+    int64_t eviction_check_interval_seconds{0};
+    bool ready_bucket_count_dynamic_mutable{false};
+};
+YLT_REFL(HttpDfsBucketTuningResponse, success, ready_bucket_count,
+         bucket_allocation_timeout_ms, eviction_high_watermark,
+         eviction_low_watermark, eviction_check_interval_seconds,
+         ready_bucket_count_dynamic_mutable);
+
+struct HttpDfsBucketTuningUpdateResponse {
+    bool success{true};
+    HttpDfsBucketTuningResponse old_value;
+    HttpDfsBucketTuningResponse new_value;
+};
+YLT_REFL(HttpDfsBucketTuningUpdateResponse, success, old_value, new_value);
+
 class DfsAdminEnvironment {
    public:
     explicit DfsAdminEnvironment(bool enabled) {
@@ -92,6 +117,8 @@ class DfsAdminEnvironment {
         std::error_code ec;
         std::filesystem::remove_all(root_, ec);
     }
+
+    const std::filesystem::path& root() const { return root_; }
 
    private:
     void Set(const std::string& key, const std::string& value) {
@@ -1994,6 +2021,281 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     EXPECT_NE(resp.body.find(endpoint), std::string::npos);
     // Backward compat: a disk-only key still reports an (empty) values array.
     EXPECT_NE(resp.body.find("\"values\":[]"), std::string::npos);
+
+    admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsDfsReplicaFilePath) {
+    DfsAdminEnvironment dfs_env(true);
+    WrappedMasterServiceConfig svc_config;
+    svc_config.default_kv_lease_ttl = 5000;
+    svc_config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(svc_config);
+
+    UUID client_id = generate_uuid();
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "dfs_admin_segment";
+    segment.base = 0x700000000;
+    segment.size = 8 * 1024 * 1024;
+    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+
+    const std::string key = "dfs_query_key";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 1;
+    ASSERT_TRUE(service->PutStart(client_id, key, 1024, config).has_value());
+    ASSERT_TRUE(
+        service
+            ->PutEnd(client_id, ObjectMeta{key, std::nullopt}, ReplicaType::ALL)
+            .has_value());
+
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto resp = HttpGet(port, "/batch_query_keys?keys=" + key);
+    EXPECT_EQ(resp.http_status, 200);
+    const std::string expected_path =
+        (dfs_env.root() / "dfs_shard_00.data").string();
+    EXPECT_NE(resp.body.find("\"success\":true"), std::string::npos);
+    EXPECT_NE(resp.body.find("dfs_values"), std::string::npos);
+    EXPECT_NE(resp.body.find("\"file_path\":\"" + expected_path + "\""),
+              std::string::npos);
+
+    admin.Stop();
+}
+
+// Shared harness for the DFS bucket tuning endpoint: starts a real bucket
+// allocator so the handler exercises the production path instead of the
+// UNAVAILABLE_IN_CURRENT_MODE branch.
+class DfsBucketTuningAdminTest : public MasterAdminServerTest {
+   protected:
+    void SetUp() override {
+        root_ = (std::filesystem::temp_directory_path() /
+                 ("mooncake_admin_bucket_tuning_" +
+                  UuidToString(generate_uuid())))
+                    .string();
+        std::filesystem::create_directories(root_);
+
+        enable_dfs_ =
+            std::make_unique<ScopedEnvVar>("MOONCAKE_ENABLE_DFS", "1");
+        allocator_type_ =
+            std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_ALLOCATOR_TYPE",
+                                           "bucket");
+        fs_adapter_ =
+            std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_FS_ADAPTER", "posix");
+        root_dir_ =
+            std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_ROOT_DIR", root_);
+        allowed_fs_types_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
+        bucket_capacity_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_BUCKET_CAPACITY", "16777216");
+        allocation_timeout_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS", "25000");
+        max_bucket_count_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_MAX_BUCKET_COUNT", "8");
+        ready_bucket_count_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+        alignment_ =
+            std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_ALIGNMENT", "4096");
+        eviction_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_EVICTION_ENABLED", "1");
+        high_watermark_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_EVICTION_HIGH_WATERMARK", "0.9");
+        low_watermark_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_EVICTION_LOW_WATERMARK", "0.7");
+        check_interval_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_EVICTION_CHECK_INTERVAL", "5");
+        deferred_free_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+        single_tenant_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_SINGLE_TENANT", "true");
+    }
+
+    void TearDown() override {
+        // Destroy the environment guards in reverse order so the process is
+        // back to its original configuration before the next test runs.
+        check_interval_.reset();
+        low_watermark_.reset();
+        high_watermark_.reset();
+        eviction_.reset();
+        alignment_.reset();
+        ready_bucket_count_.reset();
+        max_bucket_count_.reset();
+        bucket_capacity_.reset();
+        allocation_timeout_.reset();
+        allowed_fs_types_.reset();
+        root_dir_.reset();
+        fs_adapter_.reset();
+        allocator_type_.reset();
+        enable_dfs_.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(root_, ec);
+    }
+
+    std::string root_;
+    std::unique_ptr<ScopedEnvVar> enable_dfs_;
+    std::unique_ptr<ScopedEnvVar> allocator_type_;
+    std::unique_ptr<ScopedEnvVar> fs_adapter_;
+    std::unique_ptr<ScopedEnvVar> root_dir_;
+    std::unique_ptr<ScopedEnvVar> allowed_fs_types_;
+    std::unique_ptr<ScopedEnvVar> bucket_capacity_;
+    std::unique_ptr<ScopedEnvVar> allocation_timeout_;
+    std::unique_ptr<ScopedEnvVar> max_bucket_count_;
+    std::unique_ptr<ScopedEnvVar> ready_bucket_count_;
+    std::unique_ptr<ScopedEnvVar> alignment_;
+    std::unique_ptr<ScopedEnvVar> eviction_;
+    std::unique_ptr<ScopedEnvVar> high_watermark_;
+    std::unique_ptr<ScopedEnvVar> low_watermark_;
+    std::unique_ptr<ScopedEnvVar> check_interval_;
+    std::unique_ptr<ScopedEnvVar> deferred_free_;
+    std::unique_ptr<ScopedEnvVar> single_tenant_;
+};
+
+TEST_F(DfsBucketTuningAdminTest, GetReportsCurrentValues) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto response = HttpGet(port, "/api/v1/dfs/bucket_tuning");
+    ASSERT_EQ(response.http_status, 200);
+    HttpDfsBucketTuningResponse tuning;
+    struct_json::from_json(tuning, response.body);
+    EXPECT_EQ(tuning.ready_bucket_count, 0);
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 25000);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 5);
+    // The startup target was 0, so enabling the ready pool would need a
+    // restart and the response says so.
+    EXPECT_FALSE(tuning.ready_bucket_count_dynamic_mutable);
+
+    admin.Stop();
+}
+
+TEST_F(DfsBucketTuningAdminTest, PutAppliesOnlySuppliedFields) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto response = HttpPutJson(
+        port, "/api/v1/dfs/bucket_tuning",
+        R"({"bucket_allocation_timeout_ms":45000})");
+    ASSERT_EQ(response.http_status, 200);
+    HttpDfsBucketTuningUpdateResponse updated;
+    struct_json::from_json(updated, response.body);
+    EXPECT_EQ(updated.old_value.bucket_allocation_timeout_ms, 25000);
+    EXPECT_EQ(updated.new_value.bucket_allocation_timeout_ms, 45000);
+    // Everything the request did not mention is untouched.
+    EXPECT_DOUBLE_EQ(updated.new_value.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(updated.new_value.eviction_low_watermark, 0.7);
+    EXPECT_EQ(updated.new_value.eviction_check_interval_seconds, 5);
+    EXPECT_EQ(updated.new_value.ready_bucket_count, 0);
+
+    response = HttpPutJson(port, "/api/v1/dfs/bucket_tuning",
+                           R"({"eviction_check_interval_seconds":30,
+                               "eviction_high_watermark":0.8,
+                               "eviction_low_watermark":0.5})");
+    ASSERT_EQ(response.http_status, 200);
+    struct_json::from_json(updated, response.body);
+    EXPECT_EQ(updated.new_value.eviction_check_interval_seconds, 30);
+    EXPECT_DOUBLE_EQ(updated.new_value.eviction_high_watermark, 0.8);
+    EXPECT_DOUBLE_EQ(updated.new_value.eviction_low_watermark, 0.5);
+    // The timeout set by the previous call is preserved.
+    EXPECT_EQ(updated.new_value.bucket_allocation_timeout_ms, 45000);
+
+    admin.Stop();
+}
+
+TEST_F(DfsBucketTuningAdminTest, PutRejectsInvalidBodies) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    // An empty object would otherwise be a silent no-op, which hides typos in
+    // field names.
+    for (const std::string& body :
+         {R"({})", R"({"unknown_field":1})",
+          R"({"bucket_allocation_timeout_ms":0})",
+          R"({"bucket_allocation_timeout_ms":-5})",
+          R"({"bucket_allocation_timeout_ms":600001})",
+          R"({"eviction_check_interval_seconds":0})",
+          R"({"eviction_check_interval_seconds":3601})",
+          R"({"eviction_high_watermark":1.5})",
+          R"({"eviction_low_watermark":-0.1})",
+          R"({"ready_bucket_count":-1})",
+          // Cross-field: the merged result must satisfy low < high.
+          R"({"eviction_low_watermark":0.95})",
+          R"({"eviction_high_watermark":0.5})"}) {
+        auto response = HttpPutJson(port, "/api/v1/dfs/bucket_tuning", body);
+        EXPECT_EQ(response.http_status, 400) << body;
+    }
+
+    // None of the rejected calls changed anything.
+    auto response = HttpGet(port, "/api/v1/dfs/bucket_tuning");
+    ASSERT_EQ(response.http_status, 200);
+    HttpDfsBucketTuningResponse tuning;
+    struct_json::from_json(tuning, response.body);
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 25000);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 5);
+
+    admin.Stop();
+}
+
+TEST_F(DfsBucketTuningAdminTest, PutRejectsEnablingReadyPoolWithoutWorkers) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    // ready_bucket_count started at 0, so no creation workers exist and the
+    // background refill path cannot be turned on without a restart.
+    auto response = HttpPutJson(port, "/api/v1/dfs/bucket_tuning",
+                                R"({"ready_bucket_count":4})");
+    EXPECT_EQ(response.http_status, 409);
+
+    // Zero is a startup-only setting and is not accepted by the runtime API.
+    response =
+        HttpPutJson(port, "/api/v1/dfs/bucket_tuning",
+                    R"({"ready_bucket_count":0})");
+    EXPECT_EQ(response.http_status, 400);
 
     admin.Stop();
 }

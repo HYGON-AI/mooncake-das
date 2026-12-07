@@ -432,7 +432,7 @@ TEST_F(DfsSyncClientTest, ExistingClientUsesOnlineExpandedDfsCapacity) {
     ASSERT_TRUE(writer_->Put(old_key, old_slices, DfsConfig()));
     auto old_query = QueryDfsOnly(old_key);
     ASSERT_TRUE(old_query);
-    const auto old_path = old_query->replicas[0].get_dfs_descriptor().file_path;
+    const auto old_desc = old_query->replicas[0].get_dfs_descriptor();
     auto expanded = master_.service()->ExpandDfsShards(4);
     ASSERT_TRUE(expanded);
     EXPECT_EQ(*expanded, 4);
@@ -456,7 +456,9 @@ TEST_F(DfsSyncClientTest, ExistingClientUsesOnlineExpandedDfsCapacity) {
     ExpectDfsValue(old_key, old_value);
     auto after = QueryDfsOnly(old_key);
     ASSERT_TRUE(after);
-    EXPECT_EQ(after->replicas[0].get_dfs_descriptor().file_path, old_path);
+    EXPECT_EQ(after->replicas[0].get_dfs_descriptor().shard_idx,
+              old_desc.shard_idx);
+    EXPECT_EQ(after->replicas[0].get_dfs_descriptor().offset, old_desc.offset);
 }
 
 TEST_F(DfsSyncClientTest, GetReadsDfsIntoMultipleSlices) {

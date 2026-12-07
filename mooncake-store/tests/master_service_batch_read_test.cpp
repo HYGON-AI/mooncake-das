@@ -174,6 +174,37 @@ TEST_F(BatchReadTest, OnlyClientBatchReadsGrantLeases) {
               ErrorCode::OBJECT_HAS_LEASE);
 }
 
+TEST_F(BatchReadTest, PolicyFiltersBeforeGrantingALease) {
+    MasterService service(MultiTenantConfig());
+    const auto context = PrepareSimpleSegment(service);
+    for (const std::string key : {"dfs_denied", "memory", "either"}) {
+        PutCompletedObject(service, context.client_id, key, kTenantA,
+                           OneMemoryReplica());
+    }
+
+    const auto dfs = service.BatchGetReplicaList({"dfs_denied"}, kTenantA,
+                                                 ReadSourcePolicy::DFS_ONLY);
+    ASSERT_EQ(dfs.size(), 1);
+    ASSERT_FALSE(dfs[0].has_value());
+    EXPECT_EQ(dfs[0].error(), ErrorCode::REPLICA_IS_NOT_READY);
+    EXPECT_TRUE(service.Remove("dfs_denied", kTenantA).has_value());
+
+    for (const auto policy :
+         {ReadSourcePolicy::MEMORY_ONLY, ReadSourcePolicy::DEFAULT}) {
+        const std::string key =
+            policy == ReadSourcePolicy::MEMORY_ONLY ? "memory" : "either";
+        const auto result =
+            service.BatchGetReplicaList({key}, kTenantA, policy);
+        ASSERT_EQ(result.size(), 1);
+        ASSERT_TRUE(result[0].has_value());
+        ASSERT_EQ(result[0]->replicas.size(), 1);
+        EXPECT_TRUE(result[0]->replicas.front().is_memory_replica());
+        EXPECT_GT(result[0]->lease_ttl_ms, 0u);
+        EXPECT_EQ(service.Remove(key, kTenantA).error(),
+                  ErrorCode::OBJECT_HAS_LEASE);
+    }
+}
+
 TEST_F(BatchReadTest, ListsAndCountsThroughTheRouteCursors) {
     MasterService service(MultiTenantConfig());
     const auto context = PrepareSimpleSegment(service);

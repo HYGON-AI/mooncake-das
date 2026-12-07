@@ -30,8 +30,8 @@ inline route::Generation PublishEnvelope(const route::WriteGuard& guard,
     const auto write_time =
         std::chrono::system_clock::time_point(std::chrono::seconds(1));
     return guard.Publish(UUID{1, 2}, write_time, 128, std::vector<Replica>{},
-                         std::nullopt, false, ObjectDataType::UNKNOWN, group_id,
-                         TenantId(), guard.key());
+                         std::nullopt, false, ObjectDataType::UNKNOWN,
+                         group_id);
 }
 
 // Publishes that envelope under `key` and returns its generation, or 0 when
@@ -129,7 +129,7 @@ struct ObjectRouteTestPeer {
             if (!slot->record_.has_value()) {
                 continue;
             }
-            const std::string& group_id = slot->record_->metadata.group_id;
+            const std::string& group_id = slot->record_->metadata.GroupId();
             if (!group_id.empty()) {
                 (void)route.groups_.RemoveMember(group_id, slot->key());
             }

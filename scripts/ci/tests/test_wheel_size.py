@@ -14,7 +14,15 @@ BUILD_SCRIPT = (ROOT / "scripts/build_wheel.sh").read_text()
 
 
 def script_block(start, end):
-    return BUILD_SCRIPT.split(start, 1)[1].split(end, 1)[0]
+    lines = BUILD_SCRIPT.splitlines()
+    for marker in (start, end):
+        if lines.count(marker) != 1:
+            raise AssertionError(f"Expected exactly one script line matching {marker!r}")
+    start_index = lines.index(start)
+    end_index = lines.index(end)
+    if start_index >= end_index:
+        raise AssertionError(f"Script marker {start!r} must precede {end!r}")
+    return "\n".join(lines[start_index + 1 : end_index]) + "\n"
 
 
 class WheelSizeTest(unittest.TestCase):
@@ -54,7 +62,7 @@ class WheelSizeTest(unittest.TestCase):
         return self.run_block(
             script_block(
                 'WHEEL_PACKAGE_DIR="$(pwd)/mooncake-wheel/mooncake"',
-                "# Make the post-repair device library discoverable",
+                "# Make the post-repair device library discoverable while auditwheel resolves",
             ),
             **environment,
         )
@@ -134,18 +142,109 @@ class WheelSizeTest(unittest.TestCase):
         patchelf.chmod(0o755)
         result = self.run_block(
             script_block(
-                "# Run after installing patchelf above so the supported version is used.\n",
-                "# Create directory for repaired wheels",
+                "# Run after installing patchelf above so the supported version is used.",
+                "REPAIRED_DIR=$(mktemp -d)",
             ),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(called.exists())
         self.assertEqual(library.read_bytes(), original)
 
-    def check_size(self, **environment):
-        return self.run_block(
-            "wheels=(" + script_block("wheels=(", "\ncd .."), **environment
+    def test_bundled_client_prefers_sibling_store_before_auditwheel(self):
+        (self.package / "libmooncake_store.so").touch()
+        result = self.run_block(
+            """
+patchelf() {
+    case "$1" in
+        --print-rpath) printf '%s\n' '/build/store:/opt/dtk/hip/lib' ;;
+        --set-rpath) printf '%s\n' "$2" "$(basename "$3")" ;;
+        *) return 1 ;;
+    esac
+}
+"""
+            + script_block(
+                "# Keep the client's Store dependency inside the wheel "
+                "during auditwheel repair.",
+                "# Keep repaired wheels from this invocation isolated, "
+                "including on retries.",
+            ),
+            BUNDLE_PRIVATE_EXT="1",
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["$ORIGIN:/build/store:/opt/dtk/hip/lib", "mooncake_client"],
+        )
+
+    def test_bundle_rejects_client_linked_to_copied_store(self):
+        (self.package / "libmooncake_store.so").touch()
+        source = """
+package_dir="$WHEEL_PACKAGE_DIR"
+patchelf() { printf '%s\n' "$TEST_STORE_NEEDED"; }
+""" + script_block(
+            "        # The Store loader looks for plugins beside the library "
+            "it runs from.",
+            '        plugin_dir="${package_dir}/plugins"',
+        )
+        result = self.run_block(source, TEST_STORE_NEEDED="libmooncake_store.so")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        result = self.run_block(
+            source, TEST_STORE_NEEDED="libmooncake_store-1a897b99.so"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("wheel-local libmooncake_store.so", result.stderr)
+
+    def check_size(self, **environment):
+        start = 'wheels=("${OUTPUT_DIR}"/*.whl)'
+        return self.run_block(
+            start + "\n" + script_block(start, "cd .."), **environment
+        )
+
+    def test_failed_bundle_preflight_removes_old_wheel(self):
+        dist = self.package.parent / "dist"
+        dist.mkdir()
+        old_wheel = dist / "old.whl"
+        old_wheel.touch()
+        build_log = dist / "build.log"
+        build_log.touch()
+        result = self.run_block(
+            script_block(
+                'echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"',
+                "# Ensure LD_LIBRARY_PATH includes /usr/local/lib",
+            ),
+            BUNDLE_PRIVATE_EXT="1",
+            OUTPUT_DIR="dist",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or empty private extension artifact", result.stderr)
+        self.assertFalse(old_wheel.exists())
+        self.assertTrue(build_log.exists())
+
+    def test_private_release_gate_runs_from_plugins(self):
+        plugins = self.directory / "plugins"
+        plugins.mkdir()
+        for artifact in (
+            "libmooncake_dfe.so.1",
+            "libmooncake_ahe.so.1",
+            "mc_copy_kernel.co",
+        ):
+            (plugins / artifact).write_bytes(b"stub")
+        (plugins / "verify_release.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "release gate args: %s %s\\n" "$1" "$REQUIRE_ABI_SMOKE"\n'
+        )
+
+        result = self.run_block(
+            script_block(
+                'echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"',
+                "# Ensure LD_LIBRARY_PATH includes /usr/local/lib",
+            ),
+            BUNDLE_PRIVATE_EXT="1",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("release gate args:", result.stdout)
+        self.assertIn("REQUIRE_ABI_SMOKE=1", result.stdout)
 
     def test_empty_output_is_rejected(self):
         result = self.check_size()

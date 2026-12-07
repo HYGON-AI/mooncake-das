@@ -21,10 +21,15 @@ namespace mooncake {
 namespace {
 
 void StampDfsEpoch(std::vector<Replica::Descriptor>& replicas,
-                   const UUID& epoch) {
+                   const MasterService& master_service, const UUID& epoch) {
     for (auto& replica : replicas) {
         if (replica.is_dfs_replica()) {
-            replica.get_dfs_descriptor().master_epoch = epoch;
+            auto& dfs = replica.get_dfs_descriptor();
+            dfs.master_epoch = epoch;
+            if (dfs.file_path.empty()) {
+                dfs.file_path =
+                    master_service.ResolveDfsFilePath(dfs.shard_idx);
+            }
         }
     }
 }
@@ -32,23 +37,32 @@ void StampDfsEpoch(std::vector<Replica::Descriptor>& replicas,
 void StampDfsEpoch(
     std::unordered_map<std::string, std::vector<Replica::Descriptor>>&
         responses,
-    const UUID& epoch) {
-    for (auto& [key, replicas] : responses) StampDfsEpoch(replicas, epoch);
+    const MasterService& master_service, const UUID& epoch) {
+    for (auto& [key, replicas] : responses) {
+        StampDfsEpoch(replicas, master_service, epoch);
+    }
 }
 
-void StampDfsEpoch(GetReplicaListResponse& response, const UUID& epoch) {
-    StampDfsEpoch(response.replicas, epoch);
+void StampDfsEpoch(GetReplicaListResponse& response,
+                   const MasterService& master_service, const UUID& epoch) {
+    StampDfsEpoch(response.replicas, master_service, epoch);
 }
 
 template <typename T>
-void StampDfsEpoch(tl::expected<T, ErrorCode>& result, const UUID& epoch) {
-    if (result) StampDfsEpoch(*result, epoch);
+void StampDfsEpoch(tl::expected<T, ErrorCode>& result,
+                   const MasterService& master_service, const UUID& epoch) {
+    if (result) StampDfsEpoch(*result, master_service, epoch);
 }
 
 template <typename T>
 void StampDfsEpoch(std::vector<tl::expected<T, ErrorCode>>& results,
-                   const UUID& epoch) {
-    for (auto& result : results) StampDfsEpoch(result, epoch);
+                   const MasterService& master_service, const UUID& epoch) {
+    for (auto& result : results) StampDfsEpoch(result, master_service, epoch);
+}
+
+template <typename T>
+void StampDfsEpoch(T& target, const MasterService& master_service) {
+    StampDfsEpoch(target, master_service, master_service.GetDfsMasterEpoch());
 }
 
 tl::expected<TenantId, ErrorCode> ResolveRequestTenantId(std::string_view raw) {
@@ -206,6 +220,18 @@ tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
 
 std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
+    return BatchExistKeyWithPolicy(
+        keys, tenant_id, static_cast<uint8_t>(ReadSourcePolicy::DEFAULT));
+}
+
+std::vector<tl::expected<bool, ErrorCode>>
+WrappedMasterService::BatchExistKeyWithPolicy(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    uint8_t policy) {
+    if (!IsValidReadSourcePolicy(static_cast<ReadSourcePolicy>(policy))) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
     ScopedVLogTimer timer(1, "BatchExistKey");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
@@ -215,7 +241,9 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchExistKey(keys, resolved_tenant_id);
+            return master_service_.BatchExistKey(
+                keys, resolved_tenant_id,
+                static_cast<ReadSourcePolicy>(policy));
         });
 
     size_t failure_count = 0;
@@ -425,7 +453,7 @@ WrappedMasterService::GetReplicaListByRegex(const std::string& str,
             MasterMetricManager::instance()
                 .inc_get_replica_list_by_regex_failures();
         });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -457,13 +485,25 @@ WrappedMasterService::GetReplicaList(const std::string& key,
         [] {
             MasterMetricManager::instance().inc_get_replica_list_failures();
         });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                           const std::string& tenant_id) {
+    return BatchGetReplicaListWithPolicy(
+        keys, tenant_id, static_cast<uint8_t>(ReadSourcePolicy::DEFAULT));
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+WrappedMasterService::BatchGetReplicaListWithPolicy(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    uint8_t policy) {
+    if (!IsValidReadSourcePolicy(static_cast<ReadSourcePolicy>(policy))) {
+        return std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
     ScopedVLogTimer timer(1, "BatchGetReplicaList");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
@@ -477,8 +517,9 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
-            auto batch =
-                master_service_.BatchGetReplicaList(keys, resolved_tenant_id);
+            auto batch = master_service_.BatchGetReplicaList(
+                keys, resolved_tenant_id,
+                static_cast<ReadSourcePolicy>(policy));
             for (auto& result : batch) {
                 if (result) {
                     result->resolved_tenant_id = resolved_tenant_id.value();
@@ -514,7 +555,7 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
-    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(results, master_service_);
     return results;
 }
 
@@ -528,7 +569,7 @@ WrappedMasterService::BatchGetReplicaListForAdmin(
             return master_service_.BatchGetReplicaListForAdmin(
                 keys, resolved_tenant_id);
         });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -548,7 +589,7 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
                 });
         },
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -574,7 +615,7 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
         },
         [&] { MasterMetricManager::instance().inc_put_start_requests(); },
         [] { MasterMetricManager::instance().inc_put_start_failures(); });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     if (!result && result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
         MasterMetricManager::instance().inc_put_start_object_already_exists();
     }
@@ -754,7 +795,7 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
-    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(results, master_service_);
     return results;
 }
 
@@ -1105,7 +1146,7 @@ WrappedMasterService::UpsertStart(const UUID& client_id, const std::string& key,
         },
         [&] { MasterMetricManager::instance().inc_put_start_requests(); },
         [] { MasterMetricManager::instance().inc_put_start_failures(); });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -1228,7 +1269,7 @@ WrappedMasterService::BatchUpsertStart(
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
-    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(results, master_service_);
     return results;
 }
 
@@ -2148,6 +2189,25 @@ uint8_t WrappedMasterService::GetDfsFilterMode() const {
     return master_service_.GetDfsFilterMode();
 }
 
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+WrappedMasterService::GetDfsBucketTuning() const {
+    return master_service_.GetDfsBucketTuning();
+}
+
+tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
+WrappedMasterService::SetDfsBucketTuning(
+    const MasterService::DfsBucketTuningUpdate& update) {
+    return master_service_.SetDfsBucketTuning(update);
+}
+
+std::string WrappedMasterService::GetLastDfsBucketTuningError() const {
+    return master_service_.GetLastDfsBucketTuningError();
+}
+
+bool WrappedMasterService::UsesDfsBucketCreateWorkers() const {
+    return master_service_.UsesDfsBucketCreateWorkers();
+}
+
 tl::expected<std::vector<std::string>, ErrorCode>
 WrappedMasterService::GetAllKeysForAdmin() {
     // Compatibility endpoint: /get_all_keys historically listed only the
@@ -2553,8 +2613,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,
-        &WrappedMasterService::BatchPutRevoke,
-        &WrappedMasterService::PutEndV2,
+        &WrappedMasterService::BatchPutRevoke, &WrappedMasterService::PutEndV2,
         &WrappedMasterService::PutRevokeV2,
         &WrappedMasterService::BatchPutEndV2,
         &WrappedMasterService::BatchPutRevokeV2,
@@ -2578,6 +2637,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::QuerySegmentStatusById,
         &WrappedMasterService::GetStorageConfig,
         &WrappedMasterService::BatchExistKey,
+        &WrappedMasterService::BatchExistKeyWithPolicy,
         &WrappedMasterService::BatchProbeKey,
         &WrappedMasterService::MountLocalDiskSegment,
         &WrappedMasterService::UnmountLocalDiskSegment,
@@ -2609,6 +2669,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::AbortWeightImport,
         &WrappedMasterService::GetWeightRevision,
         &WrappedMasterService::ListWeightRevisions,
+        &WrappedMasterService::BatchGetReplicaListWithPolicy,
         &WrappedMasterService::AcquireWeightRevisionLease,
         &WrappedMasterService::RenewWeightRevisionLease,
         &WrappedMasterService::ReleaseWeightRevisionLease,

@@ -24,12 +24,14 @@
 #include <vector>
 
 #include "client_service.h"
+#include "l4/real_client_read_internal.h"
 #include "crc_checksum.h"
 #include "../src/config/client_object_checksum_config.h"
 #include "master_metric_manager.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "test_server_helpers.h"
 #include "utils.h"
 
@@ -261,6 +263,7 @@ class DfsImmutableBucketClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
         SetEnv("MOONCAKE_DFS_ALLOCATOR", "bucket");
+        SetEnv("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
         SetEnv("MOONCAKE_DFS_BUCKET_CAPACITY", "4096");
         SetEnv("MOONCAKE_DFS_MAX_BUCKET_COUNT",
                std::to_string(MaxBucketCount()));
@@ -294,6 +297,9 @@ class DfsImmutableBucketClientTest : public ::testing::Test {
         distributed_config.alignment = 4096;
         distributed_config.bucket_capacity = 4096;
         distributed_config.max_bucket_count = MaxBucketCount();
+        // FailingBucketPosixAdapter injects failures through WriteAt; keep this
+        // suite on the buffered path so the injected failures are exercised.
+        distributed_config.direct_write_enabled = false;
         auto adapter = std::make_unique<FailingBucketPosixAdapter>();
         adapter_ = adapter.get();
         backend_ = std::make_shared<DistributedStorageBackend>(
@@ -431,7 +437,6 @@ TEST_F(DfsImmutableBucketClientTest,
     ASSERT_NE(replacement_dfs, replacement_query->replicas.end());
     const auto& replacement_descriptor = replacement_dfs->get_dfs_descriptor();
     EXPECT_NE(replacement_descriptor.shard_idx, initial_descriptor.shard_idx);
-    EXPECT_NE(replacement_descriptor.file_path, initial_descriptor.file_path);
 }
 
 TEST_F(DfsImmutableBucketClientTest, ExhaustionEvictsWholeBucketAndRetries) {
@@ -568,6 +573,7 @@ class DfsBucketClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
         SetEnv("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+        SetEnv("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
         SetEnv("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
         SetEnv("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
         SetEnv("MOONCAKE_DFS_ALIGNMENT", "4096");
@@ -609,6 +615,9 @@ class DfsBucketClientTest : public ::testing::Test {
         distributed_config_.shard_count = 1;
         distributed_config_.shard_capacity = 1024 * 1024;
         distributed_config_.batch_timeout_fixed_ms = 0;
+        // These fixtures inject failures through WriteAt/OpenFileReadWriteExisting;
+        // keep the legacy failure-path tests on the buffered write path.
+        distributed_config_.direct_write_enabled = false;
 
         auto adapter = std::make_unique<FailingBucketFsAdapter>();
         adapter_ = adapter.get();
@@ -840,6 +849,10 @@ class DfsBucketEpochClientTest : public DfsBucketClientTest {
         if (!master_.Start(
                 InProcMasterConfigBuilder().set_rpc_port(port).build()))
             return false;
+        return ReconnectClients();
+    }
+
+    bool ReconnectClients() {
         for (const auto& client : {writer_, provider_}) {
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -864,6 +877,54 @@ class DfsBucketEpochClientTest : public DfsBucketClientTest {
         DfsBucketClientTest::SetUp();
     }
 };
+
+TEST_F(DfsBucketEpochClientTest,
+       HeartbeatRefreshesIdentityAfterRootReplacementAndMasterRestart) {
+    const std::string old_key = "before_identity_recovery";
+    std::string old_value(4096, 'O');
+    std::vector<Slice> old_slices{{old_value.data(), old_value.size()}};
+    ASSERT_TRUE(writer_->Put(old_key, old_slices, DfsConfig()));
+    ASSERT_TRUE(WaitForDfsReplica(old_key));
+    auto old_query = QueryDfsOnly(old_key);
+    ASSERT_TRUE(old_query);
+    const auto old_desc = old_query->replicas[0].get_dfs_descriptor();
+    ExpectDfsValue(old_key, old_value);  // Prime both bucket FD caches.
+    const std::string old_identity = writer_->GetDfsRootIdentity();
+    const int port = master_.rpc_port();
+    ASSERT_TRUE(provider_->UnmountSegment(segment_, segment_size_));
+    master_.Stop();
+    // Retain the clients and backend, but start the master on a fresh DFS root.
+    std::filesystem::rename(root_, root_ + "_saved");
+    std::filesystem::create_directories(root_);
+    ASSERT_TRUE(
+        master_.Start(InProcMasterConfigBuilder().set_rpc_port(port).build()));
+    ASSERT_TRUE(ReconnectClients());
+    auto identity = writer_->FetchDfsRootIdentity();
+    ASSERT_TRUE(identity);
+    ASSERT_NE(old_identity, *identity);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool recovered = false;
+    do {
+        recovered = backend_->ProbeRead().has_value() &&
+                    backend_->ProbeWrite().has_value();
+        if (recovered) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_TRUE(recovered)
+        << "live client must adopt the ready master's identity";
+    ASSERT_TRUE(provider_->MountSegment(segment_, segment_size_, "tcp"));
+    const std::string key = "heartbeat_identity_recovery";
+    std::string value(4096, 'H');
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    ASSERT_TRUE(writer_->Put(key, slices, DfsConfig()));
+    ASSERT_TRUE(WaitForDfsReplica(key));
+    ExpectDfsValue(key, value);
+    auto stale = backend_->BatchRead(
+        {{old_key, old_desc, {{old_value.data(), old_value.size()}}}});
+    ASSERT_FALSE(stale[0]);
+    EXPECT_EQ(stale[0].error(), ErrorCode::DFS_STALE_HANDLE);
+}
 
 TEST_F(DfsBucketEpochClientTest,
        MasterRestartReusesBucketWithoutWaitingForHeartbeat) {
@@ -919,11 +980,14 @@ TEST_F(DfsBucketEpochClientTest,
     ASSERT_TRUE(new_query);
     const auto new_desc = new_query->replicas[0].get_dfs_descriptor();
     EXPECT_EQ(new_desc.shard_idx, old_desc.shard_idx);
-    EXPECT_EQ(new_desc.file_path, old_desc.file_path);
     EXPECT_NE(new_desc.MasterEpoch(), old_desc.MasterEpoch());
     ExpectDfsValue(key, new_value);
     // Independently verify the linked file, not the writer's cached inode.
-    std::ifstream disk(new_desc.file_path, std::ios::binary);
+    const std::string new_path =
+        root_ + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(new_desc.shard_idx) +
+        ".data";
+    std::ifstream disk(new_path, std::ios::binary);
     disk.seekg(static_cast<std::streamoff>(new_desc.offset));
     std::string on_disk(new_value.size(), '\0');
     disk.read(on_disk.data(), on_disk.size());
@@ -1058,6 +1122,49 @@ TEST_F(DfsBucketClientTest, DfsReadRetryRejectsChangedObjectView) {
     auto retry = PrepareDfsReadRetry(without_checksum, original);
     ASSERT_FALSE(retry);
     EXPECT_EQ(retry.error(), ErrorCode::DFS_STALE_HANDLE);
+}
+
+TEST_F(DfsBucketClientTest, SessionCacheRefreshChecksAllocationGeneration) {
+    const auto lease =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto make_query = [&](const std::string& path,
+                          std::optional<uint64_t> generation,
+                          int shard_idx = 0, uint64_t offset = 0,
+                          UUID epoch = UUID{1, 1}) {
+        Replica::Descriptor dfs{};
+        dfs.status = ReplicaStatus::COMPLETE;
+        DistributedFSDescriptor desc{path, offset, 4096, 4096, shard_idx};
+        desc.master_epoch = epoch;
+        desc.allocation_generation = generation;
+        dfs.descriptor_variant = std::move(desc);
+        return QueryResult({dfs}, lease, 123);
+    };
+
+    const auto base = make_query("/mnt/a/bucket_000000.data", 42);
+    // Equal non-zero generation is compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42)));
+    // Differing file_path with matching physical fields remains compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/b/bucket_000000.data", 42)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(base, make_query("", 42)));
+    // Unequal non-zero generations must be rejected.
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 43)));
+    // Legacy/zero generation on either side stays compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", std::nullopt)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 0)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        make_query("/mnt/a/bucket_000000.data", 0), base));
+    // Mismatched shard_idx, offset, or master_epoch is rejected.
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 1, 0)));
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 0, 4096)));
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 0, 0, UUID{1, 2})));
 }
 
 TEST_F(DfsBucketClientTest, StaleReadsRejectChangedObjectViewBeforeRetry) {
@@ -1209,7 +1316,10 @@ TEST_F(DfsBucketClientTest, BatchReadCrossesLeaseDeadlineAfterValidation) {
         EXPECT_EQ(results[0].error(), ErrorCode::CHECKSUM_MISMATCH);
     }
     const auto& desc = query->replicas[0].get_dfs_descriptor();
-    std::filesystem::resize_file(desc.file_path, 0);
+    const std::string bucket_path =
+        root_ + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(desc.shard_idx) + ".data";
+    std::filesystem::resize_file(bucket_path, 0);
     results = writer_->BatchGet({key}, {expiring}, batch);
     ASSERT_FALSE(results[0]);
     EXPECT_EQ(results[0].error(), ErrorCode::FILE_READ_FAIL);
@@ -1730,6 +1840,255 @@ TEST_F(DfsBucketClientTest,
     FAIL() << "late DFS write was not revoked after timeout";
 }
 
+class DfsBucketMemcpyClientTest : public DfsBucketClientTest {
+   protected:
+    void ConfigureClientEnvironment() override {
+        SetEnv("MC_STORE_MEMCPY", "1");
+    }
+};
+
+TEST_F(DfsBucketMemcpyClientTest, ExplicitWriteRejectsOnlyLocalMemcpy) {
+    ASSERT_TRUE(provider_->CanUseLocalMemcpy("127.0.0.1:18202"));
+    ASSERT_FALSE(writer_->CanUseLocalMemcpy("127.0.0.1:18202"));
+    provider_->SetDfsStorageBackend(backend_);
+
+    for (const auto dfs_replicas : {0u, 1u}) {
+        const auto key =
+            "explicit_local_memcpy_" + std::to_string(dfs_replicas);
+        std::vector<std::string> values{std::string(4096, 'M')};
+        auto slices = MakeSlices(values);
+        auto config = DfsConfig();
+        config.dfs_replica_num = dfs_replicas;
+        const auto writes_before = adapter_->WriteCalls();
+        bool staged = false;
+        const Client::WriteBufferStager stager =
+            [&staged](const std::vector<Slice>& input)
+            -> tl::expected<std::vector<Slice>, ErrorCode> {
+            staged = true;
+            return input;
+        };
+        const auto local = provider_->BatchPutWithPolicy(
+            {key}, slices, config, stager, false);
+        EXPECT_FALSE(staged);
+        ASSERT_EQ(local.size(), 1u);
+        ASSERT_FALSE(local[0]);
+        EXPECT_EQ(local[0].error(), ErrorCode::NOT_SUPPORTED);
+        EXPECT_EQ(adapter_->WriteCalls(), writes_before);
+
+        // Reuse the key through a different endpoint to check both cleanup
+        // and that enabling memcpy does not reject remote memory transfers.
+        const auto remote = writer_->BatchPutWithPolicy(
+            {key}, slices, config, {}, false);
+        ASSERT_EQ(remote.size(), 1u);
+        ASSERT_TRUE(remote[0]);
+        auto query = writer_->Query(key);
+        ASSERT_TRUE(query);
+        std::string output(values[0].size(), '?');
+        std::vector<Slice> output_slices{{output.data(), output.size()}};
+        ASSERT_TRUE(writer_->Get(key, *query, output_slices));
+        EXPECT_EQ(output, values[0]);
+        if (dfs_replicas != 0) {
+            ASSERT_TRUE(WaitForDfsReplica(key));
+            ExpectDfsValue(key, values[0]);
+        }
+    }
+
+    const std::string dfs_key = "explicit_memcpy_dfs_only";
+    std::vector<std::string> values{std::string(4096, 'D')};
+    auto slices = MakeSlices(values);
+    auto config = DfsConfig();
+    config.replica_num = 0;
+    const auto dfs = provider_->BatchPutWithPolicy({dfs_key}, slices,
+                                                          config, {}, false);
+    ASSERT_EQ(dfs.size(), 1u);
+    ASSERT_TRUE(dfs[0]);
+    ASSERT_TRUE(WaitForDfsReplica(dfs_key));
+    ExpectDfsValue(dfs_key, values[0]);
+
+    // A rejected local-memcpy L3 backfill must revoke only MEMORY and keep L4.
+    ReplicateConfig l3_only;
+    l3_only.replica_num = 1;
+    const auto rejected_backfill =
+        provider_->BatchPutWithPolicy({dfs_key}, slices, l3_only, {}, false);
+    ASSERT_EQ(rejected_backfill.size(), 1u);
+    ASSERT_FALSE(rejected_backfill[0]);
+    EXPECT_EQ(rejected_backfill[0].error(), ErrorCode::NOT_SUPPORTED);
+    auto after_revoke = QueryDfsOnly(dfs_key);
+    ASSERT_TRUE(after_revoke.has_value());
+    ASSERT_EQ(after_revoke->replicas.size(), 1u);
+    EXPECT_TRUE(after_revoke->replicas[0].is_dfs_replica());
+}
+
+TEST_F(DfsBucketClientTest, ExplicitMemoryPutKeepsOtherKeysWithAnInvalidSlice) {
+    const std::vector<std::string> keys{"bad_memory_put", "good_memory_put"};
+    std::vector<std::string> values(2, std::string(4096, 'M'));
+    auto slices = MakeSlices(values);
+    slices[0][0].ptr = nullptr;
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto results =
+        writer_->BatchPutWithPolicy(keys, slices, config, {}, true);
+
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_TRUE(results[1]);
+    auto query = writer_->Query(keys[1]);
+    ASSERT_TRUE(query);
+    ASSERT_EQ(query->replicas.size(), 1u);
+    EXPECT_TRUE(query->replicas[0].is_memory_replica());
+    EXPECT_EQ(adapter_->WriteCalls(), 0);
+
+    std::vector<std::vector<Slice>> repeated_slices{slices[1]};
+    auto repeated = writer_->BatchPutWithPolicy(
+        {keys[1]}, repeated_slices, config, {}, false);
+    ASSERT_EQ(repeated.size(), 1u);
+    ASSERT_TRUE(repeated[0]);
+}
+
+TEST_F(DfsBucketClientTest, ExplicitDfsPutKeepsOtherKeysWithAnInvalidSlice) {
+    const std::vector<std::string> keys{"bad_dfs_put", "good_dfs_put"};
+    std::vector<std::string> values(2, std::string(4096, 'D'));
+    auto slices = MakeSlices(values);
+    slices[0][0].ptr = nullptr;
+    auto config = DfsConfig();
+    config.replica_num = 0;
+    const auto results =
+        writer_->BatchPutWithPolicy(keys, slices, config, {}, false);
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_TRUE(results[1]);
+    EXPECT_FALSE(writer_->Query(keys[0]));
+    ASSERT_TRUE(WaitForDfsReplica(keys[1]));
+    ExpectDfsValue(keys[1], values[1]);
+}
+
+TEST_F(DfsBucketClientTest, ExplicitDfsPutQueuesThenPublishes) {
+    const std::string key = "explicit_dfs_put_queued";
+    const std::string expected(4096, 'Q');
+    std::vector<std::string> values{expected};
+    auto slices = MakeSlices(values);
+    auto config = DfsConfig();
+    config.replica_num = 0;
+
+    adapter_->BlockWrites();
+    auto put = std::async(std::launch::async, [&] {
+        return writer_->BatchPutWithPolicy({key}, slices, config, {},
+                                                  false);
+    });
+    const auto status = put.wait_for(std::chrono::seconds(2));
+    if (status == std::future_status::ready) {
+        EXPECT_FALSE(writer_->Query(key).has_value());
+        std::fill(values[0].begin(), values[0].end(), 'X');
+    }
+    adapter_->ReleaseWrites();
+    const auto results = put.get();
+
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0].has_value());
+    ASSERT_TRUE(WaitForDfsReplica(key));
+    ExpectDfsValue(key, expected);
+}
+
+TEST_F(DfsBucketClientTest, ExplicitDualPutAllowsDfsOnlyFallback) {
+    ASSERT_TRUE(provider_->UnmountSegment(segment_, segment_size_));
+    const std::string key = "explicit_dual_dfs_fallback";
+    std::vector<std::string> values{std::string(4096, 'F')};
+    auto slices = MakeSlices(values);
+    auto config = DfsConfig();
+    const auto results =
+        writer_->BatchPutWithPolicy({key}, slices, config, {}, false);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0]);
+    ASSERT_TRUE(WaitForDfsReplica(key));
+    const auto query = writer_->Query(key);
+    ASSERT_TRUE(query);
+    ASSERT_EQ(query->replicas.size(), 1u);
+    EXPECT_TRUE(query->replicas[0].is_dfs_replica());
+    ExpectDfsValue(key, values[0]);
+
+    config.dfs_replica_num = 0;
+    const auto memory_only = writer_->BatchPutWithPolicy(
+        {"explicit_memory_no_segment"}, slices, config, {}, false);
+    ASSERT_EQ(memory_only.size(), 1u);
+    ASSERT_FALSE(memory_only[0]);
+    EXPECT_EQ(memory_only[0].error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+TEST_F(DfsBucketClientTest, ExplicitDualPutQueuesThenPublishes) {
+    const std::string key = "explicit_dual_put_queued";
+    const std::string expected(4096, 'B');
+    std::vector<std::string> values{expected};
+    auto slices = MakeSlices(values);
+    auto config = DfsConfig();
+    config.replica_num = 1;
+
+    adapter_->BlockWrites();
+    auto put = std::async(std::launch::async, [&] {
+        return writer_->BatchPutWithPolicy({key}, slices, config, {},
+                                                  true);
+    });
+    const auto status = put.wait_for(std::chrono::seconds(2));
+    if (status == std::future_status::ready) {
+        auto query = writer_->Query(key);
+        EXPECT_TRUE(query);
+        if (query) {
+            EXPECT_EQ(query->replicas.size(), 1u);
+            EXPECT_TRUE(std::any_of(query->replicas.begin(),
+                                    query->replicas.end(),
+                                    [](const auto& replica) {
+                                        return replica.is_memory_replica();
+                                    }));
+        }
+        EXPECT_FALSE(QueryDfsOnly(key));
+        std::fill(values[0].begin(), values[0].end(), 'X');
+    }
+    adapter_->ReleaseWrites();
+    const auto results = put.get();
+
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0].has_value());
+    ASSERT_TRUE(WaitForDfsReplica(key));
+    auto query = writer_->Query(key);
+    ASSERT_TRUE(query);
+    EXPECT_EQ(query->replicas.size(), 2u);
+    ExpectDfsValue(key, expected);
+}
+
+TEST_F(DfsBucketClientTest, ExplicitDfsPutRevokesLateWrite) {
+    writer_.reset();
+    SetEnv("MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS", "50");
+    writer_ = CreateClient("127.0.0.1:18203");
+    ASSERT_NE(writer_, nullptr);
+    writer_->SetDfsStorageBackend(backend_);
+
+    const std::string key = "explicit_dfs_put_timeout";
+    std::vector<std::string> values{std::string(4096, 'T')};
+    auto slices = MakeSlices(values);
+    auto config = DfsConfig();
+    config.replica_num = 0;
+
+    adapter_->BlockWrites();
+    auto put = std::async(std::launch::async, [&] {
+        return writer_->BatchPutWithPolicy({key}, slices, config, {},
+                                                  false);
+    });
+    const auto status = put.wait_for(std::chrono::seconds(2));
+    // A small batch has a publication deadline of 4x the configured timeout.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    EXPECT_FALSE(writer_->Query(key).has_value());
+    adapter_->ReleaseWrites();
+    const auto results = put.get();
+
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0].has_value());
+    ASSERT_TRUE(WaitForAsyncDfsWrites());
+    EXPECT_TRUE(WaitForKeyGone(key));
+}
+
 TEST_F(DfsBucketClientTest, TimelyBoundedBatchPutPublishesAsynchronously) {
     writer_.reset();
     SetEnv("MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS", "1000");
@@ -2098,16 +2457,15 @@ TEST_F(DfsBucketClientTest, OpenFailuresAreRateLimitedAndRevokeEveryDfsReplica) 
     EXPECT_LE(capture.writes.load(), 1);
 }
 
-TEST_F(DfsBucketClientTest, BatchIoFailureRevokesAllKeysInMergedRun) {
+TEST_F(DfsBucketClientTest, BatchIoFailureRevokesAllKeysInBatch) {
     std::vector<std::string> keys{"bucket_mixed_ok", "bucket_mixed_fail"};
     std::vector<std::string> values{std::string(4096, 'G'),
                                     std::string(4096, 'H')};
     auto slices = MakeSlices(values);
 
-    // A merged contiguous run is one filesystem operation. If that operation
-    // fails, none of its entries is known durable, so every DFS replica in the
-    // run must be revoked.
-    adapter_->FailWriteCall(adapter_->WriteCalls() + 1);
+    // Every write in the batch fails. BatchPut reports enqueue success, but no
+    // entry is known durable, so every DFS replica must be revoked.
+    adapter_->FailAllWrites(true);
     auto results = writer_->BatchPut(keys, slices, DfsConfig());
     ASSERT_EQ(results.size(), keys.size());
     ASSERT_TRUE(results[0].has_value());
@@ -2181,7 +2539,7 @@ TEST_F(DfsBucketClientTest, UpsertKeepsSynchronousDfsSemantics) {
     ASSERT_TRUE(updated_query.has_value());
     const auto& updated_descriptor =
         updated_query->replicas[0].get_dfs_descriptor();
-    EXPECT_TRUE(updated_descriptor.file_path != initial_descriptor.file_path ||
+    EXPECT_TRUE(updated_descriptor.shard_idx != initial_descriptor.shard_idx ||
                 updated_descriptor.offset != initial_descriptor.offset);
 }
 
@@ -2509,6 +2867,97 @@ TEST_F(DfsBucketClientTest, ConcurrentBatchPutsFromMultipleThreads) {
             ExpectDfsValue(all_keys[t][i], all_values[t][i]);
         }
     }
+}
+
+TEST_F(DfsBucketClientTest, ExplicitWriteBackfillsMissingL3OrL4Replicas) {
+    const std::string l4_first_key = "backfill_l4_then_l3";
+    const std::string l3_first_key = "backfill_l3_then_l4";
+    std::vector<std::string> values{std::string(4096, 'B')};
+    auto slices = MakeSlices(values);
+
+    auto l4_only = DfsConfig();
+    l4_only.replica_num = 0;
+    auto l3_only = ReplicateConfig();
+    l3_only.replica_num = 1;
+    auto dual = DfsConfig();
+    dual.replica_num = 1;
+
+    // 1. Existing L4 -> backfill L3 via dual (1, 1) and verify both tiers.
+    auto r1 = writer_->BatchPutWithPolicy({l4_first_key}, slices, l4_only, {},
+                                          false);
+    ASSERT_EQ(r1.size(), 1u);
+    ASSERT_TRUE(r1[0]);
+    ASSERT_TRUE(WaitForDfsReplica(l4_first_key));
+
+    auto r2 =
+        writer_->BatchPutWithPolicy({l4_first_key}, slices, dual, {}, false);
+    ASSERT_EQ(r2.size(), 1u);
+    ASSERT_TRUE(r2[0]);
+
+    auto q1 = writer_->Query(l4_first_key);
+    ASSERT_TRUE(q1);
+    EXPECT_EQ(q1->replicas.size(), 2u);
+    EXPECT_TRUE(std::any_of(q1->replicas.begin(), q1->replicas.end(),
+                            [](const auto& r) { return r.is_memory_replica(); }));
+    EXPECT_TRUE(std::any_of(q1->replicas.begin(), q1->replicas.end(),
+                            [](const auto& r) { return r.is_dfs_replica(); }));
+
+    // 2. Existing L3 -> backfill L4 via (0, 1) and verify both tiers.
+    auto r3 = writer_->BatchPutWithPolicy({l3_first_key}, slices, l3_only, {},
+                                          false);
+    ASSERT_EQ(r3.size(), 1u);
+    ASSERT_TRUE(r3[0]);
+
+    auto r4 = writer_->BatchPutWithPolicy({l3_first_key}, slices, l4_only, {},
+                                          false);
+    ASSERT_EQ(r4.size(), 1u);
+    ASSERT_TRUE(r4[0]);
+    ASSERT_TRUE(WaitForDfsReplica(l3_first_key));
+    ExpectDfsValue(l3_first_key, values[0]);
+
+    auto q2 = writer_->Query(l3_first_key);
+    ASSERT_TRUE(q2);
+    EXPECT_EQ(q2->replicas.size(), 2u);
+
+    // 3. Size mismatch on backfill fails instead of returning OK.
+    std::vector<std::string> wrong_values{std::string(8192, 'W')};
+    auto wrong_slices = MakeSlices(wrong_values);
+    auto bad_size = writer_->BatchPutWithPolicy({l3_first_key}, wrong_slices,
+                                                dual, {}, false);
+    ASSERT_EQ(bad_size.size(), 1u);
+    ASSERT_FALSE(bad_size[0]);
+    EXPECT_EQ(bad_size[0].error(), ErrorCode::INVALID_PARAMS);
+
+    // 4. Both tiers already present stays idempotent OK.
+    auto repeat =
+        writer_->BatchPutWithPolicy({l3_first_key}, slices, dual, {}, false);
+    ASSERT_EQ(repeat.size(), 1u);
+    EXPECT_TRUE(repeat[0]);
+
+    // 5. Transfer-stage failure during L3 backfill revokes only MEMORY (no
+    // INVALID_WRITE) and keeps the existing L4 replica intact.
+    const std::string fail_transfer_key = "backfill_l3_transfer_fail";
+    auto r5 = writer_->BatchPutWithPolicy({fail_transfer_key}, slices, l4_only,
+                                          {}, false);
+    ASSERT_EQ(r5.size(), 1u);
+    ASSERT_TRUE(r5[0]);
+    ASSERT_TRUE(WaitForDfsReplica(fail_transfer_key));
+
+    const Client::WriteBufferStager bad_len_stager =
+        [](const std::vector<Slice>& input)
+        -> tl::expected<std::vector<Slice>, ErrorCode> {
+        return std::vector<Slice>{{input[0].ptr, input[0].size - 1}};
+    };
+    auto r6 = writer_->BatchPutWithPolicy({fail_transfer_key}, slices, l3_only,
+                                          bad_len_stager, false);
+    ASSERT_EQ(r6.size(), 1u);
+    ASSERT_FALSE(r6[0]);
+    EXPECT_EQ(r6[0].error(), ErrorCode::TRANSFER_FAIL);
+
+    auto q3 = QueryDfsOnly(fail_transfer_key);
+    ASSERT_TRUE(q3.has_value());
+    ASSERT_EQ(q3->replicas.size(), 1u);
+    EXPECT_TRUE(q3->replicas[0].is_dfs_replica());
 }
 
 }  // namespace mooncake::test

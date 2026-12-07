@@ -524,7 +524,9 @@ survive a master failover.
 
 These endpoints manage the shard layout of the descriptor-based DFS (shared
 filesystem) storage tier. They return HTTP `409` with
-`UNAVAILABLE_IN_CURRENT_MODE` when DFS storage is not enabled on the master.
+`UNAVAILABLE_IN_CURRENT_MODE` when DFS storage is not configured on the master.
+When DFS is configured but its allocator is temporarily unavailable during root
+recovery, the response uses `UNAVAILABLE_IN_CURRENT_STATUS`.
 
 #### `GET /api/v1/dfs/shard_count`
 Query the current number of DFS shards.
@@ -571,6 +573,100 @@ curl -X PUT http://localhost:9003/api/v1/dfs/shard_count \
 
 **Success Response** (HTTP 200): the resulting shard count in `shard_count`.
 
+#### `GET /api/v1/dfs/bucket_tuning`
+
+Query the current runtime tuning values of the DFS bucket allocator. This
+endpoint is available only when the Master is serving a BUCKET allocator.
+
+**Example**:
+
+```bash
+curl http://localhost:9003/api/v1/dfs/bucket_tuning
+```
+
+**Response** (HTTP 200):
+
+```json
+{
+  "success": true,
+  "ready_bucket_count": 4,
+  "bucket_allocation_timeout_ms": 25000,
+  "eviction_high_watermark": 0.9,
+  "eviction_low_watermark": 0.7,
+  "eviction_check_interval_seconds": 5,
+  "ready_bucket_count_dynamic_mutable": true
+}
+```
+
+`ready_bucket_count_dynamic_mutable` is false when the allocator did not start
+background bucket creation workers. In that state, a positive ready target
+cannot be enabled without restarting the process.
+
+#### `PUT /api/v1/dfs/bucket_tuning`
+
+Apply a partial runtime update. Omitted fields are not modified. The request
+must contain at least one known field; an empty object or an unknown-only object
+returns HTTP 400.
+
+| Field | Unit | Runtime range | Default |
+|---|---|---:|---:|
+| `ready_bucket_count` | buckets | `1..max_bucket_count` | `4` |
+| `bucket_allocation_timeout_ms` | ms | `1..600000` | `25000` |
+| `eviction_high_watermark` | ratio | `[0,1]` | `0.9` |
+| `eviction_low_watermark` | ratio | `[0,1]`, strictly below high | `0.7` |
+| `eviction_check_interval_seconds` | seconds | `1..3600` (1 hour) | `5` |
+
+The merged watermark values must satisfy `0 <= low < high <= 1`. A rejected
+request is applied atomically: no field is changed. Watermark changes configure
+normal eviction but do not start eviction when `MOONCAKE_DFS_EVICTION_ENABLED`
+is false.
+
+The GET response is a status document, not a PUT request body: omit the
+`success` and `ready_bucket_count_dynamic_mutable` response-only fields when
+constructing a PUT request. If `max_bucket_count` is reduced separately, the
+allocator immediately removes ready buckets beyond its effective capacity target
+and schedules their files for deletion. The ready target itself can remain above
+the new max; supplying that unchanged target in a later PUT is rejected until the
+max is increased.
+
+`ready_bucket_count` cannot be changed to zero through this endpoint. Zero is
+a startup-only mode that uses synchronous bucket creation. A positive target can
+be reduced at runtime when workers are available; existing ready buckets are
+kept and consumed normally. In-flight preallocation still follows the existing
+publish/discard logic if the target changes while creation is in progress. No
+ready bucket files are proactively deleted by this endpoint. Existing
+allocations are not forcibly evicted.
+
+The allocation timeout is a wait budget for ready-pool allocation and bucket
+creation. Synchronous creation in zero-target startup mode is not interruptible.
+The eviction interval controls the DFS maintenance tick, including eviction,
+failed-delete retry, and deferred metadata flush. A changed interval wakes the
+maintenance thread and is used for the next maintenance deadline.
+
+Runtime values are in-memory only. They are not persisted across process
+restart or Master failover. During DFS root allocator reconstruction in the
+same process, the most recently applied values are reapplied to the replacement
+allocator.
+
+During DFS root replacement recovery, `GET` and `PUT` tuning requests return
+HTTP 409 with `UNAVAILABLE_IN_CURRENT_STATUS`; callers should retry after the
+recovery completes.
+
+**Example**:
+
+```bash
+curl -X PUT http://localhost:9003/api/v1/dfs/bucket_tuning \
+  -H "Content-Type: application/json" \
+  -d '{"bucket_allocation_timeout_ms":300000,
+       "eviction_high_watermark":0.85,
+       "eviction_low_watermark":0.6}'
+```
+
+**Success response** (HTTP 200): `old_value` and `new_value` contain the full
+before/after snapshots. HTTP 400 indicates malformed or invalid parameters;
+HTTP 409 indicates the current allocator state cannot apply the request (for
+example, enabling a ready pool without creation workers); HTTP 503 indicates
+that the Master service plane is not active.
 ### Drain Job Endpoints
 
 Drain jobs migrate all objects away from one or more segments so they can be

@@ -87,7 +87,7 @@ MasterStoreBackend::SnapshotWeightGroup(
             return tl::make_unexpected(WeightManagementError::NOT_FOUND);
         }
         const auto& metadata = accessor.Get();
-        if (metadata.group_id != payload_group_id) {
+        if (metadata.GroupId() != payload_group_id) {
             return tl::make_unexpected(WeightManagementError::CONFLICT);
         }
         members.push_back(WeightGroupMemberSnapshot{

@@ -176,7 +176,8 @@ TEST_P(ReusedTransferEngineTest, PreservesMetadataModeWithoutConnectionString) {
         /*enable_client_http_server=*/false,
         /*client_http_port=*/DEFAULT_CLIENT_HTTP_PORT,
         /*enable_dfs_prefetch=*/true,
-        /*enable_embedded_master=*/false);
+        /*enable_embedded_master=*/false,
+        /*metadata_cluster_id=*/"unused");
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(transfer_engine->getLocalIpAndPort(), endpoint);
     EXPECT_EQ(transfer_engine->getRpcPort(), rpc_port);

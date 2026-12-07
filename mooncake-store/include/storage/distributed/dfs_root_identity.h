@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <ylt/reflection/user_reflect_macro.hpp>
 
 #include "types.h"
 
@@ -13,6 +14,17 @@ inline constexpr char kDfsRootIdentityFileName[] =
 inline constexpr std::string_view kDfsRootIdentityMagic =
     "mooncake-dfs-root-identity-v1";
 inline constexpr size_t kMaxDfsRootIdentitySize = 256;
+
+// Bucket file mtime is not consumed by Mooncake: the DFS descriptor carries the
+// authoritative value offset and object size. The master therefore does not
+// publish, and the client does not negotiate, any seal-time mtime capability;
+// the write-context ioctl is decided locally from the adapter and the loaded
+// private extension.
+struct DfsRootBinding {
+    std::string identity;
+    UUID epoch{};
+};
+YLT_REFL(DfsRootBinding, identity, epoch);
 
 inline std::string SerializeDfsRootIdentity(const std::string& cluster_id,
                                             const UUID& token) {

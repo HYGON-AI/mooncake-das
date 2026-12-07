@@ -26,9 +26,11 @@ bucket_N.data
 There is no per-entry header, footer, checksum, or persisted allocator
 metadata in this first implementation. A DFS descriptor records the bucket
 path and ID, value offset, object size, and aligned allocation size. The data
-plane opens an existing bucket for each request and uses synchronous buffered
-positional I/O. A successful request means that the requested `WriteAt` calls
-completed; it is not an `fsync` durability guarantee.
+plane opens an existing bucket for each request and uses synchronous positional
+I/O. A POSIX client uses 4 KiB-aligned `O_DIRECT` writes by default
+(`MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true`); non-POSIX adapters such as hf3fs
+keep their native buffered/USRBIO path. A successful request means that the
+requested write calls completed; it is not an `fsync` durability guarantee.
 
 Allocations append in request order. A rollback or removal changes the
 in-memory entry to a tombstone but never rewinds the append cursor and never
@@ -64,24 +66,12 @@ are consumed only by the master allocator.
 | `MOONCAKE_DFS_MAX_BUCKET_COUNT` | `64` | Maximum live bucket files; pending deletions still count. |
 | `MOONCAKE_DFS_ROOT_DIR` | `/mnt/3fs/mooncake` | Shared directory containing bucket files. |
 | `MOONCAKE_DFS_FS_ADAPTER` | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. |
-| `MOONCAKE_DFS_ALIGNMENT` | `4096` | Power-of-two entry alignment; must divide bucket capacity. |
-| `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` | `524288` (512 KiB) | Bucket batch boundary, consumed by the master allocator only and applied only with the `posix` adapter. Set to `0` for the legacy per-key layout. Any value the bucket geometry cannot honor (not a power-of-two multiple of the entry alignment, larger than bucket capacity, or not dividing it) is disabled with a warning instead of failing startup; clients and non-POSIX adapters ignore it. |
+| `MOONCAKE_DFS_ALIGNMENT` | `4096` | Power-of-two entry alignment; must divide bucket capacity. POSIX DIO requires at least `4096`. |
+| `MOONCAKE_DFS_DIRECT_WRITE_ENABLED` | `true` | POSIX bucket `O_DIRECT` writes, enabled by default so a returned write cannot stay in the page cache a node restart would drop. Set to `false` to use buffered writes. Non-POSIX adapters keep their native path. If POSIX DIO is unsupported, writes fail and the client must be restarted with this variable set to `false`. |
 | `MOONCAKE_DFS_EVICTION_ENABLED` | `true` | Enable bucket-level eviction. |
 | `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK` | `0.9` | Usage ratio that starts normal eviction. |
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | `0.7` | Usage ratio at which normal eviction stops. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | `5` | Background eviction check interval in seconds. |
-
-`MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` is applied by the master allocator at the
-start of each `BatchPutStart` segment in each bucket. A single-key `PutStart`
-uses the same batch allocation path, so it is aligned as well. Keys within a
-segment continue to use `MOONCAKE_DFS_ALIGNMENT`; when a batch enters another
-bucket, the new segment is aligned again. Padding before a batch boundary is
-reserved space and is not reclaimed if the batch later fails, because the
-allocator may allow another request to append while bucket creation is in
-progress. A nonzero batch boundary can therefore reduce usable capacity by up
-to one boundary per bucket segment; choose it together with the bucket capacity
-and expected object sizes.
-
 
 ```bash
 export MOONCAKE_ENABLE_DFS=1
@@ -91,7 +81,8 @@ export MOONCAKE_DFS_FS_ADAPTER=posix
 export MOONCAKE_DFS_BUCKET_CAPACITY=1073741824
 export MOONCAKE_DFS_MAX_BUCKET_COUNT=64
 export MOONCAKE_DFS_ALIGNMENT=4096
-export MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT=524288
+# Direct writes are on by default; set to false for page-cache buffered writes.
+export MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true
 ```
 
 `MOONCAKE_DFS_SHARD_COUNT`, `MOONCAKE_DFS_SHARD_CAPACITY`, and online shard
@@ -108,8 +99,11 @@ This initial backend intentionally provides only the minimal runtime path:
 - Snapshot restore, OpLog recovery, standby promotion, and HA continuity do not
   reconstruct bucket state. Do not select `bucket` when those guarantees are
   required.
-- I/O is synchronous and buffered. There is no asynchronous DFS pipeline,
-  Direct I/O (`O_DIRECT`), read coalescing, prefetch, or bucket read cache.
+- I/O is synchronous. POSIX bucket clients use `O_DIRECT` writes by default;
+  set `MOONCAKE_DFS_DIRECT_WRITE_ENABLED=false` and restart the client to use
+  page-cache buffered writes. Non-POSIX adapters retain their native path. There
+  is no asynchronous DFS pipeline, read coalescing, prefetch, or bucket read
+  cache.
 - There is no public administrator API for changing the maximum bucket count
   while the service is running.
 - The backend remains single-tenant and experimental. Only one active master

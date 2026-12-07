@@ -10,10 +10,61 @@ import threading
 import unittest
 from uuid import uuid4
 
-from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+from mooncake.store import (
+    ClientOptions,
+    TransferEngineOptions,
+    get_dfs_read_trace,
+    set_dfs_read_trace,
+    DfsOptions,
+    MooncakeDistributedStore,
+    ReplicateConfig,
+    StorageBackendType,
+)
 
 
 class StoreCapabilitiesTest(unittest.TestCase):
+    def test_public_execution_options_use_type_defaults_despite_environment(self):
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "MC_STORE_MEMCPY": "0",
+                "MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE": "0",
+                "MC_DISABLE_HIP": "1",
+            },
+        ):
+            client = ClientOptions()
+            self.assertIsNone(client.memcpy_enabled)
+            self.assertIsNone(client.transfer_engine)
+            self.assertFalse(TransferEngineOptions().disable_hip)
+            legacy = ClientOptions.from_environment()
+            self.assertFalse(legacy.memcpy_enabled)
+            self.assertTrue(legacy.transfer_engine.disable_hip)
+
+    def test_read_plan_accepts_execution_flags_without_an_options_object(self):
+        store = MooncakeDistributedStore()
+        for flags in (
+            {},
+            {"adaptive_source": True, "pipeline": False},
+            {"adaptive_source": False, "pipeline": True},
+        ):
+            with self.subTest(flags=flags), self.assertRaisesRegex(
+                RuntimeError, "Client is not initialized"
+            ):
+                store.create_read_plan([], 1, **flags)
+        for name in ("adaptive_source", "pipeline"):
+            with self.subTest(name=name), self.assertRaises(TypeError):
+                store.create_read_plan([], 1, **{name: None})
+
+    def test_public_dfs_trace_accessors_reuse_process_setting(self):
+        saved = get_dfs_read_trace()
+        try:
+            set_dfs_read_trace(not saved)
+            self.assertIs(get_dfs_read_trace(), not saved)
+        finally:
+            set_dfs_read_trace(saved)
+
     def test_embedded_metrics_snapshot_is_unavailable_before_setup(self):
         self.assertIsNone(MooncakeDistributedStore().get_client_metrics())
 
@@ -39,11 +90,104 @@ class StoreCapabilitiesTest(unittest.TestCase):
             ),
         )
         self.assertIn("enable_dfs_prefetch", capabilities["setup_parameters"])
+        self.assertIn("dfs_options", capabilities["setup_parameters"])
+        self.assertIn("client_options", capabilities["setup_parameters"])
         self.assertIn("tenant_id", capabilities["setup_parameters"])
         capabilities["features"]["read_plan"] = False
         capabilities["setup_parameters"].clear()
         self.assertTrue(store.get_capabilities()["features"]["read_plan"])
         self.assertIn("tenant_id", store.get_capabilities()["setup_parameters"])
+
+    def test_dfs_options_expose_scoped_values(self):
+        options = DfsOptions()
+        for name in (
+            "local_buffer_size",
+            "unified_buffer_size",
+            "dfs_read_arena_wait_ms",
+            "read_chunk_size",
+            "write_chunk_size",
+            "dfs_batch_timeout_fixed_ms",
+        ):
+            with self.subTest(field=name):
+                self.assertTrue(hasattr(options, name))
+        self.assertFalse(hasattr(options, "file_storage_config"))
+        options.force_dfs_one_replica = False
+        options.dfs_pinned_pool_bytes = 0
+        options.dfs_batch_timeout_fixed_ms = 0
+        self.assertFalse(options.force_dfs_one_replica)
+        self.assertEqual(options.dfs_pinned_pool_bytes, 0)
+        self.assertEqual(options.dfs_batch_timeout_fixed_ms, 0)
+        self.assertFalse(hasattr(options, "backend_options"))
+        self.assertEqual(options.storage_backend_type, StorageBackendType.BUCKET)
+        for backend_type in (
+            StorageBackendType.FILE_PER_KEY,
+            StorageBackendType.BUCKET,
+            StorageBackendType.OFFSET_ALLOCATOR,
+            StorageBackendType.DISTRIBUTED,
+            StorageBackendType.NVME_KV,
+        ):
+            with self.subTest(backend_type=backend_type):
+                options.storage_backend_type = backend_type
+                self.assertEqual(options.storage_backend_type, backend_type)
+        options.storage_backend_type = StorageBackendType.DISTRIBUTED
+        self.assertFalse(hasattr(options, "storage"))
+        self.assertFalse(hasattr(options, "root_identity"))
+        self.assertFalse(hasattr(options, "use_master_dfs_root_dir"))
+        options.local_dfs_root_dir = "/explicit-root"
+        options.descriptor_root_dir = "/descriptor-root"
+        self.assertEqual(options.local_dfs_root_dir, "/explicit-root")
+        self.assertEqual(options.descriptor_root_dir, "/descriptor-root")
+        for name, value in (
+            ("enable_health_check", True),
+            ("batch_read_threads", 2),
+            ("batch_read_merge_enabled", True),
+            ("direct_read_enabled", False),
+            ("direct_write_enabled", False),
+            ("batch_get_timeout_ms", 1234),
+            ("batch_get_max_inflight_batches", 3),
+            ("batch_get_max_inflight_bytes", 4096),
+        ):
+            with self.subTest(field=name):
+                setattr(options, name, value)
+                self.assertEqual(getattr(options, name), value)
+
+    def test_dfs_enabled_query_requires_setup(self):
+        self.assertLess(MooncakeDistributedStore().get_dfs_enabled(), 0)
+
+    def test_setup_accepts_none_and_rejects_invalid_dfs_options(self):
+        # Required config is valid, but invalid DFS values are rejected before
+        # attempting to connect to a master.
+        options = DfsOptions()
+        options.dfs_write_arena_wait_ms = -1
+        self.assertEqual(
+            MooncakeDistributedStore().setup(
+                "127.0.0.1",
+                "P2PHANDSHAKE",
+                0,
+                0,
+                "tcp",
+                "",
+                "127.0.0.1:1",
+                dfs_options=options,
+            ),
+            -600,
+        )
+        self.assertEqual(
+            MooncakeDistributedStore().setup(
+                {
+                    "local_hostname": "127.0.0.1",
+                    "metadata_server": "P2PHANDSHAKE",
+                    "global_segment_size": "0",
+                    "local_buffer_size": "0",
+                },
+                dfs_options=options,
+            ),
+            -600,
+        )
+        # Missing mandatory configuration fails without network access for both
+        # the omitted argument and an explicitly supplied None.
+        self.assertEqual(MooncakeDistributedStore().setup({}), -600)
+        self.assertEqual(MooncakeDistributedStore().setup({}, dfs_options=None), -600)
 
     def test_community_and_l3_entry_points_are_retained(self):
         store = MooncakeDistributedStore()

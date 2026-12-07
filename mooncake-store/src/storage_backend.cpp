@@ -5780,7 +5780,12 @@ void OffsetAllocatorStorageBackend::RemoveAll() {
 
 tl::expected<std::shared_ptr<StorageBackendInterface>, ErrorCode>
 CreateStorageBackend(const FileStorageConfig& config,
-                     const std::string& dfs_root_identity) {
+                     const std::string& dfs_root_identity,
+                     const std::string& local_dfs_root) {
+    if (config.distributed_storage_config &&
+        config.storage_backend_type != StorageBackendType::kDistributed) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     switch (config.storage_backend_type) {
         case StorageBackendType::kBucket: {
             auto bucket_backend_config = BucketBackendConfig::FromEnvironment();
@@ -5816,7 +5821,23 @@ CreateStorageBackend(const FileStorageConfig& config,
 
         case StorageBackendType::kDistributed: {
             auto distributed_config =
-                DistributedStorageConfig::FromEnvironment();
+                config.distributed_storage_config
+                    ? *config.distributed_storage_config
+                    : DistributedStorageConfig::FromEnvironment();
+            if (!config.distributed_storage_config && !local_dfs_root.empty() &&
+                (distributed_config.fs_adapter_type == "posix" ||
+                 distributed_config.fs_adapter_type == "hf3fs")) {
+                distributed_config.fsdir = local_dfs_root;
+            }
+            if (!distributed_config.UsesObjectStorage() &&
+                (!distributed_config.allocator_type_valid ||
+                 distributed_config.allocator_type !=
+                     DfsAllocatorType::BUCKET)) {
+                throw std::invalid_argument(
+                    "Invalid allocator_type for Client DFS backend "
+                    "initialization: "
+                    "only 'bucket' is supported");
+            }
             if (!distributed_config.Validate()) {
                 throw std::invalid_argument(
                     "Invalid DistributedStorage configuration");
@@ -5856,9 +5877,10 @@ CreateStorageBackend(const FileStorageConfig& config,
             } else {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
-            return std::make_shared<DistributedStorageBackend>(
+            auto backend = std::make_shared<DistributedStorageBackend>(
                 config, distributed_config, std::move(fs_adapter),
                 std::move(object_storage_adapter), dfs_root_identity);
+            return backend;
         }
         default: {
             LOG(ERROR) << "Unsupported backend type: "
@@ -5866,6 +5888,12 @@ CreateStorageBackend(const FileStorageConfig& config,
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     }
+}
+
+tl::expected<std::shared_ptr<StorageBackendInterface>, ErrorCode>
+CreateStorageBackend(const FileStorageConfig& config,
+                     const std::string& dfs_root_identity) {
+    return CreateStorageBackend(config, dfs_root_identity, {});
 }
 
 }  // namespace mooncake

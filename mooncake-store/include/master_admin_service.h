@@ -124,6 +124,10 @@ class MasterAdminServer {
                                 coro_http::coro_http_response& resp);
     void HandleSetDfsFilterMode(coro_http::coro_http_request& req,
                                 coro_http::coro_http_response& resp);
+    void HandleGetDfsBucketTuning(coro_http::coro_http_request& req,
+                                 coro_http::coro_http_response& resp);
+    void HandleSetDfsBucketTuning(coro_http::coro_http_request& req,
+                                 coro_http::coro_http_response& resp);
     void HandleGetLogging(coro_http::coro_http_request& req,
                           coro_http::coro_http_response& resp);
     void HandleUpdateLogging(coro_http::coro_http_request& req,
