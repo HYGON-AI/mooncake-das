@@ -60,7 +60,7 @@ Each key maps to one `ObjectMetadata` record:
 |---|---|
 | `client_id`, `put_start_time` | Writer identity and write-start time (used to reap stale `PutStart`s) |
 | `size`, `object_checksum`, `data_type` | Object length, optional checksum, data-type classification |
-| `tenant_id`, `user_key`, `group_id` | Identity (the key is stored again inside the record) and optional group for shared-TTL lifecycle |
+| `group_id` | Optional group for shared-TTL lifecycle (tenant and key live on `Namespace` and `KeySlot`, bound on demand via read-only `metadata::ObjectView`) |
 | `lease`, `soft_pin_timeout`, `hard_pinned` | Read lease and pin state that control eviction eligibility |
 | `replicas_` | `std::vector<Replica>` — the location descriptors |
 
@@ -176,9 +176,10 @@ connection information.
 ## Summary: Where Key, Metadata, and Data Live
 
 - **Master memory**: the key and its metadata are stored together — the key
-  is the slot-map key in the tenant's route, and `ObjectMetadata` also
-  keeps a copy of `user_key`/`tenant_id` for serialization and reverse
-  lookup.
+  is owned once by the slot-map node in the tenant's route (`KeySlot`), and
+  the tenant ID is owned once by `metadata::Namespace`. Read-only helpers
+  receive stack-only, immovable `metadata::ObjectView` views produced by the
+  namespace to read the object identity.
 - **Metadata vs. data**: always separated. The Master holds only location
   descriptors; object bytes stay on the storage nodes.
 - **On disk**: bucket/offset-allocator backends embed the key inside the data

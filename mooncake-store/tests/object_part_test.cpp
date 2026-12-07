@@ -194,7 +194,6 @@ TEST(ObjectPartTest, KeepsTheSurvivingReplicaInlineAfterGrowingAndShrinking) {
     EXPECT_GE(re_inlined, begin);
     EXPECT_LT(re_inlined, begin + sizeof(part));
 }
-
 TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
     auto metadata = MakeEnvelope(kObjectLength,
                                  MakeDiskReplicas({ReplicaStatus::COMPLETE}));

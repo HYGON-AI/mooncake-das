@@ -32,6 +32,40 @@ bool IsValidAllocation(const LiveAllocation& allocation,
 
 }  // namespace
 
+struct SegmentLifetime::State {
+    explicit State(ClientSessionSharedPtr owner) : session(std::move(owner)) {}
+
+    std::atomic<bool> valid{true};
+    // Retained directly by State and immutable from construction, so serving
+    // and affiliation checks need neither an atomic shared_ptr load nor a
+    // reference-count increment.
+    const ClientSessionSharedPtr session;
+};
+
+SegmentLifetime::SegmentLifetime(ClientSessionSharedPtr session)
+    : state_(std::make_shared<State>(std::move(session))) {}
+
+bool SegmentLifetime::isValid() const noexcept {
+    return !state_ || state_->valid.load(std::memory_order_acquire);
+}
+
+bool SegmentLifetime::isServing() const noexcept {
+    return isValid() &&
+           (!state_ || !state_->session || state_->session->IsServing());
+}
+
+const ClientSessionSharedPtr& SegmentLifetime::getClientSession()
+    const noexcept {
+    static const ClientSessionSharedPtr kNoSession;
+    return state_ ? state_->session : kNoSession;
+}
+
+void SegmentLifetime::Invalidate() noexcept {
+    if (state_) {
+        state_->valid.store(false, std::memory_order_release);
+    }
+}
+
 void BufferAllocatorBase::AttachUsageTracker(
     const std::shared_ptr<StorageUsageTracker>& usage_tracker) {
     if (!usage_tracker || usage_registration_) {
@@ -78,26 +112,42 @@ AllocatedBuffer::AllocatedBuffer(
     std::shared_ptr<BufferAllocatorBase> allocator, void* buffer_ptr,
     std::size_t size,
     std::optional<offset_allocator::OffsetAllocationHandle>&& offset_handle)
-    : allocator_(allocator),
+    : allocator_(std::move(allocator)),
       buffer_ptr_(buffer_ptr),
       size_(size),
-      protocol(allocator ? allocator->getTransportProtocol() : std::string()),
       offset_handle_(std::move(offset_handle)) {}
 
 AllocatedBuffer::AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
                                  const AllocatedBuffer::Descriptor& descriptor)
-    : allocator_(std::move(allocator)),
+    : allocator_(allocator),
       buffer_ptr_(reinterpret_cast<void*>(descriptor.buffer_address_)),
-      size_(descriptor.size_),
-      protocol(descriptor.protocol_) {
-    if (protocol == "cxl") {
-        segment_name_ = descriptor.transport_endpoint_;
+      size_(descriptor.size_) {
+    const std::string allocator_protocol =
+        allocator ? allocator->getTransportProtocol() : std::string();
+    if (descriptor.protocol_ == "cxl") {
+        protocol_ = std::make_unique<ProtocolState>(ProtocolState{
+            BufferProtocol::kCxl, descriptor.transport_endpoint_});
+    } else if (descriptor.protocol_ != allocator_protocol) {
+        // Keep any restored protocol that differs from the allocator's own
+        // protocol (for example DummyBufferAllocator during standby restore)
+        // so the descriptor round-trips unchanged.
+        protocol_ = std::make_unique<ProtocolState>(
+            ProtocolState{BufferProtocol::kOther, descriptor.protocol_});
     }
 }
 
-std::string AllocatedBuffer::getTransportEndpoint(
+std::string AllocatedBuffer::resolveProtocol(
+    const BufferAllocatorBase* alloc) const {
+    if (protocol_) {
+        return protocol_->kind == BufferProtocol::kCxl ? std::string("cxl")
+                                                       : protocol_->value;
+    }
+    return alloc ? alloc->getTransportProtocol() : std::string();
+}
+
+std::string AllocatedBuffer::resolveEndpoint(
+    const std::shared_ptr<BufferAllocatorBase>& alloc,
     std::optional<SegmentLocality>* locality) const {
-    auto alloc = allocator_.lock();
     std::string endpoint;
     if (alloc) {
         endpoint = alloc->getTransportEndpoint();
@@ -106,25 +156,38 @@ std::string AllocatedBuffer::getTransportEndpoint(
         LOG(ERROR) << "allocator=expired_or_null in getTransportEndpoint";
     }
 
-    if (this->protocol == "cxl") {
-        endpoint = this->segment_name_;
+    if (isCxlOffset()) {
+        endpoint = protocol_->value;
     }
     return endpoint;
+}
+
+std::string AllocatedBuffer::getTransportEndpoint(
+    std::optional<SegmentLocality>* locality) const {
+    return resolveEndpoint(allocator_.lock(), locality);
 }
 
 // Implementation of get_descriptor
 AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor(
     std::optional<SegmentLocality>* locality) const {
+    const auto alloc = allocator_.lock();
     return {static_cast<uint64_t>(size()),
-            reinterpret_cast<uintptr_t>(buffer_ptr_), this->protocol,
-            getTransportEndpoint(locality)};
+            reinterpret_cast<uintptr_t>(buffer_ptr_),
+            resolveProtocol(alloc.get()), resolveEndpoint(alloc, locality)};
 }
 
 void AllocatedBuffer::change_to_cxl(std::string client_segment_name) {
+    // Reuse any existing override state; otherwise allocate before converting
+    // the address so unwinding cannot free an offset as a host address (see
+    // CachelibBufferAllocator::deallocate). The remaining steps are noexcept.
+    auto state =
+        protocol_ ? std::move(protocol_) : std::make_unique<ProtocolState>();
+    state->kind = BufferProtocol::kCxl;
+    state->value = std::move(client_segment_name);
+
     uint64_t offset_raw = reinterpret_cast<uintptr_t>(buffer_ptr_);
     buffer_ptr_ = reinterpret_cast<void*>(offset_raw - DEFAULT_CXL_BASE);
-    protocol = "cxl";
-    segment_name_ = client_segment_name;
+    protocol_ = std::move(state);
 }
 
 void* AllocatedBuffer::get_vaddr_from_cxl() {
@@ -278,9 +341,8 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
 
 void CachelibBufferAllocator::deallocate(AllocatedBuffer* handle) {
     try {
-        void* buffer = handle->get_descriptor().protocol_ == "cxl"
-                           ? handle->get_vaddr_from_cxl()
-                           : handle->buffer_ptr_;
+        void* buffer = handle->isCxlOffset() ? handle->get_vaddr_from_cxl()
+                                             : handle->buffer_ptr_;
         // Deallocate memory using CacheLib.
         memory_allocator_->free(buffer);
         size_t freed_size =

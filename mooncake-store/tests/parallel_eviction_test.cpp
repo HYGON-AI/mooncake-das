@@ -459,11 +459,11 @@ class ParallelPolicy final : public eviction::EvictionPolicy {
 
     tl::expected<eviction::Plan, eviction::SkipReason> Decide(
         const eviction::Candidate& c) const override {
-        if (c.key.starts_with("soft") && !c.fallback) {
+        if (c.key().starts_with("soft") && !c.fallback) {
             return tl::make_unexpected(eviction::SkipReason::kDeferred);
         }
         eviction::Plan plan;
-        for (const auto& replica : c.metadata.GetAllReplicas()) {
+        for (const auto& replica : c.metadata().GetAllReplicas()) {
             plan.release.push_back(replica.id());
         }
         return plan;
