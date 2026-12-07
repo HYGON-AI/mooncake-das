@@ -1,10 +1,13 @@
 #include "master_service.h"
 #include "master_metric_manager.h"
+#include "ext/dfe_loader.h"
 #include "environ.h"
 #include "config/distributed_storage_config.h"
 #include "random.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_log_limiter.h"
+#include "storage/distributed/dfs_mount_health.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/dfs_read_probe.h"
 #include "storage/distributed/dfs_probe_gc.h"
@@ -12,15 +15,44 @@
 #include "storage/distributed/shard_allocator.h"
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace mooncake {
 
+thread_local std::string MasterService::dfs_last_tuning_error_;
+
 namespace {
+
+class DfsIdentityRootFd {
+   public:
+    explicit DfsIdentityRootFd(const std::string& root)
+        : fd_(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {}
+    ~DfsIdentityRootFd() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+    DfsIdentityRootFd(const DfsIdentityRootFd&) = delete;
+    DfsIdentityRootFd& operator=(const DfsIdentityRootFd&) = delete;
+    int get() const { return fd_; }
+
+   private:
+    int fd_;
+};
+
+// Identity publication must still target the mount that was validated by fd.
+// This also detects bind mounts whose device numbers and filesystem types match.
+bool DfsRootMountMatches(const std::string& root, int root_fd) {
+    const auto pinned = ReadDfsMountInfo(root_fd);
+    const DfsIdentityRootFd current(root);
+    if (pinned.mount_id.empty() || current.get() < 0) return false;
+    const auto resolved = ReadDfsMountInfo(current.get());
+    return pinned.mount_id == resolved.mount_id;
+}
 
 enum class DfsRootFileStatus {
     kMatch,
@@ -30,44 +62,44 @@ enum class DfsRootFileStatus {
 };
 
 DfsRootFileStatus ReadExpectedDfsRootFile(const std::string& path,
-                                          std::string_view expected) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                                          std::string_view expected,
+                                          int root_fd = AT_FDCWD) {
+    const int fd =
+        ::openat(root_fd, path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return errno == ENOENT ? DfsRootFileStatus::kMissing
                               : DfsRootFileStatus::kIoError;
     }
 
     struct stat st {};
-    bool valid = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-                 static_cast<uint64_t>(st.st_size) == expected.size();
-    std::string contents;
-    if (valid) {
-        contents.resize(expected.size());
-        size_t offset = 0;
-        while (offset < contents.size()) {
-            const ssize_t count =
-                ::read(fd, contents.data() + offset, contents.size() - offset);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) {
-                valid = false;
-                break;
-            }
-            offset += static_cast<size_t>(count);
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        static_cast<uint64_t>(st.st_size) != expected.size()) {
+        (void)::close(fd);
+        return DfsRootFileStatus::kIoError;
+    }
+    std::string contents(expected.size(), '\0');
+    size_t offset = 0;
+    while (offset < contents.size()) {
+        const ssize_t count =
+            ::read(fd, contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            (void)::close(fd);
+            return DfsRootFileStatus::kIoError;
         }
+        offset += static_cast<size_t>(count);
     }
-    const int close_result = ::close(fd);
-    if (close_result != 0) return DfsRootFileStatus::kIoError;
-    if (!valid || std::string_view(contents) != expected) {
-        return DfsRootFileStatus::kInvalid;
-    }
-    return DfsRootFileStatus::kMatch;
+    if (::close(fd) != 0) return DfsRootFileStatus::kIoError;
+    return std::string_view(contents) == expected ? DfsRootFileStatus::kMatch
+                                                   : DfsRootFileStatus::kInvalid;
 }
 
 bool ReadDfsRootIdentity(const std::string& marker_path,
-                         const std::string& cluster_id,
-                         std::string& identity, bool& missing) {
+                         const std::string& cluster_id, std::string& identity,
+                         bool& missing, int root_fd) {
     missing = false;
-    const int fd = ::open(marker_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const int fd = ::openat(root_fd, marker_path.c_str(),
+                            O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         missing = errno == ENOENT;
         return false;
@@ -100,7 +132,10 @@ bool ReadDfsRootIdentity(const std::string& marker_path,
     return true;
 }
 
-bool SyncDfsRootDirectory(const std::string& root) {
+bool SyncDfsRootDirectory(const std::string& root, int root_fd = AT_FDCWD) {
+    if (root_fd != AT_FDCWD) {
+        return ::fsync(root_fd) == 0 || errno == EINVAL || errno == EOPNOTSUPP;
+    }
     const int fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
         return errno == EINVAL || errno == EOPNOTSUPP;
@@ -142,15 +177,15 @@ bool WriteAll(int fd, const std::string& contents) {
 
 bool PublishExpectedDfsRootFile(const std::string& root,
                                 const std::string& path,
-                                const std::string& contents) {
+                                const std::string& contents,
+                                int root_fd = AT_FDCWD) {
     const UUID suffix = generate_uuid();
     const std::string temp_path =
         path + "." + std::to_string(::getpid()) + "." +
         UuidToString(suffix) + ".tmp";
-    const int temp_fd = ::open(temp_path.c_str(),
-                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
-                                   O_NOFOLLOW,
-                               0644);
+    const int temp_fd =
+        ::openat(root_fd, temp_path.c_str(),
+                 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (temp_fd < 0) {
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
@@ -165,7 +200,7 @@ bool PublishExpectedDfsRootFile(const std::string& root,
     const int close_result = ::close(temp_fd);
     if (!temp_written || close_result != 0) {
         const int saved_errno = errno;
-        ::unlink(temp_path.c_str());
+        ::unlinkat(root_fd, temp_path.c_str(), 0);
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to write DFS root temp file " << temp_path
@@ -175,27 +210,30 @@ bool PublishExpectedDfsRootFile(const std::string& root,
         return false;
     }
 
-    const int link_result = ::link(temp_path.c_str(), path.c_str());
-    const int link_errno = errno;
-    if (link_result != 0 && link_errno != EEXIST) {
-        ::unlink(temp_path.c_str());
+    const int publish_result =
+        ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
+    const int publish_errno = errno;
+    if (publish_result == 0 || publish_errno == EEXIST) {
+        (void)::unlinkat(root_fd, temp_path.c_str(), 0);
+    }
+    if (publish_result != 0 && publish_errno != EEXIST) {
+        ::unlinkat(root_fd, temp_path.c_str(), 0);
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to publish DFS root file " << path << ": "
-                       << std::strerror(link_errno)
+                       << std::strerror(publish_errno)
                        << ", suppressed=" << *suppressed;
         }
         return false;
     }
-    ::unlink(temp_path.c_str());
 
     // EEXIST means another writer won the race, not that it published the
     // expected bytes. Re-read in both cases before declaring success.
-    if (ReadExpectedDfsRootFile(path, contents) !=
+    if (ReadExpectedDfsRootFile(path, contents, root_fd) !=
         DfsRootFileStatus::kMatch) {
         return false;
     }
-    if (!SyncDfsRootDirectory(root)) {
+    if (!SyncDfsRootDirectory(root, root_fd)) {
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to sync DFS root after publishing " << path
@@ -207,27 +245,17 @@ bool PublishExpectedDfsRootFile(const std::string& root,
 }
 
 bool EnsureDfsRootIdentity(const std::string& root,
-                           const std::string& cluster_id,
-                           std::string& identity) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(root, ec) || ec) {
-        static DfsLogLimiter log_limiter;
-        if (auto suppressed = log_limiter.ShouldLog()) {
-            LOG(ERROR) << "DFS root must already exist as a directory; "
-                          "refusing to create it: "
-                       << root << ", suppressed=" << *suppressed;
-        }
-        return false;
-    }
+                           const std::string& cluster_id, std::string& identity,
+                           int root_fd) {
     if (!IsValidClusterIdComponent(cluster_id)) {
         LOG(ERROR) << "Invalid cluster id for DFS root identity: " << cluster_id;
         return false;
     }
 
-    const std::string marker_path =
-        root + "/" + kDfsRootIdentityFileName;
+    const std::string marker_path = kDfsRootIdentityFileName;
     bool missing = false;
-    if (ReadDfsRootIdentity(marker_path, cluster_id, identity, missing)) {
+    if (ReadDfsRootIdentity(marker_path, cluster_id, identity, missing,
+                            root_fd)) {
         return true;
     }
     if (!missing) {
@@ -259,14 +287,15 @@ bool EnsureDfsRootIdentity(const std::string& root,
         if (candidate.empty()) return false;
     }
 
-    if (!PublishExpectedDfsRootFile(root, marker_path, candidate)) {
+    if (!PublishExpectedDfsRootFile(root, marker_path, candidate, root_fd)) {
         // Concurrent first-time initializers legitimately generate different
         // candidates. The atomic link chooses one; initializers that lose the
         // race adopt the complete, valid winner. Recovery from a cached
         // identity must remain exact and may never adopt a different value.
         if (!restoring_cached_identity &&
-            ReadDfsRootIdentity(marker_path, cluster_id, identity, missing)) {
-            return true;
+            ReadDfsRootIdentity(marker_path, cluster_id, identity, missing,
+                                root_fd)) {
+            return SyncDfsRootDirectory(root, root_fd);
         }
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
@@ -327,6 +356,47 @@ bool ProbeDfsRootWritable(const std::string& root, std::string& error) {
 }
 
 }  // namespace
+
+bool MasterService::ValidateDfsRootFilesystem(const std::string& root,
+                                              int root_fd) const {
+    if (DistributedStorageConfig::FromEnvironment().allocator_type !=
+        DfsAllocatorType::BUCKET) {
+        return true;
+    }
+    if (root_fd < 0) {
+        const DfsIdentityRootFd opened(root);
+        return opened.get() >= 0 &&
+               ValidateDfsRootFilesystem(root, opened.get());
+    }
+    const auto result = CheckDfsMount(root, root_fd);
+    if (result.status == DfsMountStatus::kPresent) return true;
+    static DfsLogLimiter log_limiter;
+    if (auto suppressed = log_limiter.ShouldLog()) {
+        LOG(ERROR) << "DFS mount validation failed, root=" << root
+                   << ", reason=" << result.reason
+                   << ", suppressed=" << *suppressed;
+    }
+    return false;
+}
+
+bool MasterService::PublishDfsRootIdentity(const std::string& root,
+                                           const std::string& identity) {
+    const std::string path = root + "/" + kDfsRootIdentityFileName;
+    const DfsIdentityRootFd root_fd(root);
+    if (root_fd.get() < 0 || !ValidateDfsRootFilesystem(root, root_fd.get())) {
+        return false;
+    }
+    if (dfs_root_identity_before_publish_hook_) {
+        dfs_root_identity_before_publish_hook_();
+    }
+    if (!DfsRootMountMatches(root, root_fd.get())) return false;
+    // Pin only this identity operation; allocator I/O keeps its existing paths.
+    return PublishExpectedDfsRootFile(root, kDfsRootIdentityFileName, identity,
+                                      root_fd.get()) &&
+           DfsRootMountMatches(root, root_fd.get()) &&
+           ValidateDfsRootFilesystem(root) &&
+           ReadExpectedDfsRootFile(path, identity) == DfsRootFileStatus::kMatch;
+}
 
 void MasterService::DfsAllocatorRetryThreadFunc() {
     constexpr auto kInitialRetryInterval = std::chrono::seconds(5);
@@ -410,6 +480,7 @@ bool MasterService::InitializeDfsRootGuard(const std::string& root,
     dfs_root_guard_inode_ = static_cast<uint64_t>(st.st_ino);
     dfs_root_guard_ready_ = true;
     dfs_root_recovery_needed_ = false;
+    dfs_root_identity_repair_pending_ = false;
     dfs_root_replacement_lost_data_ = false;
     return true;
 }
@@ -425,7 +496,9 @@ size_t MasterService::DropDfsReplicasAfterRootReplacement() {
             auto& metadata = accessor.Get();
             const auto previous_media = KvMediaSnapshot(metadata);
             const auto removed = EraseReplicasWithCacheTotalAccounting(
-                metadata, [](const Replica& replica) { return replica.is_dfs_replica(); });
+                metadata, ref.key, [](const Replica& replica) {
+                    return replica.is_dfs_replica();
+                });
             removed_replicas += removed;
             if (!removed) continue;
             if (!metadata.IsValid()) {
@@ -450,6 +523,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         std::atomic<bool>& flag;
         ~RecoveryFlagReset() { flag.store(false, std::memory_order_release); }
     } recovery_flag_reset{dfs_root_recovery_in_progress_};
+
+    if (!ValidateDfsRootFilesystem(root)) return false;
 
     // Everything through allocator construction and guard publication is
     // deliberately outside master_state_mutex_. DFS publication is gated by
@@ -543,7 +618,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         dfs_root_replacement_lost_data_ = root_lost_data;
     }
     if (identity_status == DfsRootFileStatus::kMissing &&
-        !PublishExpectedDfsRootFile(root, identity_path, identity)) {
+        !PublishDfsRootIdentity(root, identity)) {
         LOG(ERROR) << "Failed to restore identity in replacement DFS root "
                    << root;
         return false;
@@ -557,6 +632,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                        << root;
             return false;
         }
+        // Read and validate the static configuration before retiring the old
+        // allocator. Retire itself does not take the runtime tuning mutex.
         auto config = DistributedStorageConfig::FromEnvironment();
         if (config.allocator_type != DfsAllocatorType::BUCKET ||
             config.fsdir != root) {
@@ -567,6 +644,30 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         }
         replacement_allocator =
             bucket_allocator_->RetireAndCreateReplacementAllocator();
+
+        // Retire marks the old allocator uninitialized. A PUT arriving after
+        // this point therefore returns 409; a PUT completed before Retire is
+        // visible in this short snapshot critical section.
+        std::optional<DfsBucketTuning> runtime_tuning;
+        std::optional<int64_t> runtime_max_bucket_count;
+        {
+            std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
+            runtime_tuning = dfs_runtime_tuning_;
+            runtime_max_bucket_count = dfs_runtime_max_bucket_count_;
+        }
+        if (runtime_max_bucket_count && *runtime_max_bucket_count > 0) {
+            config.max_bucket_count = *runtime_max_bucket_count;
+        }
+        if (runtime_tuning) {
+            config.ready_bucket_target = runtime_tuning->ready_bucket_count;
+            config.bucket_allocation_timeout_ms =
+                runtime_tuning->bucket_allocation_timeout_ms;
+            config.eviction_high_watermark =
+                runtime_tuning->eviction_high_watermark;
+            config.eviction_low_watermark = runtime_tuning->eviction_low_watermark;
+            config.eviction_check_interval = std::chrono::seconds(
+                runtime_tuning->eviction_check_interval_seconds);
+        }
         auto initialized = replacement_allocator->Init(config);
         if (!initialized) {
             LOG(ERROR) << "Failed to rebuild DFS bucket allocator after root "
@@ -574,12 +675,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                        << root << ", error=" << initialized.error();
             return false;
         }
-        // A replacement root is a new storage generation. It contains no
-        // trustworthy old DFS replicas; consume any recovery candidates that
-        // may have raced into the directory without publishing them.
         (void)replacement_allocator->TakeRecoveredReplicas();
-        // Keep vector growth, and therefore heap allocation, out of the
-        // snapshot commit barrier below.
         retired_dfs_allocators_.reserve(retired_dfs_allocators_.size() + 1);
     }
 
@@ -628,11 +724,13 @@ void MasterService::ReconcileDfsRootFiles() {
     uint64_t expected_device = 0;
     uint64_t expected_inode = 0;
     bool recovery_needed = false;
+    bool identity_repair_pending = false;
     {
         std::lock_guard lock(dfs_root_guard_mutex_);
         if (!dfs_root_guard_ready_ ||
             (!enable_dfs_.load(std::memory_order_acquire) &&
-             !dfs_root_recovery_needed_)) {
+             !dfs_root_recovery_needed_ &&
+             !dfs_root_identity_repair_pending_)) {
             return;
         }
         root = dfs_root_guard_path_;
@@ -640,6 +738,7 @@ void MasterService::ReconcileDfsRootFiles() {
         expected_device = dfs_root_guard_device_;
         expected_inode = dfs_root_guard_inode_;
         recovery_needed = dfs_root_recovery_needed_;
+        identity_repair_pending = dfs_root_identity_repair_pending_;
     }
 
     struct stat st {};
@@ -686,7 +785,7 @@ void MasterService::ReconcileDfsRootFiles() {
     }
     const uint64_t actual_device = static_cast<uint64_t>(st.st_dev);
     const uint64_t actual_inode = static_cast<uint64_t>(st.st_ino);
-    if (actual_device != expected_device) {
+    if (actual_device != expected_device && bucket_allocator_ == nullptr) {
         enable_dfs_.store(false, std::memory_order_release);
         {
             std::lock_guard lock(dfs_root_guard_mutex_);
@@ -702,7 +801,8 @@ void MasterService::ReconcileDfsRootFiles() {
         }
         return;
     }
-    if (recovery_needed || actual_inode != expected_inode) {
+    if (recovery_needed || actual_device != expected_device ||
+        actual_inode != expected_inode) {
         enable_dfs_.store(false, std::memory_order_release);
         {
             std::lock_guard lock(dfs_root_guard_mutex_);
@@ -712,14 +812,17 @@ void MasterService::ReconcileDfsRootFiles() {
         return;
     }
 
-    const auto reconcile = [](const std::string& parent, const char* filename,
-                              const std::string& expected) {
+    const auto reconcile = [this](const std::string& parent,
+                                  const char* filename,
+                                  const std::string& expected) {
         const std::string path = parent + "/" + filename;
         switch (ReadExpectedDfsRootFile(path, expected)) {
             case DfsRootFileStatus::kMatch:
                 return true;
             case DfsRootFileStatus::kMissing:
-                if (PublishExpectedDfsRootFile(parent, path, expected)) {
+                if (std::string_view(filename) == kDfsRootIdentityFileName
+                        ? PublishDfsRootIdentity(parent, expected)
+                        : PublishExpectedDfsRootFile(parent, path, expected)) {
                     LOG(WARNING) << "Recreated missing DFS root file " << path;
                     return true;
                 }
@@ -741,12 +844,24 @@ void MasterService::ReconcileDfsRootFiles() {
     // Identity is the safety boundary. Do not recreate the read-probe files
     // until the root still carries (or has atomically recovered) the exact
     // identity pinned when the allocator was initialized.
-    if (!reconcile(root, kDfsRootIdentityFileName, identity)) {
+    if (!reconcile(root, kDfsRootIdentityFileName, identity) ||
+        (identity_repair_pending &&
+         (!ValidateDfsRootFilesystem(root) ||
+          ReadExpectedDfsRootFile(root + "/" + kDfsRootIdentityFileName,
+                                  identity) != DfsRootFileStatus::kMatch))) {
+        std::lock_guard lock(dfs_root_guard_mutex_);
+        enable_dfs_.store(false, std::memory_order_release);
+        // A failed identity write does not prove that the bucket generation
+        // was lost. Retry in place instead of entering replacement recovery.
+        dfs_root_identity_repair_pending_ = true;
         return;
     }
     reconcile(root, kDfsRootMarkerFileName,
               std::string(kDfsRootMarkerPayload,
                           sizeof(kDfsRootMarkerPayload) - 1));
+    // No write-context capability sidecar is published. Bucket mtime is never
+    // consumed by Mooncake, so there is no seal-time refresh contract for the
+    // master to advertise; each client decides its own write-context ioctl.
     for (size_t probe_index = 0;
          probe_index < kDfsReadProbeDirectoryNames.size(); ++probe_index) {
         const auto directory_name =
@@ -760,6 +875,11 @@ void MasterService::ReconcileDfsRootFiles() {
             root + "/" + std::string(directory_name);
         reconcile(probe_directory, kDfsReadProbeFileName,
                   BuildDfsReadProbeContents(identity, probe_index));
+    }
+    if (identity_repair_pending) {
+        std::lock_guard lock(dfs_root_guard_mutex_);
+        dfs_root_identity_repair_pending_ = false;
+        enable_dfs_.store(true, std::memory_order_release);
     }
 
     // Run last, on the same worker that checks the identity/read-probe files
@@ -802,10 +922,29 @@ void MasterService::ProcessInvalidatedDfsBucketsForTesting() {
 
 tl::expected<int64_t, ErrorCode> MasterService::SetDfsMaxBucketCount(
     int64_t new_max_bucket_count) {
+    std::unique_lock<std::mutex> runtime_tuning_lock(
+        dfs_runtime_tuning_mutex_);
     if (!bucket_allocator_) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    return bucket_allocator_->SetMaxBucketCount(new_max_bucket_count);
+    if (!bucket_allocator_->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    auto* allocator = bucket_allocator_.get();
+    const auto result = allocator->SetMaxBucketCount(new_max_bucket_count);
+    if (!result) {
+        return tl::make_unexpected(result.error());
+    }
+    dfs_runtime_max_bucket_count_ = new_max_bucket_count;
+    runtime_tuning_lock.unlock();
+    LOG(INFO) << "Updated DFS max bucket count from " << result->previous
+              << " to " << new_max_bucket_count
+              << ", removed_ready_bucket_count="
+              << result->removed_ready_bucket_ids.size();
+    for (const int64_t bucket_id : result->removed_ready_bucket_ids) {
+        allocator->DeleteBucketFilesForRuntimeTuning(bucket_id);
+    }
+    return result->previous;
 }
 
 tl::expected<uint32_t, ErrorCode> MasterService::SetDfsHeartbeatInterval(
@@ -837,6 +976,99 @@ tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
               << ", new_value="
               << static_cast<unsigned int>(new_filter_mode);
     return old_value;
+}
+
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+MasterService::GetDfsBucketTuning() const {
+    if (!bucket_allocator_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    if (!bucket_allocator_->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const auto current = bucket_allocator_->GetRuntimeTuning();
+    DfsBucketTuning tuning;
+    tuning.ready_bucket_count = current.ready_bucket_target;
+    tuning.bucket_allocation_timeout_ms = current.bucket_allocation_timeout_ms;
+    tuning.eviction_high_watermark = current.eviction_high_watermark;
+    tuning.eviction_low_watermark = current.eviction_low_watermark;
+    tuning.eviction_check_interval_seconds =
+        current.eviction_check_interval_seconds;
+    return tuning;
+}
+
+tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
+MasterService::SetDfsBucketTuning(
+    const DfsBucketTuningUpdate& update) {
+    std::lock_guard<std::mutex> runtime_tuning_lock(
+        dfs_runtime_tuning_mutex_);
+    if (!bucket_allocator_) {
+        dfs_last_tuning_error_ = "DFS bucket allocator is not configured";
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    if (!bucket_allocator_->IsInitialized()) {
+        dfs_last_tuning_error_ = "DFS bucket allocator is not initialized";
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    ImmutableBucketAllocator::RuntimeTuningUpdate allocator_update;
+    allocator_update.ready_bucket_target = update.ready_bucket_count;
+    allocator_update.bucket_allocation_timeout_ms =
+        update.bucket_allocation_timeout_ms;
+    allocator_update.eviction_high_watermark = update.eviction_high_watermark;
+    allocator_update.eviction_low_watermark = update.eviction_low_watermark;
+    allocator_update.eviction_check_interval_seconds =
+        update.eviction_check_interval_seconds;
+
+    std::string error_message;
+    auto result = bucket_allocator_->ApplyRuntimeTuning(
+        allocator_update, &error_message);
+    if (!result) {
+        dfs_last_tuning_error_ = std::move(error_message);
+        return tl::make_unexpected(result.error());
+    }
+    dfs_last_tuning_error_.clear();
+    const bool maintenance_policy_changed =
+        result->previous.eviction_high_watermark !=
+            result->current.eviction_high_watermark ||
+        result->previous.eviction_low_watermark !=
+            result->current.eviction_low_watermark ||
+        result->previous.eviction_check_interval_seconds !=
+            result->current.eviction_check_interval_seconds;
+    if (maintenance_policy_changed) {
+        dfs_eviction_tuning_changed_.store(true, std::memory_order_release);
+    }
+
+    DfsBucketTuningResult tuning_result;
+    tuning_result.previous.ready_bucket_count =
+        result->previous.ready_bucket_target;
+    tuning_result.previous.bucket_allocation_timeout_ms =
+        result->previous.bucket_allocation_timeout_ms;
+    tuning_result.previous.eviction_high_watermark =
+        result->previous.eviction_high_watermark;
+    tuning_result.previous.eviction_low_watermark =
+        result->previous.eviction_low_watermark;
+    tuning_result.previous.eviction_check_interval_seconds =
+        result->previous.eviction_check_interval_seconds;
+    tuning_result.current.ready_bucket_count = result->current.ready_bucket_target;
+    tuning_result.current.bucket_allocation_timeout_ms =
+        result->current.bucket_allocation_timeout_ms;
+    tuning_result.current.eviction_high_watermark =
+        result->current.eviction_high_watermark;
+    tuning_result.current.eviction_low_watermark =
+        result->current.eviction_low_watermark;
+    tuning_result.current.eviction_check_interval_seconds =
+        result->current.eviction_check_interval_seconds;
+    dfs_runtime_tuning_ = tuning_result.current;
+    dfs_last_tuning_error_.clear();
+    return tuning_result;
+}
+
+std::string MasterService::GetLastDfsBucketTuningError() const {
+    return dfs_last_tuning_error_;
+}
+
+bool MasterService::UsesDfsBucketCreateWorkers() const {
+    return bucket_allocator_ && bucket_allocator_->HasBucketCreateWorkers();
 }
 
 bool MasterService::IsReplicaReadableForGet(const Replica& replica) const {
@@ -1029,7 +1261,7 @@ void MasterService::RestoreRecoveredDfsReplicas(bool rebuild_metadata) {
             replicas.emplace_back(entry.descriptor, ReplicaStatus::COMPLETE);
             accessor.Publish(UUID{}, std::chrono::system_clock::now(),
                 entry.descriptor.object_size, std::move(replicas), std::nullopt,
-                false, ObjectDataType::UNKNOWN, std::string(), tenant, entry.key);
+                false, ObjectDataType::UNKNOWN, std::string());
             ++restored;
         }
     }
@@ -1080,11 +1312,27 @@ auto MasterService::GetDfsBucketSnapshot(
 
 bool MasterService::PrepareDfsRootForInitialization(
     const DistributedStorageConfig& dfs_config) {
-    if (!EnsureDfsRootIdentity(dfs_config.fsdir, cluster_id_,
-                               dfs_root_identity_)) {
-        enable_dfs_ = false;
-        dfs_retry_needed_.store(true, std::memory_order_release);
-        return false;
+    {
+        const DfsIdentityRootFd root_fd(dfs_config.fsdir);
+        const bool root_allowed =
+            root_fd.get() >= 0 &&
+            ValidateDfsRootFilesystem(dfs_config.fsdir, root_fd.get());
+        if (root_allowed && dfs_root_identity_before_publish_hook_) {
+            dfs_root_identity_before_publish_hook_();
+        }
+        if (!root_allowed ||
+            !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
+            !EnsureDfsRootIdentity(dfs_config.fsdir, cluster_id_,
+                                   dfs_root_identity_, root_fd.get()) ||
+            !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
+            !ValidateDfsRootFilesystem(dfs_config.fsdir) ||
+            ReadExpectedDfsRootFile(
+                dfs_config.fsdir + "/" + kDfsRootIdentityFileName,
+                dfs_root_identity_) != DfsRootFileStatus::kMatch) {
+            enable_dfs_ = false;
+            dfs_retry_needed_.store(true, std::memory_order_release);
+            return false;
+        }
     }
 
     std::string probe_error;

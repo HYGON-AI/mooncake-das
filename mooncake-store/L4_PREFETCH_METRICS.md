@@ -80,8 +80,9 @@ SGLang 的 `sglang:waiting_queue_prefetch_*` 队列事件、任务结果与提�
 ## 底层 positional I/O 延迟（客户端本地）
 
 上面所有指标的最小单位是 **一次 `BatchGet`**。一次 `BatchGet` 在 DFS 后端会展开成若干次
-positional I/O（`preadv`/`pwritev`/`pread`），合并窗口上限 4 MiB。要直接观察 syscall
-级延迟和每次 I/O 的实际字节数，用客户端本地指标：
+adapter positional I/O；这些调用内部可能使用 `preadv`/`pwritev`/`pread`，写 run 上限为
+4 MiB，读侧单请求 run 不设该上限。要直接观察 adapter 调用延迟和每次 I/O 的实际字节数，
+用客户端本地指标：
 
 | 指标 | 标签 | 含义 |
 | --- | --- | --- |
@@ -97,7 +98,9 @@ positional I/O（`preadv`/`pwritev`/`pread`），合并窗口上限 4 MiB。要�
 - `direct`：请求满足对齐约束、直接 scatter 进调用方 buffer 的分支。通常走
   O_DIRECT，但文件系统不支持时 `OpenFileDirect` 会退回普通 fd，此时仍记为
   `direct`，所以**不能**据此断言绕过了 page cache。
-- `staged`：未满足对齐约束，走对齐 bounce buffer + 拷贝；3FS USRBIO 也归此类
+- `staged`：未满足对齐约束，走对齐 bounce buffer + 拷贝；DFE 的 iovec 分块或短传输续接也可能
+  产生额外的 staged adapter 调用，因此非零计数不一定只表示原始 slice 未对齐；3FS USRBIO
+  也归此类
 - `buffered`：page cache 读写（shard 模式的 `WriteAt` 恒为此类；bucket 写、以及
   关闭 direct read 时的 bucket 读也归此类）
 
@@ -105,6 +108,12 @@ positional I/O（`preadv`/`pwritev`/`pread`），合并窗口上限 4 MiB。要�
 `/metrics` 里没有它们。用客户端 HTTP `/metrics` 或 Python `get_client_metrics()` 取，
 后者不需要开启 HTTP 监听。客户端指标**默认开启**；设 `MC_STORE_CLIENT_METRIC=0`
 （或 false）时关闭，此时也不会安装 observer。
+
+这些指标按 adapter 实际调用计数：基线路径通常每个对象一次，DFE 路径每个物理
+run 的每次 adapter 调用一次。读 run 通常不受 4 MiB 上限限制；超过 1024 个 iovec
+或发生短传输时，一个 run 可能产生多次 adapter 调用，短传输续接会重复计入剩余字节。
+因此 DFE 与基线路径的 `bytes_total / ops_total` 只能在相同 I/O 形态下比较，不能
+直接当作逻辑 key 平均大小。
 
 单次 I/O 平均延迟（µs）与平均 I/O 大小（字节）：
 
@@ -118,20 +127,19 @@ rate(mooncake_dfs_posix_read_bytes_total{path="direct",result="success"}[5m])
   / rate(mooncake_dfs_posix_read_ops_total{path="direct",result="success"}[5m])
 ```
 
-第二个查询只能作为**辅助线索**，不能单独用来判断合并窗口是否生效。原因：
+第二个查询只能作为**辅助线索**，不能单独用来判断读取是否被批量下发。原因：
 
-- `batch_read_merge_enabled` **默认关闭**，关闭时或非 bucket 模式下根本不合并，每个
-  对象一次调用。而对象本身接近 4 MiB 时，平均值同样接近 4194304。
-- 大于 4 MiB 的对象进 `oversized_tasks`，走单对象路径一次读完，会把平均值拉到
-  4 MiB **以上**。
+- 每次调用的实际字节数由对象大小分布决定；对象本身较大时，平均值同样会偏高。
+- 一次请求被拆成多次 adapter 调用后，每次调用的请求字节数变小，反而会把平均值拉低；
+  真正把平均值拉高的是不设 4 MiB 上限的单个大读 run。
 - 健康探针 `ProbeRead` 每轮对 `.health1` / `.health2` 各读一次 1 MiB，缓冲区 4 KiB
-  对齐，走同一个 adapter 的对齐分支，因此计入 `direct/success`。例如一次合并的 4 MiB
-  业务读加一轮探针，`bytes/ops` = 6 MiB / 3 = 2 MiB，会被误判为"合并没生效"。业务读
-  少的时候探针几乎是唯一样本。
+  对齐，走同一个 adapter 的对齐分支，因此计入 `direct/success`。业务读少的时候探针
+  几乎是唯一样本。
 
-判断合并是否生效，应结合 `MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED`、对象大小分布，并
-按 `path` 和时段区分探针流量。`staged` 上存在非零计数说明有 slice 未对齐，属于可优化
-的性能损失（对齐告警只在首次打印一次，容易漏看）。
+判断批量读取是否生效，应结合对象大小分布，并按 `path` 和时段区分探针流量。`staged`
+上的非零计数可能来自原始 slice 未对齐，也可能来自 DFE 的 iovec 分块或短传输续接，
+因此不能仅凭它判定存在未对齐的 slice；真正的 slice 未对齐属于可优化的性能损失
+（对齐告警只在首次打印一次，容易漏看）。
 
 ## `result` 标签的真实含义
 

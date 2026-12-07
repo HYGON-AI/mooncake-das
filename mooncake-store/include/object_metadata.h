@@ -8,12 +8,12 @@
 // The object's content and the replicas holding it live in the envelope's
 // single ObjectPart.
 //
-// It has no ownership lock: whoever owns the envelope decides how the
-// envelope as a whole is guarded. The `lock` member below is internal and
-// narrower — it protects only `lease_` and `soft_pin_timeout`, so a holder of
-// the envelope can read either without them tearing.
+// The enclosing slot's reader/writer lock guards record ownership and group
+// binding. Read leases are atomic. The spin lock protects soft-pin changes
+// that may take place while the enclosing slot is shared.
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -21,6 +21,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,8 +29,8 @@
 #include <vector>
 
 #include "common/heap_optional.h"
-#include "lease.h"
 #include "master_metric_manager.h"
+#include "metadata/group_lease.h"
 #include "mutex.h"
 #include "object_part.h"
 #include "replica.h"
@@ -74,19 +75,19 @@ struct ObjectMetadata {
                        committed_soft_pin_timeout = std::nullopt,
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
-                   std::string group_id_ = "", TenantId tenant_id_ = TenantId(),
-                   std::string user_key_ = {},
+                   std::string group_id_ = "",
                    std::string residency_affinity_id_ = "")
         : client_id(client_id_),
           put_start_time(put_start_time_),
           data_type(data_type_),
-          group_id(std::move(group_id_)),
-          residency_affinity_id(std::move(residency_affinity_id_)),
-          tenant_id(std::move(tenant_id_)),
-          user_key(std::move(user_key_)),
+          hard_pinned(enable_hard_pin),
           soft_pin_timeout(std::move(committed_soft_pin_timeout)),
-          hard_pinned(enable_hard_pin) {
-        parts_.emplace_back(value_length, std::move(reps));
+          part_(value_length, std::move(reps)) {
+        if (!group_id_.empty() || !residency_affinity_id_.empty()) {
+            auto& labels = EnsureLabels();
+            labels.unbound_group = std::move(group_id_);
+            labels.affinity = std::move(residency_affinity_id_);
+        }
         MasterMetricManager::instance().inc_key_count(1);
         if (soft_pin_timeout) {
             MasterMetricManager::instance().inc_soft_pin_key_count(1);
@@ -103,14 +104,60 @@ struct ObjectMetadata {
     UUID client_id;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
     std::chrono::system_clock::time_point put_start_time;
-    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
-    const std::string group_id;
-    const std::string residency_affinity_id;
-    const TenantId tenant_id;
-    const std::string user_key;
 
-    // Committed attribution only; protected by the key's lock.
-    std::string session_id;
+   private:
+    struct Labels {
+        std::string unbound_group;
+        std::string affinity;
+        std::string session;
+    };
+    struct Attributes {
+        std::shared_ptr<NamedGroupLease> group_lease;
+        HeapOptional<Labels> labels;
+    };
+    HeapOptional<Attributes> attributes_;
+    Attributes& EnsureAttributes() {
+        return attributes_ ? *attributes_ : attributes_.emplace();
+    }
+    Labels& EnsureLabels() {
+        auto& labels = EnsureAttributes().labels;
+        return labels ? *labels : labels.emplace();
+    }
+    static const std::string& EmptyString() {
+        static const std::string empty;
+        return empty;
+    }
+
+   public:
+    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    const bool hard_pinned{false};  // immutable, set at creation
+    bool memory_cache_total_accounted{false};
+    bool disk_cache_total_accounted{false};
+    mutable SpinLock lock;
+
+    const std::string& GroupId() const {
+        if (attributes_ && attributes_->group_lease) {
+            return attributes_->group_lease->group_id;
+        }
+        return attributes_ && attributes_->labels
+                   ? attributes_->labels->unbound_group
+                   : EmptyString();
+    }
+    const std::string& ResidencyAffinityId() const {
+        return attributes_ && attributes_->labels
+                   ? attributes_->labels->affinity
+                   : EmptyString();
+    }
+    const std::string& SessionId() const {
+        return attributes_ && attributes_->labels
+                   ? attributes_->labels->session
+                   : EmptyString();
+    }
+    void SetSessionId(std::string id) {
+        if (!id.empty() || (attributes_ && attributes_->labels)) {
+            EnsureLabels().session = std::move(id);
+        }
+    }
     struct PendingSessionTag {
         std::string session_id;
         std::unordered_set<ReplicaID> eligible_replica_ids;
@@ -125,10 +172,19 @@ struct ObjectMetadata {
         }
     }
 
+    // An offload admitted by PutEnd must be followed by a non-allocating
+    // commit of its source replicas. Keep the pending tag until that commit.
+    void PrepareSessionTagCommit() {
+        if (pending_session_tag) {
+            EnsureLabels();
+        }
+    }
+
     void CommitSessionTag(ReplicaID replica_id) {
         if (pending_session_tag &&
             pending_session_tag->eligible_replica_ids.contains(replica_id)) {
-            session_id = std::move(pending_session_tag->session_id);
+            EnsureLabels().session =
+                std::move(pending_session_tag->session_id);
             pending_session_tag.reset();
         }
     }
@@ -145,11 +201,31 @@ struct ObjectMetadata {
         }
     }
 
-    mutable SpinLock lock;
-    // Authoritative lease: ungrouped objects own one; grouped objects share
-    // the group's. Never null after construction.
-    mutable std::shared_ptr<Lease> lease_ GUARDED_BY(lock) =
-        std::make_shared<Lease>();
+    // Group membership changes only under the enclosing object's write lock.
+    // Ungrouped reads update the local atomic deadline in-place.
+    mutable Lease local_lease_;
+    const std::shared_ptr<NamedGroupLease>& GroupLease() const {
+        static const std::shared_ptr<NamedGroupLease> none;
+        return attributes_ ? attributes_->group_lease : none;
+    }
+    void BindGroupLease(std::shared_ptr<NamedGroupLease> lease) noexcept {
+        assert(attributes_ && lease && lease->group_id == GroupId());
+        auto& attrs = *attributes_;
+        attrs.group_lease = std::move(lease);
+        if (attrs.labels) {
+            if (attrs.labels->session.empty() &&
+                attrs.labels->affinity.empty()) {
+                attrs.labels.reset();
+            } else {
+                std::string{}.swap(attrs.labels->unbound_group);
+            }
+        }
+    }
+    Lease& ActiveLease() const {
+        return attributes_ && attributes_->group_lease
+                   ? *attributes_->group_lease
+                   : local_lease_;
+    }
     mutable std::optional<std::chrono::system_clock::time_point>
         soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
                                             // deadline
@@ -157,9 +233,6 @@ struct ObjectMetadata {
     // carry a generation token, so a stale End from the same client cannot
     // otherwise be distinguished from the current write.
     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
-    const bool hard_pinned{false};  // immutable, set at creation
-    bool memory_cache_total_accounted{false};
-    bool disk_cache_total_accounted{false};
 
     struct DynamicReplicaRecord {
         std::chrono::system_clock::time_point created_at;
@@ -169,57 +242,103 @@ struct ObjectMetadata {
         bool complete{false};
     };
 
-    std::unordered_map<ReplicaID, DynamicReplicaRecord> dynamic_replicas;
-    std::chrono::steady_clock::time_point dynamic_replication_recreate_after{};
+    // Invalidated by a later Mark, Forget, Set, or Reclaim on this object:
+    // those calls may free the state. Use it only under the object lock,
+    // before the next mutation.
+    const std::unordered_map<ReplicaID, DynamicReplicaRecord>& DynamicReplicas()
+        const {
+        static const std::unordered_map<ReplicaID, DynamicReplicaRecord> kEmpty;
+        return dynamic_replica_state_ ? dynamic_replica_state_->replicas
+                                      : kEmpty;
+    }
+
+    // True while a replica record or a still-active recreate deadline is
+    // stored on the heap.
+    bool HasDynamicReplicaState() const {
+        return static_cast<bool>(dynamic_replica_state_);
+    }
 
     void MarkDynamicReplica(ReplicaID replica_id, DynamicReplicaRecord record) {
-        dynamic_replicas[replica_id] = std::move(record);
+        EnsureDynamicReplicaState().replicas[replica_id] = std::move(record);
     }
 
     void MarkDynamicReplicasComplete(
         const std::vector<ReplicaID>& replica_ids) {
+        if (!dynamic_replica_state_) {
+            return;
+        }
+        auto& replicas = dynamic_replica_state_->replicas;
         for (const auto& replica_id : replica_ids) {
-            auto it = dynamic_replicas.find(replica_id);
-            if (it != dynamic_replicas.end()) {
+            auto it = replicas.find(replica_id);
+            if (it != replicas.end()) {
                 it->second.complete = true;
             }
         }
     }
 
     size_t ForgetDynamicReplicas(const std::vector<ReplicaID>& replica_ids) {
+        if (!dynamic_replica_state_) {
+            return 0;
+        }
+        auto& replicas = dynamic_replica_state_->replicas;
         size_t forgotten = 0;
         for (const auto& replica_id : replica_ids) {
-            forgotten += dynamic_replicas.erase(replica_id);
+            forgotten += replicas.erase(replica_id);
         }
+        // erase() leaves the map's buckets behind. Drop them when the map is
+        // empty, and drop the deadline too once it has expired.
+        ReleaseDynamicReplicaStateIfIdle(std::chrono::steady_clock::now(),
+                                         /*discard_buckets=*/true);
         return forgotten;
     }
 
-    size_t DynamicReplicaCount() const { return dynamic_replicas.size(); }
+    size_t DynamicReplicaCount() const {
+        return dynamic_replica_state_ ? dynamic_replica_state_->replicas.size()
+                                      : 0;
+    }
 
     bool DynamicReplicationRecreateBlocked(
         std::chrono::steady_clock::time_point now) const {
-        return now < dynamic_replication_recreate_after;
+        const auto recreate_after =
+            dynamic_replica_state_ ? dynamic_replica_state_->recreate_after
+                                   : std::chrono::steady_clock::time_point{};
+        return now < recreate_after;
     }
 
     void SetDynamicReplicationRecreateAfter(
         std::chrono::steady_clock::time_point deadline) {
-        dynamic_replication_recreate_after =
-            std::max(dynamic_replication_recreate_after, deadline);
+        if (!dynamic_replica_state_) {
+            if (deadline == std::chrono::steady_clock::time_point{}) {
+                return;
+            }
+            dynamic_replica_state_.emplace();
+        }
+        auto& recreate_after = dynamic_replica_state_->recreate_after;
+        recreate_after = std::max(recreate_after, deadline);
+        ReleaseDynamicReplicaStateIfIdle(std::chrono::steady_clock::now(),
+                                         /*discard_buckets=*/false);
+    }
+
+    // Drops an empty state whose recreate deadline has expired. A deadline
+    // still in the future is kept. Call under the object's exclusive lock.
+    void ReclaimExpiredDynamicReplicaState(
+        std::chrono::steady_clock::time_point now) {
+        ReleaseDynamicReplicaStateIfIdle(now, /*discard_buckets=*/false);
     }
 
     // Read under the owner's shared lock, change under its exclusive lock. A
     // replica pointer taken from a part is invalidated by any add or pop on it.
-    const ObjectPart& GetPart(size_t index) const { return parts_.at(index); }
-
-    ObjectPart& MutablePart(size_t index) { return parts_.at(index); }
-
-    size_t TotalLength() const {
-        size_t total = 0;
-        for (const auto& part : parts_) {
-            total += part.length();
-        }
-        return total;
+    const ObjectPart& GetPart(size_t index) const {
+        if (index != 0) throw std::out_of_range("object part index");
+        return part_;
     }
+
+    ObjectPart& MutablePart(size_t index) {
+        if (index != 0) throw std::out_of_range("object part index");
+        return part_;
+    }
+
+    size_t TotalLength() const { return part_.length(); }
 
     // Temporary: these operate on part 0. The multi-part work replaces them
     // with `parts()` and a flattened `replicas()` view, so each call site says
@@ -315,24 +434,21 @@ struct ObjectMetadata {
     // group TTL; a zero ttl is a no-op on a live lease (PutEnd cannot
     // expire a live group).
     void GrantReadLease(std::chrono::milliseconds ttl) const {
-        SpinLocker locker(&lock);
-        lease_->GrantReadLease(ttl);
+        ActiveLease().GrantReadLease(ttl);
     }
 
     // Whether the authoritative lease is expired.
     bool IsLeaseExpired() const {
-        SpinLocker locker(&lock);
-        return lease_->IsExpired(std::chrono::system_clock::now());
+        return ActiveLease().IsExpired(std::chrono::system_clock::now());
     }
 
     bool IsLeaseExpired(std::chrono::system_clock::time_point& now) const {
-        SpinLocker locker(&lock);
-        return lease_->IsExpired(now);
+        return ActiveLease().IsExpired(now);
     }
 
     // Lease deadline eviction ranks the object by.
     std::chrono::system_clock::time_point EvictionDeadline() const {
-        return lease_->ExpiresAt();
+        return ActiveLease().ExpiresAt();
     }
 
     SoftPinEvaluation EvaluateSoftPin(
@@ -483,7 +599,7 @@ struct ObjectMetadata {
 
     bool IsHardPinned() const { return hard_pinned; }
 
-    bool IsGrouped() const { return !group_id.empty(); }
+    bool IsGrouped() const { return !GroupId().empty(); }
 
     // Check if the metadata is valid
     // Valid means it has at least one valid replica and size is greater
@@ -510,7 +626,45 @@ struct ObjectMetadata {
     }
 
    private:
-    std::vector<ObjectPart> parts_;
+    // Heap node for dynamic replication. Empty while the key has no replica
+    // record and no recreate deadline that is still in the future.
+    struct DynamicReplicaState {
+        std::unordered_map<ReplicaID, DynamicReplicaRecord> replicas;
+        std::chrono::steady_clock::time_point recreate_after{};
+    };
+    HeapOptional<DynamicReplicaState> dynamic_replica_state_;
+
+    DynamicReplicaState& EnsureDynamicReplicaState() {
+        if (!dynamic_replica_state_) {
+            dynamic_replica_state_.emplace();
+        }
+        return *dynamic_replica_state_;
+    }
+
+    // Map must be empty. An expired or unset deadline frees the node. A
+    // deadline still in the future stays; discard_buckets replaces the map
+    // so buckets left by erase() are freed.
+    void ReleaseDynamicReplicaStateIfIdle(
+        std::chrono::steady_clock::time_point now, bool discard_buckets) {
+        if (!dynamic_replica_state_ ||
+            !dynamic_replica_state_->replicas.empty()) {
+            return;
+        }
+        const auto deadline = dynamic_replica_state_->recreate_after;
+        if (now < deadline) {
+            if (!discard_buckets) {
+                return;
+            }
+            dynamic_replica_state_.reset();
+            dynamic_replica_state_.emplace();
+            dynamic_replica_state_->recreate_after = deadline;
+            return;
+        }
+        dynamic_replica_state_.reset();
+    }
+
+    // The first part sits in the object itself: every object has one today.
+    ObjectPart part_;
 };
 
 }  // namespace mooncake

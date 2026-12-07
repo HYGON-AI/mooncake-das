@@ -22,6 +22,7 @@
 #include "ssd_register_client.h"
 #include "read_layout.h"
 #include "read_plan.h"
+#include "storage/distributed/dfs_mount_health.h"
 #include "version.h"
 #include "device/accelerator_registry.h"
 #include "device/cuda_ipc_buffer.h"
@@ -2168,6 +2169,20 @@ class MooncakeDistributedNoFRegisterPyWrapper {
 };
 
 PYBIND11_MODULE(_store, m) {
+    m.def(
+        "check_dfs_mount",
+        [](const std::string& root) {
+            const auto result = mooncake::CheckDfsMount(root);
+            const char* status = "ERROR";
+            if (result.status == mooncake::DfsMountStatus::kPresent)
+                status = "PRESENT";
+            else if (result.status == mooncake::DfsMountStatus::kMissing)
+                status = "MISSING";
+            return std::make_pair(std::string(status), result.reason);
+        },
+        py::arg("root"),
+        py::call_guard<py::gil_scoped_release>(),
+        "Inspect DFS mount health using the same rules as the master.");
     using mooncake::ReadKeyMapping;
     using mooncake::ReadLayoutComponent;
     using mooncake::ReadLayoutDescriptor;
@@ -3543,6 +3558,17 @@ PYBIND11_MODULE(_store, m) {
             "Start a get session: query replicas once and cache them. "
             "Returns SESSION_START_LEASE_EXPIRED (-70702) for an expired query.")
         .def(
+            "all_get_sessions_memory",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys) {
+                if (!self.is_client_initialized()) return false;
+                py::gil_scoped_release release;
+                return self.store_->all_get_sessions_memory(keys);
+            },
+            py::arg("keys"),
+            "Inspect selected active session replicas locally; false for missing, "
+            "expired, unknown or non-MEMORY sessions. No Master RPC or cache change.")
+        .def(
             "batch_get_session_refresh",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
@@ -3598,14 +3624,27 @@ PYBIND11_MODULE(_store, m) {
             "Successful validated BUCKET reads may finish after lease expiry; "
             "range-get still requires a live or refreshed lease.")
         .def(
+            "batch_get_session_prefetch_batch",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::vector<std::string>> &requests) {
+                if (!self.is_client_initialized()) {
+                    return std::vector<std::vector<int>>{};
+                }
+                py::gil_scoped_release release;
+                return self.store_->batch_get_session_prefetch_batch(requests);
+            },
+            py::arg("requests"),
+            "Prefetch queued requests in one read batch, retaining separate "
+            "buffer ownership and per-key results for each request.")
+        .def(
             "dfs_prefetch_arena_available",
             [](MooncakeStorePyWrapper &self) {
                 if (!self.is_client_initialized()) return false;
                 return self.store_->dfs_prefetch_arena_available();
             },
             "Whether batch_get_session_prefetch has a DFS staging arena "
-            "(MC_STORE_DFS_PREFETCH_CAPACITY_RATIO). When false every DFS "
-            "prefetch read fails, so callers should not submit prefetches.")
+            "budget. When false every DFS prefetch read fails, so callers "
+            "should not submit prefetches.")
         .def(
             "disable_dfs_prefetch",
             [](MooncakeStorePyWrapper &self) {

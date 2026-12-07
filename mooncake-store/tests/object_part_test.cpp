@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,8 +56,7 @@ std::unique_ptr<ObjectMetadata> MakeEnvelope(size_t length,
                                              std::vector<Replica>&& replicas) {
     return std::make_unique<ObjectMetadata>(
         UUID{1, 2}, kWriteTime, length, std::move(replicas), std::nullopt,
-        false, ObjectDataType::UNKNOWN, std::string(kGroupId), TenantId(),
-        "part-test-key");
+        false, ObjectDataType::UNKNOWN, std::string(kGroupId));
 }
 
 }  // namespace
@@ -145,6 +145,56 @@ TEST(ObjectPartTest, PopsOnlyTheMatchingReplicas) {
     EXPECT_TRUE(part.replicas().empty());
 }
 
+// The first replica lives in the part itself, so the common one-replica part
+// needs no allocation of its own.
+TEST(ObjectPartTest, OneReplicaStaysInsideThePart) {
+    ObjectPart part(kObjectLength, MakeDiskReplicas({ReplicaStatus::COMPLETE}));
+    ASSERT_EQ(part.replicas().size(), 1u);
+
+    const auto replica =
+        reinterpret_cast<std::uintptr_t>(part.replicas().data());
+    const auto part_begin = reinterpret_cast<std::uintptr_t>(&part);
+    EXPECT_GE(replica, part_begin);
+    EXPECT_LT(replica, part_begin + sizeof(ObjectPart));
+}
+
+TEST(ObjectPartTest, KeepsTheSurvivingReplicaInlineAfterGrowingAndShrinking) {
+    ObjectPart part(kObjectLength, {});
+    part.AddReplicas(MakeDiskReplicas({ReplicaStatus::PROCESSING}));
+    const ReplicaID first = part.replicas().front().id();
+
+    auto added = MakeDiskReplicas({ReplicaStatus::COMPLETE});
+    const ReplicaID second = added.front().id();
+    part.AddReplicas(std::move(added));
+    ASSERT_EQ(part.replicas().size(), 2u);
+    EXPECT_EQ(part.replicas()[0].id(), first);
+    EXPECT_EQ(part.replicas()[1].id(), second);
+
+    auto removed = part.PopReplicas(&Replica::fn_is_processing);
+    ASSERT_EQ(removed.size(), 1u);
+    EXPECT_EQ(removed.front().id(), first);
+    ASSERT_EQ(part.replicas().size(), 1u);
+    EXPECT_EQ(part.replicas().front().id(), second);
+    const auto address =
+        reinterpret_cast<std::uintptr_t>(part.replicas().data());
+    const auto begin = reinterpret_cast<std::uintptr_t>(&part);
+    EXPECT_GE(address, begin);
+    EXPECT_LT(address, begin + sizeof(part));
+
+    EXPECT_TRUE(part.PopReplicas(&Replica::fn_is_processing).empty());
+    removed = part.PopReplicas(&Replica::fn_is_completed);
+    ASSERT_EQ(removed.size(), 1u);
+    EXPECT_EQ(removed.front().id(), second);
+    EXPECT_TRUE(part.replicas().empty());
+
+    part.AddReplicas(MakeDiskReplicas({ReplicaStatus::COMPLETE}));
+    ASSERT_EQ(part.replicas().size(), 1u);
+    const auto re_inlined =
+        reinterpret_cast<std::uintptr_t>(part.replicas().data());
+    EXPECT_GE(re_inlined, begin);
+    EXPECT_LT(re_inlined, begin + sizeof(part));
+}
+
 TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
     auto metadata = MakeEnvelope(kObjectLength,
                                  MakeDiskReplicas({ReplicaStatus::COMPLETE}));
@@ -154,6 +204,8 @@ TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
     // envelope's own operations answer with what that part holds.
     const ObjectPart& part = metadata->GetPart(0);
     EXPECT_EQ(&metadata->MutablePart(0), &part);
+    EXPECT_THROW(metadata->GetPart(1), std::out_of_range);
+    EXPECT_THROW(metadata->MutablePart(1), std::out_of_range);
     EXPECT_EQ(part.length(), kObjectLength);
     EXPECT_EQ(*part.checksum(), kChecksum);
     EXPECT_EQ(metadata->TotalLength(), part.length());
@@ -161,6 +213,19 @@ TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
     EXPECT_EQ(metadata->GetAllReplicas().data(), part.replicas().data());
     EXPECT_EQ(metadata->GetAllReplicas().size(), part.replicas().size());
     EXPECT_TRUE(metadata->HasReplica(&Replica::fn_is_completed));
+}
+
+// The first part lives in the envelope itself, so the common one-part object
+// needs no separate part array.
+TEST(EnvelopePartTest, TheFirstPartStaysInsideTheEnvelope) {
+    auto metadata = MakeEnvelope(kObjectLength,
+                                 MakeDiskReplicas({ReplicaStatus::COMPLETE}));
+
+    const auto part = reinterpret_cast<std::uintptr_t>(&metadata->GetPart(0));
+    const auto envelope_begin =
+        reinterpret_cast<std::uintptr_t>(metadata.get());
+    EXPECT_GE(part, envelope_begin);
+    EXPECT_LT(part, envelope_begin + sizeof(ObjectMetadata));
 }
 
 TEST(EnvelopePartTest, VisitsAndErasesThroughTheEnvelope) {

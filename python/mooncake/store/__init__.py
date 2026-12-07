@@ -8,6 +8,7 @@ from types import ModuleType
 
 _CPP_EXPORTS = frozenset(
     {
+        "check_dfs_mount",
         "RangedReadSnapshot",
         "ReadKeyMapping",
         "ReadComponent",

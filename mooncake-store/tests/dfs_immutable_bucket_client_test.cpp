@@ -24,12 +24,14 @@
 #include <vector>
 
 #include "client_service.h"
+#include "l4/real_client_read_internal.h"
 #include "crc_checksum.h"
 #include "../src/config/client_object_checksum_config.h"
 #include "master_metric_manager.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "test_server_helpers.h"
 #include "utils.h"
 
@@ -261,6 +263,7 @@ class DfsImmutableBucketClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
         SetEnv("MOONCAKE_DFS_ALLOCATOR", "bucket");
+        SetEnv("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
         SetEnv("MOONCAKE_DFS_BUCKET_CAPACITY", "4096");
         SetEnv("MOONCAKE_DFS_MAX_BUCKET_COUNT",
                std::to_string(MaxBucketCount()));
@@ -294,6 +297,9 @@ class DfsImmutableBucketClientTest : public ::testing::Test {
         distributed_config.alignment = 4096;
         distributed_config.bucket_capacity = 4096;
         distributed_config.max_bucket_count = MaxBucketCount();
+        // FailingBucketPosixAdapter injects failures through WriteAt; keep this
+        // suite on the buffered path so the injected failures are exercised.
+        distributed_config.direct_write_enabled = false;
         auto adapter = std::make_unique<FailingBucketPosixAdapter>();
         adapter_ = adapter.get();
         backend_ = std::make_shared<DistributedStorageBackend>(
@@ -431,7 +437,6 @@ TEST_F(DfsImmutableBucketClientTest,
     ASSERT_NE(replacement_dfs, replacement_query->replicas.end());
     const auto& replacement_descriptor = replacement_dfs->get_dfs_descriptor();
     EXPECT_NE(replacement_descriptor.shard_idx, initial_descriptor.shard_idx);
-    EXPECT_NE(replacement_descriptor.file_path, initial_descriptor.file_path);
 }
 
 TEST_F(DfsImmutableBucketClientTest, ExhaustionEvictsWholeBucketAndRetries) {
@@ -568,6 +573,7 @@ class DfsBucketClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
         SetEnv("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+        SetEnv("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
         SetEnv("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
         SetEnv("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
         SetEnv("MOONCAKE_DFS_ALIGNMENT", "4096");
@@ -609,6 +615,9 @@ class DfsBucketClientTest : public ::testing::Test {
         distributed_config_.shard_count = 1;
         distributed_config_.shard_capacity = 1024 * 1024;
         distributed_config_.batch_timeout_fixed_ms = 0;
+        // These fixtures inject failures through WriteAt/OpenFileReadWriteExisting;
+        // keep the legacy failure-path tests on the buffered write path.
+        distributed_config_.direct_write_enabled = false;
 
         auto adapter = std::make_unique<FailingBucketFsAdapter>();
         adapter_ = adapter.get();
@@ -840,6 +849,10 @@ class DfsBucketEpochClientTest : public DfsBucketClientTest {
         if (!master_.Start(
                 InProcMasterConfigBuilder().set_rpc_port(port).build()))
             return false;
+        return ReconnectClients();
+    }
+
+    bool ReconnectClients() {
         for (const auto& client : {writer_, provider_}) {
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -864,6 +877,54 @@ class DfsBucketEpochClientTest : public DfsBucketClientTest {
         DfsBucketClientTest::SetUp();
     }
 };
+
+TEST_F(DfsBucketEpochClientTest,
+       HeartbeatRefreshesIdentityAfterRootReplacementAndMasterRestart) {
+    const std::string old_key = "before_identity_recovery";
+    std::string old_value(4096, 'O');
+    std::vector<Slice> old_slices{{old_value.data(), old_value.size()}};
+    ASSERT_TRUE(writer_->Put(old_key, old_slices, DfsConfig()));
+    ASSERT_TRUE(WaitForDfsReplica(old_key));
+    auto old_query = QueryDfsOnly(old_key);
+    ASSERT_TRUE(old_query);
+    const auto old_desc = old_query->replicas[0].get_dfs_descriptor();
+    ExpectDfsValue(old_key, old_value);  // Prime both bucket FD caches.
+    const std::string old_identity = writer_->GetDfsRootIdentity();
+    const int port = master_.rpc_port();
+    ASSERT_TRUE(provider_->UnmountSegment(segment_, segment_size_));
+    master_.Stop();
+    // Retain the clients and backend, but start the master on a fresh DFS root.
+    std::filesystem::rename(root_, root_ + "_saved");
+    std::filesystem::create_directories(root_);
+    ASSERT_TRUE(
+        master_.Start(InProcMasterConfigBuilder().set_rpc_port(port).build()));
+    ASSERT_TRUE(ReconnectClients());
+    auto identity = writer_->FetchDfsRootIdentity();
+    ASSERT_TRUE(identity);
+    ASSERT_NE(old_identity, *identity);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool recovered = false;
+    do {
+        recovered = backend_->ProbeRead().has_value() &&
+                    backend_->ProbeWrite().has_value();
+        if (recovered) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_TRUE(recovered)
+        << "live client must adopt the ready master's identity";
+    ASSERT_TRUE(provider_->MountSegment(segment_, segment_size_, "tcp"));
+    const std::string key = "heartbeat_identity_recovery";
+    std::string value(4096, 'H');
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    ASSERT_TRUE(writer_->Put(key, slices, DfsConfig()));
+    ASSERT_TRUE(WaitForDfsReplica(key));
+    ExpectDfsValue(key, value);
+    auto stale = backend_->BatchRead(
+        {{old_key, old_desc, {{old_value.data(), old_value.size()}}}});
+    ASSERT_FALSE(stale[0]);
+    EXPECT_EQ(stale[0].error(), ErrorCode::DFS_STALE_HANDLE);
+}
 
 TEST_F(DfsBucketEpochClientTest,
        MasterRestartReusesBucketWithoutWaitingForHeartbeat) {
@@ -919,11 +980,14 @@ TEST_F(DfsBucketEpochClientTest,
     ASSERT_TRUE(new_query);
     const auto new_desc = new_query->replicas[0].get_dfs_descriptor();
     EXPECT_EQ(new_desc.shard_idx, old_desc.shard_idx);
-    EXPECT_EQ(new_desc.file_path, old_desc.file_path);
     EXPECT_NE(new_desc.MasterEpoch(), old_desc.MasterEpoch());
     ExpectDfsValue(key, new_value);
     // Independently verify the linked file, not the writer's cached inode.
-    std::ifstream disk(new_desc.file_path, std::ios::binary);
+    const std::string new_path =
+        root_ + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(new_desc.shard_idx) +
+        ".data";
+    std::ifstream disk(new_path, std::ios::binary);
     disk.seekg(static_cast<std::streamoff>(new_desc.offset));
     std::string on_disk(new_value.size(), '\0');
     disk.read(on_disk.data(), on_disk.size());
@@ -1058,6 +1122,49 @@ TEST_F(DfsBucketClientTest, DfsReadRetryRejectsChangedObjectView) {
     auto retry = PrepareDfsReadRetry(without_checksum, original);
     ASSERT_FALSE(retry);
     EXPECT_EQ(retry.error(), ErrorCode::DFS_STALE_HANDLE);
+}
+
+TEST_F(DfsBucketClientTest, SessionCacheRefreshChecksAllocationGeneration) {
+    const auto lease =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto make_query = [&](const std::string& path,
+                          std::optional<uint64_t> generation,
+                          int shard_idx = 0, uint64_t offset = 0,
+                          UUID epoch = UUID{1, 1}) {
+        Replica::Descriptor dfs{};
+        dfs.status = ReplicaStatus::COMPLETE;
+        DistributedFSDescriptor desc{path, offset, 4096, 4096, shard_idx};
+        desc.master_epoch = epoch;
+        desc.allocation_generation = generation;
+        dfs.descriptor_variant = std::move(desc);
+        return QueryResult({dfs}, lease, 123);
+    };
+
+    const auto base = make_query("/mnt/a/bucket_000000.data", 42);
+    // Equal non-zero generation is compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42)));
+    // Differing file_path with matching physical fields remains compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/b/bucket_000000.data", 42)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(base, make_query("", 42)));
+    // Unequal non-zero generations must be rejected.
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 43)));
+    // Legacy/zero generation on either side stays compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", std::nullopt)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 0)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        make_query("/mnt/a/bucket_000000.data", 0), base));
+    // Mismatched shard_idx, offset, or master_epoch is rejected.
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 1, 0)));
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 0, 4096)));
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 0, 0, UUID{1, 2})));
 }
 
 TEST_F(DfsBucketClientTest, StaleReadsRejectChangedObjectViewBeforeRetry) {
@@ -1209,7 +1316,10 @@ TEST_F(DfsBucketClientTest, BatchReadCrossesLeaseDeadlineAfterValidation) {
         EXPECT_EQ(results[0].error(), ErrorCode::CHECKSUM_MISMATCH);
     }
     const auto& desc = query->replicas[0].get_dfs_descriptor();
-    std::filesystem::resize_file(desc.file_path, 0);
+    const std::string bucket_path =
+        root_ + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(desc.shard_idx) + ".data";
+    std::filesystem::resize_file(bucket_path, 0);
     results = writer_->BatchGet({key}, {expiring}, batch);
     ASSERT_FALSE(results[0]);
     EXPECT_EQ(results[0].error(), ErrorCode::FILE_READ_FAIL);
@@ -2098,16 +2208,15 @@ TEST_F(DfsBucketClientTest, OpenFailuresAreRateLimitedAndRevokeEveryDfsReplica) 
     EXPECT_LE(capture.writes.load(), 1);
 }
 
-TEST_F(DfsBucketClientTest, BatchIoFailureRevokesAllKeysInMergedRun) {
+TEST_F(DfsBucketClientTest, BatchIoFailureRevokesAllKeysInBatch) {
     std::vector<std::string> keys{"bucket_mixed_ok", "bucket_mixed_fail"};
     std::vector<std::string> values{std::string(4096, 'G'),
                                     std::string(4096, 'H')};
     auto slices = MakeSlices(values);
 
-    // A merged contiguous run is one filesystem operation. If that operation
-    // fails, none of its entries is known durable, so every DFS replica in the
-    // run must be revoked.
-    adapter_->FailWriteCall(adapter_->WriteCalls() + 1);
+    // Every write in the batch fails. BatchPut reports enqueue success, but no
+    // entry is known durable, so every DFS replica must be revoked.
+    adapter_->FailAllWrites(true);
     auto results = writer_->BatchPut(keys, slices, DfsConfig());
     ASSERT_EQ(results.size(), keys.size());
     ASSERT_TRUE(results[0].has_value());
@@ -2181,7 +2290,7 @@ TEST_F(DfsBucketClientTest, UpsertKeepsSynchronousDfsSemantics) {
     ASSERT_TRUE(updated_query.has_value());
     const auto& updated_descriptor =
         updated_query->replicas[0].get_dfs_descriptor();
-    EXPECT_TRUE(updated_descriptor.file_path != initial_descriptor.file_path ||
+    EXPECT_TRUE(updated_descriptor.shard_idx != initial_descriptor.shard_idx ||
                 updated_descriptor.offset != initial_descriptor.offset);
 }
 

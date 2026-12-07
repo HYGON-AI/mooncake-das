@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ylt/struct_pack.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -18,8 +19,11 @@
 #include <utility>
 #include <vector>
 
+#include "bool_parser.h"
 #include "replica.h"
+#include "ext/dfe_loader.h"
 #include "metadata_store.h"
+#include "rpc_types.h"
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
@@ -37,7 +41,8 @@ constexpr uint64_t kBucketCapacity = 1024 * 1024;
 const std::string kTestDfsRootIdentity =
     SerializeDfsRootIdentity("dfs_backend_test", UUID{1, 2});
 
-void WriteTestDfsReadProbe(const std::string& root) {
+void WriteTestDfsReadProbe(const std::string& root,
+                           const std::string& identity = kTestDfsRootIdentity) {
     for (size_t probe_index = 0;
          probe_index < kDfsReadProbeDirectoryNames.size(); ++probe_index) {
         const std::filesystem::path directory =
@@ -46,10 +51,18 @@ void WriteTestDfsReadProbe(const std::string& root) {
         std::filesystem::create_directory(directory);
         std::ofstream output(directory / kDfsReadProbeFileName,
                              std::ios::binary | std::ios::trunc);
-        const auto contents =
-            BuildDfsReadProbeContents(kTestDfsRootIdentity, probe_index);
+        const auto contents = BuildDfsReadProbeContents(identity, probe_index);
         output.write(contents.data(), contents.size());
     }
+}
+
+// Read merging defaults to off and only an explicit enabled value turns it on;
+// the same spelling set as the provider's own boolean parser.
+bool DfsReadMergingConfigured() {
+    const char* raw = std::getenv("MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED");
+    if (raw == nullptr) return false;
+    const auto parsed = TryParseBool(raw);
+    return parsed.has_value() && *parsed;
 }
 
 // Exact pre-epoch struct_pack layouts, including the nested replica variant.
@@ -60,6 +73,32 @@ struct LegacyDfsDescriptor {
     uint64_t aligned_size = 0;
     int shard_idx = 0;
 };
+struct LegacyPingResponse {
+    ViewVersionId view_version_id;
+    ClientStatus client_status;
+};
+YLT_REFL(LegacyPingResponse, view_version_id, client_status);
+
+TEST(DfsEpochSerializationTest, PingBindingIsCompatibleWithLegacyPeers) {
+    LegacyPingResponse old{42, ClientStatus::OK};
+    auto current =
+        struct_pack::deserialize<PingResponse>(struct_pack::serialize(old));
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->view_version_id, 42u);
+    EXPECT_FALSE(current->dfs_root_binding.has_value());
+
+    current->dfs_root_binding = DfsRootBinding{kTestDfsRootIdentity, {3, 4}};
+    const auto bytes = struct_pack::serialize(*current);
+    auto legacy = struct_pack::deserialize<LegacyPingResponse>(bytes);
+    ASSERT_TRUE(legacy);
+    EXPECT_EQ(legacy->view_version_id, old.view_version_id);
+    EXPECT_EQ(legacy->client_status, old.client_status);
+    auto roundtrip = struct_pack::deserialize<PingResponse>(bytes);
+    ASSERT_TRUE(roundtrip);
+    ASSERT_TRUE(roundtrip->dfs_root_binding.has_value());
+    EXPECT_EQ(roundtrip->dfs_root_binding->identity, kTestDfsRootIdentity);
+    EXPECT_EQ(roundtrip->dfs_root_binding->epoch, (UUID{3, 4}));
+}
 struct LegacyReplicaDescriptor {
     ReplicaID id;
     std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptor,
@@ -74,6 +113,18 @@ struct LegacyMetadataPayload {
     struct_pack::compatible<std::string, 1> group_id;
     struct_pack::compatible<ObjectDataType, 1> data_type;
     struct_pack::compatible<bool, 1> hard_pinned;
+};
+struct LegacyGetReplicaListResponse {
+    std::vector<LegacyReplicaDescriptor> replicas;
+    uint64_t lease_ttl_ms{0};
+    std::optional<uint64_t> object_checksum;
+};
+struct LegacyStandbyObjectMetadata {
+    UUID client_id{0, 0};
+    uint64_t size{0};
+    std::vector<LegacyReplicaDescriptor> replicas;
+    std::string group_id;
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
 };
 
 // The checksum-and-affinity-era layout of the payload: object_checksum is v3
@@ -105,6 +156,50 @@ struct ChecksumMetadataPayload {
     struct_pack::compatible<uint64_t, 3> object_checksum;
     struct_pack::compatible<std::string, 4> residency_affinity_id;
 };
+struct ChecksumGetReplicaListResponse {
+    std::vector<ChecksumReplicaDescriptor> replicas;
+    uint64_t lease_ttl_ms{0};
+    std::optional<uint64_t> object_checksum;
+    struct_pack::compatible<std::string, 1> resolved_tenant_id;
+};
+struct ChecksumStandbyObjectMetadata {
+    UUID client_id{0, 0};
+    uint64_t size{0};
+    std::vector<ChecksumReplicaDescriptor> replicas;
+    std::string group_id;
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    struct_pack::compatible<bool, 1> hard_pinned;
+    struct_pack::compatible<std::string, 2> session_id;
+    struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+};
+
+TEST(DfsEpochSerializationTest, WireTypeCodesMatchHistoricalLayouts) {
+    EXPECT_EQ(struct_pack::get_type_code<DistributedFSDescriptor>(),
+              struct_pack::get_type_code<LegacyDfsDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<DistributedFSDescriptor>(),
+              struct_pack::get_type_code<ChecksumDfsDescriptor>());
+
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<LegacyReplicaDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<ChecksumReplicaDescriptor>());
+
+    EXPECT_EQ(struct_pack::get_type_code<GetReplicaListResponse>(),
+              struct_pack::get_type_code<LegacyGetReplicaListResponse>());
+    EXPECT_EQ(struct_pack::get_type_code<GetReplicaListResponse>(),
+              struct_pack::get_type_code<ChecksumGetReplicaListResponse>());
+
+    EXPECT_EQ(struct_pack::get_type_code<MetadataPayload>(),
+              struct_pack::get_type_code<LegacyMetadataPayload>());
+    EXPECT_EQ(struct_pack::get_type_code<MetadataPayload>(),
+              struct_pack::get_type_code<ChecksumMetadataPayload>());
+
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectMetadata>(),
+              struct_pack::get_type_code<LegacyStandbyObjectMetadata>());
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectMetadata>(),
+              struct_pack::get_type_code<ChecksumStandbyObjectMetadata>());
+}
 
 // allocation_generation must not share a compatible version with a sibling
 // field of the enclosing payload. struct_pack collects compatible versions
@@ -123,8 +218,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
     ChecksumReplicaDescriptor old_replica;
     old_replica.id = 3;
     old_replica.status = ReplicaStatus::COMPLETE;
-    old_replica.descriptor_variant =
-        ChecksumDfsDescriptor{"/dfs/bucket_1.data", 4096, 4096, 4096, 1, {}};
+    old_replica.descriptor_variant = ChecksumDfsDescriptor{
+        "/dfs/bucket_1.data", 4096, 4096, 4096, 1, {}};
     old.replicas.push_back(old_replica);
 
     auto current = struct_pack::deserialize<MetadataPayload>(
@@ -135,6 +230,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
     EXPECT_EQ(current->session_id.value_or(""), "session-x");
     ASSERT_EQ(current->replicas.size(), 1u);
     ASSERT_TRUE(current->replicas[0].is_dfs_replica());
+    EXPECT_EQ(current->replicas[0].get_dfs_descriptor().file_path,
+              "/dfs/bucket_1.data");
     // The old allocation never had an identity; it must read back as absent,
     // not as some unrelated field's value.
     EXPECT_FALSE(current->replicas[0].get_dfs_descriptor()
@@ -162,6 +259,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
         struct_pack::serialize(*current));
     ASSERT_TRUE(roundtrip.has_value());
     ASSERT_EQ(roundtrip->replicas.size(), 1u);
+    EXPECT_EQ(roundtrip->replicas[0].get_dfs_descriptor().file_path,
+              "/dfs/bucket_1.data");
     EXPECT_EQ(roundtrip->replicas[0].get_dfs_descriptor()
                   .allocation_generation.value_or(0),
               77u);
@@ -193,6 +292,7 @@ TEST(DfsEpochSerializationTest, OldAndNewOplogPayloadsRemainReadable) {
         EXPECT_EQ(current->group_id.value_or(""), "tenant-group");
         if (dfs) {
             auto& descriptor = current->replicas[0].get_dfs_descriptor();
+            EXPECT_EQ(descriptor.file_path, "/dfs/bucket_0.data");
             EXPECT_EQ(descriptor.MasterEpoch(), UUID{});
             descriptor.master_epoch = UUID{9, 10};
         }
@@ -205,10 +305,10 @@ TEST(DfsEpochSerializationTest, OldAndNewOplogPayloadsRemainReadable) {
                   dfs ? 4u : 0u);
         EXPECT_EQ(restored->size, old.size);
         if (dfs) {
-            EXPECT_EQ(std::get<LegacyDfsDescriptor>(
-                          restored->replicas[0].descriptor_variant)
-                          .offset,
-                      8192u);
+            const auto& restored_dfs = std::get<LegacyDfsDescriptor>(
+                restored->replicas[0].descriptor_variant);
+            EXPECT_EQ(restored_dfs.file_path, "/dfs/bucket_0.data");
+            EXPECT_EQ(restored_dfs.offset, 8192u);
         }
     }
 }
@@ -370,6 +470,52 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
     std::atomic<size_t> short_write_bytes_{0};
 };
 
+// Counts direct-write opens and writes, and can force the direct open to fail
+// as an unsupported adapter would, to exercise the failure path.
+//
+// The "direct" handle here is a normal buffered fd on purpose: this suite only
+// verifies the backend's routing and fallback logic, and real O_DIRECT is not
+// available everywhere (e.g. macOS), so using it would make the assertions
+// platform-dependent.
+class DirectWriteTrackingAdapter : public PosixFsAdapter {
+   public:
+    void DisableDirectWriteOpen() { direct_write_disabled_.store(true); }
+    int DirectWriteOpens() const { return direct_write_opens_.load(); }
+    int DirectWriteCalls() const { return direct_write_calls_.load(); }
+    int BufferedWriteCalls() const { return buffered_write_calls_.load(); }
+
+    tl::expected<int, ErrorCode> OpenFileDirectReadWriteExisting(
+        const std::string& path) override {
+        ++direct_write_opens_;
+        if (direct_write_disabled_.load()) {
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
+        return PosixFsAdapter::OpenFileReadWriteExisting(path);
+    }
+
+    tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
+                                                  int iovcnt,
+                                                  int64_t offset) override {
+        ++direct_write_calls_;
+        // Route through the buffered write: the fd is not really O_DIRECT, but
+        // the backend still treats it as a direct target.
+        return PosixFsAdapter::WriteAt(fd, iov, iovcnt, offset);
+    }
+
+    tl::expected<size_t, ErrorCode> WriteAt(int fd, const iovec* iov,
+                                            int iovcnt,
+                                            int64_t offset) override {
+        ++buffered_write_calls_;
+        return PosixFsAdapter::WriteAt(fd, iov, iovcnt, offset);
+    }
+
+   private:
+    std::atomic<bool> direct_write_disabled_{false};
+    std::atomic<int> direct_write_opens_{0};
+    std::atomic<int> direct_write_calls_{0};
+    std::atomic<int> buffered_write_calls_{0};
+};
+
 DistributedStorageConfig MakeBucketConfig(const std::string& fsdir) {
     DistributedStorageConfig config;
     config.fsdir = fsdir;
@@ -378,15 +524,17 @@ DistributedStorageConfig MakeBucketConfig(const std::string& fsdir) {
     config.bucket_capacity = kBucketCapacity;
     config.max_bucket_count = 16;
     config.alignment = kAlignment;
-    // Keep the legacy contiguous layout: these tests assert per-object offsets
-    // and merged-read task counts, which a nonzero batch boundary would change.
-    config.bucket_batch_alignment = 0;
+    // Recovery must be on for the restart/recovery cases in this suite.
+    config.bucket_recovery_enabled = true;
     config.single_tenant = true;
     config.eviction_enabled = false;
     config.deferred_free_duration = std::chrono::seconds(0);
     config.eviction_check_interval = std::chrono::seconds(1);
     config.shard_count = 1;
     config.shard_capacity = kBucketCapacity;
+    // Fault-injection adapters override WriteAt/OpenFileReadWriteExisting; keep
+    // those tests on the buffered path so injected failures stay observable.
+    config.direct_write_enabled = false;
     return config;
 }
 
@@ -452,12 +600,85 @@ class DfsBucketBackendTest : public ::testing::Test {
         return out;
     }
 
+    std::string BucketDataFile(int64_t bucket_id) const {
+        return tmp_->file(
+            "bucket_" + ImmutableBucketAllocator::FormatBucketId(bucket_id) +
+            ".data");
+    }
+
     std::unique_ptr<BucketTempDir> tmp_;
     DistributedStorageConfig config_;
     std::unique_ptr<ImmutableBucketAllocator> allocator_;
     std::shared_ptr<DistributedStorageBackend> backend_;
     FaultyPosixFsAdapter* adapter_ = nullptr;
 };
+
+TEST_F(DfsBucketBackendTest, HeartbeatBindingKeepsMountAndCachedEpochChecks) {
+    const std::string key = "identity_binding";
+    const std::string value(4096, 'A');
+    auto desc = WriteObject(key, value);
+    UUID epoch{9, 1};
+    backend_->SetMasterEpochProvider(
+        [&]() -> tl::expected<UUID, ErrorCode> { return epoch; });
+    ASSERT_TRUE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    desc.master_epoch = epoch;
+    EXPECT_EQ(ReadObject(key, desc), value);
+
+    const DfsRootBinding next{
+        SerializeDfsRootIdentity("dfs_backend_test", UUID{5, 6}), {9, 2}};
+    // A stalled bucket operation must not stall the liveness/Ping publisher.
+    auto held = backend_->AcquireBucketEpoch(epoch);
+    ASSERT_TRUE(held);
+    auto publish = std::async(std::launch::async, [&] {
+        return backend_->UpdateDfsRootBinding(next);
+    });
+    const auto status = publish.wait_for(std::chrono::seconds(1));
+    held->unlock();
+    ASSERT_EQ(status, std::future_status::ready);
+    ASSERT_TRUE(publish.get());
+    epoch = next.epoch;
+    EXPECT_FALSE(backend_->ProbeRead());  // Local mount still contains A.
+    EXPECT_FALSE(backend_->ProbeWrite());
+    const int writes = adapter_->WriteCalls();
+    auto stale = backend_->BatchWrite(
+        {{key, desc, {{const_cast<char*>(value.data()), value.size()}}}});
+    ASSERT_FALSE(stale[0]);
+    EXPECT_EQ(stale[0].error(), ErrorCode::DFS_STALE_HANDLE);
+    EXPECT_EQ(adapter_->WriteCalls(), writes);
+
+    const auto wrong_mount =
+        SerializeDfsRootIdentity("dfs_backend_test", UUID{7, 8});
+    WriteTestDfsRootIdentity(tmp_->path(), wrong_mount);
+    WriteTestDfsReadProbe(tmp_->path(), wrong_mount);
+    EXPECT_FALSE(backend_->ProbeRead());
+    EXPECT_FALSE(backend_->ProbeWrite());
+    std::ifstream marker(tmp_->file(kDfsRootIdentityFileName));
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(marker), {}),
+              wrong_mount);  // The client must not rewrite an unexpected root.
+
+    WriteTestDfsRootIdentity(tmp_->path(), next.identity);
+    WriteTestDfsReadProbe(tmp_->path(), next.identity);
+    EXPECT_TRUE(backend_->ProbeRead());
+    EXPECT_TRUE(backend_->ProbeWrite());
+    desc.master_epoch = epoch;
+    auto write = backend_->BatchWrite(
+        {{key, desc, {{const_cast<char*>(value.data()), value.size()}}}});
+    ASSERT_TRUE(write[0]);
+    EXPECT_EQ(ReadObject(key, desc), value);
+}
+
+TEST_F(DfsBucketBackendTest, InvalidHeartbeatBindingDoesNotReplaceIdentity) {
+    const UUID epoch{8, 1};
+    ASSERT_TRUE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    EXPECT_TRUE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    EXPECT_FALSE(backend_->UpdateDfsRootBinding({"malformed", {8, 2}}));
+    EXPECT_FALSE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, {}}));
+    EXPECT_FALSE(backend_->UpdateDfsRootBinding(
+        {SerializeDfsRootIdentity("different_cluster", {3, 4}), {8, 2}}));
+    EXPECT_FALSE(backend_->UpdateDfsRootBinding(
+        {SerializeDfsRootIdentity("dfs_backend_test", {3, 4}), epoch}));
+    EXPECT_TRUE(backend_->ProbeWrite());
+}
 
 TEST_F(DfsBucketBackendTest, WriteThenReadRoundTrip) {
     const std::string key = "roundtrip_key";
@@ -471,7 +692,6 @@ TEST_F(DfsBucketBackendTest, RangeReadPreservesSliceBoundariesWithMergeEnabled) 
     const std::string key = "range_window";
     const std::string value = "0123456789abcdef";
     const auto desc = WriteObject(key, value);
-    config_.batch_read_merge_enabled = true;
     FileStorageConfig file_config;
     auto backend = MakeTestBackend(file_config, config_,
                                    std::make_unique<PosixFsAdapter>());
@@ -498,7 +718,8 @@ TEST_F(DfsBucketBackendTest, RangeReadRejectsOverflowAndTruncatedWholeObject) {
     EXPECT_EQ(out, "????");
 
     // The requested prefix still exists; the missing tail must invalidate it.
-    std::filesystem::resize_file(desc.file_path, desc.offset + 8);
+    std::filesystem::resize_file(BucketDataFile(desc.shard_idx),
+                                 desc.offset + 8);
     results = backend_->BatchRead(
         {{key, desc, {{out.data(), out.size()}}, nullptr, 0, true}});
     ASSERT_EQ(results.size(), 1u);
@@ -510,11 +731,12 @@ TEST_F(DfsBucketBackendTest, RangeReadRejectsOverflowAndTruncatedWholeObject) {
 TEST_F(DfsBucketBackendTest, CleanupDropsMissingInactiveBucketWithoutRecreatingIt) {
     const std::string value(4096, 'C');
     auto desc = WriteObject("cleanup_missing", value);
+    const std::string data_path = BucketDataFile(desc.shard_idx);
     auto cleanup = backend_->CleanupStaleBucketFds({});
     ASSERT_TRUE(cleanup.has_value());
     EXPECT_EQ(*cleanup, 0u);  // A path that still exists keeps its handle.
 
-    ASSERT_TRUE(std::filesystem::remove(desc.file_path));
+    ASSERT_TRUE(std::filesystem::remove(data_path));
     cleanup = backend_->CleanupStaleBucketFds({desc.shard_idx});
     ASSERT_TRUE(cleanup.has_value());
     EXPECT_EQ(*cleanup, 0u);  // An active snapshot entry is not a candidate.
@@ -527,17 +749,18 @@ TEST_F(DfsBucketBackendTest, CleanupDropsMissingInactiveBucketWithoutRecreatingI
           {{const_cast<char*>(value.data()), value.size()}}}});
     ASSERT_EQ(writes.size(), 1u);
     EXPECT_FALSE(writes[0].has_value());
-    EXPECT_FALSE(std::filesystem::exists(desc.file_path));
+    EXPECT_FALSE(std::filesystem::exists(data_path));
 }
 
 TEST_F(DfsBucketBackendTest, EpochInvalidationReopensReusedBucketPath) {
     const std::string old_value(4096, 'O');
     const std::string new_value(4096, 'N');
     auto desc = WriteObject("epoch_reuse", old_value);
+    const std::string data_path = BucketDataFile(desc.shard_idx);
     EXPECT_EQ(ReadObject("epoch_reuse", desc), old_value);
-    std::filesystem::rename(desc.file_path, desc.file_path + ".old");
+    std::filesystem::rename(data_path, data_path + ".old");
     {
-        std::ofstream replacement(desc.file_path, std::ios::binary);
+        std::ofstream replacement(data_path, std::ios::binary);
         replacement.seekp(static_cast<std::streamoff>(desc.offset));
         replacement.write(new_value.data(), new_value.size());
         ASSERT_TRUE(replacement.good());
@@ -550,11 +773,87 @@ TEST_F(DfsBucketBackendTest, EpochInvalidationReopensReusedBucketPath) {
     EXPECT_EQ(ReadObject("epoch_reuse", desc), new_value);
 }
 
+TEST_F(DfsBucketBackendTest,
+       EpochChangeRefreshesSymlinkRootBeforeReadAndWrite) {
+    const std::string key = "symlink_epoch";
+    const std::string old_value(4096, 'O');
+    const std::string new_value(4096, 'N');
+    auto desc = WriteObject(key, old_value);
+    const auto bucket_name = std::filesystem::path(desc.file_path).filename();
+    BucketTempDir replacement("dfs_bucket_symlink_replacement");
+    BucketTempDir links("dfs_bucket_symlink_links");
+    const auto alias = links.file("current");
+    std::filesystem::create_directory_symlink(tmp_->path(), alias);
+    std::filesystem::copy_file(
+        desc.file_path,
+        std::filesystem::path(replacement.path()) / bucket_name);
+    const auto new_identity =
+        SerializeDfsRootIdentity("dfs_backend_test", UUID{7, 8});
+    WriteTestDfsRootIdentity(replacement.path(), new_identity);
+    WriteTestDfsReadProbe(replacement.path(), new_identity);
+
+    auto config = config_;
+    config.fsdir = alias;
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = alias;
+    auto adapter = std::make_unique<FaultyPosixFsAdapter>();
+    adapter_ = adapter.get();
+    backend_ = MakeTestBackend(file_config, config, std::move(adapter));
+    ASSERT_TRUE(backend_->Init());
+    UUID epoch{4, 1};
+    backend_->SetMasterEpochProvider(
+        [&]() -> tl::expected<UUID, ErrorCode> { return epoch; });
+    ASSERT_TRUE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    desc.file_path = (std::filesystem::path(alias) / bucket_name).string();
+    desc.master_epoch = epoch;
+    auto write = [&](const DistributedFSDescriptor& target,
+                     const std::string& value) {
+        return backend_->BatchWrite(
+            {{key, target, {{const_cast<char*>(value.data()), value.size()}}}});
+    };
+    auto old_write = write(desc, old_value);
+    ASSERT_EQ(old_write.size(), 1u);
+    ASSERT_TRUE(old_write[0]);
+    EXPECT_EQ(ReadObject(key, desc), old_value);
+
+    ASSERT_TRUE(std::filesystem::remove(alias));
+    std::filesystem::create_directory_symlink(replacement.path(), alias);
+    epoch = UUID{4, 2};
+    ASSERT_TRUE(backend_->UpdateDfsRootBinding({new_identity, epoch}));
+    ASSERT_TRUE(backend_->ProbeRead());
+    auto next = desc;
+    next.master_epoch = epoch;
+    auto new_write = write(next, new_value);
+    ASSERT_EQ(new_write.size(), 1u);
+    ASSERT_TRUE(new_write[0]);
+    EXPECT_EQ(ReadObject(key, next), new_value);
+
+    // Read each physical directory directly: a backend round trip alone could
+    // succeed even if both operations incorrectly used the old directory.
+    for (const auto& [root, expected] :
+         std::vector<std::pair<std::string, std::string>>{
+             {tmp_->path(), old_value}, {replacement.path(), new_value}}) {
+        std::ifstream disk(std::filesystem::path(root) / bucket_name,
+                           std::ios::binary);
+        disk.seekg(static_cast<std::streamoff>(desc.offset));
+        std::string bytes(expected.size(), '\0');
+        disk.read(bytes.data(), bytes.size());
+        ASSERT_TRUE(disk.good()) << root;
+        EXPECT_EQ(bytes, expected) << root;
+    }
+    auto stale = write(desc, old_value);
+    ASSERT_EQ(stale.size(), 1u);
+    ASSERT_FALSE(stale[0]);
+    EXPECT_EQ(stale[0].error(), ErrorCode::DFS_STALE_HANDLE);
+}
+
 TEST_F(DfsBucketBackendTest, MasterEpochReopensReusedBucketBeforeReadAndWrite) {
     const std::string key = "epoch_trigger";
     const std::string old_value(4096, 'O');
     const std::string new_value(4096, 'N');
     auto old_desc = WriteObject(key, old_value);
+    const std::string data_path = BucketDataFile(old_desc.shard_idx);
     UUID current_epoch{1, 1};
     size_t confirmations = 0;
     backend_->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
@@ -575,9 +874,9 @@ TEST_F(DfsBucketBackendTest, MasterEpochReopensReusedBucketBeforeReadAndWrite) {
     EXPECT_EQ(confirmations, cached_confirmations);
 
     // Both cached handle types still refer to the unlinked old inode.
-    ASSERT_TRUE(std::filesystem::remove(old_desc.file_path));
+    ASSERT_TRUE(std::filesystem::remove(data_path));
     {
-        std::ofstream replacement(old_desc.file_path, std::ios::binary);
+        std::ofstream replacement(data_path, std::ios::binary);
         replacement.seekp(static_cast<std::streamoff>(kBucketCapacity - 1));
         replacement.put('\0');
         ASSERT_TRUE(replacement.good());
@@ -588,7 +887,7 @@ TEST_F(DfsBucketBackendTest, MasterEpochReopensReusedBucketBeforeReadAndWrite) {
     ASSERT_TRUE(write(new_desc, new_value)[0]);
     EXPECT_EQ(ReadObject(key, new_desc), new_value);
 
-    std::ifstream disk(new_desc.file_path, std::ios::binary);
+    std::ifstream disk(data_path, std::ios::binary);
     disk.seekg(static_cast<std::streamoff>(new_desc.offset));
     std::string on_disk(new_value.size(), '\0');
     disk.read(on_disk.data(), on_disk.size());
@@ -613,15 +912,16 @@ TEST_F(DfsBucketBackendTest, OldEpochCannotFirstOpenRecreatedBucket) {
     const std::string old_value(4096, 'O');
     const std::string new_value(4096, 'N');
     auto old_desc = WriteObject(key, old_value);
+    const std::string data_path = BucketDataFile(old_desc.shard_idx);
     UUID current_epoch{2, 1};
     backend_->SetMasterEpochProvider(
         [&]() -> tl::expected<UUID, ErrorCode> { return current_epoch; });
     old_desc.master_epoch = current_epoch;
     EXPECT_EQ(ReadObject(key, old_desc), old_value);
     ASSERT_TRUE(backend_->InvalidateAllBucketFds());
-    ASSERT_TRUE(std::filesystem::remove(old_desc.file_path));
+    ASSERT_TRUE(std::filesystem::remove(data_path));
     {
-        std::ofstream replacement(old_desc.file_path, std::ios::binary);
+        std::ofstream replacement(data_path, std::ios::binary);
         replacement.seekp(static_cast<std::streamoff>(old_desc.offset));
         replacement.write(new_value.data(), new_value.size());
         ASSERT_TRUE(replacement.good());
@@ -804,7 +1104,7 @@ TEST_F(DfsBucketBackendTest, WrittenEntryContainsOnlyObjectAndPadding) {
 
     const uint64_t entry_start = desc.offset;
     EXPECT_EQ(entry_start % kAlignment, 0u);
-    const int fd = ::open(desc.file_path.c_str(), O_RDONLY);
+    const int fd = ::open(BucketDataFile(desc.shard_idx).c_str(), O_RDONLY);
     ASSERT_GE(fd, 0);
     std::vector<char> buffer(desc.aligned_size, '\0');
     ASSERT_EQ(::pread(fd, buffer.data(), buffer.size(),
@@ -992,39 +1292,30 @@ TEST_F(DfsBucketBackendTest, LargeBucketIdIsAddressable) {
     EXPECT_EQ(out, value);
 }
 
-TEST_F(DfsBucketBackendTest, RejectsDescriptorOutsideDfsRoot) {
-    const std::string key = "escape_key";
+TEST_F(DfsBucketBackendTest, RejectsInvalidAndMissingBucketId) {
+    const std::string key = "bad_bucket_id";
     const std::string value(100, 'E');
     auto desc = WriteObject(key, value);
 
-    // A descriptor pointing outside the configured root must be refused before
-    // any file is opened, even if it names a plausible bucket file.
-    auto escaped = desc;
-    escaped.file_path = tmp_->path() + "/../bucket_" +
-                        ImmutableBucketAllocator::FormatBucketId(0) + ".data";
+    auto negative_id = desc;
+    negative_id.shard_idx = -1;
     std::string out(value.size(), '\0');
     std::vector<Slice> slices{{out.data(), out.size()}};
-    auto results = backend_->BatchRead({{key, escaped, slices}});
-    ASSERT_EQ(results.size(), 1u);
-    ASSERT_FALSE(results[0].has_value());
-    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
-}
+    auto negative_results = backend_->BatchRead({{key, negative_id, slices}});
+    ASSERT_EQ(negative_results.size(), 1u);
+    ASSERT_FALSE(negative_results[0].has_value());
+    EXPECT_EQ(negative_results[0].error(), ErrorCode::INVALID_PARAMS);
 
-TEST_F(DfsBucketBackendTest, RejectsMismatchedBucketFileName) {
-    const std::string key = "mismatch_key";
-    const std::string value(100, 'M');
-    auto desc = WriteObject(key, value);
-
-    // The path must name the bucket the descriptor claims.
-    auto wrong_name = desc;
-    wrong_name.file_path = tmp_->file(
-        "bucket_" + ImmutableBucketAllocator::FormatBucketId(99) + ".data");
-    std::string out(value.size(), '\0');
-    std::vector<Slice> slices{{out.data(), out.size()}};
-    auto results = backend_->BatchRead({{key, wrong_name, slices}});
-    ASSERT_EQ(results.size(), 1u);
-    ASSERT_FALSE(results[0].has_value());
-    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
+    // A bucket id whose data file does not exist must fail without creating it.
+    auto missing_id = desc;
+    missing_id.shard_idx = 99;
+    const std::string missing_path = BucketDataFile(missing_id.shard_idx);
+    ASSERT_FALSE(std::filesystem::exists(missing_path));
+    auto missing_results = backend_->BatchRead({{key, missing_id, slices}});
+    ASSERT_EQ(missing_results.size(), 1u);
+    ASSERT_FALSE(missing_results[0].has_value());
+    EXPECT_EQ(missing_results[0].error(), ErrorCode::FILE_NOT_FOUND);
+    EXPECT_FALSE(std::filesystem::exists(missing_path));
 }
 
 TEST_F(DfsBucketBackendTest, RejectsInconsistentDescriptors) {
@@ -1179,7 +1470,6 @@ TEST_F(DfsBucketBackendTest, UninitializedBackendFailsEveryRequest) {
     // Deliberately not Init()ed.
 
     DistributedFSDescriptor desc;
-    desc.file_path = tmp_->file("bucket_000000.data");
     desc.offset = 12;
     desc.object_size = 4;
     desc.aligned_size = kAlignment;
@@ -1290,6 +1580,210 @@ TEST(DistributedStorageBackendRootTest,
               1);
 }
 
+// Exercises the direct-write path end to end: a DIO-enabled POSIX bucket config
+// must route writes through DirectWriteAt, and direct-open failure must fail the
+// write instead of falling back to buffered I/O.
+class DfsBucketDirectWriteTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        tmp_ = std::make_unique<BucketTempDir>("dfs_bucket_direct_write");
+        config_ = MakeBucketConfig(tmp_->path());
+        config_.direct_write_enabled = true;
+
+        allocator_ = std::make_unique<ImmutableBucketAllocator>();
+        ASSERT_TRUE(allocator_->Init(config_).has_value());
+
+        FileStorageConfig file_config;
+        file_config.storage_backend_type = StorageBackendType::kDistributed;
+        file_config.storage_filepath = tmp_->path();
+
+        auto adapter = std::make_unique<DirectWriteTrackingAdapter>();
+        adapter_ = adapter.get();
+        backend_ = MakeTestBackend(file_config, config_, std::move(adapter));
+        ASSERT_TRUE(backend_->Init().has_value());
+    }
+
+    void TearDown() override {
+        backend_.reset();
+        allocator_.reset();
+        tmp_.reset();
+    }
+
+    DistributedFSDescriptor WriteObject(const std::string& key,
+                                        const std::string& value) {
+        auto desc = allocator_->Allocate(key, value.size());
+        EXPECT_TRUE(desc.has_value());
+        if (!desc) return {};
+        std::vector<Slice> slices{
+            {const_cast<char*>(value.data()), value.size()}};
+        auto results = backend_->BatchWrite({{key, *desc, slices}});
+        EXPECT_EQ(results.size(), 1u);
+        EXPECT_TRUE(results[0].has_value());
+        EXPECT_TRUE(allocator_->MarkCommitted(key, *desc));
+        return *desc;
+    }
+
+    std::string ReadObject(const std::string& key,
+                           const DistributedFSDescriptor& desc) {
+        std::string out(desc.object_size, '\0');
+        std::vector<Slice> slices{{out.data(), out.size()}};
+        auto results = backend_->BatchRead({{key, desc, slices}});
+        EXPECT_EQ(results.size(), 1u);
+        EXPECT_TRUE(results[0].has_value());
+        return out;
+    }
+
+    std::unique_ptr<BucketTempDir> tmp_;
+    DistributedStorageConfig config_;
+    std::unique_ptr<ImmutableBucketAllocator> allocator_;
+    std::shared_ptr<DistributedStorageBackend> backend_;
+    DirectWriteTrackingAdapter* adapter_ = nullptr;
+};
+
+TEST_F(DfsBucketDirectWriteTest, WritesThroughDirectHandleAndReadsBack) {
+    const std::string key = "direct_write_roundtrip";
+    const std::string value(4096, 'D');
+    const auto desc = WriteObject(key, value);
+    ASSERT_EQ(desc.object_size, value.size());
+
+    EXPECT_GT(adapter_->DirectWriteCalls(), 0);
+    EXPECT_EQ(adapter_->BufferedWriteCalls(), 0);
+    EXPECT_EQ(ReadObject(key, desc), value);
+}
+
+TEST_F(DfsBucketDirectWriteTest, FailsWhenDirectUnsupported) {
+    adapter_->DisableDirectWriteOpen();
+
+    const std::string key = "direct_write_unsupported";
+    const std::string value(4096, 'F');
+    auto desc = allocator_->Allocate(key, value.size());
+    ASSERT_TRUE(desc.has_value());
+    std::vector<Slice> slices{
+        {const_cast<char*>(value.data()), value.size()}};
+    auto results = backend_->BatchWrite({{key, *desc, slices}});
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_FALSE(results[0].has_value());
+    EXPECT_EQ(results[0].error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(adapter_->DirectWriteCalls(), 0);
+    EXPECT_EQ(adapter_->BufferedWriteCalls(), 0);
+
+    // Direct-open failure is not latched: every request fails fast and tells
+    // the operator to disable DIO and restart the client.
+    const int opens_after_first = adapter_->DirectWriteOpens();
+    auto second_desc = allocator_->Allocate("direct_write_unsupported_2",
+                                            value.size());
+    ASSERT_TRUE(second_desc.has_value());
+    results = backend_->BatchWrite({{"direct_write_unsupported_2", *second_desc,
+                                      slices}});
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_FALSE(results[0].has_value());
+    EXPECT_EQ(results[0].error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_GT(adapter_->DirectWriteOpens(), opens_after_first);
+}
+
+namespace {
+
+class InitTrackingPosixAdapter : public PosixFsAdapter {
+   public:
+    tl::expected<void, ErrorCode> Init(const std::string& root) override {
+        if (before_init) before_init();
+        return PosixFsAdapter::Init(root);
+    }
+
+    tl::expected<size_t, ErrorCode> ReadFile(const std::string& path,
+                                             void* data, size_t size) override {
+        ++read_calls;
+        return PosixFsAdapter::ReadFile(path, data, size);
+    }
+
+    std::function<void()> before_init;
+    std::atomic<int> read_calls{0};
+};
+
+}  // namespace
+
+TEST(DistributedStorageBackendRootTest,
+     SnapshotEpochAfterFailedInitializationDoesNotAccessAdapter) {
+    BucketTempDir root("dfs_snapshot_failed_init");
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    auto adapter = std::make_unique<InitTrackingPosixAdapter>();
+    auto* tracked = adapter.get();
+    DistributedStorageBackend backend(file_config, config, std::move(adapter));
+    const UUID epoch{8, 1};
+    int confirmations = 0;
+    backend.SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        ++confirmations;
+        return epoch;
+    });
+
+    EXPECT_FALSE(backend.Init());  // Master has not published an identity yet.
+    ASSERT_FALSE(backend.IsInitialized());
+    ASSERT_TRUE(backend.UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    const int reads = tracked->read_calls.load();
+    // The DFS heartbeat calls this directly when a snapshot arrives.
+    auto guard = backend.AcquireBucketEpoch(epoch);
+    ASSERT_FALSE(guard);
+    EXPECT_EQ(guard.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_EQ(confirmations, 0);
+    EXPECT_EQ(tracked->read_calls.load(), reads);
+    EXPECT_FALSE(backend.IsInitialized());
+
+    ASSERT_TRUE(backend.ProbeWrite());
+    EXPECT_TRUE(backend.AcquireBucketEpoch(epoch));
+    EXPECT_EQ(confirmations, 1);
+}
+
+TEST(DistributedStorageBackendRootTest,
+     SnapshotEpochDuringProbeInitializationWaitsForReadyBackend) {
+    BucketTempDir root("dfs_snapshot_probe_init");
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    auto adapter = std::make_unique<InitTrackingPosixAdapter>();
+    auto* tracked = adapter.get();
+    DistributedStorageBackend backend(file_config, config, std::move(adapter));
+    EXPECT_FALSE(backend.Init());
+    const UUID epoch{8, 2};
+    int confirmations = 0;
+    backend.SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        ++confirmations;
+        return epoch;
+    });
+    ASSERT_TRUE(backend.UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    WriteTestDfsReadProbe(root.path());
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    tracked->before_init = [&] {
+        entered.set_value();
+        released.wait();
+    };
+    auto probe =
+        std::async(std::launch::async, [&] { return backend.ProbeRead(); });
+    const auto status = entered.get_future().wait_for(std::chrono::seconds(2));
+    const int reads = tracked->read_calls.load();
+    EXPECT_FALSE(backend.IsInitialized());
+    auto snapshot = backend.AcquireBucketEpoch(epoch);
+    EXPECT_FALSE(snapshot);
+    if (!snapshot) {
+        EXPECT_EQ(snapshot.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    // Drop the snapshot guard before resuming the probe.
+    if (snapshot) snapshot->unlock();
+    EXPECT_EQ(confirmations, 0);
+    EXPECT_EQ(tracked->read_calls.load(), reads);
+    release.set_value();
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_TRUE(probe.get());
+    EXPECT_TRUE(backend.IsInitialized());
+    EXPECT_TRUE(backend.AcquireBucketEpoch(epoch));
+    EXPECT_EQ(confirmations, 1);
+}
+
 TEST(DistributedStorageBackendRootTest,
      ProbeRefreshesEmptyStartupIdentityAndKeepsMountValidation) {
     BucketTempDir root("dfs_bucket_empty_identity_retry");
@@ -1362,8 +1856,7 @@ TEST(DistributedStorageBackendRootTest,
     ASSERT_FALSE(write_probe.has_value());
     EXPECT_EQ(write_probe.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
-    DistributedFSDescriptor descriptor{
-        root + "/bucket_000000.data", 0, 4, kAlignment, 0};
+    DistributedFSDescriptor descriptor{{}, 0, 4, kAlignment, 0};
     std::string value = "data";
     auto write_results = backend.BatchWrite(
         {{"marker_gate", descriptor, {{value.data(), value.size()}}}});
@@ -1385,7 +1878,11 @@ TEST(DistributedStorageBackendRootTest,
     ASSERT_TRUE(backend.ProbeWrite().has_value());
     ASSERT_TRUE(backend.ProbeRead().has_value());
     // The master allocator must create the bucket before a client can write it.
-    std::ofstream(descriptor.file_path, std::ios::binary).close();
+    const std::string bucket_path =
+        root + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(descriptor.shard_idx) +
+        ".data";
+    std::ofstream(bucket_path, std::ios::binary).close();
     write_results = backend.BatchWrite(
         {{"marker_gate", descriptor, {{value.data(), value.size()}}}});
     ASSERT_EQ(write_results.size(), 1u);
@@ -1747,9 +2244,8 @@ TEST_F(DfsBucketBackendTest, ContiguousEntriesAreMerged) {
         descriptors.push_back(*desc);
     }
 
-    // Reopen with the optional merged-read path enabled so this test exercises
-    // extraction from a combined [object][padding] window.
-    config_.batch_read_merge_enabled = true;
+    // Reopen so this test exercises extraction from a combined
+    // [object][padding] window.
     FileStorageConfig file_config;
     file_config.storage_backend_type = StorageBackendType::kDistributed;
     file_config.storage_filepath = tmp_->path();
@@ -1773,7 +2269,7 @@ TEST_F(DfsBucketBackendTest, ContiguousEntriesAreMerged) {
         reads.push_back({keys[i], descriptors[i], read_slices[i]});
     }
 
-    // Use default parallel read threads
+    // Batch read through the default path.
     auto read_results = backend_->BatchRead(reads);
     ASSERT_EQ(read_results.size(), reads.size());
     for (size_t i = 0; i < read_results.size(); ++i) {
@@ -1782,8 +2278,8 @@ TEST_F(DfsBucketBackendTest, ContiguousEntriesAreMerged) {
     }
 }
 
-TEST_F(DfsBucketBackendTest, BatchReadWithDifferentThreadCounts) {
-    // Test BatchRead behavior with different thread count configurations
+TEST_F(DfsBucketBackendTest, BatchReadAcrossMultipleBuckets) {
+    // Batch read many objects spread across multiple buckets.
     constexpr size_t kNumEntries = 20;
     std::vector<std::string> keys;
     std::vector<std::string> values;
@@ -1808,42 +2304,27 @@ TEST_F(DfsBucketBackendTest, BatchReadWithDifferentThreadCounts) {
         descriptors.push_back(*desc);
     }
 
-    // Test different batch_read_threads configurations
-    std::vector<int> thread_counts{1, 2, 4, 8};
-    for (int threads : thread_counts) {
-        config_.batch_read_threads = threads;
+    // Batch read
+    std::vector<std::string> outputs;
+    std::vector<std::vector<Slice>> read_slices;
+    std::vector<DfsReadRequest> reads;
+    outputs.reserve(keys.size());
+    read_slices.resize(keys.size());
 
-        // Recreate backend to apply new configuration
-        FileStorageConfig file_config;
-        file_config.storage_backend_type = StorageBackendType::kDistributed;
-        file_config.storage_filepath = tmp_->path();
-        backend_ = MakeTestBackend(file_config, config_,
-                                   std::make_unique<FaultyPosixFsAdapter>());
-        ASSERT_TRUE(backend_->Init().has_value());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        outputs.emplace_back(values[i].size(), '\0');
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        read_slices[i] = {{outputs[i].data(), outputs[i].size()}};
+        reads.push_back({keys[i], descriptors[i], read_slices[i]});
+    }
 
-        // Batch read
-        std::vector<std::string> outputs;
-        std::vector<std::vector<Slice>> read_slices;
-        std::vector<DfsReadRequest> reads;
-        outputs.reserve(keys.size());
-        read_slices.resize(keys.size());
-
-        for (size_t i = 0; i < keys.size(); ++i) {
-            outputs.emplace_back(values[i].size(), '\0');
-        }
-        for (size_t i = 0; i < keys.size(); ++i) {
-            read_slices[i] = {{outputs[i].data(), outputs[i].size()}};
-            reads.push_back({keys[i], descriptors[i], read_slices[i]});
-        }
-
-        auto read_results = backend_->BatchRead(reads);
-        ASSERT_EQ(read_results.size(), reads.size());
-        for (size_t i = 0; i < read_results.size(); ++i) {
-            ASSERT_TRUE(read_results[i].has_value())
-                << "Failed with " << threads << " threads, entry " << i;
-            EXPECT_EQ(outputs[i], values[i])
-                << "Mismatch with " << threads << " threads, entry " << i;
-        }
+    auto read_results = backend_->BatchRead(reads);
+    ASSERT_EQ(read_results.size(), reads.size());
+    for (size_t i = 0; i < read_results.size(); ++i) {
+        ASSERT_TRUE(read_results[i].has_value())
+            << "Failed read for entry " << i;
+        EXPECT_EQ(outputs[i], values[i]) << "Mismatch for entry " << i;
     }
 }
 
@@ -1916,8 +2397,6 @@ TEST_F(DfsBucketBackendTest, BatchReadMixedContiguousAndNonContiguous) {
         ++out_idx;
     }
 
-    // Use parallel reads
-    config_.batch_read_threads = 4;
     FileStorageConfig file_config;
     file_config.storage_backend_type = StorageBackendType::kDistributed;
     file_config.storage_filepath = tmp_->path();
@@ -1935,7 +2414,20 @@ TEST_F(DfsBucketBackendTest, BatchReadMixedContiguousAndNonContiguous) {
     }
 }
 
-TEST_F(DfsBucketBackendTest, MergedBatchReadUsesIndependentIoTasks) {
+TEST_F(DfsBucketBackendTest, BatchReadIssuesOneReadPerObjectWhenMergingOff) {
+    // The assertion below is "one adapter read per object", which only holds
+    // while DFS read merging is off. Merging is off by default and only turns
+    // on with an explicit MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED value, and it
+    // needs a loaded provider to take effect at all. Skip on the merging
+    // configuration rather than on the provider alone: a loaded provider with
+    // merging off still issues one read per object.
+    if (mooncake::ext::DfeProvider::Instance().available() &&
+        DfsReadMergingConfigured()) {
+        GTEST_SKIP() << "DFS read merging is enabled, so object reads collapse "
+                        "into shared runs; run with "
+                        "MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=0 to exercise "
+                        "the per-object baseline";
+    }
     const std::string key1 = "merged_task_key_1";
     const std::string key2 = "merged_task_key_2";
     const std::string key3 = "merged_task_key_3";
@@ -1945,8 +2437,7 @@ TEST_F(DfsBucketBackendTest, MergedBatchReadUsesIndependentIoTasks) {
 
     auto desc1 = WriteObject(key1, value1);
     auto desc2 = WriteObject(key2, value2);
-    // Force a gap before key3 so the merged-read path must produce more than
-    // one task for a single bucket.
+    // Force a gap before key3 so a read plan cannot assume one contiguous run.
     ASSERT_TRUE(allocator_->Allocate("merged_task_spacer", 4096).has_value());
     auto desc3 = WriteObject(key3, value3);
 
@@ -1954,9 +2445,7 @@ TEST_F(DfsBucketBackendTest, MergedBatchReadUsesIndependentIoTasks) {
     FileStorageConfig file_config;
     file_config.storage_backend_type = StorageBackendType::kDistributed;
     file_config.storage_filepath = tmp_->path();
-    config_.batch_read_merge_enabled = true;
     config_.direct_read_enabled = false;
-    config_.batch_read_threads = 2;
     auto adapter = std::make_unique<FaultyPosixFsAdapter>();
     adapter_ = adapter.get();
     backend_ = MakeTestBackend(file_config, config_, std::move(adapter));
@@ -1977,9 +2466,10 @@ TEST_F(DfsBucketBackendTest, MergedBatchReadUsesIndependentIoTasks) {
     EXPECT_EQ(output1, value1);
     EXPECT_EQ(output2, value2);
     EXPECT_EQ(output3, value3);
-    // With a single bucket, two contiguous reads merge into one task and the
-    // third read runs as an independent task.
-    EXPECT_EQ(adapter_->ReadCalls(), 2);
+    // Read merging and parallel dispatch live in the private data-plane
+    // extension. Without it loaded, the baseline path issues one read per
+    // object.
+    EXPECT_EQ(adapter_->ReadCalls(), 3);
 }
 
 }  // namespace mooncake::test

@@ -19,7 +19,22 @@ OUTPUT_DIR=${OUTPUT_DIR:-${2:-"dist"}}
 # their normal CMake output paths before auditwheel, like the PG core library.
 BUILD_DIR="${BUILD_DIR:-build}"
 BUILD_DIR_ABS="$(pwd)/${BUILD_DIR}"
+REPAIRED_DIR=""
 echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"
+
+if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
+    # An incomplete bundle build must not leave a previous wheel in the output.
+    (cd mooncake-wheel && rm -f -- "${OUTPUT_DIR}"/*.whl)
+    PRIVATE_EXT_DIR="$(pwd)/plugins"
+    PRIVATE_EXT_FILES=(libmooncake_dfe.so.1 libmooncake_ahe.so.1 mc_copy_kernel.co)
+    for artifact in "${PRIVATE_EXT_FILES[@]}"; do
+        if [ ! -f "${PRIVATE_EXT_DIR}/${artifact}" ] || [ ! -s "${PRIVATE_EXT_DIR}/${artifact}" ]; then
+            echo "Error: missing or empty private extension artifact: ${PRIVATE_EXT_DIR}/${artifact}" >&2
+            exit 1
+        fi
+    done
+    REQUIRE_ABI_SMOKE=1 EXPECT_PROVIDERS=all bash "${PRIVATE_EXT_DIR}/verify_release.sh" "${PRIVATE_EXT_DIR}"
+fi
 
 # Ensure LD_LIBRARY_PATH includes /usr/local/lib
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${BUILD_DIR_ABS}/mooncake-common:${BUILD_DIR_ABS}/mooncake-common/etcd:${BUILD_DIR_ABS}/mooncake-common/k8s-lease:${BUILD_DIR_ABS}/ep_pg_staging:/usr/local/lib
@@ -27,9 +42,7 @@ export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${BUILD_DIR_ABS}/mooncake-common:${BUILD
 echo "Cleaning wheel-build directory"
 rm -rf mooncake-wheel/mooncake_transfer_engine*
 rm -rf mooncake-wheel/build/
-rm -f mooncake-wheel/mooncake/*.so
-# Store H2D scatter kernel artifact (built with -DUSE_HIP=ON).
-rm -f mooncake-wheel/mooncake/*.co
+rm -f mooncake-wheel/mooncake/*.so mooncake-wheel/mooncake/*.co
 
 if [ -d "${BUILD_DIR_ABS}/ep_pg_staging/_pg_jit" ]; then
     rm -rf mooncake-wheel/mooncake/_pg_jit
@@ -62,12 +75,6 @@ fi
 # Copy the shared segment wrapper, which builds on engine.so
 cp mooncake-integration/shared_segment.py mooncake-wheel/mooncake/shared_segment.py
 
-# Copy the Store H2D scatter kernel when built with USE_HIP.
-if [ -f "${BUILD_DIR}/mooncake-transfer-engine/src/transport/hip_transport/mc_copy_kernel.co" ]; then
-    echo "Copying mc_copy_kernel (USE_HIP)..."
-    cp "${BUILD_DIR}/mooncake-transfer-engine/src/transport/hip_transport/mc_copy_kernel.co" mooncake-wheel/mooncake/mc_copy_kernel.co
-fi
-
 # Copy libasio.so to mooncake directory (runtime dependency of engine.so)
 cp ${BUILD_DIR}/mooncake-common/libasio.so mooncake-wheel/mooncake/libasio.so
 
@@ -83,6 +90,10 @@ if compgen -G "${BUILD_DIR}/mooncake-integration/_store.*.so" >/dev/null; then
     # Stage the canonical async Store client for the legacy wheel builder.
     cp python/mooncake/async_store.py mooncake-wheel/mooncake/async_store.py
 else
+    if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
+        echo "Error: bundling the private extensions requires the native Store build." >&2
+        exit 1
+    fi
     echo "Skipping _store extension (not built - likely WITH_STORE is set to OFF)"
 fi
 
@@ -315,6 +326,9 @@ cleanup_wheel_metadata_state() {
     [[ -f "${WHEEL_DIR}/pyproject.toml.backup" ]] && mv "${WHEEL_DIR}/pyproject.toml.backup" "${WHEEL_DIR}/pyproject.toml"
     rm -f "${WHEEL_DIR}/README.md"
     cleanup_migrated_python_staging
+    if [ -n "${REPAIRED_DIR}" ]; then
+        rm -rf -- "${REPAIRED_DIR}"
+    fi
 }
 trap cleanup_wheel_metadata_state EXIT
 
@@ -452,8 +466,10 @@ else
 fi
 
 echo "Cleaning up previous build artifacts..."
-rm -rf ${OUTPUT_DIR}/
-mkdir -p ${OUTPUT_DIR}
+if [ "${BUNDLE_PRIVATE_EXT:-0}" != "1" ]; then
+    rm -rf "${OUTPUT_DIR}/"
+fi
+mkdir -p "${OUTPUT_DIR}"
 
 echo "Installing required build packages"
 # patchelf is installed from PyPI alongside auditwheel: auditwheel >= 6.8
@@ -512,9 +528,22 @@ if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
         -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
 fi
 
-# Create directory for repaired wheels
-REPAIRED_DIR="repaired_wheels_${PYTHON_VERSION}"
-mkdir -p ${REPAIRED_DIR}
+# Keep the client's Store dependency inside the wheel during auditwheel repair.
+if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ] &&
+    [ -f "${WHEEL_PACKAGE_DIR}/libmooncake_store.so" ]; then
+    client="${WHEEL_PACKAGE_DIR}/mooncake_client"
+    existing_rpath=$(patchelf --print-rpath "$client")
+    patchelf --set-rpath "\$ORIGIN${existing_rpath:+:$existing_rpath}" "$client"
+fi
+
+# Keep repaired wheels from this invocation isolated, including on retries.
+REPAIRED_DIR=$(mktemp -d)
+RAW_WHEEL_DIR="${OUTPUT_DIR}"
+if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
+    # A private version is publishable only after the providers are embedded.
+    RAW_WHEEL_DIR="${REPAIRED_DIR}/unrepaired"
+    mkdir -p "${RAW_WHEEL_DIR}"
+fi
 
 # Detect architecture and glibc version for platform tag
 ARCH=$(uname -m)
@@ -572,10 +601,10 @@ echo "Using platform tag: $PLATFORM_TAG"
 
 echo "Repairing wheel with auditwheel for platform: $PLATFORM_TAG"
 if [ "$NPU_BUILD" = "1" ]; then
-    python${PYTHON_VERSION} -m build --wheel --no-isolation --outdir ${OUTPUT_DIR}
+    python${PYTHON_VERSION} -m build --wheel --no-isolation --outdir "${RAW_WHEEL_DIR}"
     AUDITWHEEL_CMD="python${PYTHON_VERSION} -m auditwheel"
 else
-    python${PYTHON_VERSION} -m build --wheel --outdir ${OUTPUT_DIR}
+    python${PYTHON_VERSION} -m build --wheel --outdir "${RAW_WHEEL_DIR}"
     AUDITWHEEL_CMD="auditwheel"
 fi
 
@@ -598,7 +627,7 @@ fi
 # the one SYCL runtime that PyTorch XPU installs (intel-sycl-rt,
 # intel-cmplr-lib-rt) rather than carry a second copy.
 set +x
-${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
+${AUDITWHEEL_CMD} repair "${RAW_WHEEL_DIR}"/*.whl \
     --exclude libsycl.so* \
     --exclude libze_loader.so* \
     --exclude libsvml.so* \
@@ -699,7 +728,7 @@ ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
     --exclude libaccl_barex.so* \
     --exclude liburma.so* \
     --exclude libmpcomm.so* \
-    -w ${REPAIRED_DIR}/ --plat ${PLATFORM_TAG}
+    -w "${REPAIRED_DIR}/" --plat ${PLATFORM_TAG}
 set -x
 echo "auditwheel repair finished"
 
@@ -707,7 +736,7 @@ echo "auditwheel repair finished"
 # can corrupt CUDA fatbins, causing cudaErrorInvalidKernelImage, so these .so
 # files are kept out of auditwheel and added here with RPATH=$ORIGIN intact.
 if [ -d "$CUDA_EP_STAGING_DIR" ] && ls "$CUDA_EP_STAGING_DIR"/*.so &>/dev/null; then
-    REPAIRED_WHEEL=$(ls ${REPAIRED_DIR}/*.whl 2>/dev/null | head -1)
+    REPAIRED_WHEEL=$(ls "${REPAIRED_DIR}"/*.whl 2>/dev/null | head -1)
     if [ -n "$REPAIRED_WHEEL" ]; then
         echo "Injecting CUDA extension .so files into repaired wheel..."
         WHEEL_UNPACK_DIR=$(mktemp -d)
@@ -748,7 +777,7 @@ fi
 
 # auditwheel/patchelf can scramble SONAME (e.g. transfer_engine -> glog) and leave
 # absolute build RPATHs. Force SONAME=basename and $ORIGIN RPATH before shipping.
-REPAIRED_WHEEL=$(ls ${REPAIRED_DIR}/*.whl 2>/dev/null | head -1)
+REPAIRED_WHEEL=$(ls "${REPAIRED_DIR}"/*.whl 2>/dev/null | head -1)
 if [ -n "$REPAIRED_WHEEL" ]; then
     echo "Fixing SONAME/RPATH after auditwheel..."
     WHEEL_UNPACK_DIR=$(mktemp -d)
@@ -782,7 +811,7 @@ fi
 # NPU only: move auditwheel-vendored .libs into mooncake/ and set RPATH=$ORIGIN
 # on all ELF files so everything resolves from a single directory.
 if [ "$NPU_BUILD" = "1" ]; then
-    REPAIRED_WHEEL=$(ls ${REPAIRED_DIR}/*.whl 2>/dev/null | head -1)
+    REPAIRED_WHEEL=$(ls "${REPAIRED_DIR}"/*.whl 2>/dev/null | head -1)
     if [ -n "$REPAIRED_WHEEL" ]; then
         WHEEL_UNPACK_DIR=$(mktemp -d)
         python${PYTHON_VERSION} -m wheel unpack "$REPAIRED_WHEEL" -d "$WHEEL_UNPACK_DIR"
@@ -814,9 +843,42 @@ if [ "$NPU_BUILD" = "1" ]; then
     fi
 fi
 
+# Add internal plugins after all ELF rewriting so the AHE provider retains its
+# HIP runtime search paths and its code object is copied byte for byte.
+if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
+    (
+        repaired_wheels=("${REPAIRED_DIR}"/*.whl)
+        if [ "${#repaired_wheels[@]}" -ne 1 ] || [ ! -f "${repaired_wheels[0]}" ]; then
+            echo "Error: expected one repaired wheel for the private extensions." >&2
+            exit 1
+        fi
+        repaired_wheel="${repaired_wheels[0]}"
+        unpack_dir=$(mktemp -d)
+        trap 'rm -rf -- "${unpack_dir}"' EXIT
+        python${PYTHON_VERSION} -m wheel unpack "${repaired_wheel}" -d "${unpack_dir}"
+        package_dirs=("${unpack_dir}"/*)
+        package_dir="${package_dirs[0]}/mooncake"
+        # The Store loader looks for plugins beside the library it runs from.
+        if [ -f "${package_dir}/libmooncake_store.so" ]; then
+            client_needed=$(patchelf --print-needed "${package_dir}/mooncake_client")
+            if ! grep -Fxq 'libmooncake_store.so' <<< "$client_needed"; then
+                echo "Error: bundled mooncake_client must load the wheel-local libmooncake_store.so" >&2
+                exit 1
+            fi
+        fi
+        plugin_dir="${package_dir}/plugins"
+        mkdir -p "${plugin_dir}"
+        for artifact in "${PRIVATE_EXT_FILES[@]}"; do
+            install -m 0644 "${PRIVATE_EXT_DIR}/${artifact}" "${plugin_dir}/${artifact}"
+        done
+        python${PYTHON_VERSION} -m wheel pack "${package_dirs[0]}" -d "${unpack_dir}"
+        mv -f -- "${unpack_dir}/$(basename "${repaired_wheel}")" "${repaired_wheel}"
+    )
+fi
+
 # Replace original wheel with repaired wheel
-rm -f ${OUTPUT_DIR}/*.whl
-mv ${REPAIRED_DIR}/*.whl ${OUTPUT_DIR}/
+rm -f "${OUTPUT_DIR}"/*.whl
+mv "${REPAIRED_DIR}"/*.whl "${OUTPUT_DIR}/"
 
 # PyPI and TestPyPI reject files above 100 MiB by default. Gate here, next to
 # OUTPUT_DIR, so every caller of this script is covered (CI, nightly,

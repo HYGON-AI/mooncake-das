@@ -1025,20 +1025,33 @@ TEST_F(OpLogApplierTest, TestApplyPutEnd_PreservesHardPinned) {
 }
 
 TEST_F(OpLogApplierTest, TestApplyPutEnd_InvalidPayload) {
+    // Corrupted non-empty payload on a new key must fail without storing empty
+    // metadata or advancing expected_sequence_id_.
     std::string invalid_data = "{invalid data}";
-    OpLogEntry entry = MakeEntry(1, OpType::PUT_END, "key1", invalid_data);
+    OpLogEntry invalid_new =
+        MakeEntry(1, OpType::PUT_END, "key1", invalid_data);
+    EXPECT_FALSE(applier_->ApplyOpLogEntry(invalid_new));
+    EXPECT_EQ(1u, applier_->GetExpectedSequenceId());
+    EXPECT_FALSE(mock_metadata_store_->Exists("key1"));
 
-    // Should still succeed (fallback to empty metadata)
-    EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
+    // Corrupted non-empty payload on an existing key must fail without
+    // overwriting existing valid metadata or advancing expected_sequence_id_.
+    std::string valid_payload = MakeValidPayload(1, 2, 2048, true);
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(
+        MakeEntry(1, OpType::PUT_END, "key1", valid_payload)));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
 
-    // Metadata should exist but with default values
+    OpLogEntry invalid_overwrite =
+        MakeEntry(2, OpType::PUT_END, "key1", invalid_data);
+    EXPECT_FALSE(applier_->ApplyOpLogEntry(invalid_overwrite));
+    EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
+
     auto meta = mock_metadata_store_->GetMetadata("key1");
     ASSERT_TRUE(meta.has_value());
-    EXPECT_EQ(0u, meta->client_id.first);
-    EXPECT_EQ(0u, meta->client_id.second);
-    EXPECT_EQ(0u, meta->size);
+    EXPECT_EQ(1u, meta->client_id.first);
+    EXPECT_EQ(2u, meta->client_id.second);
+    EXPECT_EQ(2048u, meta->size);
+    EXPECT_TRUE(meta->hard_pinned.value_or(false));
 }
 
 TEST_F(OpLogApplierTest, TestApplyPutEnd_EmptyPayload) {

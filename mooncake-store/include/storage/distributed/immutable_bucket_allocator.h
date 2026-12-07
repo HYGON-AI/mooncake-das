@@ -21,6 +21,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "common/transparent_string_hash.h"
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/fs_adapter.h"
 #include "storage/distributed/dfs_allocator_interface.h"
@@ -189,7 +190,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     bool IsEvictionEnabled() const override { return eviction_enabled_; }
 
     std::chrono::seconds GetEvictionCheckInterval() const override {
-        return eviction_check_interval_;
+        return std::chrono::seconds(
+            eviction_check_interval_seconds_.load(std::memory_order_acquire));
     }
 
     uint64_t GetTotalCapacity() const override;
@@ -198,17 +200,80 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     uint64_t GetFileCount() const override;
 
+    std::string ResolveFilePath(int shard_idx) const override;
+
     /**
      * @brief Dynamically change the maximum number of buckets at runtime.
      *
      * A value of 0 means unlimited. The new limit takes effect on the next
-     * allocation: no new bucket is created once the count is reached. It does
-     * not force eviction of already-existing buckets, so it can be set below
-     * the current bucket count without immediate effect.
+     * allocation: no new bucket is created once the count is reached. If the
+     * existing bucket count exceeds a reduced limit, only excess ready buckets
+     * are detached for deletion; the ready target does not cause trimming.
      *
-     * @return the previous value of max_bucket_count_.
+     * @return the previous max_bucket_count and any ready bucket IDs detached
+     * for deletion. The files must be deleted after releasing allocator locks.
      */
-    int64_t SetMaxBucketCount(int64_t new_max_bucket_count);
+    struct MaxBucketCountResult {
+        int64_t previous;
+        std::vector<int64_t> removed_ready_bucket_ids;
+    };
+
+    tl::expected<MaxBucketCountResult, ErrorCode> SetMaxBucketCount(
+        int64_t new_max_bucket_count);
+
+    /** Delete files detached by SetMaxBucketCount, outside allocator locks. */
+    void DeleteBucketFilesForRuntimeTuning(int64_t bucket_id);
+
+    /** Runtime update; an unset field keeps its current value. */
+    struct RuntimeTuningUpdate {
+        std::optional<int64_t> ready_bucket_target;
+        std::optional<int64_t> bucket_allocation_timeout_ms;
+        std::optional<double> eviction_high_watermark;
+        std::optional<double> eviction_low_watermark;
+        std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Complete runtime tuning snapshot, read under mutex_. */
+    struct RuntimeTuning {
+        int64_t ready_bucket_target = 0;
+        int64_t bucket_allocation_timeout_ms = 0;
+        double eviction_high_watermark = 0.0;
+        double eviction_low_watermark = 0.0;
+        int64_t eviction_check_interval_seconds = 0;
+    };
+
+    /** Current values, read under mutex_. */
+    RuntimeTuning GetRuntimeTuning() const;
+
+    struct RuntimeTuningResult {
+        RuntimeTuning previous;
+        RuntimeTuning current;
+    };
+
+    /**
+     * @brief Apply a partial runtime tuning update.
+     *
+     * Unset fields keep their current value; when nothing is validated or
+     * applied the call is a no-op that still returns the previous values.
+     *
+     * Rejected with INVALID_PARAMS when a supplied field is out of range, or
+     * when the merged watermarks do not satisfy 0 <= low < high <= 1 — the
+     * merge is what makes a request touching only one side safe.
+     * Rejected with UNAVAILABLE_IN_CURRENT_MODE when ready_bucket_target would
+     * be positive while no creation workers exist, or with
+     * UNAVAILABLE_IN_CURRENT_STATUS while the allocator is not initialized:
+     * nothing would refill the ready pool and every allocation would wait out
+     * its deadline.
+     *
+     * On any rejection nothing is applied.
+     */
+    tl::expected<RuntimeTuningResult, ErrorCode> ApplyRuntimeTuning(
+        const RuntimeTuningUpdate& update, std::string* error_message = nullptr);
+
+    /** True when background bucket creation workers exist. */
+    bool HasBucketCreateWorkers() const {
+        return bucket_create_worker_count_.load(std::memory_order_acquire) > 0;
+    }
 
     /**
      * @brief Mark a reservation as durable so restart recovery may revive it.
@@ -377,6 +442,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      */
     size_t FlushDirtyMetadata();
 
+    // True when this allocator can refresh sealed bucket mtimes. Flushing is
+    // already gated on bucket recovery, so this only encodes whether the
+    // private provider is present and the write-context switch is on.
+    bool MtimeRefreshOnSeal() const {
+        return provider_seal_notification_enabled_.load(
+            std::memory_order_acquire);
+    }
+
     /**
      * @brief Number of buckets currently tracked (test/metrics helper).
      */
@@ -472,12 +545,13 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         // a sealed bucket: an unsealed one is deliberately not persisted at
         // all.
         bool meta_dirty = false;
-        // Set when a sealed bucket still needs its master-owned mtime
-        // refreshed. This is a one-shot best-effort update: on failure the flag
-        // is cleared and the master logs once instead of retrying.
+        // Set when a sealed bucket needs provider finalization.
         bool mtime_dirty = false;
         // Tombstoned entries, kept for eviction bookkeeping.
         uint64_t tombstones = 0;
+        // Must remain a node-based std::unordered_map so rehashes never move
+        // std::string keys (including <=15B SSO strings) referenced by
+        // key_index_.
         std::unordered_map<std::string, BucketEntry> entries;
     };
 
@@ -542,11 +616,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     // Ensures an active bucket exists with at least `required` bytes free.
     // Pool waits share the batch deadline. Synchronous filesystem creation and
-    // metadata flushes are not interrupted by this deadline.
+    // metadata flushes are not interrupted by this deadline. `batch_timeout_ms`
+    // is the budget BatchAllocate snapshotted when it computed `deadline`; the
+    // timeout log reports it so the message matches the wait that actually
+    // happened, even if the tunable value changed mid-batch.
     tl::expected<BucketPtr, ErrorCode> EnsureActiveBucket(
         std::unique_lock<std::mutex>& lock, uint64_t required,
         std::chrono::steady_clock::time_point deadline,
-        uint64_t allocation_alignment = 0);
+        uint64_t allocation_alignment, int64_t batch_timeout_ms);
 
     void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
     void RemoveFromLruLocked(int64_t bucket_id);
@@ -578,27 +655,39 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     uint64_t UsedBytesLocked() const;
 
+    // The batch boundary is a private-extension placement hint now, so it has to
+    // be validated against the bucket geometry the same way the pre-change
+    // bucket_batch_alignment config was.
+    bool IsBatchBoundaryCompatible(uint64_t boundary, uint64_t capacity) const;
+
     std::string fsdir_;
     std::string fs_adapter_type_;
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
 
     uint64_t bucket_capacity_ = 0;
     uint64_t alignment_ = 4096;
-    uint64_t bucket_batch_alignment_ = 0;
+    // Batch boundary reported by the private extension and validated against the
+    // bucket geometry at Init(). Zero keeps the baseline per-key layout.
+    uint64_t dfe_batch_alignment_ = 0;
     int64_t max_bucket_count_ = 0;
     size_t ready_bucket_target_ = 4;
     size_t bucket_create_concurrency_ = 2;
     size_t bucket_delete_concurrency_ = 8;
-    std::chrono::milliseconds bucket_allocation_timeout_{25000};
+    // Snapshotted at the start of each BatchAllocate so an in-flight batch
+    // keeps one deadline; updates are applied under mutex_.
+    std::atomic<int64_t> bucket_allocation_timeout_ms_{25000};
 
     bool eviction_enabled_ = true;
     double eviction_high_watermark_ = 0.9;
     double eviction_low_watermark_ = 0.7;
     double low_utilization_threshold_ = 0.0;
-    std::chrono::seconds eviction_check_interval_{5};
-    // With the POSIX write context enabled, client write handles stop updating
-    // mtime, so the master refreshes it once when a bucket is sealed.
-    bool mtime_refresh_on_seal_ = false;
+    // The getter is lock-free; updates themselves are applied under mutex_.
+    std::atomic<int64_t> eviction_check_interval_seconds_{5};
+    // Number of bucket creation workers started at Init(). Zero means the
+    // synchronous creation path is the only one available, so
+    // ready_bucket_target cannot be re-enabled at runtime.
+    std::atomic<size_t> bucket_create_worker_count_{0};
+    std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
     mutable std::mutex mutex_;
     // Serializes `.meta` writes and eviction deletion per bucket stripe while
@@ -632,7 +721,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::thread legacy_cleanup_worker_;
     std::function<void()> before_bucket_preallocate_hook_for_testing_;
     std::unordered_map<int64_t, BucketPtr> buckets_;
-    std::unordered_map<std::string, int64_t> key_index_;
+    // Non-owning views into BucketState::entries keys; must stay declared
+    // after buckets_ so key_index_ is destroyed before the owning nodes.
+    std::unordered_map<std::string_view, int64_t, TransparentStringHash,
+                       std::equal_to<>>
+        key_index_;
     int64_t next_bucket_id_ = 0;
     int64_t active_bucket_id_ = -1;
     uint64_t next_generation_ = 1;

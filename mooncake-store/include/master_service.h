@@ -163,8 +163,10 @@ class MasterService {
     /**
      * @brief Dynamically set the max_bucket_count of the DFS bucket allocator.
      *
-     * Only valid in BUCKET mode; returns UNAVAILABLE_IN_CURRENT_MODE otherwise.
-     * @return the previous max_bucket_count on success.
+     * Only valid in BUCKET mode. Returns UNAVAILABLE_IN_CURRENT_MODE when the
+     * allocator is not configured; returns UNAVAILABLE_IN_CURRENT_STATUS when
+     * a configured allocator is temporarily uninitialized. The return value is
+     * the previous max_bucket_count on success.
      */
     tl::expected<int64_t, ErrorCode> SetDfsMaxBucketCount(
         int64_t new_max_bucket_count);
@@ -177,6 +179,52 @@ class MasterService {
         return dfs_filter_mode_.load(std::memory_order_acquire);
     }
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
+
+    /** Runtime update; an unset field keeps its current value. */
+    struct DfsBucketTuningUpdate {
+        std::optional<int64_t> ready_bucket_count;
+        std::optional<int64_t> bucket_allocation_timeout_ms;
+        std::optional<double> eviction_high_watermark;
+        std::optional<double> eviction_low_watermark;
+        std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Complete snapshot of the tunable values. */
+    struct DfsBucketTuning {
+        int64_t ready_bucket_count = 0;
+        int64_t bucket_allocation_timeout_ms = 0;
+        double eviction_high_watermark = 0.0;
+        double eviction_low_watermark = 0.0;
+        int64_t eviction_check_interval_seconds = 0;
+    };
+
+    /** Snapshot of the tunable values, or a mode/status availability error. */
+    tl::expected<DfsBucketTuning, ErrorCode> GetDfsBucketTuning() const;
+
+    struct DfsBucketTuningResult {
+        DfsBucketTuning previous;
+        DfsBucketTuning current;
+    };
+
+    /**
+     * @brief Apply a partial tuning update to the bucket allocator.
+     *
+     * Only valid in BUCKET mode. On success, returns both the values before and
+     * after the update; a rejected update leaves the allocator unchanged.
+     */
+    tl::expected<DfsBucketTuningResult, ErrorCode> SetDfsBucketTuning(
+        const DfsBucketTuningUpdate& update);
+
+    std::string GetLastDfsBucketTuningError() const;
+
+    /**
+     * @brief Whether runtime ready_bucket_count changes can take effect.
+     *
+     * True only when the bucket allocator started background creation workers.
+     * When false, a positive ready_bucket_count cannot be enabled without a
+     * restart, because nothing would refill the ready pool.
+     */
+    bool UsesDfsBucketCreateWorkers() const;
 
     bool UsesDfsBucketAllocator() const {
         return bucket_allocator_.get() != nullptr;
@@ -869,6 +917,7 @@ class MasterService {
         -> tl::expected<DfsBucketSnapshotResponse, ErrorCode>;
 
     UUID GetDfsMasterEpoch() const;
+    std::string ResolveDfsFilePath(int shard_idx) const;
 
     /**
      * @brief Client polls whether master has requested a full SSD clear
@@ -1428,7 +1477,7 @@ class MasterService {
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        ObjectMetadata& metadata, const std::string& key,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr);
 
@@ -1543,10 +1592,12 @@ class MasterService {
         const std::function<bool(const std::string& key)>& matches_key);
     static void ApplySoftPinMetricDelta(int metric_delta);
     void ApplySoftPinEvaluation(
-        const ObjectMetadata& metadata,
+        const ObjectMetadata& metadata, const std::string& key,
+        const TenantId& tenant_id,
         const ObjectMetadata::SoftPinEvaluation& result) const;
     bool IsSoftPinActive(
-        const ObjectMetadata& metadata,
+        const ObjectMetadata& metadata, const std::string& key,
+        const TenantId& tenant_id,
         const std::chrono::system_clock::time_point& now) const;
     void CleanupExpiredSoftPins(
         const std::chrono::system_clock::time_point& now);
@@ -1711,6 +1762,10 @@ class MasterService {
     void RestoreRecoveredDfsReplicas(bool rebuild_metadata);
     bool PrepareDfsRootForInitialization(
         const DistributedStorageConfig& dfs_config);
+    bool ValidateDfsRootFilesystem(const std::string& root,
+                                   int root_fd = -1) const;
+    bool PublishDfsRootIdentity(const std::string& root,
+                                const std::string& identity);
     DfsInitResult InitDfsAllocatorFromEnvironment(
         const MasterServiceConfig& config);
     void DfsAllocatorRetryThreadFunc();
@@ -1803,7 +1858,8 @@ class MasterService {
         }
     }
     void CancelPromotionTaskForRemovedReplicas(
-        ObjectMetadata& metadata, route::ObjectState& state,
+        ObjectMetadata& metadata, const std::string& key,
+        const TenantId& tenant_id, route::ObjectState& state,
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
 
@@ -1818,9 +1874,9 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
-    const double eviction_ratio_;                 // in range [0.0, 1.0]
-    const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    const double nof_eviction_ratio_;             // in range [0.0, 1.0]
+    const double eviction_ratio_;                     // in range [0.0, 1.0]
+    const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
+    const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
@@ -1832,10 +1888,19 @@ class MasterService {
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
+    std::mutex dfs_runtime_tuning_mutex_;
+    static thread_local std::string dfs_last_tuning_error_;
+    std::optional<DfsBucketTuning> dfs_runtime_tuning_;
+    // Set by the admin max_bucket_count endpoint. Replayed onto a rebuilt
+    // allocator so a root replacement does not silently restore the startup
+    // value. Guarded by dfs_runtime_tuning_mutex_.
+    std::optional<int64_t> dfs_runtime_max_bucket_count_;
+
     // Eviction thread related members
     std::thread eviction_thread_;
     std::thread dfs_eviction_thread_;
     std::atomic<bool> eviction_running_{false};
+    std::atomic<bool> dfs_eviction_tuning_changed_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
 
@@ -2300,16 +2365,30 @@ class MasterService {
     uint64_t dfs_root_guard_inode_{0};
     bool dfs_root_guard_ready_{false};
     bool dfs_root_recovery_needed_{false};
+    bool dfs_root_identity_repair_pending_{false};
     bool dfs_root_replacement_lost_data_{false};
     std::atomic<bool> dfs_root_recovery_in_progress_{false};
     // Test-only synchronization point after slow recovery preparation and
     // before the short snapshot commit barrier.
     std::function<void()> dfs_root_recovery_before_commit_hook_;
+    // Test-only boundary after identity root validation, before file creation.
+    std::function<void()> dfs_root_identity_before_publish_hook_;
     // Test-only synchronization point after a batch reservation and before
     // any per-key metadata insertion.
     std::function<void()> dfs_batch_reservation_hook_;
     // Test boundary after per-key validation, before logical bucket commit.
     std::function<void()> dfs_bucket_after_validation_hook_;
+    // Per-eviction-round lease tracker for non-grouped keys across the
+    // validation -> deadline-aggregation window. Each concurrent bucket
+    // eviction registers its own scope so rounds never clobber one another.
+    struct DfsEvictionLeaseScope {
+        TenantId tenant_id;
+        std::unordered_map<std::string, std::chrono::system_clock::time_point>
+            deadlines;
+    };
+    std::atomic<uint32_t> dfs_eviction_active_scope_count_{0};
+    std::mutex dfs_eviction_lease_mutex_;
+    std::vector<DfsEvictionLeaseScope*> dfs_eviction_active_scopes_;
     // Test-only fault injection for the root stat call. A non-zero value is
     // treated as the errno from a failed stat; zero uses the real filesystem.
     std::atomic<int> dfs_root_stat_error_for_testing_{0};

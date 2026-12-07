@@ -277,6 +277,12 @@ class WrappedMasterService {
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
     uint8_t GetDfsFilterMode() const;
+    tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+    GetDfsBucketTuning() const;
+    tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
+    SetDfsBucketTuning(const MasterService::DfsBucketTuningUpdate& update);
+    bool UsesDfsBucketCreateWorkers() const;
+    std::string GetLastDfsBucketTuningError() const;
 
     tl::expected<std::vector<std::string>, ErrorCode> GetAllKeysForAdmin();
 

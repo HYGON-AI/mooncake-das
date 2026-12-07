@@ -33,7 +33,12 @@ def _run_python(
 
 
 _CPP_PUBLIC_NAMES = {
+    "check_dfs_mount",
     "RangedReadSnapshot",
+    "ReadKeyMapping",
+    "ReadComponent",
+    "ReadLayout",
+    "ReadPlan",
     "ObjectDataType",
     "SoftPinAction",
     "ReplicateConfig",
@@ -281,4 +286,27 @@ assert "mooncake._store" not in sys.modules
 assert "mooncake._store_rs" not in sys.modules
 """,
         backend="rs",
+    )
+
+
+def test_cpp_exports_mount_check_without_a_store_instance(tmp_path: Path) -> None:
+    _run_python(
+        tmp_path,
+        """
+import importlib
+import sys
+import types
+
+native = types.ModuleType("mooncake._store")
+def check(root):
+    assert root == "/dfs/path"
+    return ("PRESENT", "native result")
+native.check_dfs_mount = check
+sys.modules[native.__name__] = native
+store = importlib.import_module("mooncake.store")
+assert "check_dfs_mount" in store.__all__
+assert store.check_dfs_mount is check
+assert store.check_dfs_mount("/dfs/path") == ("PRESENT", "native result")
+""",
+        backend="cpp",
     )

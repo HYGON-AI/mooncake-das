@@ -21,10 +21,15 @@ namespace mooncake {
 namespace {
 
 void StampDfsEpoch(std::vector<Replica::Descriptor>& replicas,
-                   const UUID& epoch) {
+                   const MasterService& master_service, const UUID& epoch) {
     for (auto& replica : replicas) {
         if (replica.is_dfs_replica()) {
-            replica.get_dfs_descriptor().master_epoch = epoch;
+            auto& dfs = replica.get_dfs_descriptor();
+            dfs.master_epoch = epoch;
+            if (dfs.file_path.empty()) {
+                dfs.file_path =
+                    master_service.ResolveDfsFilePath(dfs.shard_idx);
+            }
         }
     }
 }
@@ -32,23 +37,32 @@ void StampDfsEpoch(std::vector<Replica::Descriptor>& replicas,
 void StampDfsEpoch(
     std::unordered_map<std::string, std::vector<Replica::Descriptor>>&
         responses,
-    const UUID& epoch) {
-    for (auto& [key, replicas] : responses) StampDfsEpoch(replicas, epoch);
+    const MasterService& master_service, const UUID& epoch) {
+    for (auto& [key, replicas] : responses) {
+        StampDfsEpoch(replicas, master_service, epoch);
+    }
 }
 
-void StampDfsEpoch(GetReplicaListResponse& response, const UUID& epoch) {
-    StampDfsEpoch(response.replicas, epoch);
+void StampDfsEpoch(GetReplicaListResponse& response,
+                   const MasterService& master_service, const UUID& epoch) {
+    StampDfsEpoch(response.replicas, master_service, epoch);
 }
 
 template <typename T>
-void StampDfsEpoch(tl::expected<T, ErrorCode>& result, const UUID& epoch) {
-    if (result) StampDfsEpoch(*result, epoch);
+void StampDfsEpoch(tl::expected<T, ErrorCode>& result,
+                   const MasterService& master_service, const UUID& epoch) {
+    if (result) StampDfsEpoch(*result, master_service, epoch);
 }
 
 template <typename T>
 void StampDfsEpoch(std::vector<tl::expected<T, ErrorCode>>& results,
-                   const UUID& epoch) {
-    for (auto& result : results) StampDfsEpoch(result, epoch);
+                   const MasterService& master_service, const UUID& epoch) {
+    for (auto& result : results) StampDfsEpoch(result, master_service, epoch);
+}
+
+template <typename T>
+void StampDfsEpoch(T& target, const MasterService& master_service) {
+    StampDfsEpoch(target, master_service, master_service.GetDfsMasterEpoch());
 }
 
 tl::expected<TenantId, ErrorCode> ResolveRequestTenantId(std::string_view raw) {
@@ -425,7 +439,7 @@ WrappedMasterService::GetReplicaListByRegex(const std::string& str,
             MasterMetricManager::instance()
                 .inc_get_replica_list_by_regex_failures();
         });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -457,7 +471,7 @@ WrappedMasterService::GetReplicaList(const std::string& key,
         [] {
             MasterMetricManager::instance().inc_get_replica_list_failures();
         });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -514,7 +528,7 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
-    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(results, master_service_);
     return results;
 }
 
@@ -528,7 +542,7 @@ WrappedMasterService::BatchGetReplicaListForAdmin(
             return master_service_.BatchGetReplicaListForAdmin(
                 keys, resolved_tenant_id);
         });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -548,7 +562,7 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
                 });
         },
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -574,7 +588,7 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
         },
         [&] { MasterMetricManager::instance().inc_put_start_requests(); },
         [] { MasterMetricManager::instance().inc_put_start_failures(); });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     if (!result && result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
         MasterMetricManager::instance().inc_put_start_object_already_exists();
     }
@@ -754,7 +768,7 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
-    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(results, master_service_);
     return results;
 }
 
@@ -1105,7 +1119,7 @@ WrappedMasterService::UpsertStart(const UUID& client_id, const std::string& key,
         },
         [&] { MasterMetricManager::instance().inc_put_start_requests(); },
         [] { MasterMetricManager::instance().inc_put_start_failures(); });
-    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(result, master_service_);
     return result;
 }
 
@@ -1228,7 +1242,7 @@ WrappedMasterService::BatchUpsertStart(
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
-    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
+    StampDfsEpoch(results, master_service_);
     return results;
 }
 
@@ -2146,6 +2160,25 @@ tl::expected<uint8_t, ErrorCode> WrappedMasterService::SetDfsFilterMode(
 
 uint8_t WrappedMasterService::GetDfsFilterMode() const {
     return master_service_.GetDfsFilterMode();
+}
+
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+WrappedMasterService::GetDfsBucketTuning() const {
+    return master_service_.GetDfsBucketTuning();
+}
+
+tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
+WrappedMasterService::SetDfsBucketTuning(
+    const MasterService::DfsBucketTuningUpdate& update) {
+    return master_service_.SetDfsBucketTuning(update);
+}
+
+std::string WrappedMasterService::GetLastDfsBucketTuningError() const {
+    return master_service_.GetLastDfsBucketTuningError();
+}
+
+bool WrappedMasterService::UsesDfsBucketCreateWorkers() const {
+    return master_service_.UsesDfsBucketCreateWorkers();
 }
 
 tl::expected<std::vector<std::string>, ErrorCode>

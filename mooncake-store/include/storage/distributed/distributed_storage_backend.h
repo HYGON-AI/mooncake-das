@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,7 @@
 #include "fs_adapter.h"
 #include "replica.h"
 #include "storage/distributed/dfs_io_timeout.h"
+#include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/object_storage_adapter.h"
 #include "storage/distributed/dfs_allocator_interface.h"
 #include "storage_backend.h"
@@ -31,7 +33,6 @@ enum class DistributedStorageMode {
     kFileSystem,
     kObjectStorage,
 };
-class ThreadPool;
 
 struct DfsWriteRequest {
     std::string key;
@@ -89,11 +90,11 @@ class DistributedStorageBackend
         return storage_mode_ == DistributedStorageMode::kObjectStorage;
     }
 
-    // Set the master's path namespace before publishing the backend for I/O.
-    void SetDescriptorRootDir(const std::string& root_dir) {
-        descriptor_root_dir_ = root_dir;
+    uint64_t BatchReadAdmissionByteLimit() const {
+        return UsesObjectStorage()
+                   ? std::numeric_limits<uint64_t>::max()
+                   : distributed_config_.batch_get_max_inflight_bytes;
     }
-
     bool UsesKvcs() const {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
@@ -106,8 +107,11 @@ class DistributedStorageBackend
     tl::expected<void, ErrorCode> EnsureInitialized();
     tl::expected<void, ErrorCode> TryEnsureInitialized();
 
-    // Configure before initialization/probes start. Only an empty startup
-    // identity is refreshed; an established identity remains pinned.
+    // Publish Master authority without filesystem I/O or waiting for bucket
+    // I/O.
+    bool UpdateDfsRootBinding(const DfsRootBinding& binding);
+
+    // Legacy empty-startup fallback, configured before initialization/probes.
     void SetRootIdentityProvider(
         std::function<tl::expected<std::string, ErrorCode>()> provider) {
         root_identity_provider_ = std::move(provider);
@@ -201,6 +205,7 @@ class DistributedStorageBackend
     };
     struct DfsIoOp;
 
+    tl::expected<std::string, ErrorCode> ResolveShardFilePath(int shard_idx);
     tl::expected<ShardFile*, ErrorCode> GetOrOpenShard(
         const DistributedFSDescriptor& descriptor, bool write);
     // Validates that file_path is a shard file of the expected capacity located
@@ -234,6 +239,7 @@ class DistributedStorageBackend
         std::string path;
         int fd = -1;
         FileSystemAdapter* adapter = nullptr;
+        bool direct_write = false;
 
         ~OpenFileHandle() {
             if (fd >= 0 && adapter != nullptr) {
@@ -262,6 +268,7 @@ class DistributedStorageBackend
         int fd = -1;
         std::mutex* mutex = nullptr;
         bool direct_read = false;
+        bool direct_write = false;
         std::shared_ptr<OpenFileHandle> keepalive;
     };
 
@@ -286,6 +293,15 @@ class DistributedStorageBackend
 
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
         int64_t bucket_id, const UUID& epoch);
+    tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
+    GetOrOpenBucketBuffered(int64_t bucket_id, const UUID& epoch);
+
+    // Applies the POSIX write-context ioctl (skip per-write mtime, keep range
+    // locks) to a freshly opened bucket fd, using the local adapter and
+    // provider state. Returns MOONCAKE_EXT_STATUS_OK when applied, a
+    // MOONCAKE_EXT_STATUS_* reason when not, or IO_ERROR for a hard fd error.
+    // Non-POSIX adapters always report NOT_SUPPORTED.
+    int ApplyBucketWriteContext(int fd);
 
     /**
      * @brief Open/cache the buffered read handle for a bucket data file.
@@ -310,11 +326,11 @@ class DistributedStorageBackend
     GetOrOpenBucketDirect(int64_t bucket_id, const UUID& epoch);
 
     /**
-     * @brief One contiguous read scheduled as a single task.
+     * @brief One request scheduled as a single read task.
      *
-     * `entries` references the requests covered by this task. For direct,
-     * unmerged reads it contains one entry; for merged bucket reads it may
-     * contain several entries that share one contiguous on-disk run.
+     * `entries` always holds exactly one entry. Batching and merging across
+     * tasks is delegated to the optional private data-plane extension; the
+     * baseline path executes tasks one by one.
      */
     struct ReadEntry {
         size_t request_index = 0;
@@ -325,7 +341,6 @@ class DistributedStorageBackend
         ResolvedTarget target;
         uint64_t io_offset = 0;
         uint64_t total_size = 0;
-        bool merged = false;
         bool direct_read = false;
         std::vector<ReadEntry> entries;
     };
@@ -339,10 +354,6 @@ class DistributedStorageBackend
                          std::vector<tl::expected<void, ErrorCode>>& results);
 
     void ExecuteSingleReadTask(
-        const ReadTask& task, const std::vector<DfsReadRequest>& requests,
-        std::vector<tl::expected<void, ErrorCode>>& results);
-
-    void ExecuteMergedReadTask(
         const ReadTask& task, const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results);
 
@@ -360,10 +371,9 @@ class DistributedStorageBackend
     std::unique_ptr<ObjectStorageAdapter> object_storage_adapter_;
     DistributedStorageConfig distributed_config_;
     std::atomic<uint64_t> batch_timeout_fixed_ms_;
-    std::string expected_root_identity_;
+    std::shared_ptr<const DfsRootBinding> root_binding_;
     std::function<tl::expected<std::string, ErrorCode>()> root_identity_provider_;
     std::string root_dir_;
-    std::string descriptor_root_dir_;
     std::string health_probe_path_prefix_;
     std::string active_health_probe_path_;
     uint64_t health_probe_generation_{0};
@@ -385,6 +395,7 @@ class DistributedStorageBackend
     std::chrono::steady_clock::time_point
         bucket_epoch_confirmation_retry_after_{};
     UUID bucket_epoch_{};
+    std::string bucket_epoch_identity_;
     std::set<UUID> retired_bucket_epochs_;
     std::function<tl::expected<UUID, ErrorCode>()> master_epoch_provider_;
     mutable std::mutex bucket_cache_mutex_;
@@ -395,20 +406,25 @@ class DistributedStorageBackend
         bucket_id_cache_;
     std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
         bucket_id_direct_cache_;
+    std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
+        bucket_id_direct_write_cache_;
     // Buffered read handles, used only when the POSIX write context is on so a
     // read never inherits the write handle's ioctl. Empty (and unused) when the
     // feature is off, where reads keep sharing bucket_id_cache_.
     std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
         bucket_id_read_cache_;
-    // Set once the write-context ioctl fails or reports NOT_SUPPORTED. After
-    // that no further open probes the ioctl, so an unsupported or misbehaving
-    // filesystem cannot turn into an open+ioctl storm on every cold bucket.
-    std::atomic<bool> posix_write_context_unavailable_{false};
-    std::unique_ptr<ThreadPool> batch_read_pool_;
+    // Guarded by bucket_cache_mutex_. An unsupported write-context ioctl is
+    // latched for this process so unsupported filesystems are not reprobed on
+    // every cold bucket open. Bucket mtime is never consumed by Mooncake, so
+    // there is no master/client capability to negotiate.
+    bool bucket_write_context_unavailable_ = false;
 
     tl::expected<void, ErrorCode> InitBucketModeLocked();
     tl::expected<void, ErrorCode> InitLocked();
-    tl::expected<void, ErrorCode> ValidateRootIdentity() const;
+    tl::expected<void, ErrorCode> ValidateRootIdentity(
+        const UUID& guarded_epoch = {}) const;
+    tl::expected<void, ErrorCode> ValidateRootIdentity(
+        const DfsRootBinding& binding, const std::string& root) const;
     void ResetFailedInitializationLocked();
 
     mutable std::mutex init_mutex_;

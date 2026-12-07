@@ -803,6 +803,7 @@ class Client {
         const std::vector<StorageObjectMetadata>& metadatas);
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
+    uint64_t GetDfsBatchReadAdmissionByteLimit() const;
 
     void SetDfsAccessPolicy(bool allow_read, bool allow_write) {
         dfs_read_allowed_.store(allow_read, std::memory_order_release);
@@ -1461,8 +1462,9 @@ class Client {
     std::thread unified_buffer_log_thread_;
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
-    std::string master_dfs_root_dir_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    // Registration may race the already-running storage heartbeat.
+    std::shared_ptr<DistributedStorageBackend> heartbeat_dfs_backend_;
     // Preserve existing behavior for non-SGLang callers. SGLang explicitly
     // installs memory-only immediately after setup and before warmup.
     std::atomic<bool> dfs_read_allowed_{true};

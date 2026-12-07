@@ -8,6 +8,7 @@
 #include <map>
 #include <sstream>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "allocator.h"
+#include "config/distributed_storage_config.h"
 #include "ha_metric_manager.h"
 #include "master_metric_manager.h"
 #include "runtime_log_config.h"
@@ -284,6 +286,44 @@ struct HttpDfsFilterModeResponse {
 };
 YLT_REFL(HttpDfsFilterModeResponse, success, old_value, new_value);
 
+// Partial runtime tuning update. Every field is optional: an unset field means
+// "leave it alone", which keeps one endpoint usable for reading a single knob
+// back or changing just one value.
+struct HttpDfsBucketTuningUpdate {
+    std::optional<int64_t> ready_bucket_count;
+    std::optional<int64_t> bucket_allocation_timeout_ms;
+    std::optional<double> eviction_high_watermark;
+    std::optional<double> eviction_low_watermark;
+    std::optional<int64_t> eviction_check_interval_seconds;
+};
+YLT_REFL(HttpDfsBucketTuningUpdate, ready_bucket_count,
+         bucket_allocation_timeout_ms, eviction_high_watermark,
+         eviction_low_watermark, eviction_check_interval_seconds);
+
+// GET and PUT share this shape so a caller can diff old/new field by field.
+struct HttpDfsBucketTuningResponse {
+    bool success{true};
+    int64_t ready_bucket_count{0};
+    int64_t bucket_allocation_timeout_ms{0};
+    double eviction_high_watermark{0.0};
+    double eviction_low_watermark{0.0};
+    int64_t eviction_check_interval_seconds{0};
+    // False when the allocator cannot honour a change at runtime; the value is
+    // still reported so the caller sees what the process is really using.
+    bool ready_bucket_count_dynamic_mutable{false};
+};
+YLT_REFL(HttpDfsBucketTuningResponse, success, ready_bucket_count,
+         bucket_allocation_timeout_ms, eviction_high_watermark,
+         eviction_low_watermark, eviction_check_interval_seconds,
+         ready_bucket_count_dynamic_mutable);
+
+struct HttpDfsBucketTuningUpdateResponse {
+    bool success{true};
+    HttpDfsBucketTuningResponse old_value;
+    HttpDfsBucketTuningResponse new_value;
+};
+YLT_REFL(HttpDfsBucketTuningUpdateResponse, success, old_value, new_value);
+
 struct HttpLoggingUpdateRequest {
     std::optional<std::string> minloglevel;
     std::optional<int> vlog_level;
@@ -408,6 +448,90 @@ tl::expected<HttpDfsFilterModeRequest, std::string> ParseDfsFilterModeBody(
     }
     if (*request.filter_mode > 1) {
         return tl::make_unexpected("filter_mode must be 0 or 1");
+    }
+    return request;
+}
+
+// Per-field validation happens here so a bad value is reported before the
+// allocator is touched. Cross-field checks (low < high) run inside the
+// allocator, which is the only place that knows the merged values.
+tl::expected<HttpDfsBucketTuningUpdate, std::string>
+ParseDfsBucketTuningBody(coro_http::coro_http_request& req) {
+    HttpDfsBucketTuningUpdate request;
+    const auto body = req.get_body();
+    if (body.empty()) {
+        return tl::make_unexpected(
+            "request body is required; supply at least one tunable field");
+    }
+    Json::CharReaderBuilder builder;
+    builder["rejectDupKeys"] = true;
+    builder["failIfExtra"] = true;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    Json::Value json;
+    std::string errors;
+    if (!reader->parse(body.data(), body.data() + body.size(), &json,
+                       &errors) ||
+        !json.isObject()) {
+        return tl::make_unexpected("Invalid JSON body: " + errors);
+    }
+    static const std::unordered_set<std::string> allowed_fields = {
+        "ready_bucket_count", "bucket_allocation_timeout_ms",
+        "eviction_high_watermark", "eviction_low_watermark",
+        "eviction_check_interval_seconds"};
+    for (const auto& name : json.getMemberNames()) {
+        if (!allowed_fields.contains(name)) {
+            return tl::make_unexpected("Unknown field: " + name);
+        }
+    }
+    try {
+        struct_json::from_json(request, body);
+    } catch (const std::exception& e) {
+        return tl::make_unexpected(std::string("Invalid JSON body: ") +
+                                   e.what());
+    }
+    // An all-empty document is rejected rather than treated as a no-op, so a
+    // mistyped field name surfaces as a 400 instead of a silent success.
+    if (!request.ready_bucket_count && !request.bucket_allocation_timeout_ms &&
+        !request.eviction_high_watermark && !request.eviction_low_watermark &&
+        !request.eviction_check_interval_seconds) {
+        return tl::make_unexpected(
+            "no tunable field supplied; at least one of "
+            "ready_bucket_count, bucket_allocation_timeout_ms, "
+            "eviction_high_watermark, eviction_low_watermark, "
+            "eviction_check_interval_seconds is required");
+    }
+    if (request.ready_bucket_count.has_value() &&
+        *request.ready_bucket_count <= 0) {
+        return tl::make_unexpected("ready_bucket_count must be positive (>0)");
+    }
+    if (request.bucket_allocation_timeout_ms.has_value() &&
+        (*request.bucket_allocation_timeout_ms <= 0 ||
+         *request.bucket_allocation_timeout_ms >
+             kMaxDfsRuntimeBucketAllocationTimeoutMs)) {
+        return tl::make_unexpected(
+            "bucket_allocation_timeout_ms must be in (0, " +
+            std::to_string(kMaxDfsRuntimeBucketAllocationTimeoutMs) + "]");
+    }
+    if (request.eviction_check_interval_seconds.has_value() &&
+        (*request.eviction_check_interval_seconds <= 0 ||
+         *request.eviction_check_interval_seconds >
+             kMaxDfsRuntimeEvictionIntervalSeconds)) {
+        return tl::make_unexpected(
+            "eviction_check_interval_seconds must be in (0, " +
+            std::to_string(kMaxDfsRuntimeEvictionIntervalSeconds) + "]");
+    }
+    const auto valid_watermark = [](double value) {
+        return value >= 0.0 && value <= 1.0;
+    };
+    if (request.eviction_high_watermark.has_value() &&
+        !valid_watermark(*request.eviction_high_watermark)) {
+        return tl::make_unexpected(
+            "eviction_high_watermark must be in [0, 1]");
+    }
+    if (request.eviction_low_watermark.has_value() &&
+        !valid_watermark(*request.eviction_low_watermark)) {
+        return tl::make_unexpected(
+            "eviction_low_watermark must be in [0, 1]");
     }
     return request;
 }
@@ -1399,12 +1523,9 @@ void MasterAdminServer::HandleBatchQueryKeys(
                         item.dfs_values = std::vector<HttpDfsReplicaInfo>{};
                     }
                     auto& d = replica.get_dfs_descriptor();
-                    item.dfs_values->emplace_back(
-                        HttpDfsReplicaInfo{d.file_path,
-                                           d.offset,
-                                           d.object_size,
-                                           d.aligned_size,
-                                           d.shard_idx});
+                    item.dfs_values->emplace_back(HttpDfsReplicaInfo{
+                        d.file_path, d.offset, d.object_size, d.aligned_size,
+                        d.shard_idx});
                 }
             }
             payload.data.emplace(keys[i], std::move(item));
@@ -1714,6 +1835,81 @@ void MasterAdminServer::HandleSetDfsFilterMode(
     });
 }
 
+namespace {
+
+// Fills the wire response from a service-level tuning snapshot. The ready pool
+// is only mutable at runtime when creation workers exist, so the flag is
+// derived from the allocator rather than assumed.
+HttpDfsBucketTuningResponse ToWireTuning(
+    const MasterService::DfsBucketTuning& tuning,
+    bool ready_bucket_count_dynamic_mutable) {
+    HttpDfsBucketTuningResponse response;
+    response.ready_bucket_count = tuning.ready_bucket_count;
+    response.bucket_allocation_timeout_ms = tuning.bucket_allocation_timeout_ms;
+    response.eviction_high_watermark = tuning.eviction_high_watermark;
+    response.eviction_low_watermark = tuning.eviction_low_watermark;
+    response.eviction_check_interval_seconds =
+        tuning.eviction_check_interval_seconds;
+    response.ready_bucket_count_dynamic_mutable =
+        ready_bucket_count_dynamic_mutable;
+    return response;
+}
+
+}  // namespace
+
+void MasterAdminServer::HandleGetDfsBucketTuning(
+    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    WithActiveService(resp, [&](auto service) {
+        auto tuning = service->GetDfsBucketTuning();
+        if (!tuning.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(tuning.error()),
+                               tuning.error());
+            return;
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok,
+                          ToWireTuning(tuning.value(),
+                                       service->UsesDfsBucketCreateWorkers()));
+    });
+}
+
+void MasterAdminServer::HandleSetDfsBucketTuning(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    auto body_result = ParseDfsBucketTuningBody(req);
+    if (!body_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS, body_result.error());
+        return;
+    }
+
+    MasterService::DfsBucketTuningUpdate update;
+    update.ready_bucket_count = body_result->ready_bucket_count;
+    update.bucket_allocation_timeout_ms =
+        body_result->bucket_allocation_timeout_ms;
+    update.eviction_high_watermark = body_result->eviction_high_watermark;
+    update.eviction_low_watermark = body_result->eviction_low_watermark;
+    update.eviction_check_interval_seconds =
+        body_result->eviction_check_interval_seconds;
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SetDfsBucketTuning(update);
+        if (!result.has_value()) {
+            std::string message = service->GetLastDfsBucketTuningError();
+            if (message.empty()) {
+                message = "DFS bucket tuning update was rejected: " +
+                          toString(result.error());
+            }
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error(), std::move(message));
+            return;
+        }
+        const bool ready_mutable = service->UsesDfsBucketCreateWorkers();
+        HttpDfsBucketTuningUpdateResponse response;
+        response.old_value = ToWireTuning(result->previous, ready_mutable);
+        response.new_value = ToWireTuning(result->current, ready_mutable);
+        WriteJsonResponse(resp, coro_http::status_type::ok, response);
+    });
+}
+
 void MasterAdminServer::RegisterHandler() {
     using namespace coro_http;
 
@@ -1871,6 +2067,16 @@ void MasterAdminServer::RegisterHandler() {
         "/api/v1/dfs/filter_mode",
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleSetDfsFilterMode(req, resp);
+        });
+    http_server_.set_http_handler<GET>(
+        "/api/v1/dfs/bucket_tuning",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleGetDfsBucketTuning(req, resp);
+        });
+    http_server_.set_http_handler<PUT>(
+        "/api/v1/dfs/bucket_tuning",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSetDfsBucketTuning(req, resp);
         });
     http_server_.set_http_handler<GET>(
         "/api/v1/logging",

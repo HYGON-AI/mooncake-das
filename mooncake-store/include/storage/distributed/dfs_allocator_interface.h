@@ -76,6 +76,11 @@ class DfsAllocatorInterface {
     // pre-allocated shard file count; in bucket mode it is the current
     // immutable bucket file count.
     virtual uint64_t GetFileCount() const = 0;
+
+    // Resolve the backing file path for `shard_idx` (bucket id in BUCKET mode)
+    // when serializing wire descriptors at master exits; returns "" for invalid
+    // indices or uninitialized allocators.
+    virtual std::string ResolveFilePath(int shard_idx) const = 0;
 };
 
 }  // namespace mooncake

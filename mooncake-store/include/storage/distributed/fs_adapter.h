@@ -19,6 +19,11 @@
 
 namespace mooncake {
 
+// Alignment required by the POSIX O_DIRECT paths used by DFS reads, writes,
+// and health probes. Keep this contract in the shared adapter header so the
+// backend and POSIX adapter cannot drift apart.
+inline constexpr uint64_t kDfsDirectIoAlignment = 4096;
+
 struct FileInfo {
     std::string name;
     size_t size;
@@ -216,33 +221,6 @@ class FileSystemAdapter {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 
-    /**
-     * @brief Tell a bucket write handle which metadata updates to skip.
-     *
-     * `max_write_bytes` is the largest single write this handle will issue.
-     * Implementations issue the storage-side write-context ioctl once per open
-     * so the per-write mtime update disappears. File size is still maintained
-     * by the storage stack. Adapters without the extension report
-     * NOT_SUPPORTED and the caller keeps the previous behavior.
-     */
-    virtual tl::expected<void, ErrorCode> SetBucketWriteContext(
-        int /*fd*/, uint64_t /*max_write_bytes*/) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-
-    /**
-     * @brief Refresh a sealed bucket file's modification time (mtime).
-     *
-     * Write handles skip the per-write mtime update, so the master refreshes it
-     * once when a bucket is sealed. Success is best-effort: the caller logs one
-     * line on failure and does not retry. Adapters without the extension report
-     * NOT_SUPPORTED.
-     */
-    virtual tl::expected<void, ErrorCode> UpdateFileMtime(
-        const std::string& /*path*/) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-
     virtual tl::expected<void, ErrorCode> PreallocateFile(
         const std::string& /*path*/, uint64_t /*size*/) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
@@ -258,6 +236,29 @@ class FileSystemAdapter {
     virtual tl::expected<size_t, ErrorCode> ReadAt(int /*fd*/, iovec* /*iov*/,
                                                    int /*iovcnt*/,
                                                    int64_t /*offset*/) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // Open a new file for a direct-I/O write probe. The caller owns the fd and
+    // must provide aligned buffers and lengths to DirectWriteAt.
+    virtual tl::expected<int, ErrorCode> OpenFileDirectReadWrite(
+        const std::string& /*path*/) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // Open a direct-I/O read-write handle for an existing bucket file. Adapters
+    // without O_DIRECT semantics must leave this unimplemented so the caller
+    // stays on its buffered path instead of mixing a direct marker with
+    // buffered I/O.
+    virtual tl::expected<int, ErrorCode> OpenFileDirectReadWriteExisting(
+        const std::string& /*path*/) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // The default reports NOT_SUPPORTED (rather than forwarding to WriteAt) so
+    // an adapter cannot silently pair a direct handle with buffered writes.
+    virtual tl::expected<size_t, ErrorCode> DirectWriteAt(
+        int /*fd*/, const iovec* /*iov*/, int /*iovcnt*/, int64_t /*offset*/) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 

@@ -18,6 +18,7 @@ USE_HIP=OFF
 USE_ETCD=OFF
 PYPROJECT_BACKUP=""
 BUILD_TYPE="Release"
+BUNDLE_PRIVATE_EXT=0
 
 usage() {
     cat <<'EOF'
@@ -25,7 +26,7 @@ Usage: ./scripts/variant_build.sh [options]
 
 Without feature flags, build for a normal RDMA NIC with HIP and HyLink disabled.
 HyLink depends on HIP, so --hylink also enables USE_HIP.
-HIP also builds and enables the Store H2D scatter kernel.
+HIP also builds and enables the Store host-to-device copy path.
 
 USE_ETCD and STORE_USE_ETCD default to OFF; --etcd enables both.
 HIP or HyLink additionally enables ENABLE_MULTI_PROTOCOL.
@@ -35,6 +36,8 @@ Options:
   --hylink      Enable USE_HYLINK (also enables USE_HIP)
   --hip         Enable USE_HIP without requiring HyLink
   --etcd        Enable USE_ETCD and STORE_USE_ETCD together
+  --bundle-private-ext
+                Include plugins/ in an internal HIP wheel
   --skip-deps   Skip `bash dependencies.sh`
   --dry-run     Print commands without executing them
   --jobs N      Override build parallelism
@@ -131,6 +134,7 @@ run_wheel_build() {
     (
         cd "${REPO_ROOT}"
         run_cmd env BUILD_DIR="${BUILD_DIR}" OUTPUT_DIR=dist \
+            BUNDLE_PRIVATE_EXT="${BUNDLE_PRIVATE_EXT}" \
             bash "${REPO_ROOT}/scripts/build_wheel.sh"
     )
 }
@@ -242,6 +246,9 @@ while [ $# -gt 0 ]; do
         --etcd)
             USE_ETCD=ON
             ;;
+        --bundle-private-ext)
+            BUNDLE_PRIVATE_EXT=1
+            ;;
         --skip-deps)
             RUN_DEPS=0
             ;;
@@ -282,9 +289,18 @@ elif [ "${USE_HIP}" = ON ]; then
     GPU_BACKEND="hip"
 fi
 
+if [ "${BUNDLE_PRIVATE_EXT}" -eq 1 ] && [ "${USE_HIP}" != ON ]; then
+    echo "Error: --bundle-private-ext requires --hip or --hylink." >&2
+    exit 1
+fi
+
 trap restore_pyproject EXIT
 
 run_cmd mkdir -p "${FINAL_DIST_DIR}"
+
+if [ "${BUNDLE_PRIVATE_EXT}" -eq 1 ]; then
+    run_cmd rm -f -- "${FINAL_DIST_DIR}"/*.whl
+fi
 
 if [ "${RUN_DEPS}" -eq 1 ]; then
     run_cmd bash "${REPO_ROOT}/dependencies.sh" -y
