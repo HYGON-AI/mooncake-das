@@ -34,6 +34,14 @@ def _run_python(
 
 _CPP_PUBLIC_NAMES = {
     "check_dfs_mount",
+    "DfsOptions",
+    "ClientOptions",
+    "TransferEngineOptions",
+    "get_dfs_read_trace",
+    "set_dfs_read_trace",
+    "DistributedStorageConfig",
+    "DfsAllocatorType",
+    "StorageBackendType",
     "RangedReadSnapshot",
     "ReadKeyMapping",
     "ReadComponent",

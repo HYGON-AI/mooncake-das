@@ -10,6 +10,7 @@
 
 #include "master_client.h"
 #include "rpc_types.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "test_server_helpers.h"
 
 namespace mooncake::test {
@@ -99,13 +100,12 @@ class DfsConfigRpcTest : public ::testing::Test {
         Set("MOONCAKE_ENABLE_DFS", "1");
         Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
         Set("MOONCAKE_DFS_ROOT_DIR", root_);
+        Set("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
         Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
         Set("MOONCAKE_DFS_ALIGNMENT", "4096");
-        Set("MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT", "8192");
         Set("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
         Set("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
         Set("MOONCAKE_DFS_SINGLE_TENANT", "true");
-        Set("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED", "false");
         Set("MOONCAKE_DFS_EVICTION_ENABLED", "false");
     }
     void TearDown() override {
@@ -140,11 +140,9 @@ TEST_F(DfsConfigRpcTest, ReturnsMasterEnvironmentThroughRpc) {
     EXPECT_EQ(config.fs_adapter_type, "posix");
     EXPECT_EQ(config.allocator_type, DfsAllocatorType::BUCKET);
     EXPECT_EQ(config.alignment, 4096u);
-    EXPECT_EQ(config.bucket_batch_alignment, 8192u);
     EXPECT_EQ(config.bucket_capacity, 1048576u);
     EXPECT_EQ(config.max_bucket_count, 16);
     EXPECT_TRUE(config.single_tenant);
-    EXPECT_FALSE(config.posix_write_context_enabled);
 }
 
 TEST_F(DfsConfigRpcTest, DisabledAndUnreadyRemainDistinct) {

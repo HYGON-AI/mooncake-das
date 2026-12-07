@@ -197,15 +197,13 @@ struct DfsConfig {
     std::string fs_adapter_type;
     DfsAllocatorType allocator_type = DfsAllocatorType::SHARD;
     uint64_t alignment = 0;
-    uint64_t bucket_batch_alignment = 0;
     uint64_t bucket_capacity = 0;
     int64_t max_bucket_count = 0;
     bool single_tenant = false;
-    bool posix_write_context_enabled = false;
 };
 YLT_REFL(DfsConfig, enabled, fsdir, root_identity, fs_adapter_type,
-         allocator_type, alignment, bucket_batch_alignment, bucket_capacity,
-         max_bucket_count, single_tenant, posix_write_context_enabled);
+         allocator_type, alignment, bucket_capacity, max_bucket_count,
+         single_tenant);
 
 /**
  * @brief Response structure for GetStorageConfig operation

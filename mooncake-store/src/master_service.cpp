@@ -9053,11 +9053,9 @@ MasterService::GetStorageConfig() const {
         .fs_adapter_type = dfs_config.fs_adapter_type,
         .allocator_type = dfs_config.allocator_type,
         .alignment = dfs_config.alignment,
-        .bucket_batch_alignment = dfs_config.bucket_batch_alignment,
         .bucket_capacity = dfs_config.bucket_capacity,
         .max_bucket_count = dfs_config.max_bucket_count,
         .single_tenant = dfs_config.single_tenant,
-        .posix_write_context_enabled = dfs_config.posix_write_context_enabled,
     };
     if (root_fs_dir_.empty() || cluster_id_.empty()) {
         LOG(INFO)
@@ -13014,13 +13012,13 @@ auto MasterService::BackfillExistingObject(
     auto& state = accessor.GetState();
 
     if (metadata.TotalLength() != slice_length ||
-        (config.group_ids.has_value() && metadata.group_id != plan.group_id) ||
+        (config.group_ids.has_value() && metadata.GroupId() != plan.group_id) ||
         (config.residency_affinity_ids &&
-         metadata.residency_affinity_id != plan.residency_affinity_id)) {
+         metadata.ResidencyAffinityId() != plan.residency_affinity_id)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!has_weight_group_lock &&
-        weight_manager_.IsManagedGroup(metadata.group_id)) {
+        weight_manager_.IsManagedGroup(metadata.GroupId())) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     if (state.replication_task || state.promotion_task) {

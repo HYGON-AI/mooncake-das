@@ -630,24 +630,18 @@ DfsOptions::DfsOptions() {
     storage_backend_type = defaults.storage_backend_type;
     local_buffer_size = defaults.local_buffer_size;
     unified_buffer_size = defaults.unified_buffer_size;
-    prefetch_capacity_ratio = defaults.prefetch_capacity_ratio;
     dfs_read_arena_wait_ms = defaults.dfs_read_arena_wait_ms;
     read_chunk_size = defaults.read_chunk_size;
     write_chunk_size = defaults.write_chunk_size;
-    read_protection_chunks = defaults.read_protection_chunks;
-    write_protection_chunks = defaults.write_protection_chunks;
 }
 
 FileStorageConfig DfsOptions::BuildFileStorageConfig(
     FileStorageConfig config) const {
     config.local_buffer_size = local_buffer_size;
     config.unified_buffer_size = unified_buffer_size;
-    config.prefetch_capacity_ratio = prefetch_capacity_ratio;
     config.dfs_read_arena_wait_ms = dfs_read_arena_wait_ms;
     config.read_chunk_size = read_chunk_size;
     config.write_chunk_size = write_chunk_size;
-    config.read_protection_chunks = read_protection_chunks;
-    config.write_protection_chunks = write_protection_chunks;
     config.storage_backend_type = storage_backend_type;
     config.distributed_storage_config.reset();
     if (storage_backend_type == StorageBackendType::kDistributed) {
@@ -687,12 +681,9 @@ DfsOptions DfsOptions::FromEnvironment(const FileStorageConfig& config) {
     options.storage_backend_type = config.storage_backend_type;
     options.local_buffer_size = config.local_buffer_size;
     options.unified_buffer_size = config.unified_buffer_size;
-    options.prefetch_capacity_ratio = config.prefetch_capacity_ratio;
     options.dfs_read_arena_wait_ms = config.dfs_read_arena_wait_ms;
     options.read_chunk_size = config.read_chunk_size;
     options.write_chunk_size = config.write_chunk_size;
-    options.read_protection_chunks = config.read_protection_chunks;
-    options.write_protection_chunks = config.write_protection_chunks;
     // Capture legacy defaults once; Client resolves Master-owned fields
     // separately after connecting.
     options.distributed_storage_config =
@@ -727,10 +718,7 @@ bool DfsOptions::Validate(bool validate_storage_resources) const {
     if (write_chunk_size <= 0) return false;
     if (!validate_storage_resources) return true;
     if (local_buffer_size <= 0 || read_chunk_size <= 0 ||
-        read_protection_chunks < 0 || write_protection_chunks < 0 ||
-        dfs_read_arena_wait_ms < 0 || unified_buffer_size < 0 ||
-        !std::isfinite(prefetch_capacity_ratio) ||
-        prefetch_capacity_ratio < 0.0 || prefetch_capacity_ratio > 1.0) {
+        dfs_read_arena_wait_ms < 0 || unified_buffer_size < 0) {
         LOG(ERROR) << "Invalid Client DFS buffer or chunk options";
         return false;
     }
@@ -984,13 +972,9 @@ bool Client::ApplyMasterDfsConfig(const DfsConfig& master_dfs_config) {
     merged_storage.allocator_type = master_dfs_config.allocator_type;
     merged_storage.allocator_type_valid = true;
     merged_storage.alignment = master_dfs_config.alignment;
-    merged_storage.bucket_batch_alignment =
-        master_dfs_config.bucket_batch_alignment;
     merged_storage.bucket_capacity = master_dfs_config.bucket_capacity;
     merged_storage.max_bucket_count = master_dfs_config.max_bucket_count;
     merged_storage.single_tenant = master_dfs_config.single_tenant;
-    merged_storage.posix_write_context_enabled =
-        master_dfs_config.posix_write_context_enabled;
     merged_storage.batch_timeout_fixed_ms =
         dfs_options_.dfs_batch_timeout_fixed_ms;
     if (!merged_storage.Validate()) {

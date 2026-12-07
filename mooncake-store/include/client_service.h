@@ -102,12 +102,9 @@ struct DfsOptions {
     // DFS resources use the same defaults as FileStorageConfig.
     int64_t local_buffer_size;
     int64_t unified_buffer_size;
-    double prefetch_capacity_ratio;
     int64_t dfs_read_arena_wait_ms;
     int64_t read_chunk_size;
     int64_t write_chunk_size;
-    int64_t read_protection_chunks;
-    int64_t write_protection_chunks;
     // Local backend input. Master-owned identity and layout are resolved into
     // Client's effective DFS config after connection.
     DistributedStorageConfig distributed_storage_config{

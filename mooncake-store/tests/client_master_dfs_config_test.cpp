@@ -13,7 +13,9 @@
 #include "client_service.h"
 #include "embedded_master.h"
 #include "real_client.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "storage/distributed/dfs_root_identity.h"
+#include "storage/distributed/immutable_bucket_allocator.h"
 
 namespace mooncake {
 namespace {
@@ -55,7 +57,9 @@ class DfsConfigTest : public ::testing::Test {
     void Configure(const std::string& root, const std::string& alignment) {
         std::filesystem::create_directories(root);
         SetEnv("MOONCAKE_ENABLE_DFS", "1");
+        SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root);
+        SetEnv("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root));
         SetEnv("MOONCAKE_DFS_ALIGNMENT", alignment);
     }
     std::optional<std::shared_ptr<Client>> Create(const EmbeddedMaster& master,
@@ -330,8 +334,12 @@ TEST_F(DfsConfigTest, RealClientWritesAndReadsMasterConfiguredDfs) {
     auto replicas = client->get_replica_desc("master-config-io");
     ASSERT_EQ(replicas.size(), 1);
     ASSERT_TRUE(replicas[0].is_dfs_replica());
-    EXPECT_TRUE(
-        replicas[0].get_dfs_descriptor().file_path.starts_with(root + "/"));
+    const auto bucket_path =
+        root + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(
+            replicas[0].get_dfs_descriptor().shard_idx) +
+        ".data";
+    EXPECT_TRUE(std::filesystem::exists(bucket_path));
     std::string output(value.size(), '\0');
     ASSERT_EQ(client->register_buffer(output.data(), output.size()), 0);
     EXPECT_EQ(
@@ -383,8 +391,12 @@ TEST_F(DfsConfigTest, MasterDfsOverridesSelectedLocalBucket) {
         client->get_replica_desc("local-bucket-with-master-dfs");
     ASSERT_EQ(replicas.size(), 1);
     ASSERT_TRUE(replicas[0].is_dfs_replica());
-    EXPECT_TRUE(
-        replicas[0].get_dfs_descriptor().file_path.starts_with(dfs_root + "/"));
+    const auto bucket_path =
+        dfs_root + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(
+            replicas[0].get_dfs_descriptor().shard_idx) +
+        ".data";
+    EXPECT_TRUE(std::filesystem::exists(bucket_path));
     bool local_file = false;
     for (const auto& entry :
          std::filesystem::recursive_directory_iterator(local_root)) {

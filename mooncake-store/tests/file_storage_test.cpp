@@ -20,6 +20,7 @@
 #include "common/network.h"
 #include "file_storage.h"
 #include "storage_backend.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
@@ -1500,12 +1501,9 @@ TEST_F(FileStorageTest, DfsOptionsCaptureLegacyEnvironmentInOneSnapshot) {
     env.Set("MC_STORE_DFS_H2D_STREAMS", "2");
     env.Set("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "8192");
     env.Set("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "16384");
-    env.Set("MC_STORE_DFS_PREFETCH_CAPACITY_RATIO", "0.25");
     env.Set("MC_STORE_DFS_READ_ARENA_WAIT_MS", "19");
     env.Set("MC_STORE_DFS_READ_CHUNK_SIZE_BYTES", "2048");
     env.Set("MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES", "4096");
-    env.Set("MC_STORE_DFS_READ_PROTECTION_CHUNKS", "2");
-    env.Set("MC_STORE_DFS_WRITE_PROTECTION_CHUNKS", "3");
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     env.Set("MOONCAKE_DFS_ROOT_DIR", data_path);
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
@@ -1527,12 +1525,9 @@ TEST_F(FileStorageTest, DfsOptionsCaptureLegacyEnvironmentInOneSnapshot) {
     EXPECT_EQ(options.dfs_h2d_streams, 2);
     EXPECT_EQ(options.local_buffer_size, expected_local_buffer_size);
     EXPECT_EQ(options.unified_buffer_size, 16384);
-    EXPECT_DOUBLE_EQ(options.prefetch_capacity_ratio, 0.25);
     EXPECT_EQ(options.dfs_read_arena_wait_ms, 19);
     EXPECT_EQ(options.read_chunk_size, 2048);
     EXPECT_EQ(options.write_chunk_size, 4096);
-    EXPECT_EQ(options.read_protection_chunks, 2);
-    EXPECT_EQ(options.write_protection_chunks, 3);
     EXPECT_EQ(options.distributed_storage_config.fsdir, data_path);
     EXPECT_EQ(options.distributed_storage_config.alignment, 8192u);
     EXPECT_EQ(options.distributed_storage_config.bucket_capacity, 1048576u);
@@ -1647,6 +1642,7 @@ TEST_F(FileStorageTest, MasterDfsRootSelectionIgnoresLegacyRootSwitch) {
     env.Set("MOONCAKE_ENABLE_DFS", "1");
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     env.Set("MOONCAKE_DFS_ROOT_DIR", root);
+    env.Set("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root));
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     env.Set("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
     env.Set("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
@@ -1691,6 +1687,7 @@ TEST_F(FileStorageTest, InitDegradesOnMismatchedDfsRootIdentity) {
     env.Set("MOONCAKE_ENABLE_DFS", "1");
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     env.Set("MOONCAKE_DFS_ROOT_DIR", master_root);
+    env.Set("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(master_root));
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     env.Set("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
     env.Set("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
@@ -1732,6 +1729,7 @@ TEST_F(FileStorageTest, MasterDescriptorRootSurvivesClientBinding) {
     env.Set("MOONCAKE_ENABLE_DFS", "1");
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     env.Set("MOONCAKE_DFS_ROOT_DIR", master_root);
+    env.Set("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(master_root));
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     env.Set("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
     env.Set("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");

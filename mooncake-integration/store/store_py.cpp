@@ -2308,8 +2308,6 @@ PYBIND11_MODULE(_store, m) {
         .def_readwrite("shard_capacity",
                        &DistributedStorageConfig::shard_capacity)
         .def_readwrite("alignment", &DistributedStorageConfig::alignment)
-        .def_readwrite("bucket_batch_alignment",
-                       &DistributedStorageConfig::bucket_batch_alignment)
         .def_readwrite("single_tenant",
                        &DistributedStorageConfig::single_tenant)
         .def_readwrite("eviction_enabled",
@@ -2348,6 +2346,8 @@ PYBIND11_MODULE(_store, m) {
                        &DistributedStorageConfig::batch_read_merge_enabled)
         .def_readwrite("direct_read_enabled",
                        &DistributedStorageConfig::direct_read_enabled)
+        .def_readwrite("direct_write_enabled",
+                       &DistributedStorageConfig::direct_write_enabled)
         .def_readwrite("batch_get_timeout_ms",
                        &DistributedStorageConfig::batch_get_timeout_ms)
         .def_readwrite("batch_timeout_fixed_ms",
@@ -2358,9 +2358,7 @@ PYBIND11_MODULE(_store, m) {
         .def_readwrite("batch_get_max_inflight_bytes",
                        &DistributedStorageConfig::batch_get_max_inflight_bytes)
         .def_readwrite("object_storage_config_path",
-                       &DistributedStorageConfig::object_storage_config_path)
-        .def_readwrite("posix_write_context_enabled",
-                       &DistributedStorageConfig::posix_write_context_enabled);
+                       &DistributedStorageConfig::object_storage_config_path);
 
     py::class_<TransferEngineOptions>(m, "TransferEngineOptions")
         .def(py::init<>())
@@ -2397,16 +2395,10 @@ PYBIND11_MODULE(_store, m) {
         .def_readwrite("dfs_h2d_streams", &DfsOptions::dfs_h2d_streams)
         .def_readwrite("local_buffer_size", &DfsOptions::local_buffer_size)
         .def_readwrite("unified_buffer_size", &DfsOptions::unified_buffer_size)
-        .def_readwrite("prefetch_capacity_ratio",
-                       &DfsOptions::prefetch_capacity_ratio)
         .def_readwrite("dfs_read_arena_wait_ms",
                        &DfsOptions::dfs_read_arena_wait_ms)
         .def_readwrite("read_chunk_size", &DfsOptions::read_chunk_size)
         .def_readwrite("write_chunk_size", &DfsOptions::write_chunk_size)
-        .def_readwrite("read_protection_chunks",
-                       &DfsOptions::read_protection_chunks)
-        .def_readwrite("write_protection_chunks",
-                       &DfsOptions::write_protection_chunks)
         .def_readwrite("storage_backend_type",
                        &DfsOptions::storage_backend_type)
         .def_readwrite("descriptor_root_dir", &DfsOptions::descriptor_root_dir)
@@ -2443,6 +2435,14 @@ PYBIND11_MODULE(_store, m) {
             },
             [](DfsOptions &options, bool value) {
                 options.distributed_storage_config.direct_read_enabled = value;
+            })
+        .def_property(
+            "direct_write_enabled",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.direct_write_enabled;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.direct_write_enabled = value;
             })
         .def_property(
             "batch_get_timeout_ms",

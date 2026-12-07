@@ -103,12 +103,9 @@ class StoreCapabilitiesTest(unittest.TestCase):
         for name in (
             "local_buffer_size",
             "unified_buffer_size",
-            "prefetch_capacity_ratio",
             "dfs_read_arena_wait_ms",
             "read_chunk_size",
             "write_chunk_size",
-            "read_protection_chunks",
-            "write_protection_chunks",
             "dfs_batch_timeout_fixed_ms",
         ):
             with self.subTest(field=name):
@@ -145,6 +142,7 @@ class StoreCapabilitiesTest(unittest.TestCase):
             ("batch_read_threads", 2),
             ("batch_read_merge_enabled", True),
             ("direct_read_enabled", False),
+            ("direct_write_enabled", False),
             ("batch_get_timeout_ms", 1234),
             ("batch_get_max_inflight_batches", 3),
             ("batch_get_max_inflight_bytes", 4096),
