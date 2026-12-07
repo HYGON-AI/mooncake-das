@@ -10,6 +10,7 @@
 #include "replica.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_root_identity.h"
+#include "storage/distributed/dfs_allocator_interface.h"
 #include "task_manager.h"
 #include "weight_management.h"
 
@@ -186,6 +187,26 @@ struct CachedQueryResultResponse {
 };
 YLT_REFL(CachedQueryResultResponse, success, value, error);
 
+// DFS identity and layout returned by GetStorageConfig().
+// Client-local execution settings are configured separately.
+struct DfsConfig {
+    // Enabled in Master's configuration; not a DFS I/O readiness indicator.
+    bool enabled = false;
+    std::string fsdir;
+    std::string root_identity;
+    std::string fs_adapter_type;
+    DfsAllocatorType allocator_type = DfsAllocatorType::SHARD;
+    uint64_t alignment = 0;
+    uint64_t bucket_batch_alignment = 0;
+    uint64_t bucket_capacity = 0;
+    int64_t max_bucket_count = 0;
+    bool single_tenant = false;
+    bool posix_write_context_enabled = false;
+};
+YLT_REFL(DfsConfig, enabled, fsdir, root_identity, fs_adapter_type,
+         allocator_type, alignment, bucket_batch_alignment, bucket_capacity,
+         max_bucket_count, single_tenant, posix_write_context_enabled);
+
 /**
  * @brief Response structure for GetStorageConfig operation
  */
@@ -195,21 +216,25 @@ struct GetStorageConfigResponse {
     uint64_t quota_bytes;
     std::string dfs_fsdir;
     std::string dfs_root_identity;
+    struct_pack::compatible<DfsConfig, 1> dfs_config;
 
     GetStorageConfigResponse()
         : enable_disk_eviction(true), quota_bytes(0) {}
     GetStorageConfigResponse(const std::string& fsdir_param,
                              bool enable_eviction, uint64_t quota,
                              std::string dfs_fsdir_param = {},
-                             std::string dfs_root_identity_param = {})
+                             std::string dfs_root_identity_param = {},
+                             std::optional<DfsConfig> dfs_config_param = {})
         : fsdir(fsdir_param),
           enable_disk_eviction(enable_eviction),
           quota_bytes(quota),
           dfs_fsdir(std::move(dfs_fsdir_param)),
-          dfs_root_identity(std::move(dfs_root_identity_param)) {}
+          dfs_root_identity(std::move(dfs_root_identity_param)) {
+        if (dfs_config_param) dfs_config = std::move(*dfs_config_param);
+    }
 };
 YLT_REFL(GetStorageConfigResponse, fsdir, enable_disk_eviction, quota_bytes,
-         dfs_fsdir, dfs_root_identity);
+         dfs_fsdir, dfs_root_identity, dfs_config);
 
 struct NoFSegmentOwnerInfo {
     UUID segment_id;

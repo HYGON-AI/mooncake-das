@@ -15,7 +15,6 @@ from mooncake.store import (
     TransferEngineOptions,
     get_dfs_read_trace,
     set_dfs_read_trace,
-    DfsAllocatorType,
     DfsOptions,
     MooncakeDistributedStore,
     ReplicateConfig,
@@ -134,13 +133,28 @@ class StoreCapabilitiesTest(unittest.TestCase):
                 options.storage_backend_type = backend_type
                 self.assertEqual(options.storage_backend_type, backend_type)
         options.storage_backend_type = StorageBackendType.DISTRIBUTED
-        self.assertEqual(options.storage.allocator_type, DfsAllocatorType.BUCKET)
-        options.storage.fsdir = "/explicit-root"
-        options.root_identity = "test-root"
+        self.assertFalse(hasattr(options, "storage"))
+        self.assertFalse(hasattr(options, "root_identity"))
+        self.assertFalse(hasattr(options, "use_master_dfs_root_dir"))
+        options.local_dfs_root_dir = "/explicit-root"
         options.descriptor_root_dir = "/descriptor-root"
-        self.assertEqual(options.storage.fsdir, "/explicit-root")
-        self.assertEqual(options.root_identity, "test-root")
+        self.assertEqual(options.local_dfs_root_dir, "/explicit-root")
         self.assertEqual(options.descriptor_root_dir, "/descriptor-root")
+        for name, value in (
+            ("enable_health_check", True),
+            ("batch_read_threads", 2),
+            ("batch_read_merge_enabled", True),
+            ("direct_read_enabled", False),
+            ("batch_get_timeout_ms", 1234),
+            ("batch_get_max_inflight_batches", 3),
+            ("batch_get_max_inflight_bytes", 4096),
+        ):
+            with self.subTest(field=name):
+                setattr(options, name, value)
+                self.assertEqual(getattr(options, name), value)
+
+    def test_dfs_enabled_query_requires_setup(self):
+        self.assertLess(MooncakeDistributedStore().get_dfs_enabled(), 0)
 
     def test_setup_accepts_none_and_rejects_invalid_dfs_options(self):
         # Required config is valid, but invalid DFS values are rejected before

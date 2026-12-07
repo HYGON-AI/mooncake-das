@@ -727,6 +727,8 @@ class PyClient {
         return {read_error, write_error,
                 read_error == 0 || write_error == 0 ? 1 : 0};
     }
+    // Master DFS state after Client connection; no filesystem probe.
+    virtual int get_dfs_enabled() { return toInt(ErrorCode::NOT_SUPPORTED); }
     virtual int set_dfs_access_policy(bool /*allow_read*/,
                                       bool /*allow_write*/) {
         return toInt(ErrorCode::NOT_SUPPORTED);

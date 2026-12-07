@@ -108,10 +108,11 @@ class FileStorageTest : public ::testing::Test {
         return storage.storage_backend_->Init();
     }
 
-    static void VerifyExplicitDfsIo(FileStorage& storage,
+    static void VerifyExplicitDfsIo(DistributedStorageBackend& backend,
                                     const std::string& root, size_t alignment,
                                     size_t capacity, const std::string& value,
-                                    const std::string& descriptor_root = {}) {
+                                    const std::string& descriptor_root = {},
+                                    const UUID& master_epoch = {}) {
         const auto filename =
             "bucket_" + ImmutableBucketAllocator::FormatBucketId(0) + ".data";
         const auto path = root + "/" + filename;
@@ -124,30 +125,39 @@ class FileStorageTest : public ::testing::Test {
         descriptor.object_size = value.size();
         descriptor.aligned_size = alignment;
         descriptor.shard_idx = 0;
-        auto backend = storage.distributed_backend_;
-        ASSERT_NE(backend, nullptr);
-        auto writes = backend->BatchWrite(
+        descriptor.master_epoch = master_epoch;
+        auto writes = backend.BatchWrite(
             {{"same-key",
               descriptor,
               {{const_cast<char*>(value.data()), value.size()}}}});
         ASSERT_EQ(writes.size(), 1u);
         ASSERT_TRUE(writes[0]) << toString(writes[0].error());
         std::string read(value.size(), '\0');
-        auto reads = backend->BatchRead(
+        auto reads = backend.BatchRead(
             {{"same-key", descriptor, {{read.data(), read.size()}}}});
         ASSERT_EQ(reads.size(), 1u);
         ASSERT_TRUE(reads[0]) << toString(reads[0].error());
         EXPECT_EQ(read, value);
         std::string range(97, '\0');
-        auto ranges = backend->BatchRead({{"same-key",
-                                           descriptor,
-                                           {{range.data(), range.size()}},
-                                           nullptr,
-                                           13,
-                                           true}});
+        auto ranges = backend.BatchRead({{"same-key",
+                                          descriptor,
+                                          {{range.data(), range.size()}},
+                                          nullptr,
+                                          13,
+                                          true}});
         ASSERT_EQ(ranges.size(), 1u);
         ASSERT_TRUE(ranges[0]) << toString(ranges[0].error());
         EXPECT_EQ(range, value.substr(13, range.size()));
+    }
+
+    static void VerifyBoundDfsIo(FileStorage& storage, const std::string& root,
+                                 size_t alignment, size_t capacity,
+                                 const std::string& value,
+                                 const std::string& descriptor_root,
+                                 const UUID& master_epoch) {
+        ASSERT_NE(storage.distributed_backend_, nullptr);
+        VerifyExplicitDfsIo(*storage.distributed_backend_, root, alignment,
+                            capacity, value, descriptor_root, master_epoch);
     }
 
     static uint64_t BackendFixedTimeout(FileStorage& storage) {
@@ -1228,63 +1238,82 @@ TEST_F(FileStorageTest,
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "invalid-allocator");
     env.Set("MC_STORE_DFS_READ_ARENA_WAIT_MS", "777");
 
-    DfsBackendOptions first;
-    first.storage.fsdir = data_path + "/explicit-first";
-    first.storage.fs_adapter_type = "posix";
-    first.storage.alignment = 8192;
-    first.storage.allocator_type = DfsAllocatorType::BUCKET;
-    first.storage.bucket_capacity = 1024 * 1024;
-    first.storage.batch_read_threads = 1;
-    first.root_identity =
+    DfsOptions first;
+    first.storage_backend_type = StorageBackendType::kDistributed;
+    first.distributed_storage_config.fsdir = data_path + "/explicit-first";
+    first.distributed_storage_config.fs_adapter_type = "posix";
+    first.distributed_storage_config.alignment = 8192;
+    first.distributed_storage_config.allocator_type = DfsAllocatorType::BUCKET;
+    first.distributed_storage_config.bucket_capacity = 1024 * 1024;
+    first.distributed_storage_config.batch_read_threads = 1;
+    first.local_buffer_size = 1024 * 1024;
+    first.unified_buffer_size = 0;
+    first.dfs_read_arena_wait_ms = 17;
+    const auto first_root_identity =
         SerializeDfsRootIdentity("instance_options", UUID{1, 2});
-    fs::create_directories(first.storage.fsdir);
-    std::ofstream(first.storage.fsdir + "/" + kDfsRootIdentityFileName)
-        << first.root_identity;
+    fs::create_directories(first.distributed_storage_config.fsdir);
+    std::ofstream(first.distributed_storage_config.fsdir + "/" +
+                  kDfsRootIdentityFileName)
+        << first_root_identity;
 
-    FileStorageConfig config;
-    config.storage_backend_type = StorageBackendType::kDistributed;
-    config.storage_filepath = first.storage.fsdir;
+    auto config = first.BuildFileStorageConfig();
+    config.storage_filepath = first.distributed_storage_config.fsdir;
     config.local_buffer_size = 1024 * 1024;
     config.unified_buffer_size = 0;
     config.dfs_read_arena_wait_ms = 17;
-    config.dfs_options = first;
     auto a = std::make_unique<FileStorage>(config, nullptr, "localhost:9003");
-    ASSERT_TRUE(InitBackend(*a));
+    auto a_result = CreateStorageBackend(config, first_root_identity);
+    ASSERT_TRUE(a_result);
+    auto a_backend =
+        std::dynamic_pointer_cast<DistributedStorageBackend>(a_result.value());
+    ASSERT_NE(a_backend, nullptr);
+    ASSERT_TRUE(a_backend->Init());
     EXPECT_EQ(a->DfsAlignment(), 8192u);
     EXPECT_EQ(a->ReadArenaWait(), std::chrono::milliseconds(17));
 
     auto second = first;
-    second.storage.fsdir = data_path + "/explicit-second";
-    second.storage.alignment = 16384;
-    second.root_identity =
+    second.distributed_storage_config.fsdir = data_path + "/explicit-second";
+    second.distributed_storage_config.alignment = 16384;
+    second.dfs_read_arena_wait_ms = 29;
+    const auto second_root_identity =
         SerializeDfsRootIdentity("instance_options", UUID{3, 4});
-    fs::create_directories(second.storage.fsdir);
-    std::ofstream(second.storage.fsdir + "/" + kDfsRootIdentityFileName)
-        << second.root_identity;
-    config.storage_filepath = second.storage.fsdir;
+    fs::create_directories(second.distributed_storage_config.fsdir);
+    std::ofstream(second.distributed_storage_config.fsdir + "/" +
+                  kDfsRootIdentityFileName)
+        << second_root_identity;
+    config.storage_filepath = second.distributed_storage_config.fsdir;
+    config = second.BuildFileStorageConfig(std::move(config));
     config.dfs_read_arena_wait_ms = 29;
-    config.dfs_options = second;
     auto b = std::make_unique<FileStorage>(config, nullptr, "localhost:9004");
-    ASSERT_TRUE(InitBackend(*b));
-    const auto first_root = first.storage.fsdir;
-    config.dfs_options->storage.alignment = 3;
-    config.dfs_options->storage.fsdir = data_path + "/wrong-root";
+    auto b_result = CreateStorageBackend(config, second_root_identity);
+    ASSERT_TRUE(b_result);
+    auto b_backend =
+        std::dynamic_pointer_cast<DistributedStorageBackend>(b_result.value());
+    ASSERT_NE(b_backend, nullptr);
+    ASSERT_TRUE(b_backend->Init());
+    const auto first_root = first.distributed_storage_config.fsdir;
+    const auto second_root = second.distributed_storage_config.fsdir;
+    second.distributed_storage_config.alignment = 3;
+    second.distributed_storage_config.fsdir = data_path + "/wrong-root";
     env.Set("MOONCAKE_DFS_ALIGNMENT", "65536");
     env.Set("MC_STORE_DFS_READ_ARENA_WAIT_MS", "999");
     EXPECT_EQ(a->DfsAlignment(), 8192u);
     EXPECT_EQ(b->DfsAlignment(), 16384u);
-    VerifyExplicitDfsIo(*a, first_root, 8192, first.storage.bucket_capacity,
+    VerifyExplicitDfsIo(*a_backend, first_root, 8192,
+                        first.distributed_storage_config.bucket_capacity,
                         std::string(1103, 'a'));
-    VerifyExplicitDfsIo(*b, second.storage.fsdir, 16384,
-                        second.storage.bucket_capacity, std::string(1103, 'b'));
+    VerifyExplicitDfsIo(*b_backend, second_root, 16384,
+                        second.distributed_storage_config.bucket_capacity,
+                        std::string(1103, 'b'));
     auto invalid = second;
-    invalid.storage.alignment = 3;
-    config.dfs_options = invalid;
+    invalid.distributed_storage_config.alignment = 3;
+    config = invalid.BuildFileStorageConfig(std::move(config));
     EXPECT_THROW(FileStorage(config, nullptr, "localhost:9005"),
                  std::invalid_argument);
     b.reset();
     EXPECT_EQ(a->ReadArenaWait(), std::chrono::milliseconds(17));
-    VerifyExplicitDfsIo(*a, first_root, 8192, first.storage.bucket_capacity,
+    VerifyExplicitDfsIo(*a_backend, first_root, 8192,
+                        first.distributed_storage_config.bucket_capacity,
                         std::string(1103, 'c'));
     EXPECT_FALSE(fs::exists(data_path + "/wrong-root"));
 }
@@ -1309,23 +1338,25 @@ TEST_F(FileStorageTest, ExplicitDfsOptionsSynchronizeEachBoundClient) {
     auto client_a = *created_a;
     auto client_b = *created_b;
     EXPECT_EQ(client_a->GetDfsBatchTimeoutFixedMs(), 777u);
-    DfsBackendOptions options;
-    options.storage.fsdir = data_path + "/bound-first";
-    options.storage.fs_adapter_type = "posix";
-    options.storage.allocator_type = DfsAllocatorType::BUCKET;
-    options.storage.alignment = 8192;
-    options.storage.batch_timeout_fixed_ms = 31;
-    FileStorageConfig config;
-    config.storage_backend_type = StorageBackendType::kDistributed;
+    DfsOptions options;
+    options.storage_backend_type = StorageBackendType::kDistributed;
+    options.distributed_storage_config.fsdir = data_path + "/bound-first";
+    options.distributed_storage_config.fs_adapter_type = "posix";
+    options.distributed_storage_config.allocator_type =
+        DfsAllocatorType::BUCKET;
+    options.distributed_storage_config.alignment = 8192;
+    options.dfs_batch_timeout_fixed_ms = 31;
+    options.local_buffer_size = 1024 * 1024;
+    options.unified_buffer_size = 0;
+    auto config = options.BuildFileStorageConfig();
     config.storage_filepath = data_path;
     config.local_buffer_size = 1024 * 1024;
     config.unified_buffer_size = 0;
-    config.dfs_options = options;
     auto a = std::make_unique<FileStorage>(config, client_a, endpoint_a);
-    options.storage.fsdir = data_path + "/bound-second";
-    options.storage.alignment = 16384;
-    options.storage.batch_timeout_fixed_ms = 43;
-    config.dfs_options = options;
+    options.distributed_storage_config.fsdir = data_path + "/bound-second";
+    options.distributed_storage_config.alignment = 16384;
+    options.dfs_batch_timeout_fixed_ms = 43;
+    config = options.BuildFileStorageConfig(std::move(config));
     auto b = std::make_unique<FileStorage>(config, client_b, endpoint_b);
     env.Set("MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS", "999");
     env.Set("MOONCAKE_DFS_ALIGNMENT", "65536");
@@ -1348,23 +1379,22 @@ TEST_F(FileStorageTest,
     FileStorageConfig config;
     config.storage_backend_type = StorageBackendType::kDistributed;
     config.storage_filepath = data_path;
-    config.dfs_options.emplace();
-    auto& options = *config.dfs_options;
-    options.storage.fsdir = data_path;
-    options.storage.fs_adapter_type = "posix";
-    options.storage.allocator_type = DfsAllocatorType::BUCKET;
-    options.storage.alignment = 3;
+    DfsOptions options;
+    options.storage_backend_type = StorageBackendType::kDistributed;
+    options.distributed_storage_config.fsdir = data_path;
+    options.distributed_storage_config.fs_adapter_type = "posix";
+    options.distributed_storage_config.allocator_type =
+        DfsAllocatorType::BUCKET;
+    options.distributed_storage_config.alignment = 3;
+    options.local_buffer_size = 1024 * 1024;
+    config = options.BuildFileStorageConfig(std::move(config));
     EXPECT_THROW(CreateStorageBackend(config), std::invalid_argument);
-    options.storage.alignment = 4096;
-    options.storage.fsdir = "relative-root";
+    options.distributed_storage_config.alignment = 4096;
+    options.distributed_storage_config.fsdir = "relative-root";
+    config = options.BuildFileStorageConfig(std::move(config));
     EXPECT_THROW(CreateStorageBackend(config), std::invalid_argument);
     EXPECT_THROW(FileStorage(config, nullptr, "localhost:9003"),
                  std::invalid_argument);
-    options.storage.fsdir = data_path;
-    options.descriptor_root_dir = "relative-root";
-    const auto relative = CreateStorageBackend(config);
-    ASSERT_FALSE(relative);
-    EXPECT_EQ(relative.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(FileStorageTest, DfsOptionsProjectOnlyDfsFieldsAndIgnoreEnvironment) {
@@ -1378,28 +1408,29 @@ TEST_F(FileStorageTest, DfsOptionsProjectOnlyDfsFieldsAndIgnoreEnvironment) {
     options.write_chunk_size = 16384;
     options.unified_buffer_size = 32768;
     options.storage_backend_type = StorageBackendType::kDistributed;
-    options.root_identity = "explicit-root";
     options.descriptor_root_dir = "/descriptor";
-    options.storage.fsdir = "/explicit";
+    options.distributed_storage_config.fsdir = "/explicit";
     auto config = FileStorageConfig::FromEnvironment();
     ASSERT_EQ(config.total_keys_limit, 123);
-    options.ApplyTo(config);
+    config = options.BuildFileStorageConfig(std::move(config));
     EXPECT_EQ(config.total_keys_limit, 123);
-    EXPECT_TRUE(config.dfs_resources_explicit);
     EXPECT_EQ(config.write_chunk_size, 16384);
     EXPECT_EQ(config.unified_buffer_size, 32768);
     EXPECT_EQ(config.storage_backend_type, StorageBackendType::kDistributed);
-    ASSERT_TRUE(config.dfs_options);
-    EXPECT_EQ(config.dfs_options->root_identity, options.root_identity);
-    EXPECT_EQ(config.dfs_options->descriptor_root_dir,
-              options.descriptor_root_dir);
-    EXPECT_EQ(config.dfs_options->storage.fsdir, options.storage.fsdir);
-    EXPECT_EQ(options.ToFileStorageConfig().total_keys_limit,
+    ASSERT_TRUE(config.distributed_storage_config);
+    EXPECT_EQ(config.distributed_storage_config->fsdir, "/explicit");
+    EXPECT_EQ(options.descriptor_root_dir, "/descriptor");
+    EXPECT_EQ(options.distributed_storage_config.fsdir, "/explicit");
+    EXPECT_EQ(options.BuildFileStorageConfig().total_keys_limit,
               defaults.total_keys_limit);
+    options.storage_backend_type = StorageBackendType::kBucket;
+    const auto local_config = options.BuildFileStorageConfig(config);
+    EXPECT_EQ(local_config.total_keys_limit, 123);
+    EXPECT_FALSE(local_config.distributed_storage_config);
     EXPECT_EQ(DfsOptions::FromEnvironment().write_chunk_size, 8192);
 }
 
-TEST_F(FileStorageTest, DfsOptionsPreserveEveryEnvironmentBackendSelection) {
+TEST_F(FileStorageTest, DfsOptionsSelectBackendFromDescriptorNotAdapter) {
     DfsOptionsEnvGuard env;
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
@@ -1416,20 +1447,17 @@ TEST_F(FileStorageTest, DfsOptionsPreserveEveryEnvironmentBackendSelection) {
         env.Set("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR", descriptor);
         const auto options = DfsOptions::FromEnvironment();
         EXPECT_EQ(options.storage_backend_type, type);
-        EXPECT_EQ(options.ToFileStorageConfig().storage_backend_type, type);
-        EXPECT_EQ(options.ToFileStorageConfig().dfs_options.has_value(),
-                  type == StorageBackendType::kDistributed);
+        EXPECT_EQ(options.BuildFileStorageConfig().storage_backend_type, type);
     }
     env.Set("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
             "file_per_key_storage_backend");
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
     const auto kvcs = DfsOptions::FromEnvironment();
-    EXPECT_EQ(kvcs.storage_backend_type, StorageBackendType::kDistributed);
-    EXPECT_TRUE(kvcs.storage.UsesKvcs());
-    ASSERT_TRUE(kvcs.ToFileStorageConfig().dfs_options);
+    EXPECT_EQ(kvcs.storage_backend_type, StorageBackendType::kFilePerKey);
+    EXPECT_TRUE(kvcs.distributed_storage_config.UsesKvcs());
 }
 
-TEST_F(FileStorageTest, ExplicitBackendTypeOverridesEnvironmentAndClearsDfs) {
+TEST_F(FileStorageTest, ExplicitBackendTypeOverridesEnvironment) {
     DfsOptionsEnvGuard env;
     env.Set("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
             "distributed_storage_backend");
@@ -1443,30 +1471,18 @@ TEST_F(FileStorageTest, ExplicitBackendTypeOverridesEnvironmentAndClearsDfs) {
           StorageBackendType::kOffsetAllocator,
           StorageBackendType::kDistributed, StorageBackendType::kNvmeKv}) {
         options.storage_backend_type = type;
-        const auto config = options.ToFileStorageConfig();
+        const auto config = options.BuildFileStorageConfig();
         EXPECT_EQ(config.storage_backend_type, type);
-        EXPECT_EQ(config.dfs_options.has_value(),
+        EXPECT_EQ(config.distributed_storage_config.has_value(),
                   type == StorageBackendType::kDistributed);
-        if (config.dfs_options) {
-            EXPECT_EQ(config.dfs_options->storage.allocator_type,
-                      DfsAllocatorType::BUCKET);
-            EXPECT_FALSE(config.dfs_options->storage.UsesKvcs());
-        }
+        EXPECT_EQ(options.distributed_storage_config.allocator_type,
+                  DfsAllocatorType::BUCKET);
+        EXPECT_FALSE(options.distributed_storage_config.UsesKvcs());
         EXPECT_TRUE(options.Validate());
     }
-    options.storage_backend_type = StorageBackendType::kDistributed;
-    auto config = options.ToFileStorageConfig();
-    ASSERT_TRUE(config.dfs_options);
-    options.storage_backend_type = StorageBackendType::kFilePerKey;
-    options.ApplyTo(config);
-    EXPECT_EQ(config.storage_backend_type, StorageBackendType::kFilePerKey);
-    EXPECT_FALSE(config.dfs_options);
-
-    options.storage.fs_adapter_type = "kvcs-lowlevel";
-    options.root_identity = "unused";
+    options.distributed_storage_config.fs_adapter_type = "kvcs-lowlevel";
     EXPECT_TRUE(options.Validate());
     EXPECT_TRUE(options.Validate(false));
-    EXPECT_FALSE(options.ToFileStorageConfig().dfs_options);
     options.storage_backend_type = static_cast<StorageBackendType>(99);
     EXPECT_FALSE(options.Validate());
 }
@@ -1475,7 +1491,6 @@ TEST_F(FileStorageTest, DfsOptionsCaptureLegacyEnvironmentInOneSnapshot) {
     DfsOptionsEnvGuard env;
     env.Set("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
             "distributed_storage_backend");
-    env.Set("MOONCAKE_DFS_USE_MASTER_ROOT_DIR", "true");
     env.Set("MOONCAKE_DFS_FORCE_ONE_REPLICA", "true");
     env.Set("MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS", "123");
     env.Set("MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS", "456");
@@ -1495,11 +1510,14 @@ TEST_F(FileStorageTest, DfsOptionsCaptureLegacyEnvironmentInOneSnapshot) {
     env.Set("MOONCAKE_DFS_ROOT_DIR", data_path);
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     env.Set("MOONCAKE_DFS_ALIGNMENT", "8192");
+    env.Set("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
+    env.Set("MOONCAKE_DFS_SINGLE_TENANT", "false");
+    env.Set("MOONCAKE_DFS_EVICTION_ENABLED", "false");
+    env.Set("MOONCAKE_DFS_EVICTION_HIGH_WATERMARK", "0.2");
 
     const auto expected_local_buffer_size =
         FileStorageConfig::FromEnvironment().local_buffer_size;
     const auto options = DfsOptions::FromEnvironment();
-    EXPECT_TRUE(options.use_master_dfs_root_dir);
     EXPECT_TRUE(options.force_dfs_one_replica);
     EXPECT_EQ(options.dfs_batch_put_timeout_ms, 123);
     EXPECT_EQ(options.dfs_batch_timeout_fixed_ms, 456);
@@ -1515,9 +1533,14 @@ TEST_F(FileStorageTest, DfsOptionsCaptureLegacyEnvironmentInOneSnapshot) {
     EXPECT_EQ(options.write_chunk_size, 4096);
     EXPECT_EQ(options.read_protection_chunks, 2);
     EXPECT_EQ(options.write_protection_chunks, 3);
-    EXPECT_EQ(options.storage.fsdir, data_path);
-    EXPECT_EQ(options.storage.alignment, 8192);
-    EXPECT_EQ(options.storage.batch_timeout_fixed_ms, 456);
+    EXPECT_EQ(options.distributed_storage_config.fsdir, data_path);
+    EXPECT_EQ(options.distributed_storage_config.alignment, 8192u);
+    EXPECT_EQ(options.distributed_storage_config.bucket_capacity, 1048576u);
+    EXPECT_FALSE(options.distributed_storage_config.single_tenant);
+    EXPECT_FALSE(options.distributed_storage_config.eviction_enabled);
+    EXPECT_DOUBLE_EQ(options.distributed_storage_config.eviction_high_watermark,
+                     0.2);
+    EXPECT_EQ(options.distributed_storage_config.batch_timeout_fixed_ms, 456);
 
     env.Set("MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS", "789");
     env.Set("MC_STORE_DFS_WRITE_THREADS", "5");
@@ -1533,7 +1556,8 @@ TEST_F(FileStorageTest, DfsOptionsCaptureFixedTimeoutWithoutEnablingBackend) {
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     env.Set("MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS", "777");
     const auto options = DfsOptions::FromEnvironment();
-    EXPECT_FALSE(options.ToFileStorageConfig().dfs_options);
+    EXPECT_EQ(options.BuildFileStorageConfig().storage_backend_type,
+              StorageBackendType::kBucket);
     EXPECT_EQ(options.dfs_batch_timeout_fixed_ms, 777);
     EXPECT_EQ(DfsOptions{}.dfs_batch_timeout_fixed_ms,
               kDefaultDfsBatchTimeoutFixedMs);
@@ -1549,9 +1573,12 @@ TEST_F(FileStorageTest, DfsOptionsUseLocalFixedTimeoutBeforeBackendBinding) {
     DfsOptions options;
     options.storage_backend_type = StorageBackendType::kDistributed;
     options.dfs_batch_timeout_fixed_ms = 0;
-    options.storage.batch_timeout_fixed_ms = 123;
+    options.distributed_storage_config.batch_timeout_fixed_ms = 123;
     UnboundClient client(options);
     EXPECT_EQ(client.GetDfsBatchTimeoutFixedMs(), 0u);
+    EXPECT_EQ(options.BuildFileStorageConfig()
+                  .distributed_storage_config->batch_timeout_fixed_ms,
+              0u);
 }
 
 TEST_F(FileStorageTest, DfsOptionsReuseCapturedFileStorageConfig) {
@@ -1599,21 +1626,21 @@ TEST_F(FileStorageTest, ExplicitBucketDfsResourcesDoNotReadDfsEnvironment) {
     DfsOptions options;
     options.local_buffer_size = 1024 * 1024;
     options.dfs_read_arena_wait_ms = 31;
-    auto config = options.ToFileStorageConfig();
+    auto config = options.BuildFileStorageConfig();
     config.storage_filepath = data_path;
     FileStorage explicit_storage(config, nullptr, "localhost:9003");
     EXPECT_EQ(explicit_storage.DfsAlignment(), 4096u);
     EXPECT_EQ(explicit_storage.ReadArenaWait(), std::chrono::milliseconds(31));
 
-    FileStorageConfig legacy;
+    auto legacy = FileStorageConfig::FromEnvironment();
     legacy.storage_filepath = data_path;
     legacy.local_buffer_size = 1024 * 1024;
     FileStorage legacy_storage(legacy, nullptr, "localhost:9004");
-    EXPECT_EQ(legacy_storage.DfsAlignment(), 8192u);
+    EXPECT_EQ(legacy_storage.DfsAlignment(), kDefaultDfsAlignment);
     EXPECT_EQ(legacy_storage.ReadArenaWait(), std::chrono::milliseconds(23));
 }
 
-TEST_F(FileStorageTest, MasterDfsRootSelectionIsExplicitAndInstanceScoped) {
+TEST_F(FileStorageTest, MasterDfsRootSelectionIgnoresLegacyRootSwitch) {
     DfsOptionsEnvGuard env;
     const auto root = data_path + "/master-root";
     fs::create_directories(root);
@@ -1629,35 +1656,36 @@ TEST_F(FileStorageTest, MasterDfsRootSelectionIsExplicitAndInstanceScoped) {
                                  .set_enable_offload(true)
                                  .set_root_fs_dir("")
                                  .build()));
-    const auto create = [&](bool use_master_root) {
+    const auto create = [&] {
         const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
         DfsOptions options;
-        options.use_master_dfs_root_dir = use_master_root;
         return Client::Create(endpoint, master.metadata_url(), "tcp",
                               std::nullopt, master.master_address(), nullptr,
                               {}, "default", nullptr, "", options);
     };
     env.Set("MOONCAKE_DFS_USE_MASTER_ROOT_DIR", "false");
-    auto enabled = create(true);
+    auto enabled = create();
     ASSERT_TRUE(enabled);
     env.Set("MOONCAKE_DFS_USE_MASTER_ROOT_DIR", "true");
-    auto disabled = create(false);
+    auto disabled = create();
     ASSERT_TRUE(disabled);
     const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
     auto legacy = Client::Create(endpoint, master.metadata_url(), "tcp",
                                  std::nullopt, master.master_address());
     ASSERT_TRUE(legacy);
     env.Set("MOONCAKE_DFS_USE_MASTER_ROOT_DIR", "false");
-    EXPECT_EQ((*enabled)->GetDfsRootDirOverride(), root);
-    EXPECT_TRUE((*disabled)->GetDfsRootDirOverride().empty());
-    EXPECT_EQ((*legacy)->GetDfsRootDirOverride(), root);
+    ASSERT_TRUE((*enabled)->GetEffectiveDfsConfig());
+    ASSERT_TRUE((*disabled)->GetEffectiveDfsConfig());
+    ASSERT_TRUE((*legacy)->GetEffectiveDfsConfig());
+    EXPECT_EQ((*enabled)->GetEffectiveDfsConfig()->descriptor_root_dir, root);
+    EXPECT_EQ((*disabled)->GetEffectiveDfsConfig()->descriptor_root_dir, root);
+    EXPECT_EQ((*legacy)->GetEffectiveDfsConfig()->descriptor_root_dir, root);
 }
 
-TEST_F(FileStorageTest, ExplicitDescriptorRootSurvivesClientBinding) {
+TEST_F(FileStorageTest, InitDegradesOnMismatchedDfsRootIdentity) {
     DfsOptionsEnvGuard env;
-    const auto master_root = data_path + "/master-descriptor-root";
-    const auto local_root = data_path + "/local-mount";
-    const auto descriptor_root = data_path + "/explicit-descriptor-root";
+    const auto master_root = data_path + "/identity-master";
+    const auto local_root = data_path + "/identity-local";
     fs::create_directories(master_root);
     fs::create_directories(local_root);
     env.Set("MOONCAKE_ENABLE_DFS", "1");
@@ -1673,31 +1701,71 @@ TEST_F(FileStorageTest, ExplicitDescriptorRootSurvivesClientBinding) {
                                  .set_root_fs_dir("")
                                  .build()));
     const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    DfsOptions options;
+    options.distributed_storage_config.fsdir = local_root;
+    options.descriptor_root_dir = master_root;
     auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
-                                  std::nullopt, master.master_address());
+                                  std::nullopt, master.master_address(),
+                                  nullptr, {}, "default", nullptr, "", options);
     ASSERT_TRUE(created);
     auto client = *created;
-    FileStorageConfig config;
-    config.storage_backend_type = StorageBackendType::kDistributed;
+    ASSERT_FALSE(client->GetDfsRootIdentity().empty());
+    std::ofstream(local_root + "/" + kDfsRootIdentityFileName) << "wrong";
+    auto config = client->BuildFileStorageConfig();
     config.storage_filepath = local_root;
     config.local_buffer_size = 1024 * 1024;
     config.unified_buffer_size = 0;
-    DfsBackendOptions options;
-    options.storage.fsdir = local_root;
-    options.storage.fs_adapter_type = "posix";
-    options.storage.bucket_capacity = 1024 * 1024;
-    options.storage.batch_read_threads = 1;
-    options.root_identity = client->GetDfsRootIdentity();
-    options.descriptor_root_dir = descriptor_root;
+    FileStorage storage(config, client, endpoint);
+    ASSERT_TRUE(storage.Init().has_value());
+    EXPECT_FALSE(storage.IsDfsBackendReady());
+    auto probe = storage.ProbeDfsWrite();
+    ASSERT_FALSE(probe.has_value());
+    EXPECT_EQ(probe.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+}
+
+TEST_F(FileStorageTest, MasterDescriptorRootSurvivesClientBinding) {
+    DfsOptionsEnvGuard env;
+    const auto master_root = data_path + "/master-descriptor-root";
+    const auto local_root = data_path + "/local-mount";
+    fs::create_directories(master_root);
+    fs::create_directories(local_root);
+    env.Set("MOONCAKE_ENABLE_DFS", "1");
+    env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    env.Set("MOONCAKE_DFS_ROOT_DIR", master_root);
+    env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    env.Set("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
+    env.Set("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
+    env.Set("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    DfsOptions options;
+    options.distributed_storage_config.fsdir = local_root;
+    options.descriptor_root_dir = master_root;
+    auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                  std::nullopt, master.master_address(),
+                                  nullptr, {}, "default", nullptr, "", options);
+    ASSERT_TRUE(created);
+    auto client = *created;
+    auto config = client->BuildFileStorageConfig();
+    config.storage_filepath = local_root;
+    config.local_buffer_size = 1024 * 1024;
+    config.unified_buffer_size = 0;
     std::ofstream(local_root + "/" + kDfsRootIdentityFileName)
-        << options.root_identity;
-    config.dfs_options = options;
+        << client->GetDfsRootIdentity();
     FileStorage storage(config, client, endpoint);
     ASSERT_TRUE(InitBackend(storage));
-    VerifyExplicitDfsIo(storage, local_root, options.storage.alignment,
-                        options.storage.bucket_capacity, std::string(1103, 'd'),
-                        descriptor_root);
-    EXPECT_FALSE(fs::exists(descriptor_root));
+    const auto epoch = master.service()->GetDfsMasterEpoch();
+    ASSERT_TRUE(epoch);
+    ASSERT_TRUE(client->GetEffectiveDfsConfig());
+    const auto& effective = *client->GetEffectiveDfsConfig();
+    VerifyBoundDfsIo(storage, local_root,
+                     effective.distributed_storage_config.alignment,
+                     effective.distributed_storage_config.bucket_capacity,
+                     std::string(1103, 'd'), master_root, *epoch);
 }
 
 TEST_F(FileStorageTest, DfsOptionsRejectNonBucketAllocators) {
@@ -1709,13 +1777,17 @@ TEST_F(FileStorageTest, DfsOptionsRejectNonBucketAllocators) {
     config.storage_filepath = data_path;
     config.local_buffer_size = 1024 * 1024;
     config.unified_buffer_size = 0;
-    config.dfs_options.emplace();
-    auto& options = *config.dfs_options;
-    options.storage.fsdir = data_path + "/unsupported-allocator";
-    options.storage.fs_adapter_type = "posix";
+    DfsOptions options;
+    options.storage_backend_type = StorageBackendType::kDistributed;
+    options.distributed_storage_config.fsdir =
+        data_path + "/unsupported-allocator";
+    options.distributed_storage_config.fs_adapter_type = "posix";
+    options.local_buffer_size = 1024 * 1024;
+    options.unified_buffer_size = 0;
     for (const auto type :
          {DfsAllocatorType::SHARD, static_cast<DfsAllocatorType>(99)}) {
-        options.storage.allocator_type = type;
+        options.distributed_storage_config.allocator_type = type;
+        config = options.BuildFileStorageConfig(std::move(config));
         try {
             (void)CreateStorageBackend(config);
             FAIL() << "Non-bucket allocator was accepted";
@@ -1728,10 +1800,12 @@ TEST_F(FileStorageTest, DfsOptionsRejectNonBucketAllocators) {
         EXPECT_THROW(FileStorage(config, nullptr, "localhost:9003"),
                      std::invalid_argument);
     }
-    options.storage.allocator_type = DfsAllocatorType::BUCKET;
-    options.storage.allocator_type_valid = false;
+    options.distributed_storage_config.allocator_type =
+        DfsAllocatorType::BUCKET;
+    options.distributed_storage_config.allocator_type_valid = false;
+    config = options.BuildFileStorageConfig(std::move(config));
     EXPECT_THROW(CreateStorageBackend(config), std::invalid_argument);
-    EXPECT_FALSE(fs::exists(options.storage.fsdir));
+    EXPECT_FALSE(fs::exists(options.distributed_storage_config.fsdir));
 }
 
 TEST_F(FileStorageTest, LegacyDfsOptionsRejectUnsupportedAllocatorNames) {
@@ -1758,7 +1832,7 @@ TEST_F(FileStorageTest,
     env.Set("MOONCAKE_DFS_ALIGNMENT", "8192");
     env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     env.Set("MC_STORE_DFS_READ_ARENA_WAIT_MS", "23");
-    FileStorageConfig config;
+    auto config = FileStorageConfig::FromEnvironment();
     config.storage_backend_type = StorageBackendType::kDistributed;
     config.storage_filepath = data_path;
     config.local_buffer_size = 1024 * 1024;

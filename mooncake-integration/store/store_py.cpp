@@ -592,6 +592,12 @@ class MooncakeStorePyWrapper {
         return store_->probe_dfs_health();
     }
 
+    int get_dfs_enabled() {
+        if (!store_) return toInt(ErrorCode::INVALID_PARAMS);
+        py::gil_scoped_release release;
+        return store_->get_dfs_enabled();
+    }
+
     int probe_dfs_read() {
         if (!store_) return toInt(ErrorCode::INVALID_PARAMS);
         py::gil_scoped_release release;
@@ -2377,8 +2383,6 @@ PYBIND11_MODULE(_store, m) {
         .def(py::init<>())
         .def_static("from_environment",
                     [] { return DfsOptions::FromEnvironment(); })
-        .def_readwrite("use_master_dfs_root_dir",
-                       &DfsOptions::use_master_dfs_root_dir)
         .def_readwrite("force_dfs_one_replica",
                        &DfsOptions::force_dfs_one_replica)
         .def_readwrite("dfs_batch_put_timeout_ms",
@@ -2405,9 +2409,77 @@ PYBIND11_MODULE(_store, m) {
                        &DfsOptions::write_protection_chunks)
         .def_readwrite("storage_backend_type",
                        &DfsOptions::storage_backend_type)
-        .def_readwrite("storage", &DfsOptions::storage)
-        .def_readwrite("root_identity", &DfsOptions::root_identity)
-        .def_readwrite("descriptor_root_dir", &DfsOptions::descriptor_root_dir);
+        .def_readwrite("descriptor_root_dir", &DfsOptions::descriptor_root_dir)
+        .def_property(
+            "enable_health_check",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.enable_health_check;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.enable_health_check = value;
+            })
+        .def_property(
+            "batch_read_threads",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.batch_read_threads;
+            },
+            [](DfsOptions &options, int value) {
+                options.distributed_storage_config.batch_read_threads = value;
+            })
+        .def_property(
+            "batch_read_merge_enabled",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config
+                    .batch_read_merge_enabled;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.batch_read_merge_enabled =
+                    value;
+            })
+        .def_property(
+            "direct_read_enabled",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.direct_read_enabled;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.direct_read_enabled = value;
+            })
+        .def_property(
+            "batch_get_timeout_ms",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.batch_get_timeout_ms;
+            },
+            [](DfsOptions &options, uint64_t value) {
+                options.distributed_storage_config.batch_get_timeout_ms = value;
+            })
+        .def_property(
+            "batch_get_max_inflight_batches",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config
+                    .batch_get_max_inflight_batches;
+            },
+            [](DfsOptions &options, uint64_t value) {
+                options.distributed_storage_config
+                    .batch_get_max_inflight_batches = value;
+            })
+        .def_property(
+            "batch_get_max_inflight_bytes",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config
+                    .batch_get_max_inflight_bytes;
+            },
+            [](DfsOptions &options, uint64_t value) {
+                options.distributed_storage_config
+                    .batch_get_max_inflight_bytes = value;
+            })
+        .def_property(
+            "local_dfs_root_dir",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.fsdir;
+            },
+            [](DfsOptions &options, const std::string &value) {
+                options.distributed_storage_config.fsdir = value;
+            });
 
     // Define the ReplicateConfig class
     py::class_<ReplicateConfig>(m, "ReplicateConfig")
@@ -3056,6 +3128,9 @@ PYBIND11_MODULE(_store, m) {
         .def("probe_dfs_health", &MooncakeStorePyWrapper::probe_dfs_health,
              "Probe DFS read/write health. Returns "
              "[read_error_code, write_error_code, backend_ready].")
+        .def("get_dfs_enabled", &MooncakeStorePyWrapper::get_dfs_enabled,
+             "Return 1 when Master enabled DFS, 0 when disabled, or a "
+             "negative error code. Does not access DFS storage.")
         .def("probe_dfs_read", &MooncakeStorePyWrapper::probe_dfs_read,
              "Probe DFS read capability and return an error code.")
         .def("probe_dfs_write", &MooncakeStorePyWrapper::probe_dfs_write,

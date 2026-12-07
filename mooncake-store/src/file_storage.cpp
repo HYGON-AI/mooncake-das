@@ -14,7 +14,6 @@
 #include "client_metric.h"
 #include "common/client_buffer_allocation.h"
 #include "device/accelerator_registry.h"
-#include "environment_variables.h"
 #include "environ.h"
 #include "ext/dfe_loader.h"
 #include "ext/mooncake_private_ext_abi.h"
@@ -76,14 +75,12 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
     return tasks;
 }
 
-// Resolved once at construction so the read hot path does not re-parse the
-// environment on every staging allocation.
-std::chrono::milliseconds ResolveReadArenaWait() {
-    constexpr int64_t kDefaultWaitMs = 10000;
-    const auto configured = Environ::Read(
-        FileStorageEnvironmentVariables::MC_STORE_DFS_READ_ARENA_WAIT_MS);
-    return std::chrono::milliseconds(std::max<int64_t>(
-        configured.value_or(kDefaultWaitMs), 0));
+size_t ResolveDfsAlignment(const FileStorageConfig& config) {
+    if (config.distributed_storage_config)
+        return config.distributed_storage_config->alignment;
+    if (config.storage_backend_type != StorageBackendType::kDistributed)
+        return kDefaultDfsAlignment;
+    return GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", kDefaultDfsAlignment);
 }
 
 }  // namespace
@@ -101,16 +98,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
               : 0)),
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
-      dfs_alignment_(config.dfs_options
-                         ? config.dfs_options->storage.alignment
-                         : (config.dfs_resources_explicit
-                                ? kDefaultDfsAlignment
-                                : GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT",
-                                                   kDefaultDfsAlignment))),
-      read_arena_wait_(
-          config.dfs_options || config.dfs_resources_explicit
-              ? std::chrono::milliseconds(config.dfs_read_arena_wait_ms)
-              : ResolveReadArenaWait()),
+      dfs_alignment_(ResolveDfsAlignment(config)),
+      read_arena_wait_(config.dfs_read_arena_wait_ms),
       client_buffer_allocator_(AlignedClientBufferAllocator::create(
           config.local_buffer_size, client ? client->GetProtocol() : "")) {
     if (!config_.Validate()) {
@@ -120,8 +109,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     // Resolve the backend mode before allocating DFS staging: filesystem and
     // KVCS need the unified buffer, while other object stores use offloading.
     auto create_storage_backend_result = CreateStorageBackend(
-        config_, client_ ? client_->GetDfsRootIdentity() : std::string{},
-        client_ ? client_->GetDfsRootDirOverride() : std::string{});
+        config_, client_ ? client_->GetDfsRootIdentity() : std::string{});
     if (!create_storage_backend_result) {
         LOG(ERROR) << "Failed to create storage backend";
         throw std::runtime_error("Failed to create storage backend");
@@ -298,16 +286,13 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                     return client->FetchDfsRootIdentity();
                 });
             if (config_.enable_dfs) {
-                if (config_.dfs_options) {
+                if (config_.distributed_storage_config) {
                     client_->SetDfsWriteAlignment(dfs_alignment_);
                     client_->SetDfsBatchTimeoutFixedMs(
-                        config_.dfs_options->storage.batch_timeout_fixed_ms);
+                        config_.distributed_storage_config
+                            ->batch_timeout_fixed_ms);
                 }
-                client_->SetDfsStorageBackend(
-                    distributed_backend,
-                    config_.dfs_options
-                        ? config_.dfs_options->descriptor_root_dir
-                        : std::string{});
+                client_->SetDfsStorageBackend(distributed_backend_);
             }
         }
     }
@@ -447,7 +432,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     }
     auto init_storage_backend_result = storage_backend_->Init();
     if (!init_storage_backend_result) {
-        if (!distributed_backend_) {
+        if (!distributed_backend_ ||
+            init_storage_backend_result.error() == ErrorCode::INVALID_PARAMS) {
             LOG(ERROR) << "Failed to init storage backend: "
                        << init_storage_backend_result.error();
             return init_storage_backend_result;

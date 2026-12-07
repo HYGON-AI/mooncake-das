@@ -343,6 +343,7 @@ TEST_F(RealClientTest, SessionRangesReadDfs) {
     ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
                               "16777216");
     ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_allocator("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
     ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
     ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
@@ -422,6 +423,7 @@ TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
                               "16777216");
     ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_allocator("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
     ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
     ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
@@ -507,6 +509,7 @@ struct DfsPrefetchTestEnv {
     ScopedEnvVar local_buffer{"MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
                               "16777216"};
     ScopedEnvVar dfs_adapter{"MOONCAKE_DFS_FS_ADAPTER", "posix"};
+    ScopedEnvVar dfs_allocator{"MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket"};
     ScopedEnvVar dfs_shards{"MOONCAKE_DFS_SHARD_COUNT", "1"};
     ScopedEnvVar dfs_capacity{"MOONCAKE_DFS_SHARD_CAPACITY", "16777216"};
     ScopedEnvVar dfs_alignment{"MOONCAKE_DFS_ALIGNMENT", "4096"};
@@ -2108,6 +2111,7 @@ TEST_F(RealClientTest, SessionRangesReadDfsIntoGpuUsesPinnedArena) {
     ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
                               "16777216");
     ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_allocator("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
     ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
     ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
@@ -3984,6 +3988,7 @@ TEST_F(RealClientTest, TestPutSessionStartRejectsDfsConfig) {
     ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
                               "16777216");
     ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_allocator("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
     ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
     ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");

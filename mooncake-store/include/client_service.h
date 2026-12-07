@@ -82,17 +82,21 @@ class QueryResult {
 // Explicit construction uses only these values and type defaults. Legacy
 // entry points opt into process environment defaults through FromEnvironment().
 struct DfsOptions {
-    bool use_master_dfs_root_dir = false;
+    // Retired: DFS root selection moved to Client::Create, which reads
+    // GetStorageConfig().dfs_config from Master and binds that root.
+    // bool use_master_dfs_root_dir = false;
     bool force_dfs_one_replica = false;
     uint64_t dfs_batch_put_timeout_ms = 10000;
-    // Used before a backend is bound; backend and Master snapshots take over.
+    // Local fixed timeout for the Client and its initial DFS backend;
+    // subsequent Master bucket snapshots may update the runtime value.
     uint64_t dfs_batch_timeout_fixed_ms = kDefaultDfsBatchTimeoutFixedMs;
     int64_t dfs_write_arena_wait_ms = 10000;
     size_t dfs_pinned_pool_bytes = PinnedBufferPool::kDefaultMaxCachedBytes;
     size_t dfs_write_threads = 8;
     size_t dfs_h2d_streams = 4;
 
-    // Backend selection is independent of DFS allocator_type.
+    // Local backend choice for non-DFS offload; an enabled Master DFS config
+    // selects the distributed backend after Client connects to Master.
     StorageBackendType storage_backend_type;
 
     // DFS resources use the same defaults as FileStorageConfig.
@@ -104,20 +108,26 @@ struct DfsOptions {
     int64_t write_chunk_size;
     int64_t read_protection_chunks;
     int64_t write_protection_chunks;
-    // Consumed only by the distributed backend; defaults never read env.
-    DistributedStorageConfig storage{.allocator_type =
-                                         DfsAllocatorType::BUCKET};
-    std::string root_identity;
+    // Local backend input. Master-owned identity and layout are resolved into
+    // Client's effective DFS config after connection.
+    DistributedStorageConfig distributed_storage_config{
+        .allocator_type = DfsAllocatorType::BUCKET};
+    // Optional local mount mapping: this names the descriptor root on Master.
     std::string descriptor_root_dir;
 
     DfsOptions();
-    void ApplyTo(FileStorageConfig& config) const;
-    FileStorageConfig ToFileStorageConfig() const;
+    FileStorageConfig BuildFileStorageConfig(FileStorageConfig base = {}) const;
     // Client-only callers do not consume FileStorage resource settings.
     bool Validate(bool validate_storage_resources = true) const;
     // Capture legacy DFS defaults once; explicit construction never calls this.
     static DfsOptions FromEnvironment(
         const FileStorageConfig& config = FileStorageConfig::FromEnvironment());
+};
+
+struct EffectiveDfsConfig {
+    DistributedStorageConfig distributed_storage_config;
+    std::string root_identity;
+    std::string descriptor_root_dir;
 };
 
 /**
@@ -167,10 +177,19 @@ class Client {
     int SetServiceEndpoint(const std::string& endpoint);
     void RecordServiceReadFailure(ReplicaType replica_type);
     const std::string& GetDfsRootIdentity() const {
-        return dfs_root_identity_;
+        static const std::string empty;
+        return effective_dfs_config_ ? effective_dfs_config_->root_identity
+                                     : empty;
     }
+    const DfsOptions& GetInputDfsOptions() const { return dfs_options_; }
+    const std::optional<EffectiveDfsConfig>& GetEffectiveDfsConfig() const {
+        return effective_dfs_config_;
+    }
+    bool IsDfsEnabled() const { return effective_dfs_config_.has_value(); }
+    // Preserve unrelated base fields while applying local options and the
+    // Master-resolved DFS snapshot captured during Client::Create.
+    FileStorageConfig BuildFileStorageConfig(FileStorageConfig base = {}) const;
     tl::expected<std::string, ErrorCode> FetchDfsRootIdentity();
-    std::string GetDfsRootDirOverride() const;
 
     /**
      * @brief Creates and initializes a new Client instance
@@ -1212,6 +1231,7 @@ class Client {
      * @brief Internal helper functions for initialization and data transfer
      */
     ErrorCode ConnectToMaster(const std::string& master_server_entry);
+    bool ApplyMasterDfsConfig(const DfsConfig& master_dfs_config);
     // The BatchPutStart counterpart: heals the OBJECT_ALREADY_EXISTS subset
     // with one batched replica-list query and one batched evict, then retries
     // PutStart for just the evicted keys and splices the responses back, so a
@@ -1471,7 +1491,6 @@ class Client {
 
     // Client identification
     const UUID client_id_;
-    std::string dfs_root_identity_;
 
     // Client-side metrics. Shared rather than unique because the DFS I/O
     // observer captures a reference to it: a timed-out BatchGet keeps running
@@ -1547,9 +1566,10 @@ class Client {
     std::thread unified_buffer_log_thread_;
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
-    std::string master_dfs_root_dir_;
     const ClientOptions client_options_;
     const DfsOptions dfs_options_;
+    // Fixed at connection time; FileStorage receives this merged snapshot.
+    std::optional<EffectiveDfsConfig> effective_dfs_config_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     // Registration may race the already-running storage heartbeat.
     std::shared_ptr<DistributedStorageBackend> heartbeat_dfs_backend_;

@@ -204,23 +204,13 @@ YLT_REFL(OffsetAllocatorPersistedMetadata, version, allocator_state, insert_seq,
 // records cannot be parsed with the current record layout.
 inline constexpr uint32_t kOffsetAllocatorPersistVersion = 3;
 
-struct DfsBackendOptions {
-    DistributedStorageConfig storage{.allocator_type =
-                                         DfsAllocatorType::BUCKET};
-    std::string root_identity;
-    std::string descriptor_root_dir;
-};
-
 struct FileStorageConfig {
     // type of the storage backend
     StorageBackendType storage_backend_type = StorageBackendType::kBucket;
 
-    // Explicit DFS instance settings; absent preserves legacy env defaults.
-    std::optional<DfsBackendOptions> dfs_options;
-
-    // Internal compatibility marker: explicit DFS resources bypass legacy env
-    // reads.
-    bool dfs_resources_explicit = false;
+    // Per-instance DFS backend settings. Client installs its Master-resolved
+    // snapshot here before FileStorage initialization.
+    std::optional<DistributedStorageConfig> distributed_storage_config;
 
     // Path where data files are stored on disk
     std::string storage_filepath = "/data/file_storage";
@@ -1702,7 +1692,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
    private:
 };
 
-// Uses config.dfs_options when present; strings below are legacy defaults.
+// String arguments are retained for legacy environment-based callers.
 tl::expected<std::shared_ptr<StorageBackendInterface>, ErrorCode>
 CreateStorageBackend(const FileStorageConfig& config,
                      const std::string& dfs_root_identity = {});

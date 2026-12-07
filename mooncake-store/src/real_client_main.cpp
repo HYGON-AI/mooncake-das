@@ -52,6 +52,7 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
     server.register_handler<&RealClient::probe_dfs_read_rpc>(&real_client);
     server.register_handler<&RealClient::probe_dfs_write_rpc>(&real_client);
     server.register_handler<&RealClient::probe_dfs_health>(&real_client);
+    server.register_handler<&RealClient::get_dfs_enabled>(&real_client);
     server.register_handler<&RealClient::set_dfs_access_policy>(&real_client);
     server.register_handler<&RealClient::set_service_endpoint>(&real_client);
     server.register_handler<&RealClient::probeKey_internal>(&real_client);

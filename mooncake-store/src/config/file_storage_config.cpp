@@ -256,10 +256,11 @@ bool FileStorageConfig::ValidatePath(std::string path,
 }
 
 bool FileStorageConfig::Validate() const {
-    if (dfs_options &&
+    if (distributed_storage_config &&
         storage_backend_type != StorageBackendType::kDistributed) {
         LOG(ERROR)
-            << "FileStorageConfig: dfs_options require a distributed backend";
+            << "FileStorageConfig: explicit distributed settings require a "
+               "distributed backend";
         return false;
     }
     if (dfs_read_arena_wait_ms < 0) {
@@ -270,8 +271,9 @@ bool FileStorageConfig::Validate() const {
         storage_backend_type != StorageBackendType::kDistributed;
     const bool uses_kvcs =
         storage_backend_type == StorageBackendType::kDistributed &&
-        (dfs_options ? dfs_options->storage.UsesKvcs()
-                     : DistributedStorageConfig::FromEnvironment().UsesKvcs());
+        (distributed_storage_config
+             ? distributed_storage_config->UsesKvcs()
+             : DistributedStorageConfig::FromEnvironment().UsesKvcs());
     if (!uses_kvcs &&
         !ValidatePath(storage_filepath, require_storage_path_available)) {
         return false;

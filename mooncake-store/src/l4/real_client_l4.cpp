@@ -593,6 +593,11 @@ std::vector<int> RealClient::probe_dfs_health() {
             file_storage_ && file_storage_->IsDfsBackendReady() ? 1 : 0};
 }
 
+int RealClient::get_dfs_enabled() {
+    if (!client_) return toInt(ErrorCode::INVALID_PARAMS);
+    return client_->IsDfsEnabled() ? 1 : 0;
+}
+
 int RealClient::probe_dfs_read() {
     if (!file_storage_) return toInt(ErrorCode::NOT_SUPPORTED);
     const auto result = file_storage_->ProbeDfsRead();

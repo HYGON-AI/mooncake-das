@@ -1706,7 +1706,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
         LOG(INFO) << "Starting IPC server at " << ipc_socket_path_;
     }
-    if (enable_ssd_offload && start_offload_rpc_server) {
+    const bool use_distributed = client_->IsDfsEnabled();
+    const bool enable_file_storage =
+        use_distributed ||
+        (enable_ssd_offload &&
+         options.storage_backend_type != StorageBackendType::kDistributed);
+    if (enable_ssd_offload && enable_file_storage && start_offload_rpc_server) {
         // Start RPC server for offload operations (batch_get / release_buffer).
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
@@ -1737,43 +1742,22 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
-    auto file_storage_config =
-        legacy_config ? *legacy_config : options.ToFileStorageConfig();
-    if (legacy_config) {
-        file_storage_config.storage_backend_type = options.storage_backend_type;
-        file_storage_config.dfs_options =
-            options.ToFileStorageConfig().dfs_options;
-    }
-    const bool enable_kvcs =
-        file_storage_config.dfs_options &&
-        file_storage_config.dfs_options->storage.UsesKvcs();
-    if (enable_ssd_offload || enable_kvcs) {
+    auto file_storage_config = client_->BuildFileStorageConfig(
+        legacy_config.value_or(FileStorageConfig{}));
+    if (enable_file_storage) {
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
         }
         // setup_internal reports failures through tl::expected; do not let a
         // constructor throw escape into the caller (pybind would abort).
         try {
-            if (file_storage_config.storage_backend_type ==
-                StorageBackendType::kDistributed) {
-                auto &dfs_options = *file_storage_config.dfs_options;
-                if (dfs_options.root_identity.empty()) {
-                    dfs_options.root_identity = client_->GetDfsRootIdentity();
-                }
-                const auto root = client_->GetDfsRootDirOverride();
-                if (!root.empty() &&
-                    (dfs_options.storage.fs_adapter_type == "posix" ||
-                     dfs_options.storage.fs_adapter_type == "hf3fs")) {
-                    dfs_options.storage.fsdir = root;
-                }
-            }
             file_storage_ = std::make_shared<FileStorage>(
                 file_storage_config, client_, this->local_rpc_addr,
                 client_->GetSsdMetricPtr());
-        } catch (const std::invalid_argument& e) {
+        } catch (const std::invalid_argument &e) {
             LOG(ERROR) << "Invalid FileStorage configuration: " << e.what();
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        } catch (const std::exception& e) {
+        } catch (const std::exception &e) {
             LOG(ERROR) << "Failed to construct FileStorage: " << e.what();
             return tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
@@ -1795,7 +1779,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 file_storage_->UnifiedPrefetchLimitBytes() > 0,
             std::memory_order_release);
     }
-    if (enable_ssd_offload) {
+    if (enable_ssd_offload && !use_distributed) {
         // The dangling-replica heal in Client::Put needs an existence check
         // against this process's offload files, which only the FileStorage
         // owns. true: backing file is gone, false: present, nullopt: unknown.

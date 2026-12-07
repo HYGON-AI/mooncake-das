@@ -1,5 +1,6 @@
 #include "client_service.h"
 #include "storage/distributed/dfs_log_limiter.h"
+#include "storage/distributed/dfs_root_identity.h"
 
 #include <boost/algorithm/string.hpp>
 #include <glog/logging.h>
@@ -637,8 +638,8 @@ DfsOptions::DfsOptions() {
     write_protection_chunks = defaults.write_protection_chunks;
 }
 
-void DfsOptions::ApplyTo(FileStorageConfig& config) const {
-    config.dfs_resources_explicit = true;
+FileStorageConfig DfsOptions::BuildFileStorageConfig(
+    FileStorageConfig config) const {
     config.local_buffer_size = local_buffer_size;
     config.unified_buffer_size = unified_buffer_size;
     config.prefetch_capacity_ratio = prefetch_capacity_ratio;
@@ -648,24 +649,17 @@ void DfsOptions::ApplyTo(FileStorageConfig& config) const {
     config.read_protection_chunks = read_protection_chunks;
     config.write_protection_chunks = write_protection_chunks;
     config.storage_backend_type = storage_backend_type;
-    config.dfs_options.reset();
+    config.distributed_storage_config.reset();
     if (storage_backend_type == StorageBackendType::kDistributed) {
-        config.dfs_options =
-            DfsBackendOptions{storage, root_identity, descriptor_root_dir};
+        config.distributed_storage_config = distributed_storage_config;
+        config.distributed_storage_config->batch_timeout_fixed_ms =
+            dfs_batch_timeout_fixed_ms;
     }
-}
-
-FileStorageConfig DfsOptions::ToFileStorageConfig() const {
-    FileStorageConfig config;
-    ApplyTo(config);
     return config;
 }
 
 DfsOptions DfsOptions::FromEnvironment(const FileStorageConfig& config) {
     DfsOptions options;
-    constexpr EnvironmentVariable<bool> root_option{
-        "MOONCAKE_DFS_USE_MASTER_ROOT_DIR"};
-    options.use_master_dfs_root_dir = Environ::ReadOr(root_option, false);
     options.force_dfs_one_replica =
         DistributedStorageConfig::IsReplicaEnabledFromEnvironment();
     options.dfs_batch_put_timeout_ms =
@@ -699,12 +693,12 @@ DfsOptions DfsOptions::FromEnvironment(const FileStorageConfig& config) {
     options.write_chunk_size = config.write_chunk_size;
     options.read_protection_chunks = config.read_protection_chunks;
     options.write_protection_chunks = config.write_protection_chunks;
-    options.storage = DistributedStorageConfig::FromEnvironment();
-    options.dfs_batch_timeout_fixed_ms = options.storage.batch_timeout_fixed_ms;
-    // Preserve the legacy KVCS shortcut without overriding explicit choices.
-    if (options.storage.UsesKvcs()) {
-        options.storage_backend_type = StorageBackendType::kDistributed;
-    }
+    // Capture legacy defaults once; Client resolves Master-owned fields
+    // separately after connecting.
+    options.distributed_storage_config =
+        DistributedStorageConfig::FromEnvironment();
+    options.dfs_batch_timeout_fixed_ms =
+        options.distributed_storage_config.batch_timeout_fixed_ms;
     return options;
 }
 
@@ -773,10 +767,7 @@ Client::Client(const std::string& local_hostname,
       dfs_batch_timeout_fixed_ms_(options.dfs_batch_timeout_fixed_ms),
       dfs_write_arena_wait_(options.dfs_write_arena_wait_ms),
       dfs_write_chunk_size_(options.write_chunk_size),
-      dfs_write_alignment_(options.storage_backend_type ==
-                                   StorageBackendType::kDistributed
-                               ? options.storage.alignment
-                               : kDefaultDfsAlignment),
+      dfs_write_alignment_(kDefaultDfsAlignment),
       pinned_buffer_pool_(
           std::make_shared<PinnedBufferPool>(options.dfs_pinned_pool_bytes)),
       write_thread_pool_(options.dfs_write_threads),
@@ -937,34 +928,91 @@ ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
     return client_cfg;
 }
 
-static std::string NormalizeDfsPath(const std::string& path) {
-    if (path.empty()) return {};
-    std::error_code ec;
-    auto normalized = std::filesystem::absolute(path, ec);
-    if (ec) return path;
-    return normalized.lexically_normal().string();
+// Validate the Master-owned DFS identity and layout before applying it to this
+// Client's local options.
+static bool ValidateMasterDfsConfig(const DfsConfig& master_dfs_config) {
+    if (master_dfs_config.fsdir.empty() ||
+        !std::filesystem::path(master_dfs_config.fsdir).is_absolute()) {
+        LOG(ERROR) << "Invalid Master DFS fsdir: " << master_dfs_config.fsdir;
+        return false;
+    }
+    if (master_dfs_config.root_identity.empty() ||
+        master_dfs_config.root_identity.size() > kMaxDfsRootIdentitySize) {
+        LOG(ERROR) << "Invalid Master DFS root_identity length: "
+                   << master_dfs_config.root_identity.size();
+        return false;
+    }
+    if (master_dfs_config.fs_adapter_type != "posix" &&
+        master_dfs_config.fs_adapter_type != "hf3fs") {
+        LOG(ERROR) << "Unsupported Master DFS fs_adapter_type: "
+                   << master_dfs_config.fs_adapter_type
+                   << " (expected posix or hf3fs)";
+        return false;
+    }
+    if (master_dfs_config.allocator_type != DfsAllocatorType::BUCKET) {
+        LOG(ERROR) << "Unsupported Master DFS allocator_type: "
+                   << ToString(master_dfs_config.allocator_type)
+                   << " (expected bucket)";
+        return false;
+    }
+    return true;
 }
 
-std::string Client::GetDfsRootDirOverride() const {
-    return dfs_options_.use_master_dfs_root_dir ? master_dfs_root_dir_
-                                                : std::string{};
+bool Client::ApplyMasterDfsConfig(const DfsConfig& master_dfs_config) {
+    if (!ValidateMasterDfsConfig(master_dfs_config)) return false;
+
+    const bool has_local_mount_mapping =
+        !dfs_options_.descriptor_root_dir.empty();
+    if (has_local_mount_mapping) {
+        if (dfs_options_.descriptor_root_dir != master_dfs_config.fsdir ||
+            dfs_options_.distributed_storage_config.fsdir.empty() ||
+            !std::filesystem::path(
+                 dfs_options_.distributed_storage_config.fsdir)
+                 .is_absolute()) {
+            LOG(ERROR) << "DFS local mount mapping must identify the Master "
+                          "root and an absolute local path";
+            return false;
+        }
+    }
+
+    // Preserve local execution settings while replacing Master-owned fields.
+    auto merged_storage = dfs_options_.distributed_storage_config;
+    merged_storage.fsdir = has_local_mount_mapping
+                               ? dfs_options_.distributed_storage_config.fsdir
+                               : master_dfs_config.fsdir;
+    merged_storage.fs_adapter_type = master_dfs_config.fs_adapter_type;
+    merged_storage.allocator_type = master_dfs_config.allocator_type;
+    merged_storage.allocator_type_valid = true;
+    merged_storage.alignment = master_dfs_config.alignment;
+    merged_storage.bucket_batch_alignment =
+        master_dfs_config.bucket_batch_alignment;
+    merged_storage.bucket_capacity = master_dfs_config.bucket_capacity;
+    merged_storage.max_bucket_count = master_dfs_config.max_bucket_count;
+    merged_storage.single_tenant = master_dfs_config.single_tenant;
+    merged_storage.posix_write_context_enabled =
+        master_dfs_config.posix_write_context_enabled;
+    merged_storage.batch_timeout_fixed_ms =
+        dfs_options_.dfs_batch_timeout_fixed_ms;
+    if (!merged_storage.Validate()) {
+        LOG(ERROR) << "Invalid Master DFS layout or local execution options";
+        return false;
+    }
+    effective_dfs_config_ = EffectiveDfsConfig{std::move(merged_storage),
+                                               master_dfs_config.root_identity,
+                                               master_dfs_config.fsdir};
+    dfs_write_alignment_ =
+        effective_dfs_config_->distributed_storage_config.alignment;
+    return true;
 }
 
-static void WarnOnClientDfsPathMismatch(const std::string& master_fsdir,
-                                        const DfsOptions& options) {
-    if (options.use_master_dfs_root_dir) return;
-    if (options.storage_backend_type != StorageBackendType::kDistributed)
-        return;
-    const auto& client_fsdir = options.storage.fsdir;
-    if (client_fsdir.empty() || master_fsdir.empty()) return;
-
-    const auto normalized_client = NormalizeDfsPath(client_fsdir);
-    const auto normalized_master = NormalizeDfsPath(master_fsdir);
-    if (normalized_client == normalized_master) return;
-
-    LOG(WARNING) << "DFS fsdir differs from master: client='"
-                 << normalized_client << "', master='" << normalized_master
-                 << ". Verify that both paths refer to the same DFS storage.";
+FileStorageConfig Client::BuildFileStorageConfig(FileStorageConfig base) const {
+    auto config = dfs_options_.BuildFileStorageConfig(std::move(base));
+    if (effective_dfs_config_) {
+        config.storage_backend_type = StorageBackendType::kDistributed;
+        config.distributed_storage_config =
+            effective_dfs_config_->distributed_storage_config;
+    }
+    return config;
 }
 
 std::optional<SegmentLocality> Client::DiscoverSegmentLocality(
@@ -1635,75 +1683,44 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         return std::nullopt;
     }
 
-    // Initialize storage backend if storage_root_dir is valid
     auto config_response = client->master_client_.GetStorageConfig();
-    if (!config_response) {
-        LOG(ERROR) << "Failed to get storage config from master";
-        // Fallback to GetFsdir for backward compatibility
-        auto response = client->master_client_.GetFsdir();
-        if (!response) {
-            LOG(ERROR) << "Failed to get fsdir from master";
-        } else if (response.value().empty()) {
-            LOG(INFO)
-                << "Storage root directory is not set. persisting data is "
-                   "disabled.";
-        } else {
-            auto dir_string = response.value();
-            size_t pos = dir_string.find_last_of('/');
-            if (pos != std::string::npos) {
-                std::string storage_root_dir = dir_string.substr(0, pos);
-                std::string fs_subdir = dir_string.substr(pos + 1);
-                LOG(INFO) << "Storage root directory is: " << storage_root_dir;
-                LOG(INFO) << "Fs subdir is: " << fs_subdir;
-                // Initialize storage backend with default eviction settings
-                auto prep_err = client->PrepareStorageBackend(
-                    storage_root_dir, fs_subdir, true, 0);
-                if (prep_err != ErrorCode::OK) {
-                    LOG(ERROR)
-                        << "Failed to initialize storage backend: " << prep_err
-                        << ". Persistence was requested via fsdir but is "
-                           "unavailable.";
-                    return std::nullopt;
-                }
-            } else {
-                LOG(ERROR) << "Invalid fsdir format: " << dir_string;
-                return std::nullopt;
-            }
-        }
+    if (!config_response || !config_response->dfs_config.has_value()) {
+        LOG(ERROR)
+            << "Master storage config unavailable or DFS extension missing";
+        return std::nullopt;
+    }
+    const auto& config = *config_response;
+    const auto& master_dfs_config = config.dfs_config.value();
+    if (master_dfs_config.enabled &&
+        !client->ApplyMasterDfsConfig(master_dfs_config))
+        return std::nullopt;
+    if (config.fsdir.empty()) {
+        LOG(INFO) << "Storage root directory is not set. persisting data is "
+                     "disabled.";
     } else {
-        auto config = config_response.value();
-        client->dfs_root_identity_ = config.dfs_root_identity;
-        client->master_dfs_root_dir_ = config.dfs_fsdir;
-        WarnOnClientDfsPathMismatch(config.dfs_fsdir, options);
-        if (config.fsdir.empty()) {
-            LOG(INFO)
-                << "Storage root directory is not set. persisting data is "
-                   "disabled.";
-        } else {
-            size_t pos = config.fsdir.find_last_of('/');
-            if (pos != std::string::npos) {
-                std::string storage_root_dir = config.fsdir.substr(0, pos);
-                std::string fs_subdir = config.fsdir.substr(pos + 1);
-                LOG(INFO) << "Storage root directory is: " << storage_root_dir;
-                LOG(INFO) << "Fs subdir is: " << fs_subdir;
-                LOG(INFO) << "Disk eviction enabled: "
-                          << config.enable_disk_eviction;
-                LOG(INFO) << "Quota bytes: " << config.quota_bytes;
-                // Initialize storage backend with config from master
-                auto prep_err = client->PrepareStorageBackend(
-                    storage_root_dir, fs_subdir, config.enable_disk_eviction,
-                    config.quota_bytes);
-                if (prep_err != ErrorCode::OK) {
-                    LOG(ERROR)
-                        << "Failed to initialize storage backend: " << prep_err
-                        << ". Persistence was requested via storage config "
-                           "but is unavailable.";
-                    return std::nullopt;
-                }
-            } else {
-                LOG(ERROR) << "Invalid fsdir format: " << config.fsdir;
+        size_t pos = config.fsdir.find_last_of('/');
+        if (pos != std::string::npos) {
+            std::string storage_root_dir = config.fsdir.substr(0, pos);
+            std::string fs_subdir = config.fsdir.substr(pos + 1);
+            LOG(INFO) << "Storage root directory is: " << storage_root_dir;
+            LOG(INFO) << "Fs subdir is: " << fs_subdir;
+            LOG(INFO) << "Disk eviction enabled: "
+                      << config.enable_disk_eviction;
+            LOG(INFO) << "Quota bytes: " << config.quota_bytes;
+            // Initialize storage backend with config from master
+            auto prep_err = client->PrepareStorageBackend(
+                storage_root_dir, fs_subdir, config.enable_disk_eviction,
+                config.quota_bytes);
+            if (prep_err != ErrorCode::OK) {
+                LOG(ERROR) << "Failed to initialize storage backend: "
+                           << prep_err
+                           << ". Persistence was requested via storage config "
+                              "but is unavailable.";
                 return std::nullopt;
             }
+        } else {
+            LOG(ERROR) << "Invalid fsdir format: " << config.fsdir;
+            return std::nullopt;
         }
     }
 
