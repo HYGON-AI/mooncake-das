@@ -280,6 +280,7 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
     void FailReadCall(int call) { fail_read_call_.store(call); }
     void FailWriteOffset(int64_t offset) { fail_write_offset_.store(offset); }
     void DisableDirectOpen() { direct_open_disabled_.store(true); }
+    void RejectDirectReadBuffer() { reject_direct_buffer_.store(true); }
     // Truncates the Nth write to `bytes`, simulating a short pwritev.
     void ShortWriteCall(int call, size_t bytes) {
         short_write_call_.store(call);
@@ -340,6 +341,9 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
         if (call == fail_read_call_.load()) {
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
+        if (reject_direct_buffer_.load()) {
+            return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
+        }
         return PosixFsAdapter::DirectReadAt(fd, iov, iovcnt, offset);
     }
 
@@ -363,6 +367,7 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
     std::atomic<int> aligned_direct_reads_{0};
     std::atomic<int> staged_direct_reads_{0};
     std::atomic<bool> direct_open_disabled_{false};
+    std::atomic<bool> reject_direct_buffer_{false};
     std::atomic<int> fail_write_call_{-1};
     std::atomic<int64_t> fail_write_offset_{-1};
     std::atomic<int> fail_read_call_{-1};
@@ -1168,6 +1173,45 @@ TEST_F(DfsBucketBackendTest, DirectOpenUnsupportedUsesBufferedReadFallback) {
     EXPECT_EQ(out, value);
     EXPECT_GT(fallback_adapter->ReadCalls(), 0);
     EXPECT_EQ(fallback_adapter->DirectReadCalls(), 0);
+}
+
+TEST_F(DfsBucketBackendTest, DirectReadAddressFaultFallsBackForRangeAndBatch) {
+    const std::string first_value(4096, 'A');
+    const std::string second_value(4096, 'B');
+    const auto first = WriteObject("first", first_value);
+    const auto second = WriteObject("second", second_value);
+    ASSERT_EQ(first.shard_idx, second.shard_idx);
+    ASSERT_EQ(first.offset + first.aligned_size, second.offset);
+
+    config_.batch_read_merge_enabled = true;
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = tmp_->path();
+    auto adapter = std::make_unique<FaultyPosixFsAdapter>();
+    adapter_ = adapter.get();
+    backend_ = MakeTestBackend(file_config, config_, std::move(adapter));
+    ASSERT_TRUE(backend_->Init().has_value());
+    adapter_->RejectDirectReadBuffer();
+
+    std::string range(128, '\0');
+    auto result = backend_->BatchRead(
+        {{"first", first, {{range.data(), range.size()}}, {}, 256, true}});
+    ASSERT_EQ(result.size(), 1u);
+    ASSERT_TRUE(result.front().has_value());
+    EXPECT_EQ(range, first_value.substr(256, range.size()));
+
+    std::string first_out(first_value.size(), '\0');
+    std::string second_out(second_value.size(), '\0');
+    const int direct_calls = adapter_->DirectReadCalls();
+    result = backend_->BatchRead(
+        {{"first", first, {{first_out.data(), first_out.size()}}},
+         {"second", second, {{second_out.data(), second_out.size()}}}});
+    ASSERT_EQ(result.size(), 2u);
+    EXPECT_TRUE(result[0].has_value());
+    EXPECT_TRUE(result[1].has_value());
+    EXPECT_EQ(first_out, first_value);
+    EXPECT_EQ(second_out, second_value);
+    EXPECT_EQ(adapter_->DirectReadCalls(), direct_calls + 1);
 }
 
 TEST_F(DfsBucketBackendTest, UninitializedBackendFailsEveryRequest) {

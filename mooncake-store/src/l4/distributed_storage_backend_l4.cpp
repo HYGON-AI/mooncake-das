@@ -907,6 +907,27 @@ void DistributedStorageBackend::ExecuteReadTask(
     }
 }
 
+tl::expected<size_t, ErrorCode> DistributedStorageBackend::ReadTaskAt(
+    const ReadTask& task, const DfsReadRequest& request, iovec* iov,
+    int iovcnt, int64_t offset) {
+    if (!task.direct_read) {
+        return fs_adapter_->ReadAt(task.target.fd, iov, iovcnt, offset);
+    }
+    auto direct = fs_adapter_->DirectReadAt(task.target.fd, iov, iovcnt, offset);
+    if (direct || direct.error() != ErrorCode::FILE_INVALID_BUFFER ||
+        distributed_config_.fs_adapter_type != "posix") {
+        return direct;
+    }
+    // O_DIRECT may reject an otherwise writable accelerator host mapping.
+    // Let the kernel validate the same destination on the buffered path.
+    auto target = ResolveTarget(request.descriptor, request.key,
+                                /*for_read=*/true, /*prefer_direct=*/false);
+    if (!target) return tl::make_unexpected(target.error());
+    LOG_FIRST_N(WARNING, 1)
+        << "DFS direct read returned EFAULT; retrying with buffered I/O";
+    return fs_adapter_->ReadAt(target->fd, iov, iovcnt, offset);
+}
+
 void DistributedStorageBackend::ExecuteSingleReadTask(
     const ReadTask& task, const std::vector<DfsReadRequest>& requests,
     std::vector<tl::expected<void, ErrorCode>>& results) {
@@ -958,15 +979,9 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
              j < iovs.size() && pending.size() < kMaxIovChunk; ++j) {
             pending.push_back(iovs[j]);
         }
-        auto read_result = task.direct_read
-                               ? fs_adapter_->DirectReadAt(
-                                     task.target.fd, pending.data(),
-                                     static_cast<int>(pending.size()),
-                                     static_cast<int64_t>(entry.value_offset + done))
-                               : fs_adapter_->ReadAt(
-                                     task.target.fd, pending.data(),
-                                     static_cast<int>(pending.size()),
-                                     static_cast<int64_t>(entry.value_offset + done));
+        auto read_result = ReadTaskAt(
+            task, request, pending.data(), static_cast<int>(pending.size()),
+            static_cast<int64_t>(entry.value_offset + done));
         if (!read_result) {
             error = read_result.error();
             break;
@@ -1060,15 +1075,10 @@ void DistributedStorageBackend::ExecuteMergedReadTask(
              ++j) {
             scratch.pending.push_back(scratch.iovs[j]);
         }
-        auto read_result = task.direct_read
-                               ? fs_adapter_->DirectReadAt(
-                                     task.target.fd, scratch.pending.data(),
-                                     static_cast<int>(scratch.pending.size()),
-                                     static_cast<int64_t>(task.io_offset + done))
-                               : fs_adapter_->ReadAt(
-                                     task.target.fd, scratch.pending.data(),
-                                     static_cast<int>(scratch.pending.size()),
-                                     static_cast<int64_t>(task.io_offset + done));
+        auto read_result = ReadTaskAt(
+            task, requests[task.entries.front().request_index],
+            scratch.pending.data(), static_cast<int>(scratch.pending.size()),
+            static_cast<int64_t>(task.io_offset + done));
         if (!read_result) {
             error = read_result.error();
             break;

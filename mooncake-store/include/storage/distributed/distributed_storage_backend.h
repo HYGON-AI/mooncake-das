@@ -334,6 +334,10 @@ class DistributedStorageBackend
         const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results);
 
+    tl::expected<size_t, ErrorCode> ReadTaskAt(
+        const ReadTask& task, const DfsReadRequest& request, iovec* iov,
+        int iovcnt, int64_t offset);
+
     void ExecuteReadTask(const ReadTask& task,
                          const std::vector<DfsReadRequest>& requests,
                          std::vector<tl::expected<void, ErrorCode>>& results);
