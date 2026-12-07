@@ -116,6 +116,11 @@ class ObjectPart {
         return erased;
     }
 
+    template <typename Pred>
+    size_t EraseReplicas(Pred&& pred) {
+        return std::erase_if(replicas_, std::forward<Pred>(pred));
+    }
+
    private:
     void InlineSingleReplica() {
         auto& many = std::get<std::vector<Replica>>(replicas_);

@@ -2081,6 +2081,11 @@ class DeleteCountingAdapter : public PosixFsAdapter {
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         return PosixFsAdapter::DeleteFile(path);
     }
+    tl::expected<void, ErrorCode> UpdateFileMtime(
+        const std::string& path) override {
+        ++mtime_calls;
+        return PosixFsAdapter::UpdateFileMtime(path);
+    }
 };
 
 int64_t DeleteMetric(const std::string& name) {
