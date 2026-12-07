@@ -8367,55 +8367,6 @@ bool MasterService::RunBucketDfsEvictionInternal(
         std::chrono::system_clock::time_point keep_until{};
         std::vector<ValidatedLeaseSnapshot> validated_leases;
         size_t lease_waiting_keys = 0;
-        auto validate_candidate =
-            [&](metadata::Namespace& target_ns,
-                const DfsAllocatorInterface::EvictionCandidate& candidate,
-                std::chrono::system_clock::time_point& now,
-                std::vector<std::shared_ptr<Lease>>& leases) -> bool {
-            auto guard = target_ns.objects.Read(candidate.key);
-            if (!guard) return true;
-            const auto& metadata = guard->metadata();
-            if (!metadata.HasReplica([&](const Replica& replica) {
-                    return matches_candidate(replica, candidate);
-                })) {
-                return true;
-            }
-            if (!acceptable(metadata, guard->state(), candidate, now)) {
-                return false;
-            }
-            // Retain the old publication's lease if a force-remove or
-            // same-key replacement wins before metadata removal.
-            SpinLocker lease_lock(&metadata.lock);
-            leases.push_back(metadata.lease_);
-            return true;
-        };
-        auto erase_candidate =
-            [&](metadata::Namespace& target_ns,
-                const DfsAllocatorInterface::EvictionCandidate& candidate,
-                std::chrono::system_clock::time_point& out_keep_until,
-                int64_t& out_evicted_replicas, int64_t& out_evicted_bytes) {
-                auto guard = target_ns.objects.Write(candidate.key);
-                if (!guard || !guard->has_object()) return;
-                auto& metadata = guard->metadata();
-                // A read since validation can extend the shared object lease.
-                const auto deadline = metadata.EvictionDeadline();
-                const size_t erased =
-                    metadata.EraseReplicas([&](const Replica& replica) {
-                        return matches_candidate(replica, candidate);
-                    });
-                if (erased == 0) return;
-                out_keep_until = std::max(out_keep_until, deadline);
-                if (!invalidating_missing_bucket) {
-                    out_evicted_replicas += static_cast<int64_t>(erased);
-                    out_evicted_bytes += static_cast<int64_t>(
-                        metadata.GetPart(0).length() * erased);
-                }
-                PublishKvRemovedAfterEvict(candidate.key, erased, "disk",
-                                           metadata, tenant_id);
-                if (!metadata.IsValid()) {
-                    EraseMetadata(target_ns, *guard, EraseMode::kFull);
-                }
-            };
         {
             DfsEvictionLeaseScope local_scope{tenant_id, {}};
             struct LeaseScopeGuard {
