@@ -1529,10 +1529,18 @@ TEST(DistributedStorageBackendRootTest,
     EXPECT_FALSE(backend.ProbeRead().has_value());
     EXPECT_FALSE(backend.ProbeWrite().has_value());
     EXPECT_TRUE(std::filesystem::is_empty(empty_root));
+
+    WriteTestDfsRootIdentity(empty_root);
+    std::ofstream(empty_root + "/" + kDfsRootMarkerFileName)
+        << kDfsRootMarkerPayload;
+    WriteTestDfsReadProbe(empty_root);
+    EXPECT_TRUE(backend.ProbeWrite().has_value());
+    EXPECT_TRUE(backend.ProbeRead().has_value());
+    EXPECT_TRUE(backend.IsInitialized());
 }
 
 TEST(DistributedStorageBackendRootTest,
-     MismatchedMarkerRejectsInitializationWithoutWriting) {
+     MismatchedMarkerKeepsDfsUnavailableWithoutWriting) {
     BucketTempDir root("dfs_bucket_wrong_identity");
     const std::string wrong_identity =
         SerializeDfsRootIdentity("different_cluster", UUID{3, 4});
@@ -1558,6 +1566,40 @@ TEST(DistributedStorageBackendRootTest,
     const std::string contents((std::istreambuf_iterator<char>(marker)),
                                std::istreambuf_iterator<char>());
     EXPECT_EQ(contents, wrong_identity);
+}
+
+TEST(DistributedStorageBackendRootTest,
+     SameLengthWrongIdentityKeepsDfsUnavailable) {
+    BucketTempDir root("dfs_bucket_wrong_identity_contents");
+    std::string wrong_identity = kTestDfsRootIdentity;
+    ASSERT_FALSE(wrong_identity.empty());
+    wrong_identity[0] ^= 1;
+    WriteTestDfsRootIdentity(root.path(), wrong_identity);
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    DistributedStorageBackend backend(file_config, config,
+                                      std::make_unique<PosixFsAdapter>(),
+                                      kTestDfsRootIdentity);
+    auto result = backend.Init();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+}
+
+TEST(DistributedStorageBackendRootTest,
+     OversizedExpectedIdentityKeepsDfsUnavailable) {
+    BucketTempDir root("dfs_bucket_oversized_identity");
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    DistributedStorageBackend backend(
+        file_config, config, std::make_unique<PosixFsAdapter>(),
+        std::string(kMaxDfsRootIdentitySize + 1, 'x'));
+    auto result = backend.Init();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 }
 
 TEST(DistributedStorageBackendRootTest,

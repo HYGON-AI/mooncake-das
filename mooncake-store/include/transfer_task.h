@@ -609,12 +609,14 @@ class FilereadWorkerPool {
  */
 class TransferSubmitter {
    public:
+    // Callers resolve environment defaults; unset selects by transport type.
     explicit TransferSubmitter(
         TransferEngine& engine, std::shared_ptr<StorageBackend>& backend,
         const std::string& local_hostname,
         TransferMetric* transfer_metric = nullptr, int numa_socket_id = 0,
         std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
-        NofMetric* nof_metric = nullptr);
+        NofMetric* nof_metric = nullptr,
+        std::optional<bool> memcpy_enabled = std::nullopt);
 
     /**
      * @brief Submit an asynchronous transfer operation

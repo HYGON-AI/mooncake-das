@@ -1,5 +1,6 @@
 #include "client_service.h"
 #include "storage/distributed/dfs_log_limiter.h"
+#include "storage/distributed/dfs_root_identity.h"
 
 #include <boost/algorithm/string.hpp>
 #include <glog/logging.h>
@@ -16,6 +17,7 @@
 #include <cerrno>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -31,6 +33,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <sched.h>
 #include <thread>
@@ -134,34 +137,6 @@ std::vector<tl::expected<void, ErrorCode>> FinalizeSessionsByEpoch(
 }
 
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
-constexpr size_t kDefaultDfsWriteChunkSize = 1ULL * 1024 * 1024 * 1024;
-constexpr size_t kDefaultDfsWriteThreads = 8;
-
-size_t ReadDfsWriteChunkSize() {
-    const auto configured = Environ::Read(
-        FileStorageEnvironmentVariables::MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES);
-    if (!configured.has_value() || *configured <= 0) {
-        return kDefaultDfsWriteChunkSize;
-    }
-    return static_cast<size_t>(*configured);
-}
-
-size_t ReadDfsWriteThreads() {
-    const auto configured = Environ::Read(
-        FileStorageEnvironmentVariables::MC_STORE_DFS_WRITE_THREADS);
-    if (!configured.has_value() || *configured <= 0) {
-        return kDefaultDfsWriteThreads;
-    }
-    return static_cast<size_t>(*configured);
-}
-
-std::chrono::milliseconds ReadDfsWriteArenaWait() {
-    constexpr int64_t kDefaultWaitMs = 10000;
-    const auto configured = Environ::Read(
-        FileStorageEnvironmentVariables::MC_STORE_DFS_WRITE_ARENA_WAIT_MS);
-    return std::chrono::milliseconds(std::max<int64_t>(
-        configured.value_or(kDefaultWaitMs), 0));
-}
 constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
 
 class ScopedObjectChecksumBuffer {
@@ -650,11 +625,120 @@ FinalizeDecision DetermineFinalizeDecision(
     return slice_size;
 }
 
+DfsOptions::DfsOptions() {
+    const FileStorageConfig defaults;
+    storage_backend_type = defaults.storage_backend_type;
+    local_buffer_size = defaults.local_buffer_size;
+    unified_buffer_size = defaults.unified_buffer_size;
+    dfs_read_arena_wait_ms = defaults.dfs_read_arena_wait_ms;
+    read_chunk_size = defaults.read_chunk_size;
+    write_chunk_size = defaults.write_chunk_size;
+}
+
+FileStorageConfig DfsOptions::BuildFileStorageConfig(
+    FileStorageConfig config) const {
+    config.local_buffer_size = local_buffer_size;
+    config.unified_buffer_size = unified_buffer_size;
+    config.dfs_read_arena_wait_ms = dfs_read_arena_wait_ms;
+    config.read_chunk_size = read_chunk_size;
+    config.write_chunk_size = write_chunk_size;
+    config.storage_backend_type = storage_backend_type;
+    config.distributed_storage_config.reset();
+    if (storage_backend_type == StorageBackendType::kDistributed) {
+        config.distributed_storage_config = distributed_storage_config;
+        config.distributed_storage_config->batch_timeout_fixed_ms =
+            dfs_batch_timeout_fixed_ms;
+    }
+    return config;
+}
+
+DfsOptions DfsOptions::FromEnvironment(const FileStorageConfig& config) {
+    DfsOptions options;
+    options.force_dfs_one_replica =
+        DistributedStorageConfig::IsReplicaEnabledFromEnvironment();
+    options.dfs_batch_put_timeout_ms =
+        Environ::ReadOr(DistributedStorageEnvironmentVariables::
+                            MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS,
+                        options.dfs_batch_put_timeout_ms);
+    options.dfs_write_arena_wait_ms = std::max<int64_t>(
+        Environ::ReadOr(
+            FileStorageEnvironmentVariables::MC_STORE_DFS_WRITE_ARENA_WAIT_MS,
+            options.dfs_write_arena_wait_ms),
+        0);
+    options.dfs_pinned_pool_bytes = Environ::ReadOr(
+        DistributedStorageEnvironmentVariables::MC_STORE_DFS_PINNED_POOL_BYTES,
+        options.dfs_pinned_pool_bytes);
+    const auto threads = Environ::Read(
+        FileStorageEnvironmentVariables::MC_STORE_DFS_WRITE_THREADS);
+    if (threads && *threads > 0) options.dfs_write_threads = *threads;
+
+    constexpr EnvironmentVariable<size_t> streams_option{
+        "MC_STORE_DFS_H2D_STREAMS"};
+    const auto streams = Environ::Read(streams_option);
+    if (streams && (*streams == 1 || *streams == 2 || *streams == 4)) {
+        options.dfs_h2d_streams = *streams;
+    }
+    options.storage_backend_type = config.storage_backend_type;
+    options.local_buffer_size = config.local_buffer_size;
+    options.unified_buffer_size = config.unified_buffer_size;
+    options.dfs_read_arena_wait_ms = config.dfs_read_arena_wait_ms;
+    options.read_chunk_size = config.read_chunk_size;
+    options.write_chunk_size = config.write_chunk_size;
+    // Capture legacy defaults once; Client resolves Master-owned fields
+    // separately after connecting.
+    options.distributed_storage_config =
+        DistributedStorageConfig::FromEnvironment();
+    options.dfs_batch_timeout_fixed_ms =
+        options.distributed_storage_config.batch_timeout_fixed_ms;
+    return options;
+}
+
+bool DfsOptions::Validate(bool validate_storage_resources) const {
+    switch (storage_backend_type) {
+        case StorageBackendType::kFilePerKey:
+        case StorageBackendType::kBucket:
+        case StorageBackendType::kOffsetAllocator:
+        case StorageBackendType::kDistributed:
+        case StorageBackendType::kNvmeKv:
+            break;
+        default:
+            LOG(ERROR)
+                << "Invalid storage_backend_type for Client initialization";
+            return false;
+    }
+    if (dfs_write_arena_wait_ms < 0 || dfs_write_threads == 0 ||
+        (dfs_h2d_streams != 1 && dfs_h2d_streams != 2 &&
+         dfs_h2d_streams != 4)) {
+        LOG(ERROR) << "Invalid Client DFS execution options: "
+                      "dfs_write_arena_wait_ms must be >= 0, "
+                      "dfs_write_threads must be > 0, "
+                      "dfs_h2d_streams must be 1, 2 or 4";
+        return false;
+    }
+    if (write_chunk_size <= 0) return false;
+    if (!validate_storage_resources) return true;
+    if (local_buffer_size <= 0 || read_chunk_size <= 0 ||
+        dfs_read_arena_wait_ms < 0 || unified_buffer_size < 0) {
+        LOG(ERROR) << "Invalid Client DFS buffer or chunk options";
+        return false;
+    }
+    return true;
+}
+
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
                const std::string& protocol,
                const std::map<std::string, std::string>& labels,
                const std::string& tenant_id)
+    : Client(local_hostname, metadata_connstring, protocol, labels, tenant_id,
+             DfsOptions::FromEnvironment()) {}
+
+Client::Client(const std::string& local_hostname,
+               const std::string& metadata_connstring,
+               const std::string& protocol,
+               const std::map<std::string, std::string>& labels,
+               const std::string& tenant_id, const DfsOptions& options,
+               const ClientOptions& client_options)
     : client_id_(generate_uuid()),
       metrics_(ClientMetric::Create(merge_labels(labels))),
       master_client_(client_id_,
@@ -667,22 +751,20 @@ Client::Client(const std::string& local_hostname,
       protocol_(protocol),
       object_checksum_enabled_(
           ClientObjectChecksumConfig::IsEnabledAtFirstUse()),
-      dfs_batch_put_timeout_ms_(
-          Environ::ReadOr(DistributedStorageEnvironmentVariables::
-                              MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS,
-                          uint64_t{10000})),
-      dfs_batch_timeout_fixed_ms_(
-          Environ::ReadOr(DistributedStorageEnvironmentVariables::
-                              MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS,
-                          kDefaultDfsBatchTimeoutFixedMs)),
-      dfs_write_arena_wait_(ReadDfsWriteArenaWait()),
-      dfs_write_chunk_size_(ReadDfsWriteChunkSize()),
-      pinned_buffer_pool_(std::make_shared<PinnedBufferPool>(
-          Environ::ReadOr(DistributedStorageEnvironmentVariables::
-                              MC_STORE_DFS_PINNED_POOL_BYTES,
-                          PinnedBufferPool::kDefaultMaxCachedBytes))),
-      write_thread_pool_(ReadDfsWriteThreads()),
+      dfs_batch_put_timeout_ms_(options.dfs_batch_put_timeout_ms),
+      dfs_batch_timeout_fixed_ms_(options.dfs_batch_timeout_fixed_ms),
+      dfs_write_arena_wait_(options.dfs_write_arena_wait_ms),
+      dfs_write_chunk_size_(options.write_chunk_size),
+      dfs_write_alignment_(kDefaultDfsAlignment),
+      pinned_buffer_pool_(
+          std::make_shared<PinnedBufferPool>(options.dfs_pinned_pool_bytes)),
+      write_thread_pool_(options.dfs_write_threads),
+      client_options_(client_options),
+      dfs_options_(options),
       task_thread_pool_(4) {
+    if (!options.Validate(false)) {
+        throw std::invalid_argument("Invalid Client DFS execution options");
+    }
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -820,7 +902,7 @@ ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
     }
     if (!DfsWriteAllowed()) {
         client_cfg.dfs_replica_num = 0;
-    } else if (DistributedStorageConfig::IsReplicaEnabledFromEnvironment()) {
+    } else if (dfs_options_.force_dfs_one_replica) {
         client_cfg.dfs_replica_num = 1;
     }
     // Declare that this client can consume a DFS-only topology. The bit
@@ -834,31 +916,88 @@ ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
     return client_cfg;
 }
 
-static std::string NormalizeDfsPath(const std::string& path) {
-    if (path.empty()) return {};
-    std::error_code ec;
-    auto normalized = std::filesystem::absolute(path, ec);
-    if (ec) return path;
-    return normalized.lexically_normal().string();
-}
-
-static void WarnOnClientDfsPathMismatch(const std::string& master_fsdir) {
-    const auto storage_config = FileStorageConfig::FromEnvironment();
-    if (storage_config.storage_backend_type != StorageBackendType::kDistributed) {
-        return;
+// Validate the Master-owned DFS identity and layout before applying it to this
+// Client's local options.
+static bool ValidateMasterDfsConfig(const DfsConfig& master_dfs_config) {
+    if (master_dfs_config.fsdir.empty() ||
+        !std::filesystem::path(master_dfs_config.fsdir).is_absolute()) {
+        LOG(ERROR) << "Invalid Master DFS fsdir: " << master_dfs_config.fsdir;
+        return false;
     }
-    const auto client_fsdir = DistributedStorageConfig::FromEnvironment().fsdir;
-    if (client_fsdir.empty() || master_fsdir.empty()) return;
-
-    const auto normalized_client = NormalizeDfsPath(client_fsdir);
-    const auto normalized_master = NormalizeDfsPath(master_fsdir);
-    if (normalized_client == normalized_master) return;
-
-    LOG(WARNING) << "DFS fsdir differs from master: client='"
-                 << normalized_client << "', master='" << normalized_master
-                 << ". Verify that both paths refer to the same DFS storage.";
+    if (master_dfs_config.root_identity.empty() ||
+        master_dfs_config.root_identity.size() > kMaxDfsRootIdentitySize) {
+        LOG(ERROR) << "Invalid Master DFS root_identity length: "
+                   << master_dfs_config.root_identity.size();
+        return false;
+    }
+    if (master_dfs_config.fs_adapter_type != "posix" &&
+        master_dfs_config.fs_adapter_type != "hf3fs") {
+        LOG(ERROR) << "Unsupported Master DFS fs_adapter_type: "
+                   << master_dfs_config.fs_adapter_type
+                   << " (expected posix or hf3fs)";
+        return false;
+    }
+    if (master_dfs_config.allocator_type != DfsAllocatorType::BUCKET) {
+        LOG(ERROR) << "Unsupported Master DFS allocator_type: "
+                   << ToString(master_dfs_config.allocator_type)
+                   << " (expected bucket)";
+        return false;
+    }
+    return true;
 }
 
+bool Client::ApplyMasterDfsConfig(const DfsConfig& master_dfs_config) {
+    if (!ValidateMasterDfsConfig(master_dfs_config)) return false;
+
+    const bool has_local_mount_mapping =
+        !dfs_options_.descriptor_root_dir.empty();
+    if (has_local_mount_mapping) {
+        if (dfs_options_.descriptor_root_dir != master_dfs_config.fsdir ||
+            dfs_options_.distributed_storage_config.fsdir.empty() ||
+            !std::filesystem::path(
+                 dfs_options_.distributed_storage_config.fsdir)
+                 .is_absolute()) {
+            LOG(ERROR) << "DFS local mount mapping must identify the Master "
+                          "root and an absolute local path";
+            return false;
+        }
+    }
+
+    // Preserve local execution settings while replacing Master-owned fields.
+    auto merged_storage = dfs_options_.distributed_storage_config;
+    merged_storage.fsdir = has_local_mount_mapping
+                               ? dfs_options_.distributed_storage_config.fsdir
+                               : master_dfs_config.fsdir;
+    merged_storage.fs_adapter_type = master_dfs_config.fs_adapter_type;
+    merged_storage.allocator_type = master_dfs_config.allocator_type;
+    merged_storage.allocator_type_valid = true;
+    merged_storage.alignment = master_dfs_config.alignment;
+    merged_storage.bucket_capacity = master_dfs_config.bucket_capacity;
+    merged_storage.max_bucket_count = master_dfs_config.max_bucket_count;
+    merged_storage.single_tenant = master_dfs_config.single_tenant;
+    merged_storage.batch_timeout_fixed_ms =
+        dfs_options_.dfs_batch_timeout_fixed_ms;
+    if (!merged_storage.Validate()) {
+        LOG(ERROR) << "Invalid Master DFS layout or local execution options";
+        return false;
+    }
+    effective_dfs_config_ = EffectiveDfsConfig{std::move(merged_storage),
+                                               master_dfs_config.root_identity,
+                                               master_dfs_config.fsdir};
+    dfs_write_alignment_ =
+        effective_dfs_config_->distributed_storage_config.alignment;
+    return true;
+}
+
+FileStorageConfig Client::BuildFileStorageConfig(FileStorageConfig base) const {
+    auto config = dfs_options_.BuildFileStorageConfig(std::move(base));
+    if (effective_dfs_config_) {
+        config.storage_backend_type = StorageBackendType::kDistributed;
+        config.distributed_storage_config =
+            effective_dfs_config_->distributed_storage_config;
+    }
+    return config;
+}
 
 std::optional<SegmentLocality> Client::DiscoverSegmentLocality(
     const Topology& topology, const std::string& location) {
@@ -1205,6 +1344,14 @@ ErrorCode Client::InitTransferEngine(
     const std::string& local_hostname, const std::string& metadata_connstring,
     const std::string& protocol,
     const std::optional<std::string>& device_names) {
+    return InitTransferEngine(local_hostname, metadata_connstring, protocol,
+                              device_names, "");
+}
+
+ErrorCode Client::InitTransferEngine(
+    const std::string& local_hostname, const std::string& metadata_connstring,
+    const std::string& protocol, const std::optional<std::string>& device_names,
+    const std::string& metadata_cluster_id) {
     // TEs created through the Store entry (Client::Create ->
     // InitTransferEngine) are tagged so ascend_direct can resolve a per-role
     // link config (e.g. Store=RoCE/D2H, P2P=HCCS/D2D). The flag only needs to
@@ -1261,8 +1408,11 @@ ErrorCode Client::InitTransferEngine(
         }
     }
     auto [hostname, port] = parseHostNameWithPort(local_hostname);
-    int rc = transfer_engine_->init(metadata_connstring, local_hostname,
-                                    hostname, port);
+    // Keep the protocol already selected by setAutoDiscover().
+    int rc = transfer_engine_->init(
+        metadata_connstring, local_hostname, hostname, port, "",
+        metadata_cluster_id,
+        client_options_.transfer_engine.value_or(TransferEngineOptions{}));
     if (rc != 0) {
         LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
         return ErrorCode::INTERNAL_ERROR;
@@ -1435,7 +1585,7 @@ void Client::InitTransferSubmitter() {
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
-        nof_initiator_, nof_metric);
+        nof_initiator_, nof_metric, client_options_.memcpy_enabled);
 }
 
 void Client::SetDefaultNofInitiatorFactoryForTesting(
@@ -1454,14 +1604,51 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
     std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+    return Create(local_hostname, metadata_connstring, protocol, device_names,
+                  master_server_entry, transfer_engine, std::move(labels),
+                  tenant_id, std::move(nof_initiator), "");
+}
+
+std::optional<std::shared_ptr<Client>> Client::Create(
+    const std::string& local_hostname, const std::string& metadata_connstring,
+    const std::string& protocol, const std::optional<std::string>& device_names,
+    const std::string& master_server_entry,
+    const std::shared_ptr<TransferEngine>& transfer_engine,
+    std::map<std::string, std::string> labels, const std::string& tenant_id,
+    std::shared_ptr<NVMeoFInitiator> nof_initiator,
+    const std::string& metadata_cluster_id) {
+    return Create(local_hostname, metadata_connstring, protocol, device_names,
+                  master_server_entry, transfer_engine, std::move(labels),
+                  tenant_id, std::move(nof_initiator), metadata_cluster_id,
+                  DfsOptions::FromEnvironment());
+}
+
+std::optional<std::shared_ptr<Client>> Client::Create(
+    const std::string& local_hostname, const std::string& metadata_connstring,
+    const std::string& protocol, const std::optional<std::string>& device_names,
+    const std::string& master_server_entry,
+    const std::shared_ptr<TransferEngine>& transfer_engine,
+    std::map<std::string, std::string> labels, const std::string& tenant_id,
+    std::shared_ptr<NVMeoFInitiator> nof_initiator,
+    const std::string& metadata_cluster_id, const DfsOptions& options,
+    const std::optional<ClientOptions>& client_options) {
+    if (transfer_engine && client_options && client_options->transfer_engine) {
+        LOG(ERROR)
+            << "Explicit transfer_engine options require a Client-owned engine";
+        return std::nullopt;
+    }
+    const auto runtime =
+        client_options ? *client_options : ClientOptions::FromEnvironment();
+    if (!options.Validate(false)) return std::nullopt;
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
     const auto& resolved_metadata =
         transfer_engine && metadata_connstring.empty()
             ? transfer_engine->getMetadataConnectionString()
             : metadata_connstring;
-    auto client = std::shared_ptr<Client>(new Client(
-        local_hostname, resolved_metadata, protocol, labels, tenant_id));
+    auto client = std::shared_ptr<Client>(
+        new Client(local_hostname, resolved_metadata, protocol, labels,
+                   tenant_id, options, runtime));
     if (!nof_initiator) {
         // nullptr means "use the process default", not "disable NoF" —
         // existing callers keep the pre-parameter behavior. Explicit disable
@@ -1476,74 +1663,44 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         return std::nullopt;
     }
 
-    // Initialize storage backend if storage_root_dir is valid
     auto config_response = client->master_client_.GetStorageConfig();
-    if (!config_response) {
-        LOG(ERROR) << "Failed to get storage config from master";
-        // Fallback to GetFsdir for backward compatibility
-        auto response = client->master_client_.GetFsdir();
-        if (!response) {
-            LOG(ERROR) << "Failed to get fsdir from master";
-        } else if (response.value().empty()) {
-            LOG(INFO)
-                << "Storage root directory is not set. persisting data is "
-                   "disabled.";
-        } else {
-            auto dir_string = response.value();
-            size_t pos = dir_string.find_last_of('/');
-            if (pos != std::string::npos) {
-                std::string storage_root_dir = dir_string.substr(0, pos);
-                std::string fs_subdir = dir_string.substr(pos + 1);
-                LOG(INFO) << "Storage root directory is: " << storage_root_dir;
-                LOG(INFO) << "Fs subdir is: " << fs_subdir;
-                // Initialize storage backend with default eviction settings
-                auto prep_err = client->PrepareStorageBackend(
-                    storage_root_dir, fs_subdir, true, 0);
-                if (prep_err != ErrorCode::OK) {
-                    LOG(ERROR)
-                        << "Failed to initialize storage backend: " << prep_err
-                        << ". Persistence was requested via fsdir but is "
-                           "unavailable.";
-                    return std::nullopt;
-                }
-            } else {
-                LOG(ERROR) << "Invalid fsdir format: " << dir_string;
-                return std::nullopt;
-            }
-        }
+    if (!config_response || !config_response->dfs_config.has_value()) {
+        LOG(ERROR)
+            << "Master storage config unavailable or DFS extension missing";
+        return std::nullopt;
+    }
+    const auto& config = *config_response;
+    const auto& master_dfs_config = config.dfs_config.value();
+    if (master_dfs_config.enabled &&
+        !client->ApplyMasterDfsConfig(master_dfs_config))
+        return std::nullopt;
+    if (config.fsdir.empty()) {
+        LOG(INFO) << "Storage root directory is not set. persisting data is "
+                     "disabled.";
     } else {
-        auto config = config_response.value();
-        client->dfs_root_identity_ = config.dfs_root_identity;
-        WarnOnClientDfsPathMismatch(config.dfs_fsdir);
-        if (config.fsdir.empty()) {
-            LOG(INFO)
-                << "Storage root directory is not set. persisting data is "
-                   "disabled.";
-        } else {
-            size_t pos = config.fsdir.find_last_of('/');
-            if (pos != std::string::npos) {
-                std::string storage_root_dir = config.fsdir.substr(0, pos);
-                std::string fs_subdir = config.fsdir.substr(pos + 1);
-                LOG(INFO) << "Storage root directory is: " << storage_root_dir;
-                LOG(INFO) << "Fs subdir is: " << fs_subdir;
-                LOG(INFO) << "Disk eviction enabled: "
-                          << config.enable_disk_eviction;
-                LOG(INFO) << "Quota bytes: " << config.quota_bytes;
-                // Initialize storage backend with config from master
-                auto prep_err = client->PrepareStorageBackend(
-                    storage_root_dir, fs_subdir, config.enable_disk_eviction,
-                    config.quota_bytes);
-                if (prep_err != ErrorCode::OK) {
-                    LOG(ERROR)
-                        << "Failed to initialize storage backend: " << prep_err
-                        << ". Persistence was requested via storage config "
-                           "but is unavailable.";
-                    return std::nullopt;
-                }
-            } else {
-                LOG(ERROR) << "Invalid fsdir format: " << config.fsdir;
+        size_t pos = config.fsdir.find_last_of('/');
+        if (pos != std::string::npos) {
+            std::string storage_root_dir = config.fsdir.substr(0, pos);
+            std::string fs_subdir = config.fsdir.substr(pos + 1);
+            LOG(INFO) << "Storage root directory is: " << storage_root_dir;
+            LOG(INFO) << "Fs subdir is: " << fs_subdir;
+            LOG(INFO) << "Disk eviction enabled: "
+                      << config.enable_disk_eviction;
+            LOG(INFO) << "Quota bytes: " << config.quota_bytes;
+            // Initialize storage backend with config from master
+            auto prep_err = client->PrepareStorageBackend(
+                storage_root_dir, fs_subdir, config.enable_disk_eviction,
+                config.quota_bytes);
+            if (prep_err != ErrorCode::OK) {
+                LOG(ERROR) << "Failed to initialize storage backend: "
+                           << prep_err
+                           << ". Persistence was requested via storage config "
+                              "but is unavailable.";
                 return std::nullopt;
             }
+        } else {
+            LOG(ERROR) << "Invalid fsdir format: " << config.fsdir;
+            return std::nullopt;
         }
     }
 
@@ -1559,7 +1716,8 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     if (transfer_engine == nullptr) {
         client->transfer_engine_ = std::make_shared<TransferEngine>();
         err = client->InitTransferEngine(local_hostname, metadata_connstring,
-                                         protocol, device_names);
+                                         protocol, device_names,
+                                         metadata_cluster_id);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Failed to initialize transfer engine";
             return std::nullopt;
@@ -1681,15 +1839,18 @@ tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
 }
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
-    const std::vector<std::string>& object_keys) {
-    return BatchQuery(object_keys, master_client_.tenant_id());
+    const std::vector<std::string>& object_keys,
+    ReadSourcePolicy source_policy) {
+    return BatchQuery(object_keys, master_client_.tenant_id(), source_policy);
 }
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
-    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const std::vector<std::string>& object_keys, const std::string& tenant_id,
+    ReadSourcePolicy source_policy) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
+    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id,
+                                                       source_policy);
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -4310,6 +4471,21 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
         }
     };
 
+    auto allocated_revoke_type = [](const ReplicaTransferSummary& summary) {
+        const size_t types =
+            static_cast<size_t>(summary.allocated_memory_replicas > 0) +
+            static_cast<size_t>(summary.allocated_nof_replicas > 0) +
+            static_cast<size_t>(summary.allocated_dfs_replicas > 0);
+        if (types != 1) {
+            return ReplicaType::ALL;
+        }
+        if (summary.allocated_memory_replicas > 0) {
+            return ReplicaType::MEMORY;
+        }
+        return summary.allocated_nof_replicas > 0 ? ReplicaType::NOF_SSD
+                                                  : ReplicaType::DFS;
+    };
+
     for (size_t i = 0; i < ops.size(); ++i) {
         auto& op = ops[i];
         if (op.IsResolved()) {
@@ -4317,7 +4493,8 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
                 terminal_errors[i] = op.result.has_value()
                                          ? ErrorCode::INTERNAL_ERROR
                                          : op.result.error();
-                add_finalize_action(ReplicaType::ALL, false, op.key, i);
+                add_finalize_action(allocated_revoke_type(op.transfer_summary),
+                                    false, op.key, i);
             }
             continue;
         }
@@ -4335,7 +4512,12 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
         should_succeed[i] = finalize_decision.success;
         terminal_errors[i] = finalize_decision.error;
         add_finalize_action(finalize_decision.end_type, true, op.key, i);
-        add_finalize_action(finalize_decision.revoke_type, false, op.key, i);
+        const auto revoke_type =
+            finalize_decision.revoke_type == ReplicaType::ALL
+                ? std::optional<ReplicaType>(
+                      allocated_revoke_type(op.transfer_summary))
+                : finalize_decision.revoke_type;
+        add_finalize_action(revoke_type, false, op.key, i);
     }
 
     auto process_end_group = [&](BatchFinalizeGroup& group,
@@ -4867,6 +5049,88 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         metrics_->transfer_metric.batch_put_latency_us.observe(us);
     }
 
+    RecordBatchServiceDualWriteMetrics(ops);
+    const bool allow_memory_only_fallback =
+        dfs_storage_backend_ &&
+        dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
+    FinalizeBatchPut(ops, allow_memory_only_fallback);
+    return CollectResults(ops);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
+    const bool l3 = config.replica_num == 1;
+    const bool l4 = config.dfs_replica_num == 1;
+    if ((!l3 && !l4) || config.replica_num > 1 || config.dfs_replica_num > 1 ||
+        config.nof_replica_num != 0 || keys.size() != batched_slices.size() ||
+        !config.ValidSessionIds(keys.size()) ||
+        !config.HasValidKeyHints(keys.size())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (l4 && (!dfs_storage_backend_ || !DfsWriteAllowed())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    }
+
+    ReplicateConfig client_cfg = config;
+    client_cfg.supports_dfs_only_fallback = true;
+    client_cfg.backfill_missing_replicas = true;
+    if (!host_id_.empty()) {
+        client_cfg.host_id = host_id_;
+    }
+    if (protocol_ == "cxl") {
+        client_cfg.preferred_segment = local_hostname_;
+    }
+    if (client_cfg.prefer_alloc_in_same_node) {
+        if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
+            return std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::unexpected(*err));
+        }
+    }
+    auto ops = CreatePutOperations(keys, batched_slices, client_cfg);
+    for (auto& op : ops) {
+        if (op.IsResolved()) continue;
+        if (op.slices.empty() || std::any_of(op.slices.begin(), op.slices.end(),
+                                             [](const Slice& slice) {
+                                                 return slice.ptr == nullptr;
+                                             })) {
+            op.SetTerminalError(ErrorCode::INVALID_PARAMS,
+                                PutOperationState::TRANSFER_FAILED,
+                                "Invalid explicit write buffers");
+        }
+    }
+    ComputeBatchObjectChecksums(ops);
+    StartBatchPut(ops, client_cfg);
+    for (auto& op : ops) {
+        if (op.IsResolved()) continue;
+        if (std::any_of(op.replicas.begin(), op.replicas.end(),
+                        [this](const Replica::Descriptor& replica) {
+                            return CanUseLocalMemcpy(replica);
+                        })) {
+            op.SetTerminalError(
+                ErrorCode::NOT_SUPPORTED, PutOperationState::TRANSFER_FAILED,
+                "Local memcpy is not supported for replica-policy writes");
+        }
+    }
+    StageWriteBuffersForRemoteReplicas(ops, stager);
+
+    const auto start = std::chrono::steady_clock::now();
+    SubmitTransfers(ops,
+                    group_by_target || client_cfg.prefer_alloc_in_same_node);
+    WaitForTransfers(ops);
+    if (l4) {
+        SubmitDfsWrites(ops);
+    }
+    if (metrics_) {
+        metrics_->transfer_metric.batch_put_latency_us.observe(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+    }
     RecordBatchServiceDualWriteMetrics(ops);
     const bool allow_memory_only_fallback =
         dfs_storage_backend_ &&
@@ -5418,8 +5682,12 @@ tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
-    const std::vector<std::string>& keys) {
-    auto response = master_client_.BatchExistKey(keys);
+    const std::vector<std::string>& keys, ReadSourcePolicy source_policy) {
+    if (!IsValidReadSourcePolicy(source_policy)) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    auto response = master_client_.BatchExistKey(keys, source_policy);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
@@ -5617,6 +5885,12 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
 
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
+    SetDfsStorageBackend(std::move(backend), {});
+}
+
+void Client::SetDfsStorageBackend(
+    std::shared_ptr<DistributedStorageBackend> backend,
+    const std::string& /*descriptor_root_dir*/) {
     if (backend) {
         backend->SetBatchTimeoutFixedMs(GetDfsBatchTimeoutFixedMs());
         backend->SetMasterEpochProvider(

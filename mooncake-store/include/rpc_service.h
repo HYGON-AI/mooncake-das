@@ -66,6 +66,10 @@ class WrappedMasterService {
         const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyWithPolicy(
+        const std::vector<std::string>& keys, const std::string& tenant_id,
+        uint8_t policy);
+
     // Read-only typed existence check; does not grant leases, update
     // get/cache-hit metrics, or trigger promotion or dynamic replication.
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyByReplicaType(
@@ -98,6 +102,10 @@ class WrappedMasterService {
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& keys,
                         const std::string& tenant_id = "default");
+
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListWithPolicy(const std::vector<std::string>& keys,
+                                  const std::string& tenant_id, uint8_t policy);
 
     // Read-only admin variants: no lease grants, no promotion, no metric
     // updates.

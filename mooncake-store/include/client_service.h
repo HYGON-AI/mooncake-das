@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "client_options.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -78,6 +79,54 @@ class QueryResult {
     }
 };
 
+// Explicit construction uses only these values and type defaults. Legacy
+// entry points opt into process environment defaults through FromEnvironment().
+struct DfsOptions {
+    // Retired: DFS root selection moved to Client::Create, which reads
+    // GetStorageConfig().dfs_config from Master and binds that root.
+    // bool use_master_dfs_root_dir = false;
+    bool force_dfs_one_replica = false;
+    uint64_t dfs_batch_put_timeout_ms = 10000;
+    // Local fixed timeout for the Client and its initial DFS backend;
+    // subsequent Master bucket snapshots may update the runtime value.
+    uint64_t dfs_batch_timeout_fixed_ms = kDefaultDfsBatchTimeoutFixedMs;
+    int64_t dfs_write_arena_wait_ms = 10000;
+    size_t dfs_pinned_pool_bytes = PinnedBufferPool::kDefaultMaxCachedBytes;
+    size_t dfs_write_threads = 8;
+    size_t dfs_h2d_streams = 4;
+
+    // Local backend choice for non-DFS offload; an enabled Master DFS config
+    // selects the distributed backend after Client connects to Master.
+    StorageBackendType storage_backend_type;
+
+    // DFS resources use the same defaults as FileStorageConfig.
+    int64_t local_buffer_size;
+    int64_t unified_buffer_size;
+    int64_t dfs_read_arena_wait_ms;
+    int64_t read_chunk_size;
+    int64_t write_chunk_size;
+    // Local backend input. Master-owned identity and layout are resolved into
+    // Client's effective DFS config after connection.
+    DistributedStorageConfig distributed_storage_config{
+        .allocator_type = DfsAllocatorType::BUCKET};
+    // Optional local mount mapping: this names the descriptor root on Master.
+    std::string descriptor_root_dir;
+
+    DfsOptions();
+    FileStorageConfig BuildFileStorageConfig(FileStorageConfig base = {}) const;
+    // Client-only callers do not consume FileStorage resource settings.
+    bool Validate(bool validate_storage_resources = true) const;
+    // Capture legacy DFS defaults once; explicit construction never calls this.
+    static DfsOptions FromEnvironment(
+        const FileStorageConfig& config = FileStorageConfig::FromEnvironment());
+};
+
+struct EffectiveDfsConfig {
+    DistributedStorageConfig distributed_storage_config;
+    std::string root_identity;
+    std::string descriptor_root_dir;
+};
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
@@ -125,8 +174,18 @@ class Client {
     int SetServiceEndpoint(const std::string& endpoint);
     void RecordServiceReadFailure(ReplicaType replica_type);
     const std::string& GetDfsRootIdentity() const {
-        return dfs_root_identity_;
+        static const std::string empty;
+        return effective_dfs_config_ ? effective_dfs_config_->root_identity
+                                     : empty;
     }
+    const DfsOptions& GetInputDfsOptions() const { return dfs_options_; }
+    const std::optional<EffectiveDfsConfig>& GetEffectiveDfsConfig() const {
+        return effective_dfs_config_;
+    }
+    bool IsDfsEnabled() const { return effective_dfs_config_.has_value(); }
+    // Preserve unrelated base fields while applying local options and the
+    // Master-resolved DFS snapshot captured during Client::Create.
+    FileStorageConfig BuildFileStorageConfig(FileStorageConfig base = {}) const;
     tl::expected<std::string, ErrorCode> FetchDfsRootIdentity();
 
     /**
@@ -152,6 +211,33 @@ class Client {
         std::map<std::string, std::string> labels = {},
         const std::string& tenant_id = "default",
         std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr);
+
+    // Metadata namespace applies only when creating a classic engine.
+    // A caller-owned engine keeps its existing namespace and configuration.
+    // The overload above retains the existing DAS C++ ABI.
+    static std::optional<std::shared_ptr<Client>> Create(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::optional<std::string>& device_names,
+        const std::string& master_server_entry,
+        const std::shared_ptr<TransferEngine>& transfer_engine,
+        std::map<std::string, std::string> labels, const std::string& tenant_id,
+        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+        const std::string& metadata_cluster_id);
+
+    // Explicit DFS instance options; metadata namespace remains a separate
+    // parameter aligned with the community interface. Legacy overloads capture
+    // environment defaults once at creation and delegate here.
+    static std::optional<std::shared_ptr<Client>> Create(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::optional<std::string>& device_names,
+        const std::string& master_server_entry,
+        const std::shared_ptr<TransferEngine>& transfer_engine,
+        std::map<std::string, std::string> labels, const std::string& tenant_id,
+        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+        const std::string& metadata_cluster_id, const DfsOptions& options,
+        const std::optional<ClientOptions>& client_options = std::nullopt);
 
     // Test-only seam: when set, Client::Create builds the default NoF
     // initiator from this factory instead of CreateNofRuntime() whenever the
@@ -236,10 +322,12 @@ class Client {
      * timeouts
      */
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
-        const std::vector<std::string>& object_keys);
+        const std::vector<std::string>& object_keys,
+        ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
         const std::vector<std::string>& object_keys,
-        const std::string& tenant_id);
+        const std::string& tenant_id,
+        ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
 
     /**
      * @brief Read-only variant of BatchQuery(); see QueryReadOnly() for the
@@ -359,6 +447,13 @@ class Client {
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target = false);
+    // Explicit per-call replica counts. BUCKET writes may complete
+    // asynchronously.
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithPolicy(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
@@ -579,7 +674,8 @@ class Client {
      * @return Vector of existence results for each key
      */
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
-        const std::vector<std::string>& keys);
+        const std::vector<std::string>& keys,
+        ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
     // Read-only typed existence check; does not grant leases, update
     // get/cache-hit metrics, or trigger promotion or dynamic replication.
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExistByReplicaType(
@@ -804,6 +900,9 @@ class Client {
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
     uint64_t GetDfsBatchReadAdmissionByteLimit() const;
+    void SetDfsStorageBackend(
+        std::shared_ptr<DistributedStorageBackend> backend,
+        const std::string& descriptor_root_dir);
 
     void SetDfsAccessPolicy(bool allow_read, bool allow_write) {
         dfs_read_allowed_.store(allow_read, std::memory_order_release);
@@ -945,6 +1044,9 @@ class Client {
         std::shared_ptr<ClientBufferAllocator> allocator, size_t capacity);
     void SetDfsWriteChunkSize(size_t chunk_size);
     void SetDfsWriteAlignment(size_t alignment);
+    [[nodiscard]] size_t GetDfsWriteAlignment() const {
+        return dfs_write_alignment_;
+    }
     [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
         return transfer_engine_ && !transfer_engine_->isUsingTent() &&
                transfer_engine_->getTransport(protocol) != nullptr;
@@ -1101,6 +1203,12 @@ class Client {
            const std::string& metadata_connstring, const std::string& protocol,
            const std::map<std::string, std::string>& labels = {},
            const std::string& tenant_id = "default");
+    Client(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::map<std::string, std::string>& labels,
+        const std::string& tenant_id, const DfsOptions& options,
+        const ClientOptions& client_options = ClientOptions::FromEnvironment());
 
     /**
      * @brief Prepare and use the storage backend for persisting data.
@@ -1133,6 +1241,7 @@ class Client {
      * @brief Internal helper functions for initialization and data transfer
      */
     ErrorCode ConnectToMaster(const std::string& master_server_entry);
+    bool ApplyMasterDfsConfig(const DfsConfig& master_dfs_config);
     // The BatchPutStart counterpart: heals the OBJECT_ALREADY_EXISTS subset
     // with one batched replica-list query and one batched evict, then retries
     // PutStart for just the evicted keys and splices the responses back, so a
@@ -1150,6 +1259,12 @@ class Client {
         const std::string& local_hostname,
         const std::string& metadata_connstring, const std::string& protocol,
         const std::optional<std::string>& device_names);
+
+    ErrorCode InitTransferEngine(const std::string& local_hostname,
+                                 const std::string& metadata_connstring,
+                                 const std::string& protocol,
+                                 const std::optional<std::string>& device_names,
+                                 const std::string& metadata_cluster_id);
     void InitTransferSubmitter();
     ErrorCode TransferData(
         const Replica::Descriptor& replica_descriptor,
@@ -1386,7 +1501,6 @@ class Client {
 
     // Client identification
     const UUID client_id_;
-    std::string dfs_root_identity_;
 
     // Client-side metrics. Shared rather than unique because the DFS I/O
     // observer captures a reference to it: a timed-out BatchGet keeps running
@@ -1462,6 +1576,10 @@ class Client {
     std::thread unified_buffer_log_thread_;
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
+    const ClientOptions client_options_;
+    const DfsOptions dfs_options_;
+    // Fixed at connection time; FileStorage receives this merged snapshot.
+    std::optional<EffectiveDfsConfig> effective_dfs_config_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     // Registration may race the already-running storage heartbeat.
     std::shared_ptr<DistributedStorageBackend> heartbeat_dfs_backend_;

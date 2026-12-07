@@ -5495,6 +5495,172 @@ TEST_F(MasterServiceTest, DfsReadFilterDoesNotBackfillMemoryReplica) {
         ASSERT_TRUE(admin.has_value());
         ASSERT_EQ(admin->replicas.size(), 1u);
         EXPECT_TRUE(admin->replicas.front().is_dfs_replica());
+
+        ReplicateConfig backfill_cfg;
+        backfill_cfg.replica_num = 1;
+        backfill_cfg.dfs_replica_num = 1;
+        backfill_cfg.backfill_missing_replicas = true;
+        auto explicit_backfill = service.PutStart(
+            context.client_id, "dfs_backfill", TenantId::Default(), 4096,
+            backfill_cfg);
+        ASSERT_TRUE(explicit_backfill.has_value());
+        ASSERT_EQ(explicit_backfill->size(), 1u);
+        EXPECT_TRUE(explicit_backfill->front().is_memory_replica());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "dfs_backfill",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        auto both = service.GetReplicaList("dfs_backfill", TenantId::Default());
+        ASSERT_TRUE(both.has_value());
+        EXPECT_EQ(both->replicas.size(), 2u);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+TEST_F(MasterServiceTest, BackfillMissingReplicasL3AndL4) {
+    const auto dfs_root =
+        (std::filesystem::temp_directory_path() /
+         ("master_backfill_tiers_" + std::to_string(::getpid())))
+            .string();
+    std::filesystem::create_directories(dfs_root);
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar allocator_type("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
+    ScopedEnvVar bucket_capacity("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
+    ScopedEnvVar max_bucket_count("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
+    ScopedEnvVar shard_count("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar shard_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "1048576");
+    ScopedEnvVar alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    {
+        MasterService service;
+        const auto context = PrepareSimpleSegment(service);
+        const auto writer_b = generate_uuid();
+        ASSERT_TRUE(service.ReMountSegment({}, writer_b).has_value());
+
+        // Start with L3 only, then backfill L4 from another client.
+        ReplicateConfig l3_only;
+        l3_only.replica_num = 1;
+        l3_only.dfs_replica_num = 0;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "l3_then_l4",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "l3_then_l4",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+
+        ReplicateConfig l4_backfill;
+        l4_backfill.replica_num = 0;
+        l4_backfill.dfs_replica_num = 1;
+        l4_backfill.backfill_missing_replicas = true;
+        auto bad_size = service.PutStart(writer_b, "l3_then_l4",
+                                         TenantId::Default(), 8192, l4_backfill);
+        ASSERT_FALSE(bad_size.has_value());
+        EXPECT_EQ(bad_size.error(), ErrorCode::INVALID_PARAMS);
+
+        auto l4_alloc = service.PutStart(writer_b, "l3_then_l4",
+                                         TenantId::Default(), 4096, l4_backfill);
+        ASSERT_TRUE(l4_alloc.has_value());
+        ASSERT_EQ(l4_alloc->size(), 1u);
+        EXPECT_TRUE(l4_alloc->front().is_dfs_replica());
+        ASSERT_TRUE(service
+                        .PutEnd(writer_b, "l3_then_l4", TenantId::Default(),
+                                ReplicaType::DFS)
+                        .has_value());
+
+        auto listed = service.GetReplicaList("l3_then_l4", TenantId::Default());
+        ASSERT_TRUE(listed.has_value());
+        EXPECT_EQ(listed->replicas.size(), 2u);
+
+        ReplicateConfig both_cfg;
+        both_cfg.replica_num = 1;
+        both_cfg.dfs_replica_num = 1;
+        both_cfg.backfill_missing_replicas = true;
+        auto already_both = service.PutStart(
+            writer_b, "l3_then_l4", TenantId::Default(), 4096, both_cfg);
+        ASSERT_FALSE(already_both.has_value());
+        EXPECT_EQ(already_both.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+
+        // When DFS is filtered, L4 backfill on an L3-only key must not report
+        // OBJECT_ALREADY_EXISTS.
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "l3_filtered",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "l3_filtered",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        ASSERT_TRUE(service.SetDfsFilterMode(1).has_value());
+        auto blocked_l4 = service.PutStart(
+            writer_b, "l3_filtered", TenantId::Default(), 4096, l4_backfill);
+        ASSERT_FALSE(blocked_l4.has_value());
+        EXPECT_EQ(blocked_l4.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+
+        // Concurrent backfill while another write/backfill is still
+        // is_processing returns retryable REPLICA_IS_NOT_READY.
+        ASSERT_TRUE(service.SetDfsFilterMode(0).has_value());
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "inflight_backfill",
+                                  TenantId::Default(), 4096, both_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "inflight_backfill",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        auto retry_while_dfs_inflight = service.PutStart(
+            writer_b, "inflight_backfill", TenantId::Default(), 4096, both_cfg);
+        ASSERT_FALSE(retry_while_dfs_inflight.has_value());
+        EXPECT_EQ(retry_while_dfs_inflight.error(),
+                  ErrorCode::REPLICA_IS_NOT_READY);
+
+        // Initial PutStart without PutEnd (no COMPLETE replica yet) also
+        // returns REPLICA_IS_NOT_READY to an immediate backfill caller.
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "initial_inflight",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        auto retry_before_first_end = service.PutStart(
+            writer_b, "initial_inflight", TenantId::Default(), 4096,
+            l4_backfill);
+        ASSERT_FALSE(retry_before_first_end.has_value());
+        EXPECT_EQ(retry_before_first_end.error(),
+                  ErrorCode::REPLICA_IS_NOT_READY);
+
+        // Backfill PutEnd with a conflicting checksum must fail without
+        // committing the new replica or overwriting the original checksum.
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "checksum_backfill",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id,
+                                ObjectMeta{"checksum_backfill", uint64_t{0x1111}},
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutStart(writer_b, "checksum_backfill",
+                                  TenantId::Default(), 4096, l4_backfill)
+                        .has_value());
+        auto mismatch = service.PutEnd(
+            writer_b, ObjectMeta{"checksum_backfill", uint64_t{0x2222}},
+            TenantId::Default(), ReplicaType::DFS);
+        ASSERT_FALSE(mismatch.has_value());
+        EXPECT_EQ(mismatch.error(), ErrorCode::CHECKSUM_MISMATCH);
+        auto after_mismatch =
+            service.GetReplicaList("checksum_backfill", TenantId::Default());
+        ASSERT_TRUE(after_mismatch.has_value());
+        EXPECT_EQ(after_mismatch->object_checksum,
+                  std::optional<uint64_t>(0x1111));
+        ASSERT_EQ(after_mismatch->replicas.size(), 1u);
+        EXPECT_TRUE(after_mismatch->replicas.front().is_memory_replica());
     }
     std::error_code ec;
     std::filesystem::remove_all(dfs_root, ec);
@@ -5783,6 +5949,48 @@ TEST_F(MasterServiceTest, DfsGetMetricsFollowFirstReadableReplica) {
         EXPECT_EQ(after_mixed.file_bytes, baseline.file_bytes);
         EXPECT_EQ(after_mixed.valid_gets, baseline.valid_gets + 3);
         EXPECT_EQ(after_mixed.total_gets, baseline.total_gets + 7);
+
+        // Promotion can append MEMORY after an existing DFS replica. The
+        // default policy retains the first-readable Master statistics.
+        {
+            std::shared_lock state_lock(
+                MasterServiceTestPeer::MasterStateMutex(service));
+            auto object = MasterServiceTestPeer::WriteObject(
+                service, {TenantId::Default(), "dfs_metrics_mixed"});
+            ASSERT_TRUE(object);
+            auto replicas = object->metadata().MutablePart(0).replicas();
+            ASSERT_EQ(replicas.size(), 2u);
+            ASSERT_TRUE(replicas[0].is_memory_replica());
+            ASSERT_TRUE(replicas[1].is_dfs_replica());
+            std::swap(replicas[0], replicas[1]);
+        }
+        auto explicit_default = service.BatchGetReplicaList(
+            {"dfs_metrics_mixed"}, TenantId::Default(),
+            ReadSourcePolicy::DEFAULT);
+        ASSERT_EQ(explicit_default.size(), 1u);
+        ASSERT_TRUE(explicit_default[0]);
+        ASSERT_EQ(explicit_default[0]->replicas.size(), 2u);
+        EXPECT_TRUE(explicit_default[0]->replicas.front().is_dfs_replica());
+        const auto after_policy = capture_metrics();
+        EXPECT_EQ(after_policy.mem_hits, after_mixed.mem_hits);
+        EXPECT_EQ(after_policy.mem_bytes, after_mixed.mem_bytes);
+        EXPECT_EQ(after_policy.dfs_hits, after_mixed.dfs_hits + 1);
+        EXPECT_EQ(after_policy.dfs_bytes, after_mixed.dfs_bytes + kMixedSize);
+        EXPECT_EQ(after_policy.file_hits, after_mixed.file_hits);
+        EXPECT_EQ(after_policy.file_bytes, after_mixed.file_bytes);
+        EXPECT_EQ(after_policy.valid_gets, after_mixed.valid_gets + 1);
+        EXPECT_EQ(after_policy.total_gets, after_mixed.total_gets + 1);
+
+        // Implicit and explicit DEFAULT preserve the same Master statistics.
+        auto legacy = service.BatchGetReplicaList({"dfs_metrics_mixed"},
+                                                  TenantId::Default());
+        ASSERT_EQ(legacy.size(), 1u);
+        ASSERT_TRUE(legacy[0]);
+        const auto after_legacy = capture_metrics();
+        EXPECT_EQ(after_legacy.mem_hits, after_policy.mem_hits);
+        EXPECT_EQ(after_legacy.mem_bytes, after_policy.mem_bytes);
+        EXPECT_EQ(after_legacy.dfs_hits, after_policy.dfs_hits + 1);
+        EXPECT_EQ(after_legacy.dfs_bytes, after_policy.dfs_bytes + kMixedSize);
     }
 
     std::error_code ec;
@@ -9371,6 +9579,97 @@ TEST_F(MasterServiceTest,
     service.reset();
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+}
+
+TEST_F(MasterServiceTest, BatchExistKeyWithReadPolicyFiltersAndGrantsLease) {
+    const auto dfs_root = MakeDfsTestRoot("batch_exist_policy");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+
+    {
+        auto master_cfg = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(60000)
+                              .build();
+        MasterService service(master_cfg);
+        const auto context = PrepareSimpleSegment(service);
+
+        ReplicateConfig mem_cfg;
+        mem_cfg.replica_num = 1;
+        mem_cfg.dfs_replica_num = 0;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "mem_only",
+                                  TenantId::Default(), 4096, mem_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "mem_only",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+
+        ReplicateConfig dfs_cfg;
+        dfs_cfg.replica_num = 0;
+        dfs_cfg.dfs_replica_num = 1;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "dfs_only",
+                                  TenantId::Default(), 4096, dfs_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "dfs_only",
+                                TenantId::Default(), ReplicaType::DFS)
+                        .has_value());
+
+        ReplicateConfig dual_cfg;
+        dual_cfg.replica_num = 1;
+        dual_cfg.dfs_replica_num = 1;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "both",
+                                  TenantId::Default(), 4096, dual_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "both", TenantId::Default(),
+                                ReplicaType::ALL)
+                        .has_value());
+
+        const std::vector<std::string> keys{"mem_only", "dfs_only", "both",
+                                            "missing"};
+        auto def_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::DEFAULT);
+        ASSERT_EQ(def_res.size(), 4u);
+        EXPECT_TRUE(def_res[0].value());
+        EXPECT_TRUE(def_res[1].value());
+        EXPECT_TRUE(def_res[2].value());
+        EXPECT_FALSE(def_res[3].value());
+
+        auto mem_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::MEMORY_ONLY);
+        ASSERT_EQ(mem_res.size(), 4u);
+        EXPECT_TRUE(mem_res[0].value());
+        EXPECT_FALSE(mem_res[1].value());
+        EXPECT_TRUE(mem_res[2].value());
+        EXPECT_FALSE(mem_res[3].value());
+
+        auto dfs_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::DFS_ONLY);
+        ASSERT_EQ(dfs_res.size(), 4u);
+        EXPECT_FALSE(dfs_res[0].value());
+        EXPECT_TRUE(dfs_res[1].value());
+        EXPECT_TRUE(dfs_res[2].value());
+        EXPECT_FALSE(dfs_res[3].value());
+
+        auto invalid_res = service.BatchExistKey(
+            keys, TenantId::Default(), static_cast<ReadSourcePolicy>(3));
+        ASSERT_EQ(invalid_res.size(), 4u);
+        for (const auto& item : invalid_res) {
+            ASSERT_FALSE(item.has_value());
+            EXPECT_EQ(item.error(), ErrorCode::INVALID_PARAMS);
+        }
+
+        // Lease is granted when matching policy hits (even on DFS_ONLY).
+        auto remove_dfs =
+            service.Remove("dfs_only", TenantId::Default(), false);
+        ASSERT_FALSE(remove_dfs.has_value());
+        EXPECT_EQ(remove_dfs.error(), ErrorCode::OBJECT_HAS_LEASE);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
 }
 
 TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplicas) {

@@ -19,13 +19,15 @@ inline constexpr int64_t kMaxDfsRuntimeBucketAllocationTimeoutMs =
     10 * 60 * 1000;
 inline constexpr int64_t kMaxDfsRuntimeEvictionIntervalSeconds = 60 * 60;
 
+inline constexpr uint64_t kDefaultDfsAlignment = 4096;
+
 struct DistributedStorageConfig {
     std::string fsdir = "/mnt/3fs/mooncake";
     std::string fs_adapter_type = "hf3fs";
     bool enable_health_check = false;
     int shard_count = 64;
     uint64_t shard_capacity = 4ULL * 1024 * 1024 * 1024;
-    uint64_t alignment = 4096;
+    uint64_t alignment = kDefaultDfsAlignment;
     bool single_tenant = true;
     bool eviction_enabled = true;
     double eviction_high_watermark = 0.9;

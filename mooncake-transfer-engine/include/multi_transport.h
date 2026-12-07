@@ -25,6 +25,15 @@
 #include "transport/transport.h"
 
 namespace mooncake {
+struct TransferEngineOptions {
+    bool disable_hip = false;
+    bool disable_hylink = false;
+    bool disable_maca = false;
+    bool disable_musa = false;
+
+    static TransferEngineOptions FromEnvironment();
+};
+
 class TransferEngineImpl;
 class TransferEngineImplTestPeer;
 class MultiTransportTestPeer;
@@ -44,7 +53,9 @@ class MultiTransport {
     using BatchDesc = Transport::BatchDesc;
 
     MultiTransport(std::shared_ptr<TransferMetadata> metadata,
-                   std::string &local_server_name);
+                   std::string &local_server_name,
+                   const TransferEngineOptions &options =
+                       TransferEngineOptions::FromEnvironment());
 
     ~MultiTransport();
 
@@ -146,6 +157,7 @@ class MultiTransport {
 #endif
 
    private:
+    const TransferEngineOptions options_;
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;

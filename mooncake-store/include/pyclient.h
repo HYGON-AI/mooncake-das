@@ -461,6 +461,14 @@ class PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
+    virtual std::vector<int> batch_put_from_multi_buffers_with_policy(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> & /*all_buffers*/,
+        const std::vector<std::vector<size_t>> & /*all_sizes*/,
+        const ReplicateConfig & /*config*/) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED));
+    }
+
     // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient
     // overrides with the real implementations.
     virtual std::vector<int> batch_get_session_start(
@@ -470,9 +478,11 @@ class PyClient {
     }
 
     // Refresh leases for already-active get sessions without starting a new
-    // session or discarding its session-local object cache.
+    // session or discarding its session-local object cache. The caller supplies
+    // the policy on each refresh; it is not inherited from session start.
     virtual std::vector<int> batch_get_session_refresh(
-        const std::vector<std::string> &keys) {
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy = ReadSourcePolicy::DEFAULT) {
         return std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
@@ -480,6 +490,12 @@ class PyClient {
     virtual GetSessionStartResult
     batch_get_session_start_with_sources(const std::vector<std::string> &keys) {
         return {batch_get_session_start(keys),
+                std::vector<std::string>(keys.size(), "unknown"), false};
+    }
+
+    virtual GetSessionStartResult batch_get_session_start_with_policy(
+        const std::vector<std::string> &keys, ReadSourcePolicy) {
+        return {std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED)),
                 std::vector<std::string>(keys.size(), "unknown"), false};
     }
 
@@ -727,6 +743,8 @@ class PyClient {
         return {read_error, write_error,
                 read_error == 0 || write_error == 0 ? 1 : 0};
     }
+    // Master DFS state after Client connection; no filesystem probe.
+    virtual int get_dfs_enabled() { return toInt(ErrorCode::NOT_SUPPORTED); }
     virtual int set_dfs_access_policy(bool /*allow_read*/,
                                       bool /*allow_write*/) {
         return toInt(ErrorCode::NOT_SUPPORTED);

@@ -215,14 +215,13 @@ void DetachPrefetchedSessionBuffer(
 
 }  // namespace l4
 
-using l4::NextDfsReadTraceId;
-using l4::DirectSourceForReplica;
-using l4::CompatibleSessionCacheRefresh;
-using l4::SameGetSessionSnapshot;
 using l4::AlignUp;
+using l4::CompatibleSessionCacheRefresh;
 using l4::DetachPrefetchedSessionBuffer;
+using l4::DirectSourceForReplica;
 using l4::FilterQueryResult;
-using l4::SelectSessionReplica;
+using l4::NextDfsReadTraceId;
+using l4::SameGetSessionSnapshot;
 
 class RealClient::DfsAsyncScatterContext {
    private:
@@ -593,6 +592,11 @@ std::vector<int> RealClient::probe_dfs_health() {
             file_storage_ && file_storage_->IsDfsBackendReady() ? 1 : 0};
 }
 
+int RealClient::get_dfs_enabled() {
+    if (!client_) return toInt(ErrorCode::INVALID_PARAMS);
+    return client_->IsDfsEnabled() ? 1 : 0;
+}
+
 int RealClient::probe_dfs_read() {
     if (!file_storage_) return toInt(ErrorCode::NOT_SUPPORTED);
     const auto result = file_storage_->ProbeDfsRead();
@@ -633,13 +637,14 @@ int RealClient::set_service_endpoint(const std::string& endpoint) {
 }
 
 std::vector<int> RealClient::batch_get_session_refresh(
-    const std::vector<std::string> &keys) {
+    const std::vector<std::string> &keys, ReadSourcePolicy policy) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return results;
     }
+    if (!IsValidReadSourcePolicy(policy)) return results;
     if (keys.empty()) return {};
 
     struct PendingRefresh {
@@ -691,7 +696,7 @@ std::vector<int> RealClient::batch_get_session_refresh(
 
         // Unlike batch_get_session_start, this fresh metadata query is only
         // committed after checking that the existing session is unchanged.
-        const auto fresh_queries = client_->BatchQuery(query_keys);
+        const auto fresh_queries = client_->BatchQuery(query_keys, policy);
         const auto local_endpoints = client_->GetLocalEndpoints();
         for (size_t i = 0; i < pending.size(); ++i) {
             const auto &entry = pending[i];
@@ -709,8 +714,7 @@ std::vector<int> RealClient::batch_get_session_refresh(
                         ErrorCode::SESSION_REFRESH_QUERY_LEASE_EXPIRED;
                 } else {
                     const auto *replica = SelectSessionReplica(
-                        fresh_query.replicas, local_endpoints,
-                        client_->DfsReadAllowed());
+                        fresh_query.replicas, local_endpoints, policy);
                     if (!replica) {
                         refresh_error = ErrorCode::INVALID_REPLICA;
                     } else {
@@ -723,8 +727,7 @@ std::vector<int> RealClient::batch_get_session_refresh(
             std::lock_guard<std::mutex> lock(session_mutex_);
             auto current = get_sessions_.find(entry.key);
             if (current == get_sessions_.end() ||
-                !SameGetSessionSnapshot(current->second,
-                                        entry.old_session)) {
+                !SameGetSessionSnapshot(current->second, entry.old_session)) {
                 // A concurrent end/start/refresh owns the current map entry.
                 // Never erase or overwrite that newer session.
                 results[entry.result_index] =
@@ -1333,8 +1336,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             return std::numeric_limits<uint64_t>::max();
     }();
 
-    const size_t dfs_alignment =
-        GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", 4096);
+    const size_t dfs_alignment = client_->GetDfsWriteAlignment();
     std::vector<ArenaView> arena_views;
     arena_views.reserve(entries.size());
     size_t arena_size = 0;
@@ -1896,8 +1898,7 @@ RealClient::PlanDfsReadChunks(
     size_t chunk_limit_bytes, size_t &request_planned_bytes) {
     // Match the full-object layout used below: DFS objects read aligned_size
     // (including padding), with an alignment gap between staging slots.
-    const size_t dfs_alignment =
-        GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", 4096);
+    const size_t dfs_alignment = client_->GetDfsWriteAlignment();
     auto get_staging_size = [&](SessionRangeReadRequest *entry,
                                 size_t *staging_size) {
         const uint64_t total_size = calculate_total_size(entry->replica);

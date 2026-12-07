@@ -220,6 +220,18 @@ tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
 
 std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
+    return BatchExistKeyWithPolicy(
+        keys, tenant_id, static_cast<uint8_t>(ReadSourcePolicy::DEFAULT));
+}
+
+std::vector<tl::expected<bool, ErrorCode>>
+WrappedMasterService::BatchExistKeyWithPolicy(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    uint8_t policy) {
+    if (!IsValidReadSourcePolicy(static_cast<ReadSourcePolicy>(policy))) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
     ScopedVLogTimer timer(1, "BatchExistKey");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
@@ -229,7 +241,9 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchExistKey(keys, resolved_tenant_id);
+            return master_service_.BatchExistKey(
+                keys, resolved_tenant_id,
+                static_cast<ReadSourcePolicy>(policy));
         });
 
     size_t failure_count = 0;
@@ -478,6 +492,18 @@ WrappedMasterService::GetReplicaList(const std::string& key,
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                           const std::string& tenant_id) {
+    return BatchGetReplicaListWithPolicy(
+        keys, tenant_id, static_cast<uint8_t>(ReadSourcePolicy::DEFAULT));
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+WrappedMasterService::BatchGetReplicaListWithPolicy(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    uint8_t policy) {
+    if (!IsValidReadSourcePolicy(static_cast<ReadSourcePolicy>(policy))) {
+        return std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
     ScopedVLogTimer timer(1, "BatchGetReplicaList");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
@@ -491,8 +517,9 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
-            auto batch =
-                master_service_.BatchGetReplicaList(keys, resolved_tenant_id);
+            auto batch = master_service_.BatchGetReplicaList(
+                keys, resolved_tenant_id,
+                static_cast<ReadSourcePolicy>(policy));
             for (auto& result : batch) {
                 if (result) {
                     result->resolved_tenant_id = resolved_tenant_id.value();
@@ -2586,8 +2613,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,
-        &WrappedMasterService::BatchPutRevoke,
-        &WrappedMasterService::PutEndV2,
+        &WrappedMasterService::BatchPutRevoke, &WrappedMasterService::PutEndV2,
         &WrappedMasterService::PutRevokeV2,
         &WrappedMasterService::BatchPutEndV2,
         &WrappedMasterService::BatchPutRevokeV2,
@@ -2611,6 +2637,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::QuerySegmentStatusById,
         &WrappedMasterService::GetStorageConfig,
         &WrappedMasterService::BatchExistKey,
+        &WrappedMasterService::BatchExistKeyWithPolicy,
         &WrappedMasterService::BatchProbeKey,
         &WrappedMasterService::MountLocalDiskSegment,
         &WrappedMasterService::UnmountLocalDiskSegment,
@@ -2642,6 +2669,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::AbortWeightImport,
         &WrappedMasterService::GetWeightRevision,
         &WrappedMasterService::ListWeightRevisions,
+        &WrappedMasterService::BatchGetReplicaListWithPolicy,
         &WrappedMasterService::AcquireWeightRevisionLease,
         &WrappedMasterService::RenewWeightRevisionLease,
         &WrappedMasterService::ReleaseWeightRevisionLease,

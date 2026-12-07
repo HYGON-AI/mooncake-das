@@ -349,7 +349,8 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
-        const std::vector<std::string>& keys, const TenantId& tenant_id);
+        const std::vector<std::string>& keys, const TenantId& tenant_id,
+        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     // Read-only typed existence check. Unlike BatchExistKey, this does not
     // grant object/group leases, update get/cache-hit metrics, or trigger
@@ -518,7 +519,8 @@ class MasterService {
      */
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& keys,
-                        const TenantId& tenant_id);
+                        const TenantId& tenant_id,
+                        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     /**
      * @brief Read-only batch replica list query for admin use.
@@ -1320,7 +1322,7 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyImpl(
         const std::vector<std::string>& keys, const TenantId& tenant_id,
-        bool grant_lease);
+        bool grant_lease, ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     // One pool-wide round of memory eviction (see eviction::Evictor), after
     // the housekeeping that frees expired writes and deferred releases. Each
@@ -1682,6 +1684,17 @@ class MasterService {
         std::string group_id;
         std::string residency_affinity_id;
     };
+    auto BackfillExistingObject(
+        MetadataAccessorRW& accessor, const UUID& client_id,
+        uint64_t slice_length, const ReplicateConfig& config,
+        const WriteStartPlan& plan,
+        const std::chrono::system_clock::time_point& now,
+        bool has_weight_group_lock, bool* dfs_allocation_failed,
+        const std::optional<DfsBatchReservation>& preallocated_dfs,
+        bool skip_dfs_replica, std::optional<ErrorCode>& dfs_fallback_reason,
+        std::optional<bool> dfs_allocation_allowed_snapshot,
+        bool allow_dfs_only_fallback)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
@@ -2157,13 +2170,18 @@ class MasterService {
 
     // What ExistKey answers for an object: whether it has a replica to read,
     // granting it a read lease if it does and `grant_lease` is set.
-    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease) const;
+    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease,
+                       ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT)
+        const;
+    void UpdateDfsAccess(const std::string& key,
+                         const std::vector<Replica::Descriptor>& replicas);
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.
     auto ReadReplicaList(const TenantId& tenant_id, const std::string& key,
                          const ObjectMetadata& metadata,
-                         ReadFollowUps& follow_ups)
+                         ReadFollowUps& follow_ups,
+                         ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
     // An admin read of an object, which leaves it as it is.
     auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const

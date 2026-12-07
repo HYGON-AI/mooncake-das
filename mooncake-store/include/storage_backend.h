@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "config/bucket_backend_config.h"
+#include "config/distributed_storage_config.h"
 #include "config/file_per_key_config.h"
 #include "config/offset_allocator_backend_config.h"
 #include "file_interface.h"
@@ -207,6 +208,10 @@ struct FileStorageConfig {
     // type of the storage backend
     StorageBackendType storage_backend_type = StorageBackendType::kBucket;
 
+    // Per-instance DFS backend settings. Client installs its Master-resolved
+    // snapshot here before FileStorage initialization.
+    std::optional<DistributedStorageConfig> distributed_storage_config;
+
     // Path where data files are stored on disk
     std::string storage_filepath = "/data/file_storage";
 
@@ -215,6 +220,9 @@ struct FileStorageConfig {
 
     // Unified pinned+mapped backing shared by DFS read, prefetch and write.
     int64_t unified_buffer_size = 12LL * 1024 * 1024 * 1024;
+
+    // Explicit FileStorage construction uses this captured local wait budget.
+    int64_t dfs_read_arena_wait_ms = 10000;
 
     // Read/write request chunk sizes; these are not backing capacities.
     int64_t read_chunk_size = 1LL * 1024 * 1024 * 1024;
@@ -1684,8 +1692,13 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
    private:
 };
 
+// String arguments are retained for legacy environment-based callers.
 tl::expected<std::shared_ptr<StorageBackendInterface>, ErrorCode>
 CreateStorageBackend(const FileStorageConfig& config,
                      const std::string& dfs_root_identity = {});
+tl::expected<std::shared_ptr<StorageBackendInterface>, ErrorCode>
+CreateStorageBackend(const FileStorageConfig& config,
+                     const std::string& dfs_root_identity,
+                     const std::string& local_dfs_root);
 
 }  // namespace mooncake

@@ -117,6 +117,13 @@ class TransferEngineImpl {
              const std::string& ip_or_host_name = "",
              uint64_t rpc_port = 12345);
 
+    int init(const std::string& metadata_conn_string,
+             const std::string& local_server_name,
+             const std::string& ip_or_host_name, uint64_t rpc_port,
+             const std::string& metadata_cluster_id,
+             const TransferEngineOptions& options =
+                 TransferEngineOptions::FromEnvironment());
+
     int freeEngine();
 
     // Only for testing.

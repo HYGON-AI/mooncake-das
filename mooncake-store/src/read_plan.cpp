@@ -14,7 +14,6 @@
 #include <set>
 #include <thread>
 #include <atomic>
-#include <cstdlib>
 #include <cstdio>
 namespace mooncake {
 namespace {
@@ -72,6 +71,7 @@ size_t address(const Item &i, size_t row) {
     return p;
 }
 }  // namespace
+
 struct ReadPlan::Impl {
     std::shared_ptr<mooncake::PyClient> client;
     std::vector<Pool> layouts;
@@ -79,6 +79,8 @@ struct ReadPlan::Impl {
     bool reuse;
     bool page_wise;
     bool borrowed_sessions;
+    const bool adaptive_source;
+    const bool pipeline_requested;
     uint64_t built_count = 0, refreshed_count = 0;
     std::mutex mutex;
     std::condition_variable cv;
@@ -105,13 +107,16 @@ struct ReadPlan::Impl {
 
    public:
     Impl(std::shared_ptr<PyClient> c, std::vector<Pool> p, int n,
-         bool reuse_ranges, bool page_wise_mode, bool borrowed_session_mode)
+         bool reuse_ranges, bool page_wise_mode, bool borrowed_session_mode,
+         bool adaptive_source_enabled, bool pipeline_enabled)
         : client(std::move(c)),
           layouts(std::move(p)),
           groups(n),
           reuse(reuse_ranges),
           page_wise(page_wise_mode),
-          borrowed_sessions(borrowed_session_mode) {
+          borrowed_sessions(borrowed_session_mode),
+          adaptive_source(adaptive_source_enabled),
+          pipeline_requested(pipeline_enabled) {
         if (!client) throw std::invalid_argument("read plan requires a client");
         if (n <= 0) throw std::invalid_argument("num_groups must be positive");
         if (reuse && page_wise)
@@ -294,7 +299,7 @@ struct ReadPlan::Impl {
         stats[2] += bytes;
     }
 
-    // A fixed two-group window is opt-in via MOONCAKE_READ_PLAN_PIPELINE=1.
+    // A fixed two-group window is opt-in via the pipeline flag.
     // Conservative span check: false positives retain the sequential path.
     // Distinct groups must never write overlapping destination bytes in flight.
     bool disjoint_groups() const {
@@ -426,11 +431,7 @@ struct ReadPlan::Impl {
                     if (seen.insert(key).second) session.push_back(key);
             }
             reservation = std::make_unique<ActiveKeys>(client.get(), session);
-            const char *adaptive_source =
-                std::getenv("MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE");
-            const bool adaptive = page_wise &&
-                                  (!adaptive_source ||
-                                   std::string(adaptive_source) == "1");
+            const bool adaptive = page_wise && adaptive_source;
             bool effective_page_wise = page_wise;
             if (!borrowed_sessions) {
                 started = true;
@@ -454,8 +455,7 @@ struct ReadPlan::Impl {
                 effective_page_wise =
                     !client->all_get_sessions_memory(session);
             }
-            const char *enabled = std::getenv("MOONCAKE_READ_PLAN_PIPELINE");
-            const bool requested = enabled && std::string(enabled) == "1";
+            const bool requested = pipeline_requested;
             const bool pipeline =
                 requested && !reuse && !effective_page_wise && groups > 1 &&
                 disjoint_groups();
@@ -552,10 +552,11 @@ struct ReadPlan::Impl {
 };
 ReadPlan::ReadPlan(std::shared_ptr<PyClient> client,
                    std::vector<ReadLayout> layouts, int groups, bool reuse,
-                   bool page_wise, bool borrowed_sessions)
+                   bool page_wise, bool borrowed_sessions, bool adaptive_source,
+                   bool pipeline)
     : impl_(std::make_unique<Impl>(std::move(client), std::move(layouts),
-                                   groups, reuse, page_wise,
-                                   borrowed_sessions)) {}
+                                   groups, reuse, page_wise, borrowed_sessions,
+                                   adaptive_source, pipeline)) {}
 ReadPlan::~ReadPlan() = default;
 void ReadPlan::run() { impl_->run(); }
 void ReadPlan::wait(int group) { impl_->wait(group); }

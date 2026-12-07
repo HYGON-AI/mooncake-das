@@ -170,6 +170,9 @@ struct ReplicateConfig {
     // publishing nothing). Set by the client when it builds the request, never
     // by the caller.
     struct_pack::compatible<bool, 5> supports_dfs_only_fallback;
+    // Allows PutStart/BatchPutStart to allocate missing replica tiers onto an
+    // existing published object instead of returning OBJECT_ALREADY_EXISTS.
+    struct_pack::compatible<bool, 6> backfill_missing_replicas;
 
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
@@ -321,6 +324,23 @@ enum class ReplicaWriteMode {
     RELIABLE_MULTI_REPLICA,
 };
 
+// DEFAULT preserves the existing Master statistics and DFS access tracking.
+enum class ReadSourcePolicy : uint8_t {
+    DEFAULT = 0,
+    MEMORY_ONLY = 1,
+    DFS_ONLY = 2,
+};
+
+constexpr bool IsValidReadSourcePolicy(ReadSourcePolicy policy) {
+    switch (policy) {
+        case ReadSourcePolicy::DEFAULT:
+        case ReadSourcePolicy::MEMORY_ONLY:
+        case ReadSourcePolicy::DFS_ONLY:
+            return true;
+    }
+    return false;
+}
+
 /**
  * @brief Options for is_exist / batch_is_exist.
  *
@@ -333,10 +353,13 @@ enum class ReplicaWriteMode {
  */
 struct ExistOptions {
     bool prefetch_to_memory = false;
+    ReadSourcePolicy read_policy = ReadSourcePolicy::DEFAULT;
     friend std::ostream& operator<<(std::ostream& os,
                                     const ExistOptions& options) noexcept {
         os << "ExistOptions: { prefetch_to_memory: "
-           << options.prefetch_to_memory << " }";
+           << options.prefetch_to_memory
+           << ", read_policy: " << static_cast<int>(options.read_policy)
+           << " }";
         return os;
     }
 };

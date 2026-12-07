@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "types.h"
+#include "client_options.h"
 #include "pinned_buffer_pool.h"
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
 #include <cuda_runtime_api.h>
@@ -537,7 +538,8 @@ TEST_F(TransferTaskTest, BatchGetOffloadObjectHonorsLocalMemcpySetting) {
 
     {
         std::shared_ptr<StorageBackend> backend;
-        TransferSubmitter submitter(engine, backend, endpoint);
+        TransferSubmitter submitter(engine, backend, endpoint, nullptr, 0,
+                                    nullptr, nullptr, true);
         auto future = submitter.submit_batch_get_offload_object(
             endpoint, keys, pointers, slices,
             OffloadBufferAccess::kLocalAddress,
@@ -555,7 +557,8 @@ TEST_F(TransferTaskTest, BatchGetOffloadObjectHonorsLocalMemcpySetting) {
 
     setenv("MC_STORE_MEMCPY", "0", 1);
     std::shared_ptr<StorageBackend> backend;
-    TransferSubmitter submitter(engine, backend, endpoint);
+    TransferSubmitter submitter(engine, backend, endpoint, nullptr, 0, nullptr,
+                                nullptr, false);
     EXPECT_FALSE(submitter.submit_batch_get_offload_object(
         endpoint, keys, pointers, slices, OffloadBufferAccess::kLocalAddress,
         TransferIntent::kBackgroundPrefetch));
@@ -585,7 +588,8 @@ TEST_F(TransferTaskTest, BatchGetOffloadObjectCopiesPinnedHostToGpu) {
     const std::string endpoint = engine.getLocalIpAndPort();
     {
         std::shared_ptr<StorageBackend> backend;
-        TransferSubmitter submitter(engine, backend, endpoint);
+        TransferSubmitter submitter(engine, backend, endpoint, nullptr, 0,
+                                    nullptr, nullptr, true);
         auto future = submitter.submit_batch_get_offload_object(
             endpoint, {"gpu"},
             {reinterpret_cast<uintptr_t>(static_cast<char*>(pinned_source) +
@@ -615,7 +619,8 @@ TEST_F(TransferTaskTest, CanUseLocalMemcpyRequiresSameProcessEndpoint) {
     ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
 
     std::shared_ptr<StorageBackend> storage_backend;
-    TransferSubmitter submitter(engine, storage_backend, "127.0.0.1:30991");
+    TransferSubmitter submitter(engine, storage_backend, "127.0.0.1:30991",
+                                nullptr, 0, nullptr, nullptr, true);
 
     const auto local_endpoint = engine.getLocalIpAndPort();
     ASSERT_FALSE(local_endpoint.empty());
@@ -625,7 +630,7 @@ TEST_F(TransferTaskTest, CanUseLocalMemcpyRequiresSameProcessEndpoint) {
     EXPECT_FALSE(submitter.canUseLocalMemcpy(""));
 }
 
-TEST_F(TransferTaskTest, CanUseLocalMemcpyHonorsMemcpyEnv) {
+TEST_F(TransferTaskTest, CanUseLocalMemcpyHonorsExplicitSetting) {
     ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
 
     TransferEngine engine(false);
@@ -634,7 +639,8 @@ TEST_F(TransferTaskTest, CanUseLocalMemcpyHonorsMemcpyEnv) {
     ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
 
     std::shared_ptr<StorageBackend> storage_backend;
-    TransferSubmitter submitter(engine, storage_backend, "127.0.0.1:30993");
+    TransferSubmitter submitter(engine, storage_backend, "127.0.0.1:30993",
+                                nullptr, 0, nullptr, nullptr, false);
 
     EXPECT_FALSE(submitter.canUseLocalMemcpy(engine.getLocalIpAndPort()));
 }
@@ -661,7 +667,8 @@ TEST_F(TransferTaskTest, BatchWriteHonorsLocalMemcpySetting) {
     std::shared_ptr<StorageBackend> storage_backend;
     {
         TransferSubmitter submitter(engine, storage_backend,
-                                    engine.getLocalIpAndPort());
+                                    engine.getLocalIpAndPort(), nullptr, 0,
+                                    nullptr, nullptr, true);
         std::vector<std::vector<Slice>> slices{
             {{source.data(), source.size()}}};
         auto future =
@@ -703,7 +710,8 @@ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
     replica.descriptor_variant = memory;
     replica.status = ReplicaStatus::COMPLETE;
     std::shared_ptr<StorageBackend> backend;
-    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
+    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort(),
+                                nullptr, 0, nullptr, nullptr, false);
     std::vector<Slice> slices{{local.data(), local.size()}};
 
     for (auto opcode : {TransferRequest::READ, TransferRequest::WRITE}) {
@@ -749,6 +757,30 @@ TEST_F(TransferTaskTest, TransferStrategyEnum) {
     oss.str("");
     oss << TransferStrategy::EMPTY;
     EXPECT_EQ(oss.str(), "EMPTY");
+}
+
+TEST_F(TransferTaskTest, ExplicitMemcpyOverridesEnvironmentPerSubmitter) {
+    ScopedEnvVar env("MC_STORE_MEMCPY", "1");
+    TransferEngine engine(false);
+    ASSERT_EQ(
+        engine.init("P2PHANDSHAKE", "127.0.0.1:30997", "127.0.0.1", 30997), 0);
+    ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter disabled(engine, backend, "127.0.0.1:30997", nullptr, 0,
+                               nullptr, nullptr, false);
+    EXPECT_FALSE(disabled.canUseLocalMemcpy(engine.getLocalIpAndPort()));
+    const auto legacy = ClientOptions::FromEnvironment();
+    setenv("MC_STORE_MEMCPY", "0", 1);
+    TransferSubmitter enabled(engine, backend, "127.0.0.1:30997", nullptr, 0,
+                              nullptr, nullptr, legacy.memcpy_enabled);
+    EXPECT_TRUE(enabled.canUseLocalMemcpy(engine.getLocalIpAndPort()));
+    TransferSubmitter automatic(engine, backend, "127.0.0.1:30997", nullptr, 0,
+                                nullptr, nullptr, std::nullopt);
+    EXPECT_TRUE(automatic.canUseLocalMemcpy(engine.getLocalIpAndPort()));
+    TransferSubmitter default_automatic(engine, backend, "127.0.0.1:30997");
+    EXPECT_TRUE(
+        default_automatic.canUseLocalMemcpy(engine.getLocalIpAndPort()));
+    EXPECT_FALSE(disabled.canUseLocalMemcpy(engine.getLocalIpAndPort()));
 }
 
 }  // namespace mooncake

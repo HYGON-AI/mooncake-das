@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified by Hygon Information Technology Co., Ltd., 2026.
 
+#include <pybind11/chrono.h>
 #include <pybind11/gil.h>  // For GIL management
 #include <pybind11/stl.h>
 #include <numa.h>
@@ -24,6 +25,7 @@
 #include "read_plan.h"
 #include "storage/distributed/dfs_mount_health.h"
 #include "version.h"
+#include "runtime_log_config.h"
 #include "device/accelerator_registry.h"
 #include "device/cuda_ipc_buffer.h"
 
@@ -588,6 +590,12 @@ class MooncakeStorePyWrapper {
         }
         py::gil_scoped_release release;
         return store_->probe_dfs_health();
+    }
+
+    int get_dfs_enabled() {
+        if (!store_) return toInt(ErrorCode::INVALID_PARAMS);
+        py::gil_scoped_release release;
+        return store_->get_dfs_enabled();
     }
 
     int probe_dfs_read() {
@@ -2279,6 +2287,200 @@ PYBIND11_MODULE(_store, m) {
         .value("ENABLE", SoftPinAction::ENABLE)
         .value("DISABLE", SoftPinAction::DISABLE);
 
+    py::enum_<StorageBackendType>(m, "StorageBackendType")
+        .value("FILE_PER_KEY", StorageBackendType::kFilePerKey)
+        .value("BUCKET", StorageBackendType::kBucket)
+        .value("OFFSET_ALLOCATOR", StorageBackendType::kOffsetAllocator)
+        .value("DISTRIBUTED", StorageBackendType::kDistributed)
+        .value("NVME_KV", StorageBackendType::kNvmeKv);
+
+    py::enum_<DfsAllocatorType>(m, "DfsAllocatorType")
+        .value("SHARD", DfsAllocatorType::SHARD)
+        .value("BUCKET", DfsAllocatorType::BUCKET);
+    py::class_<DistributedStorageConfig>(m, "DistributedStorageConfig")
+        .def(py::init<>())
+        .def_readwrite("fsdir", &DistributedStorageConfig::fsdir)
+        .def_readwrite("fs_adapter_type",
+                       &DistributedStorageConfig::fs_adapter_type)
+        .def_readwrite("enable_health_check",
+                       &DistributedStorageConfig::enable_health_check)
+        .def_readwrite("shard_count", &DistributedStorageConfig::shard_count)
+        .def_readwrite("shard_capacity",
+                       &DistributedStorageConfig::shard_capacity)
+        .def_readwrite("alignment", &DistributedStorageConfig::alignment)
+        .def_readwrite("single_tenant",
+                       &DistributedStorageConfig::single_tenant)
+        .def_readwrite("eviction_enabled",
+                       &DistributedStorageConfig::eviction_enabled)
+        .def_readwrite("eviction_high_watermark",
+                       &DistributedStorageConfig::eviction_high_watermark)
+        .def_readwrite("eviction_low_watermark",
+                       &DistributedStorageConfig::eviction_low_watermark)
+        .def_readwrite("low_utilization_threshold",
+                       &DistributedStorageConfig::low_utilization_threshold)
+        .def_readwrite(
+            "low_utilization_evictions_per_tick",
+            &DistributedStorageConfig::low_utilization_evictions_per_tick)
+        .def_readwrite("low_utilization_eviction_attempts_per_tick",
+                       &DistributedStorageConfig::
+                           low_utilization_eviction_attempts_per_tick)
+        .def_readwrite("deferred_free_duration",
+                       &DistributedStorageConfig::deferred_free_duration)
+        .def_readwrite("eviction_check_interval",
+                       &DistributedStorageConfig::eviction_check_interval)
+        .def_readwrite("allocator_type",
+                       &DistributedStorageConfig::allocator_type)
+        .def_readwrite("bucket_capacity",
+                       &DistributedStorageConfig::bucket_capacity)
+        .def_readwrite("bucket_recovery_enabled",
+                       &DistributedStorageConfig::bucket_recovery_enabled)
+        .def_readwrite("max_bucket_count",
+                       &DistributedStorageConfig::max_bucket_count)
+        .def_readwrite("ready_bucket_target",
+                       &DistributedStorageConfig::ready_bucket_target)
+        .def_readwrite("bucket_create_concurrency",
+                       &DistributedStorageConfig::bucket_create_concurrency)
+        .def_readwrite("batch_read_threads",
+                       &DistributedStorageConfig::batch_read_threads)
+        .def_readwrite("batch_read_merge_enabled",
+                       &DistributedStorageConfig::batch_read_merge_enabled)
+        .def_readwrite("direct_read_enabled",
+                       &DistributedStorageConfig::direct_read_enabled)
+        .def_readwrite("direct_write_enabled",
+                       &DistributedStorageConfig::direct_write_enabled)
+        .def_readwrite("batch_get_timeout_ms",
+                       &DistributedStorageConfig::batch_get_timeout_ms)
+        .def_readwrite("batch_timeout_fixed_ms",
+                       &DistributedStorageConfig::batch_timeout_fixed_ms)
+        .def_readwrite(
+            "batch_get_max_inflight_batches",
+            &DistributedStorageConfig::batch_get_max_inflight_batches)
+        .def_readwrite("batch_get_max_inflight_bytes",
+                       &DistributedStorageConfig::batch_get_max_inflight_bytes)
+        .def_readwrite("object_storage_config_path",
+                       &DistributedStorageConfig::object_storage_config_path);
+
+    py::class_<TransferEngineOptions>(m, "TransferEngineOptions")
+        .def(py::init<>())
+        .def_readwrite("disable_hip", &TransferEngineOptions::disable_hip)
+        .def_readwrite("disable_hylink", &TransferEngineOptions::disable_hylink)
+        .def_readwrite("disable_maca", &TransferEngineOptions::disable_maca)
+        .def_readwrite("disable_musa", &TransferEngineOptions::disable_musa)
+        .def_static("from_environment",
+                    &TransferEngineOptions::FromEnvironment);
+    py::class_<ClientOptions>(m, "ClientOptions")
+        .def(py::init<>())
+        .def_readwrite("memcpy_enabled", &ClientOptions::memcpy_enabled)
+        .def_readwrite("transfer_engine", &ClientOptions::transfer_engine)
+        .def_static("from_environment", &ClientOptions::FromEnvironment);
+    m.def("get_dfs_read_trace", &GetDfsReadTraceEnabled);
+    m.def("set_dfs_read_trace", &SetDfsReadTraceEnabled, py::arg("enabled"),
+          "Set process-wide DFS read tracing; affects every Client.");
+
+    py::class_<DfsOptions>(m, "DfsOptions")
+        .def(py::init<>())
+        .def_static("from_environment",
+                    [] { return DfsOptions::FromEnvironment(); })
+        .def_readwrite("force_dfs_one_replica",
+                       &DfsOptions::force_dfs_one_replica)
+        .def_readwrite("dfs_batch_put_timeout_ms",
+                       &DfsOptions::dfs_batch_put_timeout_ms)
+        .def_readwrite("dfs_batch_timeout_fixed_ms",
+                       &DfsOptions::dfs_batch_timeout_fixed_ms)
+        .def_readwrite("dfs_write_arena_wait_ms",
+                       &DfsOptions::dfs_write_arena_wait_ms)
+        .def_readwrite("dfs_pinned_pool_bytes",
+                       &DfsOptions::dfs_pinned_pool_bytes)
+        .def_readwrite("dfs_write_threads", &DfsOptions::dfs_write_threads)
+        .def_readwrite("dfs_h2d_streams", &DfsOptions::dfs_h2d_streams)
+        .def_readwrite("local_buffer_size", &DfsOptions::local_buffer_size)
+        .def_readwrite("unified_buffer_size", &DfsOptions::unified_buffer_size)
+        .def_readwrite("dfs_read_arena_wait_ms",
+                       &DfsOptions::dfs_read_arena_wait_ms)
+        .def_readwrite("read_chunk_size", &DfsOptions::read_chunk_size)
+        .def_readwrite("write_chunk_size", &DfsOptions::write_chunk_size)
+        .def_readwrite("storage_backend_type",
+                       &DfsOptions::storage_backend_type)
+        .def_readwrite("descriptor_root_dir", &DfsOptions::descriptor_root_dir)
+        .def_property(
+            "enable_health_check",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.enable_health_check;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.enable_health_check = value;
+            })
+        .def_property(
+            "batch_read_threads",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.batch_read_threads;
+            },
+            [](DfsOptions &options, int value) {
+                options.distributed_storage_config.batch_read_threads = value;
+            })
+        .def_property(
+            "batch_read_merge_enabled",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config
+                    .batch_read_merge_enabled;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.batch_read_merge_enabled =
+                    value;
+            })
+        .def_property(
+            "direct_read_enabled",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.direct_read_enabled;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.direct_read_enabled = value;
+            })
+        .def_property(
+            "direct_write_enabled",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.direct_write_enabled;
+            },
+            [](DfsOptions &options, bool value) {
+                options.distributed_storage_config.direct_write_enabled = value;
+            })
+        .def_property(
+            "batch_get_timeout_ms",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.batch_get_timeout_ms;
+            },
+            [](DfsOptions &options, uint64_t value) {
+                options.distributed_storage_config.batch_get_timeout_ms = value;
+            })
+        .def_property(
+            "batch_get_max_inflight_batches",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config
+                    .batch_get_max_inflight_batches;
+            },
+            [](DfsOptions &options, uint64_t value) {
+                options.distributed_storage_config
+                    .batch_get_max_inflight_batches = value;
+            })
+        .def_property(
+            "batch_get_max_inflight_bytes",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config
+                    .batch_get_max_inflight_bytes;
+            },
+            [](DfsOptions &options, uint64_t value) {
+                options.distributed_storage_config
+                    .batch_get_max_inflight_bytes = value;
+            })
+        .def_property(
+            "local_dfs_root_dir",
+            [](const DfsOptions &options) {
+                return options.distributed_storage_config.fsdir;
+            },
+            [](DfsOptions &options, const std::string &value) {
+                options.distributed_storage_config.fsdir = value;
+            });
+
     // Define the ReplicateConfig class
     py::class_<ReplicateConfig>(m, "ReplicateConfig")
         .def(py::init<>())
@@ -2357,8 +2559,24 @@ PYBIND11_MODULE(_store, m) {
         .export_values();
 
     py::class_<ExistOptions>(m, "ExistOptions")
-        .def(py::init<>())
+        .def(py::init([](bool prefetch_to_memory, uint8_t read_policy) {
+                 ExistOptions options;
+                 options.prefetch_to_memory = prefetch_to_memory;
+                 options.read_policy =
+                     static_cast<mooncake::ReadSourcePolicy>(read_policy);
+                 return options;
+             }),
+             py::arg("prefetch_to_memory") = false, py::arg("read_policy") = 0)
         .def_readwrite("prefetch_to_memory", &ExistOptions::prefetch_to_memory)
+        .def_property(
+            "read_policy",
+            [](const ExistOptions &options) {
+                return static_cast<uint8_t>(options.read_policy);
+            },
+            [](ExistOptions &options, uint8_t read_policy) {
+                options.read_policy =
+                    static_cast<mooncake::ReadSourcePolicy>(read_policy);
+            })
         .def("__str__", [](const ExistOptions &options) {
             std::ostringstream oss;
             oss << options;
@@ -2539,6 +2757,16 @@ PYBIND11_MODULE(_store, m) {
                  return self.register_->set_unregister_by_endpoint(
                      nqn, nsid, traddr, trsvcid, master_server_addr);
              });
+    // Worker environment defaults are captured once when the module loads.
+    const char *read_plan_adaptive_env =
+        std::getenv("MOONCAKE_READ_PLAN_ADAPTIVE_SOURCE");
+    const char *read_plan_pipeline_env =
+        std::getenv("MOONCAKE_READ_PLAN_PIPELINE");
+    const bool read_plan_adaptive_default =
+        !read_plan_adaptive_env || std::string(read_plan_adaptive_env) == "1";
+    const bool read_plan_pipeline_default =
+        read_plan_pipeline_env && std::string(read_plan_pipeline_env) == "1";
+
     // Create a wrapper that exposes DistributedObjectStore with Python-specific
     // methods
     py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")
@@ -2568,7 +2796,8 @@ PYBIND11_MODULE(_store, m) {
                     "master_server_addr", "engine", "enable_ssd_offload",
                     "ssd_offload_path", "tenant_id", "enable_client_http_server",
                     "client_http_port", "enable_dfs_prefetch",
-                    "enable_embedded_master"};
+                    "enable_embedded_master", "metadata_cluster_id", "dfs_options",
+                    "client_options"};
                 return result;
             },
             "Describe optional local APIs and setup parameters without an RPC. "
@@ -2608,7 +2837,10 @@ PYBIND11_MODULE(_store, m) {
                bool enable_client_http_server = false,
                int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
                bool enable_dfs_prefetch = true,
-               bool enable_embedded_master = false) {
+               bool enable_embedded_master = false,
+               const std::string &metadata_cluster_id = "",
+               const std::optional<DfsOptions> &dfs_options = std::nullopt,
+               const std::optional<ClientOptions> &client_options = std::nullopt) {
                 auto real_client = self.init_real_client();
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
@@ -2625,7 +2857,8 @@ PYBIND11_MODULE(_store, m) {
                         master_server_addr, transfer_engine, "", 50052,
                         enable_ssd_offload, true, ssd_offload_path, tenant_id,
                         enable_client_http_server, client_http_port,
-                        enable_dfs_prefetch, enable_embedded_master);
+                        enable_dfs_prefetch, enable_embedded_master,
+                        metadata_cluster_id, dfs_options, client_options);
                     ret = result.has_value() ? 0
                                              : static_cast<int>(result.error());
                 }
@@ -2640,10 +2873,15 @@ PYBIND11_MODULE(_store, m) {
             py::arg("enable_client_http_server") = false,
             py::arg("client_http_port") = DEFAULT_CLIENT_HTTP_PORT,
             py::arg("enable_dfs_prefetch") = true, py::kw_only(),
-            py::arg("enable_embedded_master") = false)
+            py::arg("enable_embedded_master") = false,
+            py::arg("metadata_cluster_id") = "",
+            py::arg("dfs_options") = py::none(),
+            py::arg("client_options") = py::none())
         .def(
             "setup",
-            [](MooncakeStorePyWrapper &self, const py::dict &config_dict) {
+            [](MooncakeStorePyWrapper &self, const py::dict &config_dict,
+               const std::optional<DfsOptions> &dfs_options,
+               const std::optional<ClientOptions> &client_options) {
                 auto real_client = self.init_real_client();
 
                 // Convert py::dict to ConfigDict (all values as strings)
@@ -2657,17 +2895,24 @@ PYBIND11_MODULE(_store, m) {
                 int ret;
                 {
                     py::gil_scoped_release release;
-                    auto result = real_client->setup_internal(config);
+                    auto result =
+                        real_client->setup_internal(config, dfs_options, client_options);
                     ret = result.has_value() ? 0
                                              : static_cast<int>(result.error());
                 }
                 return ret;
             },
-            py::arg("config"),
+            py::arg("config"), py::kw_only(),
+            py::arg("dfs_options") = py::none(),
+            py::arg("client_options") = py::none(),
             "Setup the store with a configuration dictionary.\n"
+            "dfs_options: Explicit DfsOptions (DFS ignores process env); "
+            "None keeps legacy environment defaults.\n"
             "Supported keys:\n"
             "  local_hostname (required): Local hostname.\n"
             "  metadata_server (required): Metadata server address.\n"
+            "  metadata_cluster_id: Optional classic TE metadata namespace "
+            "(empty uses MC_METADATA_CLUSTER_ID).\n"
             "  global_segment_size: Global segment size (default 16MB).\n"
             "  local_buffer_size: Local buffer size (default 16MB).\n"
             "  protocol: Transfer protocol (default 'tcp').\n"
@@ -2683,8 +2928,8 @@ PYBIND11_MODULE(_store, m) {
             "  enable_ssd_offload: Enable SSD offload (default false).\n"
             "  ssd_offload_path: SSD storage directory path (overrides env "
             "var).\n"
-            "  enable_dfs_prefetch: Honor the DFS prefetch arena size from "
-            "environment (default true).\n"
+            "  enable_dfs_prefetch: Enable the configured DFS prefetch arena "
+            "(default true).\n"
             "  tenant_id: Tenant identifier (default 'default').\n"
             "  enable_client_http_server: Enable client HTTP endpoints "
             "(default false).\n"
@@ -2901,6 +3146,9 @@ PYBIND11_MODULE(_store, m) {
         .def("probe_dfs_health", &MooncakeStorePyWrapper::probe_dfs_health,
              "Probe DFS read/write health. Returns "
              "[read_error_code, write_error_code, backend_ready].")
+        .def("get_dfs_enabled", &MooncakeStorePyWrapper::get_dfs_enabled,
+             "Return 1 when Master enabled DFS, 0 when disabled, or a "
+             "negative error code. Does not access DFS storage.")
         .def("probe_dfs_read", &MooncakeStorePyWrapper::probe_dfs_read,
              "Probe DFS read capability and return an error code.")
         .def("probe_dfs_write", &MooncakeStorePyWrapper::probe_dfs_write,
@@ -3487,6 +3735,22 @@ PYBIND11_MODULE(_store, m) {
             "multiple "
             "keys")
         .def(
+            "batch_put_from_multi_buffers_with_policy",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
+               const std::vector<std::vector<size_t>> &all_sizes,
+               const ReplicateConfig &config) {
+                if (!self.is_client_initialized()) {
+                    return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+                }
+                py::gil_scoped_release release;
+                return self.store_->batch_put_from_multi_buffers_with_policy(
+                    keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes, config);
+            },
+            py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
+            py::arg("config"))
+        .def(
             "batch_get_into_multi_buffers",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
@@ -3522,7 +3786,7 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                std::vector<mooncake::ReadLayout> layouts, int num_groups,
                bool reuse_ranges, py::object buffer_owners, bool page_wise,
-               bool borrowed_sessions) {
+               bool borrowed_sessions, bool adaptive_source, bool pipeline) {
                 if (!self.is_client_initialized())
                     throw std::runtime_error("Client is not initialized");
                 std::shared_ptr<mooncake::ReadPlan> plan;
@@ -3530,7 +3794,7 @@ PYBIND11_MODULE(_store, m) {
                     py::gil_scoped_release release;
                     plan = std::make_shared<mooncake::ReadPlan>(
                         self.store_, std::move(layouts), num_groups, reuse_ranges,
-                        page_wise, borrowed_sessions);
+                        page_wise, borrowed_sessions, adaptive_source, pipeline);
                 }
                 auto object = py::cast(plan);
                 object.attr("_buffer_owners") = std::move(buffer_owners);
@@ -3538,11 +3802,15 @@ PYBIND11_MODULE(_store, m) {
             }, py::arg("layouts"), py::arg("num_groups"),
             py::arg("reuse_ranges") = false, py::arg("buffer_owners") = py::none(),
             py::arg("page_wise") = false, py::arg("borrowed_sessions") = false,
+            py::arg("adaptive_source").noconvert() = read_plan_adaptive_default,
+            py::arg("pipeline").noconvert() = read_plan_pipeline_default,
             py::keep_alive<0, 1>(),
             "Create ordered range reads; retain registered destination memory "
             "until run completes. By default the plan starts and ends get "
             "sessions; borrowed_sessions=True requires the caller to keep "
-            "sessions for all keys active until run completes.")
+            "sessions for all keys active until run completes. Boolean "
+            "adaptive_source/pipeline defaults are captured from the "
+            "environment when the module loads.")
         .def(
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,
@@ -3571,16 +3839,19 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "batch_get_session_refresh",
             [](MooncakeStorePyWrapper &self,
-               const std::vector<std::string> &keys) {
+               const std::vector<std::string> &keys, uint8_t read_policy) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_refresh(keys);
+                return self.store_->batch_get_session_refresh(
+                    keys, static_cast<mooncake::ReadSourcePolicy>(read_policy));
             },
-            py::arg("keys"),
-            "Refresh leases for active get sessions while preserving cached "
+            py::arg("keys"), py::arg("read_policy") = 0,
+            "Refresh active sessions with policy 0 (default), 1 (memory only), "
+            "or 2 (DFS only). The caller must supply its policy on every "
+            "refresh; it is not inherited from start. Preserve cached "
             "session objects; incompatible refreshed replicas fail and "
             "invalidate that session. Expiry returns "
             "SESSION_REFRESH_QUERY_LEASE_EXPIRED (-70703) before selection or "
@@ -3603,6 +3874,27 @@ PYBIND11_MODULE(_store, m) {
             py::arg("keys"),
             "Start get sessions and return each result with its selected "
             "source; expired queries return SESSION_START_LEASE_EXPIRED (-70702).")
+        .def(
+            "batch_get_session_start_with_policy",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys, uint8_t read_policy) {
+                if (!self.is_client_initialized()) {
+                    return std::make_pair(
+                        std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)),
+                        std::vector<std::string>(keys.size(), "unknown"));
+                }
+                py::gil_scoped_release release;
+                auto result = self.store_->batch_get_session_start_with_policy(
+                    keys, static_cast<mooncake::ReadSourcePolicy>(read_policy));
+                return std::make_pair(std::move(result.codes),
+                                      std::move(result.sources));
+            },
+            py::arg("keys"), py::arg("read_policy"),
+            "Start get sessions with a source policy: 0 for default selection, "
+            "1 for memory only, or 2 for DFS only. "
+            "Returns per-key status codes and selected sources. "
+            "The caller must serialize "
+            "start, range reads and end for overlapping keys on one Client.")
         .def(
             "batch_get_session_prefetch",
             [](MooncakeStorePyWrapper &self,

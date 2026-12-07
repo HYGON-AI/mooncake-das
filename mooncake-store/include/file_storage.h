@@ -144,13 +144,12 @@ class FileStorage {
         std::chrono::milliseconds max_wait =
             std::chrono::milliseconds::zero()) const;
 
-    // How long a DFS read staging allocation may wait for space, resolved once
-    // from MC_STORE_DFS_READ_ARENA_WAIT_MS (default 10000 ms, 0 disables the
-    // wait). Kept as a member so the read hot path does not re-parse the
-    // environment on every allocation.
+    // How long a DFS read staging allocation may wait for space. Captured
+    // from FileStorageConfig once, so the read hot path uses the same value.
     [[nodiscard]] std::chrono::milliseconds ReadArenaWait() const {
         return read_arena_wait_;
     }
+    [[nodiscard]] size_t DfsAlignment() const { return dfs_alignment_; }
 
     // Allocate from the unified restore arena for prefetch and enforce the
     // caller's active-capacity limit before publishing the handle.
@@ -370,6 +369,7 @@ class FileStorage {
     std::shared_ptr<PinnedBufferPool::Buffer> pinned_restore_arena_;
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     // Resolved once at construction; the read hot path reads the member.
+    const size_t dfs_alignment_;
     const std::chrono::milliseconds read_arena_wait_;
     mutable std::mutex unified_prefetch_mutex_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;

@@ -16,6 +16,7 @@
 
 #include <dlfcn.h>  // for dlsym (Python detection)
 #include <cstdlib>  // for atexit
+#include <stdexcept>
 #include <cstring>
 #include <algorithm>
 #include <cerrno>
@@ -106,15 +107,13 @@ DEFINE_int32(http_port, 9300,
 
 namespace mooncake {
 
-using l4::NextDfsReadTraceId;
-using l4::DirectSourceForReplica;
-using l4::CompatibleSessionCacheRefresh;
-using l4::SameGetSessionSnapshot;
 using l4::AlignUp;
+using l4::CompatibleSessionCacheRefresh;
 using l4::DetachPrefetchedSessionBuffer;
+using l4::DirectSourceForReplica;
 using l4::FilterQueryResult;
-using l4::SelectSessionReplica;
-
+using l4::NextDfsReadTraceId;
+using l4::SameGetSessionSnapshot;
 
 namespace {
 UUID DfsSessionEpoch(const std::vector<Replica::Descriptor> &replicas) {
@@ -594,6 +593,29 @@ inline const Replica::Descriptor *SelectCompleteMemoryReplica(
     return first_memory;
 }
 
+const Replica::Descriptor *SelectMemoryOrDfsReplica(
+    const std::vector<Replica::Descriptor> &replicas,
+    const std::unordered_set<std::string> &local_endpoints, bool allow_memory,
+    bool allow_dfs) {
+    if (allow_memory) {
+        if (const auto *memory =
+                SelectCompleteMemoryReplica(replicas, local_endpoints)) {
+            return memory;
+        }
+    }
+
+    if (!allow_dfs) {
+        return nullptr;
+    }
+    for (const auto &replica : replicas) {
+        if (replica.status == ReplicaStatus::COMPLETE &&
+            replica.is_dfs_replica()) {
+            return &replica;
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 namespace l4 {
@@ -601,17 +623,11 @@ namespace l4 {
 const Replica::Descriptor *SelectSessionReplica(
     const std::vector<Replica::Descriptor> &replicas,
     const std::unordered_set<std::string> &local_endpoints, bool allow_dfs) {
-    if (const auto *memory =
-            SelectCompleteMemoryReplica(replicas, local_endpoints)) {
-        return memory;
+    if (const auto *replica = SelectMemoryOrDfsReplica(
+            replicas, local_endpoints, /*allow_memory=*/true, allow_dfs)) {
+        return replica;
     }
 
-    for (const auto &replica : replicas) {
-        if (allow_dfs && replica.status == ReplicaStatus::COMPLETE &&
-            replica.is_dfs_replica()) {
-            return &replica;
-        }
-    }
     for (const auto &replica : replicas) {
         if (replica.status == ReplicaStatus::COMPLETE &&
             (replica.is_local_disk_replica() || replica.is_disk_replica())) {
@@ -623,6 +639,20 @@ const Replica::Descriptor *SelectSessionReplica(
 
 
 }  // namespace l4
+
+const Replica::Descriptor *RealClient::SelectSessionReplica(
+    const std::vector<Replica::Descriptor> &replicas,
+    const std::unordered_set<std::string> &local_endpoints,
+    ReadSourcePolicy source_policy) const {
+    const bool allow_dfs = client_->DfsReadAllowed();
+    if (source_policy == ReadSourcePolicy::DEFAULT) {
+        return l4::SelectSessionReplica(replicas, local_endpoints, allow_dfs);
+    }
+
+    return SelectMemoryOrDfsReplica(
+        replicas, local_endpoints, source_policy != ReadSourcePolicy::DFS_ONLY,
+        allow_dfs && source_policy != ReadSourcePolicy::MEMORY_ONLY);
+}
 
 namespace {
 
@@ -657,27 +687,6 @@ inline bool HasMemoryReplica(const std::vector<Replica::Descriptor> &replicas) {
         }
     }
     return false;
-}
-
-size_t DfsH2dStreamCount() {
-    constexpr size_t kDefaultStreams = 4;
-    const char *value = std::getenv("MC_STORE_DFS_H2D_STREAMS");
-    if (!value || value[0] == '\0') return kDefaultStreams;
-
-    errno = 0;
-    char *end = nullptr;
-    const unsigned long long parsed = std::strtoull(value, &end, 10);
-    const bool digits_only =
-        std::all_of(value, value + std::strlen(value), [](unsigned char c) {
-            return std::isdigit(c) != 0;
-        });
-    if (!digits_only || errno != 0 || end == value || *end != '\0' ||
-        (parsed != 1 && parsed != 2 && parsed != 4)) {
-        LOG(WARNING) << "Invalid MC_STORE_DFS_H2D_STREAMS='" << value
-                     << "', using " << kDefaultStreams;
-        return kDefaultStreams;
-    }
-    return static_cast<size_t>(parsed);
 }
 
 }  // namespace
@@ -1017,11 +1026,9 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
-    const size_t h2d_streams_per_device = DfsH2dStreamCount();
-    dfs_h2d_stream_pool_ =
-        std::make_unique<DfsH2dStreamPool>(h2d_streams_per_device);
-    LOG(INFO) << "DFS staging config: h2d_streams_per_device="
-              << h2d_streams_per_device;
+    // setup installs the caller's resolved stream count. No DFS env is read
+    // while merely creating the wrapper.
+    dfs_h2d_stream_pool_ = std::make_unique<DfsH2dStreamPool>(4);
 }
 
 RealClient::~RealClient() {
@@ -1105,13 +1112,58 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &ssd_offload_path, const std::string &tenant_id,
     bool enable_client_http_server, int client_http_port,
     bool enable_dfs_prefetch, bool enable_embedded_master) {
+    return setup_internal(local_hostname, metadata_server, global_segment_size,
+                          local_buffer_size, protocol, rdma_devices,
+                          master_server_addr, transfer_engine, ipc_socket_path,
+                          local_rpc_port, enable_ssd_offload,
+                          start_offload_rpc_server, ssd_offload_path, tenant_id,
+                          enable_client_http_server, client_http_port,
+                          enable_dfs_prefetch, enable_embedded_master, "");
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const std::string &local_hostname, const std::string &metadata_server,
+    size_t global_segment_size, size_t local_buffer_size,
+    const std::string &protocol, const std::string &rdma_devices,
+    const std::string &master_server_addr,
+    const std::shared_ptr<TransferEngine> &transfer_engine,
+    const std::string &ipc_socket_path, int local_rpc_port,
+    bool enable_ssd_offload, bool start_offload_rpc_server,
+    const std::string &ssd_offload_path, const std::string &tenant_id,
+    bool enable_client_http_server, int client_http_port,
+    bool enable_dfs_prefetch, bool enable_embedded_master,
+    const std::string &metadata_cluster_id) {
+    return setup_internal(
+        local_hostname, metadata_server, global_segment_size, local_buffer_size,
+        protocol, rdma_devices, master_server_addr, transfer_engine,
+        ipc_socket_path, local_rpc_port, enable_ssd_offload,
+        start_offload_rpc_server, ssd_offload_path, tenant_id,
+        enable_client_http_server, client_http_port, enable_dfs_prefetch,
+        enable_embedded_master, metadata_cluster_id, std::nullopt);
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const std::string &local_hostname, const std::string &metadata_server,
+    size_t global_segment_size, size_t local_buffer_size,
+    const std::string &protocol, const std::string &rdma_devices,
+    const std::string &master_server_addr,
+    const std::shared_ptr<TransferEngine> &transfer_engine,
+    const std::string &ipc_socket_path, int local_rpc_port,
+    bool enable_ssd_offload, bool start_offload_rpc_server,
+    const std::string &ssd_offload_path, const std::string &tenant_id,
+    bool enable_client_http_server, int client_http_port,
+    bool enable_dfs_prefetch, bool enable_embedded_master,
+    const std::string &metadata_cluster_id,
+    const std::optional<DfsOptions> &options,
+    const std::optional<ClientOptions> &client_options) {
     return setup_internal(EgmStorePoolConfig{}, local_hostname, metadata_server,
                           global_segment_size, local_buffer_size, protocol,
                           rdma_devices, master_server_addr, transfer_engine,
                           ipc_socket_path, local_rpc_port, enable_ssd_offload,
                           start_offload_rpc_server, ssd_offload_path, tenant_id,
                           enable_client_http_server, client_http_port,
-                          enable_dfs_prefetch, enable_embedded_master);
+                          enable_dfs_prefetch, enable_embedded_master,
+                          metadata_cluster_id, options, client_options);
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
@@ -1124,7 +1176,21 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_ssd_offload, bool start_offload_rpc_server,
     const std::string &ssd_offload_path, const std::string &tenant_id,
     bool enable_client_http_server, int client_http_port,
-    bool enable_dfs_prefetch, bool enable_embedded_master) {
+    bool enable_dfs_prefetch, bool enable_embedded_master,
+    const std::string &metadata_cluster_id,
+    const std::optional<DfsOptions> &dfs_options,
+    const std::optional<ClientOptions> &client_options) {
+    // Preserve the full legacy config and resolve DFS fields from that
+    // snapshot.
+    auto legacy_config =
+        dfs_options ? std::nullopt
+                    : std::make_optional(FileStorageConfig::FromEnvironment());
+    const auto options = dfs_options
+                             ? *dfs_options
+                             : DfsOptions::FromEnvironment(*legacy_config);
+    if (!options.Validate(!legacy_config.has_value())) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     // Re-entry guard (mirrors initAll_internal): a second setup would
     // overwrite client_ and skip the first instance's ordered cleanup.
     if (client_) {
@@ -1163,9 +1229,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     {
         std::unique_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
         dfs_read_shutting_down_ = false;
-        if (!dfs_h2d_stream_pool_) {
-            dfs_h2d_stream_pool_ = std::make_unique<DfsH2dStreamPool>(DfsH2dStreamCount());
-        }
+        dfs_h2d_stream_pool_ =
+            std::make_unique<DfsH2dStreamPool>(options.dfs_h2d_streams);
     }
     // Reset the teardown latch so this instance can be torn down again.
     closed_.store(false, std::memory_order_release);
@@ -1237,7 +1302,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         auto client_opt = mooncake::Client::Create(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
-            {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
+            {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
+            metadata_cluster_id, options, client_options);
         if (!client_opt) {
             LOG(ERROR) << "Failed to create client";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1268,7 +1334,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             auto client_opt = mooncake::Client::Create(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
-                {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
+                {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
+                metadata_cluster_id, options, client_options);
             if (client_opt) {
                 client_ = *client_opt;
                 success = true;
@@ -1668,7 +1735,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
         LOG(INFO) << "Starting IPC server at " << ipc_socket_path_;
     }
-    if (enable_ssd_offload && start_offload_rpc_server) {
+    const bool use_distributed = client_->IsDfsEnabled();
+    const bool enable_file_storage =
+        use_distributed ||
+        (enable_ssd_offload &&
+         options.storage_backend_type != StorageBackendType::kDistributed);
+    if (enable_ssd_offload && enable_file_storage && start_offload_rpc_server) {
         // Start RPC server for offload operations (batch_get / release_buffer).
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
@@ -1699,14 +1771,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
-    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
-    const bool enable_kvcs = distributed_config.UsesKvcs();
-    if (enable_ssd_offload || enable_kvcs) {
-        auto file_storage_config = FileStorageConfig::FromEnvironment();
-        if (enable_kvcs) {
-            file_storage_config.storage_backend_type =
-                StorageBackendType::kDistributed;
-        }
+    auto file_storage_config = client_->BuildFileStorageConfig(
+        legacy_config.value_or(FileStorageConfig{}));
+    if (enable_file_storage) {
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
         }
@@ -1716,10 +1783,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             file_storage_ = std::make_shared<FileStorage>(
                 file_storage_config, client_, this->local_rpc_addr,
                 client_->GetSsdMetricPtr());
-        } catch (const std::invalid_argument& e) {
+        } catch (const std::invalid_argument &e) {
             LOG(ERROR) << "Invalid FileStorage configuration: " << e.what();
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        } catch (const std::exception& e) {
+        } catch (const std::exception &e) {
             LOG(ERROR) << "Failed to construct FileStorage: " << e.what();
             return tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
@@ -1727,8 +1794,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                                      file_storage_->UnifiedBufferCapacity());
         client_->SetDfsWriteChunkSize(
             static_cast<size_t>(file_storage_config.write_chunk_size));
-        client_->SetDfsWriteAlignment(
-            GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", 4096));
+        client_->SetDfsWriteAlignment(file_storage_->DfsAlignment());
         SetDfsReadChunkSize(
             static_cast<size_t>(file_storage_config.read_chunk_size));
         auto init_result = file_storage_->Init();
@@ -1742,7 +1808,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 file_storage_->UnifiedPrefetchLimitBytes() > 0,
             std::memory_order_release);
     }
-    if (enable_ssd_offload) {
+    if (enable_ssd_offload && !use_distributed) {
         // The dangling-replica heal in Client::Put needs an existence check
         // against this process's offload files, which only the FileStorage
         // owns. true: backing file is gone, false: present, nullopt: unknown.
@@ -1885,6 +1951,12 @@ inline std::optional<int> get_config_int(const ConfigDict &config,
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const ConfigDict &config) {
+    return setup_internal(config, std::nullopt);
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const ConfigDict &config, const std::optional<DfsOptions> &options,
+    const std::optional<ClientOptions> &client_options) {
     // Extract required parameters (no defaults)
     std::string local_hostname = get_config(config, CONFIG_KEY_LOCAL_HOSTNAME);
     std::string metadata_server =
@@ -1928,6 +2000,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     std::string protocol =
         get_config(config, CONFIG_KEY_PROTOCOL, DEFAULT_PROTOCOL);
     std::string rdma_devices = get_config(config, CONFIG_KEY_RDMA_DEVICES);
+    std::string metadata_cluster_id =
+        get_config(config, CONFIG_KEY_METADATA_CLUSTER_ID);
     std::string master_server_addr = get_config(
         config, CONFIG_KEY_MASTER_SERVER_ADDR,
         enable_embedded_master ? std::string() : DEFAULT_MASTER_SERVER_ADDR);
@@ -2005,7 +2079,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             local_buffer_size, protocol, rdma_devices, master_server_addr,
             nullptr, ipc_socket_path, 50052, enable_ssd_offload, true,
             ssd_offload_path, tenant_id, enable_client_http_server,
-            client_http_port, enable_dfs_prefetch, enable_embedded_master);
+            client_http_port, enable_dfs_prefetch, enable_embedded_master,
+            metadata_cluster_id, options, client_options);
         if (!result && egm_config->enabled) {
             (void)tearDownAll_internal();
         }
@@ -3287,13 +3362,27 @@ int RealClient::isExist(const std::string &key) {
 }
 
 int RealClient::isExist(const std::string &key, const ExistOptions &options) {
-    auto result = isExist_internal(key);
+    if (!IsValidReadSourcePolicy(options.read_policy)) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+    tl::expected<bool, ErrorCode> result;
+    if (options.read_policy == ReadSourcePolicy::DEFAULT) {
+        result = isExist_internal(key);
+    } else {
+        auto batch =
+            batchIsExistWithPolicy_internal({key}, options.read_policy);
+        if (batch.size() != 1) {
+            return toInt(ErrorCode::INTERNAL_ERROR);
+        }
+        result = std::move(batch.front());
+    }
 
     if (result.has_value()) {
         // Best-effort SSD prefetch: synchronous part is a throttle dedup plus
         // a pool enqueue; no RPC is added to the exist path.
-        if (options.prefetch_to_memory && *result && enable_ssd_prefetch_ &&
-            prefetcher_) {
+        if (options.prefetch_to_memory &&
+            options.read_policy == ReadSourcePolicy::DEFAULT && *result &&
+            enable_ssd_prefetch_ && prefetcher_) {
             prefetcher_->TriggerPrefetch({key});
         }
         return *result ? 1 : 0;  // 1 if exists, 0 if not
@@ -3309,12 +3398,15 @@ std::vector<int> RealClient::batchIsExist(
 
 std::vector<int> RealClient::batchIsExist(const std::vector<std::string> &keys,
                                           const ExistOptions &options) {
-    auto internal_results = batchIsExist_internal(keys);
+    auto internal_results =
+        batchIsExistWithPolicy_internal(keys, options.read_policy);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
     const bool maybe_prefetch =
-        options.prefetch_to_memory && enable_ssd_prefetch_ && prefetcher_;
+        options.prefetch_to_memory &&
+        options.read_policy == ReadSourcePolicy::DEFAULT &&
+        enable_ssd_prefetch_ && prefetcher_;
     std::vector<std::string> prefetch_candidates;
     for (size_t i = 0; i < internal_results.size(); ++i) {
         const auto &result = internal_results[i];
@@ -7315,6 +7407,12 @@ RealClient::batch_get_into_internal(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     const std::vector<std::string> &keys) {
+    return batchIsExistWithPolicy_internal(keys, ReadSourcePolicy::DEFAULT);
+}
+
+std::vector<tl::expected<bool, ErrorCode>>
+RealClient::batchIsExistWithPolicy_internal(const std::vector<std::string> &keys,
+                                            ReadSourcePolicy source_policy) {
     std::shared_lock<std::shared_mutex> dfs_read_lock(
         dfs_read_lifecycle_mutex_);
     if (closed_.load(std::memory_order_acquire) ||
@@ -7324,16 +7422,27 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
+    if (!IsValidReadSourcePolicy(source_policy)) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
     if (keys.empty()) {
         LOG(WARNING) << "Empty keys vector provided to batchIsExist_internal";
         return std::vector<tl::expected<bool, ErrorCode>>();
     }
 
-    if (client_->DfsReadAllowed()) {
-        return client_->BatchIsExist(keys);
+    if (!client_->DfsReadAllowed()) {
+        if (source_policy == ReadSourcePolicy::DFS_ONLY) {
+            return std::vector<tl::expected<bool, ErrorCode>>(keys.size(),
+                                                              false);
+        }
+        if (source_policy == ReadSourcePolicy::DEFAULT) {
+            return client_->BatchIsExist(keys, ReadSourcePolicy::MEMORY_ONLY);
+        }
     }
 
-    return client_->BatchIsExistByReplicaType(keys, ReplicaType::MEMORY);
+    return client_->BatchIsExist(keys, source_policy);
 }
 
 tl::expected<bool, ErrorCode> RealClient::probeKey_internal(
@@ -7436,6 +7545,27 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
     return ToPyResults(internal_results);
 }
 
+std::vector<int> RealClient::batch_put_from_multi_buffers_with_policy(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &sizes,
+    const ReplicateConfig &config) {
+    return execute_timed_operation<std::vector<int>>(
+        [&] {
+            return ToPyResults(BatchWriteFromMultiBuffers(
+                client_, keys, all_buffers, sizes, config,
+                client_buffer_allocator_, false,
+                &Client::BatchPutWithPolicy));
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &results) {
+            client_->ObserveTransferOperation(
+                TransferOperationKind::kWrite,
+                "batch_put_from_multi_buffers_with_policy",
+                sum_successful_nested_sizes(results, sizes), latency_us);
+        });
+}
+
 std::vector<int> RealClient::batch_get_session_start(
     const std::vector<std::string> &keys) {
     return batch_get_session_start_with_sources(keys).codes;
@@ -7444,6 +7574,11 @@ std::vector<int> RealClient::batch_get_session_start(
 GetSessionStartResult
 RealClient::batch_get_session_start_with_sources(
     const std::vector<std::string> &keys) {
+    return batch_get_session_start_with_policy(keys, ReadSourcePolicy::DEFAULT);
+}
+
+GetSessionStartResult RealClient::batch_get_session_start_with_policy(
+    const std::vector<std::string> &keys, ReadSourcePolicy source_policy) {
     GetSessionStartResult result{
         std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS))),
@@ -7452,9 +7587,21 @@ RealClient::batch_get_session_start_with_sources(
         LOG(ERROR) << "Client is not initialized";
         return result;
     }
-    if (keys.empty()) return result;
+    if (keys.empty() || !IsValidReadSourcePolicy(source_policy)) {
+        return result;
+    }
 
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results =
+        client_->BatchQuery(keys, client_->tenant_id(), source_policy);
+    return StartGetSessions(keys, source_policy, query_results);
+}
+
+GetSessionStartResult RealClient::StartGetSessions(
+    const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
+    const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results) {
+    GetSessionStartResult result{
+        std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)),
+        std::vector<std::string>(keys.size(), "unknown"), false};
     if (query_results.size() != keys.size()) {
         LOG(ERROR) << "Session query result size mismatch: expected="
                    << keys.size() << ", got=" << query_results.size();
@@ -7500,8 +7647,7 @@ RealClient::batch_get_session_start_with_sources(
         }
 
         const auto *replica = SelectSessionReplica(
-            query_result.replicas, local_endpoints,
-            client_->DfsReadAllowed());
+            query_result.replicas, local_endpoints, source_policy);
         if (!replica) {
             result.all_memory = false;
             LOG(ERROR) << "No supported complete session replica for key: "
@@ -7624,17 +7770,22 @@ RealClient::prepare_session_range_read_requests(
         if (session_it == get_sessions_.end()) {
             continue;
         }
-        if (session_it->second.replicas.empty() ||
-            (!StoreHcaAffinityEnabled() && session_it->second.replicas.size() != 1)) {
+        const auto &query_result = session_it->second;
+        if (query_result.replicas.empty() ||
+            (!StoreHcaAffinityEnabled() && query_result.replicas.size() != 1)) {
             results[i] = static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
             continue;
         }
 
-        const auto &replica = session_it->second.replicas.front();
+        const auto &replica = query_result.replicas.front();
+        if (replica.is_dfs_replica() && !client_->DfsReadAllowed()) {
+            results[i] = toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            continue;
+        }
         if (context.record_access) {
             context.access_sources[i] = DirectSourceForReplica(replica);
         }
-        if (session_it->second.IsLeaseExpired(now)) {
+        if (query_result.IsLeaseExpired(now)) {
             if (context.record_access) {
                 const std::string source = DirectSourceForReplica(replica);
                 if (source != "unknown") {
@@ -7687,11 +7838,11 @@ RealClient::prepare_session_range_read_requests(
 
         results[i] = 0;
         requests.push_back(SessionRangeReadRequest{
-            keys[i], i, replica, session_it->second,
+            keys[i], i, replica, query_result,
             std::vector<void *>(buffers.begin(), buffers.end()),
             std::vector<size_t>(sizes.begin(), sizes.end()),
             std::vector<size_t>(offsets.begin(), offsets.end()),
-            session_it->second.lease_timeout});
+            query_result.lease_timeout});
     }
     for (auto &request : requests) {
         request.transferred_bytes = std::accumulate(request.sizes.begin(), request.sizes.end(), size_t{0});
@@ -8144,33 +8295,6 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     if (!validate_session_range_batch_arguments(keys, all_buffers, all_sizes,
                                                 all_src_offsets)) {
         return results;
-    }
-
-    // Re-select only captured DFS sessions after DFS is disabled. Other
-    // media retain the admitted snapshot and its original lease.
-    if (!client_->DfsReadAllowed()) {
-        std::vector<std::string> dfs_keys;
-        std::vector<size_t> dfs_indices;
-        {
-            std::lock_guard<std::mutex> lock(session_mutex_);
-            for (size_t i = 0; i < keys.size(); ++i) {
-                auto it = get_sessions_.find(keys[i]);
-                if (it != get_sessions_.end() && !it->second.replicas.empty() &&
-                    it->second.replicas.front().is_dfs_replica()) {
-                    dfs_keys.push_back(keys[i]);
-                    dfs_indices.push_back(i);
-                }
-            }
-        }
-        if (!dfs_keys.empty()) {
-            const auto reselected = batch_get_session_start(dfs_keys);
-            if (reselected.size() != dfs_keys.size()) {
-                return std::vector<int>(keys.size(), static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR)));
-            }
-            for (size_t i = 0; i < reselected.size(); ++i) {
-                if (reselected[i] != 0) results[dfs_indices[i]] = reselected[i];
-            }
-        }
     }
 
     SessionRangeReadContext context;

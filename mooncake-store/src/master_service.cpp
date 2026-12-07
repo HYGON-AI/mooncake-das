@@ -3274,8 +3274,21 @@ auto MasterService::ExistKeyImpl(const std::string& key,
 }
 
 bool MasterService::ReadExistence(const ObjectMetadata& metadata,
-                                  bool grant_lease) const {
-    if (!HasReadableReplica(metadata)) {
+                                  bool grant_lease,
+                                  ReadSourcePolicy policy) const {
+    const bool exists = metadata.HasReplica([this, policy](const Replica& replica) {
+        switch (policy) {
+            case ReadSourcePolicy::DEFAULT:
+                return IsReplicaReadable(replica);
+            case ReadSourcePolicy::MEMORY_ONLY:
+                return IsReplicaReadableForGet(replica) &&
+                       replica.is_memory_replica();
+            case ReadSourcePolicy::DFS_ONLY:
+                return IsReplicaReadable(replica) && replica.is_dfs_replica();
+        }
+        return false;
+    });
+    if (!exists) {
         return false;
     }
 
@@ -3290,8 +3303,9 @@ bool MasterService::ReadExistence(const ObjectMetadata& metadata,
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKey(
-    const std::vector<std::string>& keys, const TenantId& tenant_id) {
-    return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true);
+    const std::vector<std::string>& keys, const TenantId& tenant_id,
+    ReadSourcePolicy policy) {
+    return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true, policy);
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
@@ -3348,7 +3362,11 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
     const std::vector<std::string>& keys, const TenantId& tenant_id,
-    bool grant_lease) {
+    bool grant_lease, ReadSourcePolicy policy) {
+    if (!IsValidReadSourcePolicy(policy)) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     std::vector<tl::expected<bool, ErrorCode>> results(keys.size());
     if (keys.empty()) {
@@ -3364,7 +3382,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
             results[i] = false;
             continue;
         }
-        results[i] = ReadExistence(accessor.Get(), grant_lease);
+        results[i] = ReadExistence(accessor.Get(), grant_lease, policy);
     }
     return results;
 }
@@ -5107,20 +5125,34 @@ auto MasterService::GetReplicaList(const std::string& key,
     return resp;
 }
 
+void MasterService::UpdateDfsAccess(
+    const std::string& key, const std::vector<Replica::Descriptor>& replicas) {
+    if (!dfs_allocator_) return;
+    for (const auto& replica : replicas) {
+        if (replica.is_dfs_replica()) {
+            dfs_allocator_->UpdateAccess(key, replica.get_dfs_descriptor());
+        }
+    }
+}
+
 auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     const std::string& key,
                                     const ObjectMetadata& metadata,
-                                    ReadFollowUps& follow_ups)
+                                    ReadFollowUps& follow_ups,
+                                    ReadSourcePolicy policy)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
-    if (dfs_allocator_) {
-        for (const auto& replica : replica_list) {
-            if (replica.is_dfs_replica()) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
-            }
+    const auto allowed = [policy](const Replica::Descriptor& replica) {
+        switch (policy) {
+            case ReadSourcePolicy::DEFAULT:
+                return true;
+            case ReadSourcePolicy::MEMORY_ONLY:
+                return replica.is_memory_replica();
+            case ReadSourcePolicy::DFS_ONLY:
+                return replica.is_dfs_replica();
         }
-    }
+        return false;
+    };
 
     if (replica_list.empty()) {
         if (metadata.AllReplicas([](const Replica& replica) {
@@ -5132,18 +5164,29 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
 
+    const auto selected =
+        std::find_if(replica_list.begin(), replica_list.end(), allowed);
+    if (selected == replica_list.end()) {
+        return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+    }
+
+    if (policy == ReadSourcePolicy::DEFAULT ||
+        policy == ReadSourcePolicy::DFS_ONLY) {
+        UpdateDfsAccess(key, replica_list);
+    }
+
     // TODO: NoF SSD support (ranhaojia)
-    if (replica_list[0].is_memory_replica()) {
+    if (selected->is_memory_replica()) {
         MasterMetricManager::instance().inc_mem_cache_hit_nums();
         MasterMetricManager::instance().inc_mem_cache_hit_bytes(
             static_cast<int64_t>(metadata.TotalLength()));
-    } else if (replica_list[0].is_local_disk_replica() ||
-               replica_list[0].is_disk_replica()) {
+    } else if (selected->is_local_disk_replica() ||
+               selected->is_disk_replica()) {
         MasterMetricManager::instance().inc_file_cache_hit_nums();
         MasterMetricManager::instance().inc_file_cache_hit_bytes(
             static_cast<int64_t>(metadata.TotalLength()));
     }
-    if (replica_list[0].is_dfs_replica()) {
+    if (selected->is_dfs_replica()) {
         MasterMetricManager::instance().inc_dfs_cache_hit_nums();
         MasterMetricManager::instance().inc_dfs_cache_hit_bytes(static_cast<int64_t>(metadata.TotalLength()));
     }
@@ -5183,6 +5226,14 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         }
     }
 
+    // Placement decisions above use the full readable replica set.
+    if (policy != ReadSourcePolicy::DEFAULT) {
+        replica_list.erase(
+            std::remove_if(
+                replica_list.begin(), replica_list.end(),
+                [&allowed](const auto& replica) { return !allowed(replica); }),
+            replica_list.end());
+    }
     return GetReplicaListResponse(std::move(replica_list),
                                   default_kv_lease_ttl_,
                                   metadata.GetPart(0).checksum());
@@ -5233,7 +5284,8 @@ auto MasterService::ReadReplicaListForAdmin(const ObjectMetadata& metadata)
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
-                                   const TenantId& tenant_id) {
+                                   const TenantId& tenant_id,
+                                   ReadSourcePolicy policy) {
     using GetResult = tl::expected<GetReplicaListResponse, ErrorCode>;
 
     assert(tenant_id.IsValid());
@@ -5255,7 +5307,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
             continue;
         }
         results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
-                                     follow_ups);
+                                     follow_ups, policy);
     }
     follow_ups.Run(*this);
     return results;
@@ -5552,23 +5604,11 @@ auto MasterService::AllocateReplicas(const std::string& key,
     return replicas;
 }
 
-auto MasterService::InsertMetadata(
-    MetadataAccessorRW& accessor, const UUID& client_id, uint64_t value_length,
-    const ReplicateConfig& config, const std::string& group_id,
-    const std::string& residency_affinity_id,
-    const std::chrono::system_clock::time_point& now,
-    const ResolvedSoftPinRequest& soft_pin_request,
-    std::vector<Replica>&& replicas,
-    std::optional<std::chrono::system_clock::time_point>
-        committed_soft_pin_timeout)
-    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    assert(!accessor.IsPublished());
-    const std::string& key = accessor.GetKey();
-    const TenantId& tenant_id = accessor.GetTenantId();
-    const auto deadline_to_index = committed_soft_pin_timeout;
-
+std::vector<Replica::Descriptor> CollectStartReplicaDescriptorsAndIds(
+    const UUID& client_id, const std::string& key, uint64_t value_length,
+    const std::vector<Replica>& replicas,
+    std::unordered_set<ReplicaID>& eligible_replica_ids) {
     std::vector<Replica::Descriptor> replica_list;
-    std::unordered_set<ReplicaID> eligible_replica_ids;
     replica_list.reserve(replicas.size());
     eligible_replica_ids.reserve(replicas.size());
     int i = 0;
@@ -5597,6 +5637,27 @@ auto MasterService::InsertMetadata(
                     << ", shard_idx=" << dfs_desc.shard_idx;
         }
     }
+    return replica_list;
+}
+
+auto MasterService::InsertMetadata(
+    MetadataAccessorRW& accessor, const UUID& client_id, uint64_t value_length,
+    const ReplicateConfig& config, const std::string& group_id,
+    const std::string& residency_affinity_id,
+    const std::chrono::system_clock::time_point& now,
+    const ResolvedSoftPinRequest& soft_pin_request,
+    std::vector<Replica>&& replicas,
+    std::optional<std::chrono::system_clock::time_point>
+        committed_soft_pin_timeout)
+    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    assert(!accessor.IsPublished());
+    const std::string& key = accessor.GetKey();
+    const TenantId& tenant_id = accessor.GetTenantId();
+    const auto deadline_to_index = committed_soft_pin_timeout;
+
+    std::unordered_set<ReplicaID> eligible_replica_ids;
+    auto replica_list = CollectStartReplicaDescriptorsAndIds(
+        client_id, key, value_length, replicas, eligible_replica_ids);
 
     accessor.Publish(client_id, now, value_length, std::move(replicas),
                      std::move(committed_soft_pin_timeout),
@@ -5896,6 +5957,18 @@ auto MasterService::PutEndWithGeneration(
         return tl::make_unexpected(import_write.error());
     }
 
+    const bool had_completed_replica =
+        metadata.HasReplica(&Replica::fn_is_completed);
+    const auto existing_checksum = metadata.GetPart(0).checksum();
+    if (had_completed_replica && existing_checksum.has_value() &&
+        object_meta.object_checksum.has_value() &&
+        *existing_checksum != *object_meta.object_checksum) {
+        LOG(ERROR) << "key=" << key << ", error=checksum_mismatch"
+                   << ", existing_checksum=" << *existing_checksum
+                   << ", incoming_checksum=" << *object_meta.object_checksum;
+        return tl::make_unexpected(ErrorCode::CHECKSUM_MISMATCH);
+    }
+
     if (bucket_allocator_ != nullptr && (replica_type == ReplicaType::ALL ||
                                          replica_type == ReplicaType::DFS)) {
         std::vector<DistributedFSDescriptor> pending_descriptors;
@@ -5916,8 +5989,6 @@ auto MasterService::PutEndWithGeneration(
         }
     }
 
-    const bool had_completed_replica =
-        metadata.HasReplica(&Replica::fn_is_completed);
     const bool advanced_primary_write =
         metadata.HasReplica([&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
@@ -5948,9 +6019,9 @@ auto MasterService::PutEndWithGeneration(
     }
 
     if (object_meta.object_checksum.has_value() ||
-        replica_type == ReplicaType::ALL ||
-        replica_type == ReplicaType::MEMORY ||
-        replica_type == ReplicaType::NOF_SSD) {
+        (!had_completed_replica && (replica_type == ReplicaType::ALL ||
+                                    replica_type == ReplicaType::MEMORY ||
+                                    replica_type == ReplicaType::NOF_SSD))) {
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
@@ -8974,17 +9045,30 @@ MasterService::GetStorageConfig() const {
         dfs_configured ? dfs_config.fsdir : std::string();
     const std::string dfs_root_identity =
         dfs_configured ? dfs_root_identity_ : std::string();
+    const DfsConfig dfs_config_snapshot{
+        .enabled = DfsEnablementConfig::FromEnvironment().enabled ||
+                   dfs_config.UsesKvcs(),
+        .fsdir = dfs_config.fsdir,
+        .root_identity = dfs_root_identity,
+        .fs_adapter_type = dfs_config.fs_adapter_type,
+        .allocator_type = dfs_config.allocator_type,
+        .alignment = dfs_config.alignment,
+        .bucket_capacity = dfs_config.bucket_capacity,
+        .max_bucket_count = dfs_config.max_bucket_count,
+        .single_tenant = dfs_config.single_tenant,
+    };
     if (root_fs_dir_.empty() || cluster_id_.empty()) {
         LOG(INFO)
             << "Storage root directory or cluster ID is not set. persisting "
                "data is disabled.";
-        return GetStorageConfigResponse("", enable_disk_eviction_,
-                                        quota_bytes_, dfs_fsdir,
-                                        dfs_root_identity);
+        return GetStorageConfigResponse("", enable_disk_eviction_, quota_bytes_,
+                                        dfs_fsdir, dfs_root_identity,
+                                        dfs_config_snapshot);
     }
     std::string fsdir = root_fs_dir_ + "/" + cluster_id_;
     return GetStorageConfigResponse(fsdir, enable_disk_eviction_, quota_bytes_,
-                                    dfs_fsdir, dfs_root_identity);
+                                    dfs_fsdir, dfs_root_identity,
+                                    dfs_config_snapshot);
 }
 
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,
@@ -12913,6 +12997,114 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyByReplica
     return results;
 }
 
+auto MasterService::BackfillExistingObject(
+    MetadataAccessorRW& accessor, const UUID& client_id, uint64_t slice_length,
+    const ReplicateConfig& config, const WriteStartPlan& plan,
+    const std::chrono::system_clock::time_point& now,
+    bool has_weight_group_lock, bool* dfs_allocation_failed,
+    const std::optional<DfsBatchReservation>& preallocated_dfs,
+    bool skip_dfs_replica, std::optional<ErrorCode>& dfs_fallback_reason,
+    std::optional<bool> dfs_allocation_allowed_snapshot,
+    bool allow_dfs_only_fallback)
+    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    const std::string& key = accessor.GetKey();
+    auto& metadata = accessor.Get();
+    auto& state = accessor.GetState();
+
+    if (metadata.TotalLength() != slice_length ||
+        (config.group_ids.has_value() && metadata.GroupId() != plan.group_id) ||
+        (config.residency_affinity_ids &&
+         metadata.ResidencyAffinityId() != plan.residency_affinity_id)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!has_weight_group_lock &&
+        weight_manager_.IsManagedGroup(metadata.GroupId())) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (state.replication_task || state.promotion_task) {
+        return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+    }
+    if (state.is_processing) {
+        return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+    }
+
+    const size_t existing_mem =
+        metadata.CountReplicas(&Replica::fn_is_memory_replica);
+    const size_t existing_nof =
+        metadata.CountReplicas(&Replica::fn_is_nof_replica);
+    const size_t existing_dfs =
+        metadata.CountReplicas(&Replica::fn_is_dfs_replica);
+    const size_t missing_mem =
+        config.replica_num > existing_mem ? config.replica_num - existing_mem : 0;
+    const size_t missing_nof = config.nof_replica_num > existing_nof
+                                   ? config.nof_replica_num - existing_nof
+                                   : 0;
+    const size_t missing_dfs = config.dfs_replica_num > existing_dfs
+                                   ? config.dfs_replica_num - existing_dfs
+                                   : 0;
+    if (missing_mem == 0 && missing_nof == 0 && missing_dfs == 0) {
+        if (HasReadableReplica(metadata)) {
+            metadata.GrantReadLease(
+                std::chrono::milliseconds(default_kv_lease_ttl_));
+        }
+        return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+    }
+
+    ReplicateConfig delta_config = config;
+    delta_config.replica_num = missing_mem;
+    delta_config.nof_replica_num = missing_nof;
+    delta_config.dfs_replica_num = missing_dfs;
+    if (delta_config.dfs_replica_num == 0) {
+        dfs_fallback_reason.reset();
+    }
+
+    bool skip = delta_config.dfs_replica_num > 0 &&
+        (skip_dfs_replica || !dfs_allocation_allowed_snapshot.value_or(
+            (dfs_filter_mode_.load(std::memory_order_acquire) & 1) == 0 &&
+            !dfs_root_recovery_in_progress_.load(std::memory_order_acquire)));
+    if (delta_config.dfs_replica_num > 0 && preallocated_dfs &&
+        preallocated_dfs->source_allocator != dfs_allocator_.get()) {
+        skip = true;
+        dfs_fallback_reason = ErrorCode::DFS_SERVICE_UNAVAILABLE;
+    }
+    if (delta_config.replica_num == 0 && delta_config.nof_replica_num == 0 &&
+        skip) {
+        return tl::make_unexpected(
+            dfs_fallback_reason.value_or(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    }
+
+    if (delta_config.replica_num > 0) {
+        if (auto grown = accessor.Grow(
+                SaturatingMultiply(slice_length, delta_config.replica_num));
+            !grown) {
+            return tl::make_unexpected(grown.error());
+        }
+    }
+    auto allocated = AllocateReplicas(
+        key, slice_length, delta_config, plan.writer_host_id,
+        dfs_allocation_failed, preallocated_dfs, skip, allow_dfs_only_fallback);
+    if (!allocated) {
+        return tl::make_unexpected(allocated.error());
+    }
+    if (metadata.HasReplica(&Replica::fn_is_disk_replica)) {
+        std::erase_if(*allocated, [](const Replica& replica) {
+            return replica.is_disk_replica();
+        });
+    }
+
+    std::unordered_set<ReplicaID> eligible_replica_ids;
+    auto replica_list = CollectStartReplicaDescriptorsAndIds(
+        client_id, key, slice_length, *allocated, eligible_replica_ids);
+    metadata.AddReplicas(std::move(*allocated));
+    metadata.client_id = client_id;
+    metadata.put_start_time = now;
+    metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
+    metadata.BeginSoftPinAction(plan.soft_pin_request,
+                                std::move(eligible_replica_ids));
+    state.is_processing = true;
+    return replica_list;
+}
+
 auto MasterService::PutStartInternal(const UUID& client_id, const std::string& key,
                              const TenantId& tenant_id,
                              const uint64_t slice_length,
@@ -12991,9 +13183,29 @@ auto MasterService::PutStartInternal(const UUID& client_id, const std::string& k
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
-            if (metadata.HasReplica(&Replica::fn_is_completed) ||
-                metadata.put_start_time + put_start_discard_timeout_sec_ >=
+            if (config.backfill_missing_replicas.value_or(false)) {
+                if (metadata.HasReplica(&Replica::fn_is_completed)) {
+                    auto backfilled = BackfillExistingObject(
+                        accessor, client_id, slice_length, config, *plan, now,
+                        weight_group_operation_lock.has_value(),
+                        dfs_allocation_failed, preallocated_dfs,
+                        skip_dfs_replica, dfs_fallback_reason,
+                        dfs_allocation_allowed_snapshot,
+                        allow_dfs_only_fallback);
+                    if (!backfilled && dfs_allocation_failed != nullptr &&
+                        *dfs_allocation_failed) {
+                        allocation_error = backfilled.error();
+                    }
+                    return backfilled;
+                }
+                if (metadata.put_start_time + put_start_discard_timeout_sec_ >=
                     now) {
+                    return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+                }
+            } else if (metadata.HasReplica(&Replica::fn_is_completed) ||
+                       metadata.put_start_time +
+                               put_start_discard_timeout_sec_ >=
+                           now) {
                 // A put of what the store already holds is a read of it: the
                 // writer just showed the object is still wanted.
                 if (HasReadableReplica(metadata)) {
