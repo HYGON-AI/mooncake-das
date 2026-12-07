@@ -1350,16 +1350,12 @@ class MasterService {
                                      const TenantId& tenant_id,
                                      Replica& replica)
         -> tl::expected<bool, ErrorCode>;
-    // Caller must hold client_mutex_.
-    std::unordered_set<UUID, boost::hash<UUID>> GetRetainingClientIdsLocked()
-        const;
     void UpdateClientHostId(const UUID& client_id, const std::string& host_id);
     std::string GetClientHostId(const UUID& client_id) const;
 
     void ClearInvalidHandles();
     // Caller owns master_state_mutex_ (shared) while metadata is swept.
-    void ClearInvalidHandles(
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients);
+    void ClearInvalidHandlesLocked();
     // Clear completed LOCAL_DISK replicas owned by exactly this client, in
     // every tenant. Owner-targeted on purpose: a liveness-complement sweep
     // classifies by absence from a point-in-time set, so an owner that
@@ -1478,8 +1474,9 @@ class MasterService {
         const std::function<bool(const Replica&)>& pred_fn);
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
+    class MetadataAccessorRW;
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata, const std::string& key,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr);
 
@@ -1551,13 +1548,10 @@ class MasterService {
         const std::chrono::system_clock::time_point& ttl);
     struct StaleHandleCleanupPlan {
         std::vector<ReplicaID> removed_ids;
-        std::vector<Replica::Descriptor> remaining;
         bool would_invalidate{false};
     };
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
-        const ObjectMetadata& metadata,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients)
-        const;
+        const ObjectMetadata& metadata) const;
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& is_stale) const;
@@ -1594,12 +1588,10 @@ class MasterService {
         const std::function<bool(const std::string& key)>& matches_key);
     static void ApplySoftPinMetricDelta(int metric_delta);
     void ApplySoftPinEvaluation(
-        const ObjectMetadata& metadata, const std::string& key,
-        const TenantId& tenant_id,
+        const metadata::ObjectView& object,
         const ObjectMetadata::SoftPinEvaluation& result) const;
     bool IsSoftPinActive(
-        const ObjectMetadata& metadata, const std::string& key,
-        const TenantId& tenant_id,
+        const metadata::ObjectView& object,
         const std::chrono::system_clock::time_point& now) const;
     void CleanupExpiredSoftPins(
         const std::chrono::system_clock::time_point& now);
@@ -1608,16 +1600,12 @@ class MasterService {
 
     // Helper to clean up stale handles pointing to unmounted segments
     // or local_disk replicas whose owner client no longer retains resources.
-    bool CleanupStaleHandles(
-        const std::string& key, const TenantId& tenant_id,
-        ObjectMetadata& metadata, route::ObjectState& state,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients);
+    bool CleanupStaleHandles(MetadataAccessorRW& accessor);
     // Predicate form, so the owner-targeted LOCAL_DISK sweep can reuse the
     // accounting (promotion-task cancellation) instead of
     // duplicating it.
     bool CleanupStaleHandles(
-        const std::string& key, const TenantId& tenant_id,
-        ObjectMetadata& metadata, route::ObjectState& state,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& is_stale);
 
     // True when client_id currently has a LOCAL_DISK registration.
@@ -1645,7 +1633,6 @@ class MasterService {
         bool skip_dfs_replica = false, bool allow_dfs_only_fallback = false)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
-    class MetadataAccessorRW;
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
     auto InsertMetadata(MetadataAccessorRW& accessor, const UUID& client_id,
@@ -1709,9 +1696,7 @@ class MasterService {
     // replica handles and, without the oplog, the object itself when none is
     // left. With the oplog the cleanup is only queued and the write is refused
     // with OBJECT_ALREADY_EXISTS.
-    auto CleanupStaleBeforeWrite(
-        const char* why, MetadataAccessorRW& accessor,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients)
+    auto CleanupStaleBeforeWrite(const char* why, MetadataAccessorRW& accessor)
         -> tl::expected<void, ErrorCode>;
     // Runs a write's admission, which reports through its argument whether
     // DFS allocation itself ran out of capacity. Only then is the admission
@@ -1719,11 +1704,8 @@ class MasterService {
     // after one forced bucket eviction. Memory or NoF exhaustion is left to
     // the background eviction, so it cannot delete unrelated DFS data. Each
     // attempt takes the key afresh, since recovery evicts other keys.
-    auto AdmitWithDfsRecovery(
-        const ReplicateConfig& config,
-        const std::function<
-            tl::expected<std::vector<Replica::Descriptor>, ErrorCode>(
-                bool* dfs_allocation_failed)>& admit)
+    template <typename Admit>
+    auto AdmitWithDfsRecovery(const ReplicateConfig& config, const Admit& admit)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // The first step of an accessor that holds a key by name: drops the held
     // object's memory replicas whose segment is gone, and the object with them
@@ -1871,8 +1853,7 @@ class MasterService {
         }
     }
     void CancelPromotionTaskForRemovedReplicas(
-        ObjectMetadata& metadata, const std::string& key,
-        const TenantId& tenant_id, route::ObjectState& state,
+        MetadataAccessorRW& accessor,
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
 
@@ -1946,18 +1927,17 @@ class MasterService {
         // Holds the key only while it holds an object, and leaves that object
         // as it is, without the invalid-replica cleanup: for a pass that acts
         // on what the object's own state says, such as an expiry sweep.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id,
-                           AsIs)
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id, AsIs)
             : service_(service),
-              object_id_(std::move(object_id)),
-              ns_(service_->namespaces_.Lookup(object_id_.tenant_id)),
+              ns_(service_->namespaces_.Lookup(object_id.tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
-                                    : ns_->objects.Write(object_id_.user_key)) {
-        }
+                                    : ns_->objects.Write(object_id.user_key)) {}
 
         // Holds the key only while it holds an object.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id)
-            : MetadataAccessorRW(service, std::move(object_id), AsIs{}) {
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id)
+            : MetadataAccessorRW(service, object_id, AsIs{}) {
             // Invalid memory replicas go first, which may tear the object down.
             if (IsPublished()) {
                 service_->CleanupInvalidMemoryReplicas(*this);
@@ -1969,12 +1949,11 @@ class MasterService {
         };
         // Holds the key whether or not it holds an object, creating the
         // namespace if needed, so the caller can publish one under it.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id,
-                           CreateKey options)
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id, CreateKey options)
             : service_(service),
-              object_id_(std::move(object_id)),
-              ns_(&service_->namespaces_.GetOrCreate(object_id_.tenant_id)),
-              guard_(ns_->objects.WriteKey(object_id_.user_key)) {
+              ns_(&service_->namespaces_.GetOrCreate(object_id.tenant_id)),
+              guard_(ns_->objects.WriteKey(object_id.user_key)) {
             if (options.cleanup_invalid && IsPublished()) {
                 service_->CleanupInvalidMemoryReplicas(*this);
             }
@@ -1989,7 +1968,6 @@ class MasterService {
         MetadataAccessorRW(MasterService* service, const TenantId& tenant_id,
                            const route::ObjectRef& ref)
             : service_(service),
-              object_id_{tenant_id, ref.key},
               ns_(service_->namespaces_.Lookup(tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
@@ -2015,11 +1993,19 @@ class MasterService {
             return IsPublished() && guard_->state().replication_task;
         }
 
-        const std::string& GetKey() const { return object_id_.user_key; }
-        // The tenant the object was resolved under.
-        const TenantId& GetTenantId() const { return object_id_.tenant_id; }
+        // The held key and its tenant; only while a key is held.
+        const std::string& GetKey() const { return guard_->key(); }
+        const TenantId& GetTenantId() const { return ns_->id(); }
         // The held publication; like `Get()`, only while one is held.
         route::ObjectRef GetRef() const { return guard_->ref(); }
+        // Bound read-only view of the held publication (only call when
+        // IsPublished()). Deleted on rvalues so a view cannot outlive a
+        // temporary accessor.
+        [[nodiscard]] metadata::ObjectView View() const& {
+            assert(IsPublished());
+            return ns_->View(*guard_);
+        }
+        metadata::ObjectView View() const&& = delete;
 
         // The namespace policy's say on the held key taking `bytes` more
         // memory, asked before it is allocated; zero bytes asks only whether
@@ -2081,7 +2067,6 @@ class MasterService {
 
        private:
         MasterService* service_;
-        ObjectIdentity object_id_;
         // Null when the namespace does not exist; a namespace stays put once
         // created, so the pointer outlives the guard.
         metadata::Namespace* ns_;
@@ -2095,11 +2080,14 @@ class MasterService {
         MetadataAccessorRO(const MasterService* service,
                            const TenantId& tenant_id,
                            const std::string& user_key)
-            : guard_(Hold(service->namespaces_.Lookup(tenant_id), user_key)) {}
+            : ns_(service->namespaces_.Lookup(tenant_id)),
+              guard_(Hold(ns_, user_key)) {}
         MetadataAccessorRO(const MasterService* service,
                            const ObjectIdentity& object_id)
             : MetadataAccessorRO(service, object_id.tenant_id,
                                  object_id.user_key) {}
+        MetadataAccessorRO(const MetadataAccessorRO&) = delete;
+        MetadataAccessorRO& operator=(const MetadataAccessorRO&) = delete;
 
         // Check if metadata exists
         bool Exists() const {
@@ -2112,6 +2100,18 @@ class MasterService {
         bool InProcessing() const {
             return IsPublished() && guard_->state().is_processing;
         }
+
+        // The held key and its tenant (only call when IsPublished() is true).
+        const std::string& GetKey() const { return guard_->key(); }
+        const TenantId& GetTenantId() const { return ns_->id(); }
+        // Bound read-only view of the held publication (only call when
+        // IsPublished()). Deleted on rvalues so a view cannot outlive a
+        // temporary accessor.
+        [[nodiscard]] metadata::ObjectView View() const& {
+            assert(IsPublished());
+            return ns_->View(*guard_);
+        }
+        metadata::ObjectView View() const&& = delete;
 
         // Get metadata (only call when Exists() is true)
         const ObjectMetadata& Get() const { return guard_->metadata(); }
@@ -2129,6 +2129,7 @@ class MasterService {
             return ns->objects.Read(user_key);
         }
 
+        const metadata::Namespace* ns_;
         std::optional<route::ReadGuard> guard_;
     };
 

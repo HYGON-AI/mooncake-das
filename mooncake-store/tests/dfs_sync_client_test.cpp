@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,7 +18,7 @@
 
 #include "client_service.h"
 #include "../src/config/client_object_checksum_config.h"
-#include "storage/distributed/shard_allocator.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #include "test_server_helpers.h"
@@ -27,6 +26,10 @@
 
 namespace mooncake::test {
 
+// Fails every WriteAt from the Nth call on, so the asynchronous revoke path can
+// be exercised and a retry of the failed object cannot accidentally succeed.
+// The fixture keeps the private data-plane extension off, so one physical call
+// is one object write.
 class FailingPosixFsAdapter : public PosixFsAdapter {
    public:
     int WriteCalls() const { return write_calls_.load(); }
@@ -51,7 +54,8 @@ class FailingPosixFsAdapter : public PosixFsAdapter {
 
 class DfsSyncClientTest : public ::testing::Test {
    protected:
-    virtual uint64_t DfsShardCapacity() const { return 16 * 1024 * 1024; }
+    static constexpr int64_t kMaxBucketCount = 2;
+    virtual uint64_t DfsBucketCapacity() const { return 16 * 1024 * 1024; }
 
     void SetUp() override {
         root_ = (std::filesystem::temp_directory_path() /
@@ -63,13 +67,23 @@ class DfsSyncClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_ENABLE_DFS", "1");
         SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
-        SetEnv("MOONCAKE_DFS_SHARD_COUNT", "2");
-        SetEnv("MOONCAKE_DFS_SHARD_CAPACITY",
-               std::to_string(DfsShardCapacity()));
+        SetEnv("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+        SetEnv("MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
+        SetEnv("MOONCAKE_DFS_BUCKET_CAPACITY",
+               std::to_string(DfsBucketCapacity()));
+        SetEnv("MOONCAKE_DFS_MAX_BUCKET_COUNT",
+               std::to_string(kMaxBucketCount));
+        SetEnv("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
         SetEnv("MOONCAKE_DFS_ALIGNMENT", "4096");
         SetEnv("MOONCAKE_DFS_EVICTION_ENABLED", "0");
         SetEnv("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
         SetEnv("MOONCAKE_DFS_SINGLE_TENANT", "true");
+        // The fault-injection tests count adapter calls, which is one call per
+        // object only on the baseline write path. A private data-plane
+        // extension may merge adjacent objects into a single call, so disable
+        // it for this process instead of restoring it after each test: the
+        // provider reads its configuration once, when it is first loaded.
+        ::setenv("MOONCAKE_ENABLE_EXT", "0", 1);
 
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
         writer_ = CreateClient("127.0.0.1:18101");
@@ -90,9 +104,11 @@ class DfsSyncClientTest : public ::testing::Test {
         DistributedStorageConfig distributed_config;
         distributed_config.fsdir = root_;
         distributed_config.fs_adapter_type = "posix";
-        distributed_config.shard_count = 2;
-        distributed_config.shard_capacity = DfsShardCapacity();
+        distributed_config.allocator_type = DfsAllocatorType::BUCKET;
+        distributed_config.bucket_capacity = DfsBucketCapacity();
+        distributed_config.max_bucket_count = kMaxBucketCount;
         distributed_config.alignment = 4096;
+        distributed_config.direct_write_enabled = false;
 
         auto adapter = std::make_unique<FailingPosixFsAdapter>();
         adapter_ = adapter.get();
@@ -123,7 +139,16 @@ class DfsSyncClientTest : public ::testing::Test {
     std::shared_ptr<Client> CreateClient(const std::string& hostname) {
         auto client = Client::Create(hostname, "P2PHANDSHAKE", "tcp",
                                      std::nullopt, master_.master_address());
-        return client ? *client : nullptr;
+        if (!client || !*client) return nullptr;
+        constexpr size_t kDfsBufferSize = 8 * 1024 * 1024;
+        (*client)->SetUnifiedDfsBuffer(
+            ClientBufferAllocator::create(kDfsBufferSize), kDfsBufferSize);
+        return *client;
+    }
+
+    void ReconnectWriter() {
+        writer_ = CreateClient("127.0.0.1:" + std::to_string(getFreeTcpPort()));
+        if (writer_) writer_->SetDfsStorageBackend(backend_);
     }
 
     ReplicateConfig DfsConfig() const {
@@ -176,7 +201,17 @@ class DfsSyncClientTest : public ::testing::Test {
             return tl::make_unexpected(ErrorCode::INVALID_REPLICA);
         }
         return QueryResult(std::move(replicas), query->lease_timeout,
-                           query->object_checksum);
+                           query->object_checksum, query->resolved_tenant_id);
+    }
+
+    bool WaitForDfsReplica(const std::string& key) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            if (QueryDfsOnly(key)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
     }
 
     void ExpectDfsValue(const std::string& key, const std::string& expected) {
@@ -244,12 +279,14 @@ class DfsSyncClientTest : public ::testing::Test {
 
 class DfsSyncClientSmallDfsCapacityTest : public DfsSyncClientTest {
    protected:
-    uint64_t DfsShardCapacity() const override { return 8192; }
+    uint64_t DfsBucketCapacity() const override { return 4096; }
 };
 
 TEST_F(DfsSyncClientTest, EnableDfsReplicaEnvOverridesConfig) {
     for (const std::string& value : {"true", "1"}) {
         SetEnv("MOONCAKE_DFS_FORCE_ONE_REPLICA", value);
+        ReconnectWriter();
+        ASSERT_NE(writer_, nullptr);
 
         ReplicateConfig config;
         config.replica_num = 1;
@@ -266,32 +303,20 @@ TEST_F(DfsSyncClientTest, EnableDfsReplicaEnvOverridesConfig) {
 TEST_F(DfsSyncClientSmallDfsCapacityTest,
        BatchPutCompletesWhenForcedDfsAllocationIsExhausted) {
     SetEnv("MOONCAKE_DFS_FORCE_ONE_REPLICA", "1");
+    ReconnectWriter();
+    ASSERT_NE(writer_, nullptr);
 
     ReplicateConfig config;
     config.replica_num = 1;
-    std::vector<int> full_shards;
-    for (int i = 0; i < 32 && full_shards.size() < 2; ++i) {
+    for (int64_t i = 0; i < kMaxBucketCount; ++i) {
         const std::string key = "dfs_fallback_fill_" + std::to_string(i);
         std::string payload(4096, static_cast<char>('a' + i % 26));
         std::vector<Slice> slices{{payload.data(), payload.size()}};
         ASSERT_TRUE(writer_->Put(key, slices, config).has_value());
 
-        auto query = writer_->Query(key);
+        auto query = QueryDfsOnly(key);
         ASSERT_TRUE(query.has_value());
-        for (const auto& replica : query->replicas) {
-            if (!replica.is_dfs_replica()) continue;
-            const int shard_idx = replica.get_dfs_descriptor().shard_idx;
-            bool already_full = false;
-            for (const int filled_shard : full_shards) {
-                if (filled_shard == shard_idx) {
-                    already_full = true;
-                    break;
-                }
-            }
-            if (!already_full) full_shards.push_back(shard_idx);
-        }
     }
-    ASSERT_EQ(full_shards.size(), 2u);
 
     const std::string key = "dfs_fallback_batch";
     std::string payload(4096, 'Z');
@@ -312,6 +337,8 @@ TEST_F(DfsSyncClientSmallDfsCapacityTest,
 TEST_F(DfsSyncClientTest, DisableDfsReplicaEnvLeavesConfigUnchanged) {
     for (const std::string& value : {"false", "0"}) {
         SetEnv("MOONCAKE_DFS_FORCE_ONE_REPLICA", value);
+        ReconnectWriter();
+        ASSERT_NE(writer_, nullptr);
 
         ReplicateConfig config;
         config.replica_num = 1;
@@ -343,7 +370,7 @@ TEST_F(DfsSyncClientTest, PutAndUpsertReturnAfterDfsWrite) {
     ExpectDfsValue(key, updated);
 }
 
-TEST_F(DfsSyncClientTest, BatchPutAndBatchUpsertReturnAfterDfsWrite) {
+TEST_F(DfsSyncClientTest, BatchUpsertReturnsAfterDfsWrite) {
     std::vector<std::string> keys{"sync_batch_0", "sync_batch_1"};
     std::vector<std::string> initial{std::string(4096, 'C'),
                                      std::string(4096, 'D')};
@@ -352,6 +379,7 @@ TEST_F(DfsSyncClientTest, BatchPutAndBatchUpsertReturnAfterDfsWrite) {
     ASSERT_EQ(put_results.size(), keys.size());
     ASSERT_TRUE(put_results[0].has_value());
     ASSERT_TRUE(put_results[1].has_value());
+    for (const auto& key : keys) ASSERT_TRUE(WaitForDfsReplica(key));
     ExpectDfsValue(keys[0], initial[0]);
     ExpectDfsValue(keys[1], initial[1]);
 
@@ -375,7 +403,7 @@ TEST_F(DfsSyncClientTest, BatchPutAndBatchUpsertReturnAfterDfsWrite) {
     ExpectDfsValue(keys[1], updated[1]);
 }
 
-TEST_F(DfsSyncClientTest, PreferSameNodeBatchPutReturnsAfterDfsWrite) {
+TEST_F(DfsSyncClientTest, PreferSameNodeBatchPutPublishesDfsReplicas) {
     std::vector<std::string> keys{"sync_same_node_0", "sync_same_node_1"};
     std::vector<std::string> values{std::string(4096, 'J'),
                                     std::string(4096, 'K')};
@@ -387,18 +415,19 @@ TEST_F(DfsSyncClientTest, PreferSameNodeBatchPutReturnsAfterDfsWrite) {
     ASSERT_EQ(results.size(), keys.size());
     ASSERT_TRUE(results[0].has_value());
     ASSERT_TRUE(results[1].has_value());
+    for (const auto& key : keys) ASSERT_TRUE(WaitForDfsReplica(key));
     ExpectDfsValue(keys[0], values[0]);
     ExpectDfsValue(keys[1], values[1]);
 }
 
-TEST_F(DfsSyncClientTest, BatchDfsFailureOnlyRevokesFailedKey) {
+TEST_F(DfsSyncClientTest, BatchUpsertDfsFailureOnlyRevokesFailedKey) {
     std::vector<std::string> keys{"sync_success", "sync_failure"};
     std::vector<std::string> values{std::string(4096, 'G'),
                                     std::string(4096, 'H')};
     auto slices = MakeSlices(values);
     adapter_->FailWriteCall(adapter_->WriteCalls() + 2);
 
-    auto results = writer_->BatchPut(keys, slices, DfsConfig());
+    auto results = writer_->BatchUpsert(keys, slices, DfsConfig());
     ASSERT_EQ(results.size(), keys.size());
     EXPECT_TRUE(results[0].has_value());
     ASSERT_FALSE(results[1].has_value());
@@ -413,11 +442,12 @@ TEST_F(DfsSyncClientTest, BatchDfsFailureOnlyRevokesFailedKey) {
 TEST_F(DfsSyncClientTest, MissingDfsBackendRevokesObject) {
     auto client_without_backend = CreateClient("127.0.0.1:18103");
     ASSERT_NE(client_without_backend, nullptr);
+    client_without_backend->SetDfsStorageBackend(nullptr);
     std::string value(4096, 'I');
     std::vector<Slice> slices{{value.data(), value.size()}};
 
     auto result =
-        client_without_backend->Put("sync_no_backend", slices, DfsConfig());
+        client_without_backend->Put("sync_no_backend", slices, DfsOnlyConfig());
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
     auto query = client_without_backend->Query("sync_no_backend");
@@ -425,7 +455,8 @@ TEST_F(DfsSyncClientTest, MissingDfsBackendRevokesObject) {
     EXPECT_EQ(query.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_F(DfsSyncClientTest, ExistingClientUsesOnlineExpandedDfsCapacity) {
+TEST_F(DfsSyncClientSmallDfsCapacityTest,
+       ExistingClientUsesOnlineExpandedDfsCapacity) {
     const std::string old_key = "before_expansion";
     std::string old_value(4096, 'O');
     std::vector<Slice> old_slices{{old_value.data(), old_value.size()}};
@@ -433,22 +464,26 @@ TEST_F(DfsSyncClientTest, ExistingClientUsesOnlineExpandedDfsCapacity) {
     auto old_query = QueryDfsOnly(old_key);
     ASSERT_TRUE(old_query);
     const auto old_desc = old_query->replicas[0].get_dfs_descriptor();
-    auto expanded = master_.service()->ExpandDfsShards(4);
-    ASSERT_TRUE(expanded);
-    EXPECT_EQ(*expanded, 4);
+    ASSERT_TRUE(writer_->Put("second_bucket", old_slices, DfsOnlyConfig()));
+    auto second = QueryDfsOnly("second_bucket");
+    ASSERT_TRUE(second);
+    const auto second_bucket =
+        second->replicas[0].get_dfs_descriptor().shard_idx;
+    ASSERT_NE(second_bucket, old_desc.shard_idx);
 
-    std::string new_key;
-    for (int i = 0; i < 1000; ++i) {
-        new_key = "after_expansion_" + std::to_string(i);
-        if (std::hash<std::string>{}(new_key) % 4 == 3) break;
-    }
-    ASSERT_EQ(std::hash<std::string>{}(new_key) % 4, 3);
+    auto expanded = master_.service()->SetDfsMaxBucketCount(4);
+    ASSERT_TRUE(expanded);
+    EXPECT_EQ(*expanded, kMaxBucketCount);
+
+    const std::string new_key = "after_expansion";
     std::string value(4096, 'N');
     std::vector<Slice> write_slices{{value.data(), value.size()}};
     ASSERT_TRUE(writer_->Put(new_key, write_slices, DfsConfig()));
     auto query = QueryDfsOnly(new_key);
     ASSERT_TRUE(query);
-    EXPECT_EQ(query->replicas[0].get_dfs_descriptor().shard_idx, 3);
+    const auto new_bucket = query->replicas[0].get_dfs_descriptor().shard_idx;
+    EXPECT_NE(new_bucket, old_desc.shard_idx);
+    EXPECT_NE(new_bucket, second_bucket);
     std::string output(value.size(), '\0');
     std::vector<Slice> read_slices{{output.data(), output.size()}};
     ASSERT_TRUE(writer_->Get(new_key, *query, read_slices));
@@ -492,6 +527,7 @@ TEST_F(DfsSyncClientTest, BatchGetUsesExplicitDfsDescriptors) {
     std::vector<QueryResult> queries;
     queries.reserve(keys.size());
     for (const auto& key : keys) {
+        ASSERT_TRUE(WaitForDfsReplica(key));
         auto query = QueryDfsOnly(key);
         ASSERT_TRUE(query.has_value());
         queries.push_back(*query);
@@ -511,7 +547,7 @@ TEST_F(DfsSyncClientTest, BatchGetUsesExplicitDfsDescriptors) {
     EXPECT_EQ(output[1], values[1]);
 }
 
-TEST_F(DfsSyncClientTest, BatchGetReturnsLeaseExpiredAfterSuccessfulDfsRead) {
+TEST_F(DfsSyncClientTest, BatchGetAllowsExpiredLeaseForBucketDfs) {
     const std::vector<std::string> keys{"dfs_batch_expired_lease_0",
                                         "dfs_batch_expired_lease_1"};
     std::string value(4096, 'L');
@@ -535,8 +571,7 @@ TEST_F(DfsSyncClientTest, BatchGetReturnsLeaseExpiredAfterSuccessfulDfsRead) {
     auto results = writer_->BatchGet(keys, queries, read_slices);
     ASSERT_EQ(results.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        ASSERT_FALSE(results[i].has_value());
-        EXPECT_EQ(results[i].error(), ErrorCode::BATCH_GET_LEASE_EXPIRED);
+        ASSERT_TRUE(results[i].has_value());
         EXPECT_EQ(output[i], value);
     }
 }
@@ -730,7 +765,7 @@ TEST_F(DfsSyncClientTest, DfsMetricsCountWriteFailureSeparatelyFromOps) {
     auto slices = MakeSlices(values);
     adapter_->FailWriteCall(adapter_->WriteCalls() + 2);
 
-    auto results = writer_->BatchPut(keys, slices, DfsConfig());
+    auto results = writer_->BatchUpsert(keys, slices, DfsConfig());
     ASSERT_EQ(results.size(), keys.size());
     ASSERT_TRUE(results[0].has_value());
     ASSERT_FALSE(results[1].has_value());
@@ -745,6 +780,7 @@ TEST_F(DfsSyncClientTest, DfsMetricsCountWriteFailureSeparatelyFromOps) {
 TEST_F(DfsSyncClientTest, DfsMetricsRecordUnavailableBackend) {
     auto client_without_backend = CreateClient("127.0.0.1:18104");
     ASSERT_NE(client_without_backend, nullptr);
+    client_without_backend->SetDfsStorageBackend(nullptr);
     auto* metric = client_without_backend->GetDfsMetricPtr();
     if (metric == nullptr) {
         GTEST_SKIP() << "Client metrics are disabled";
@@ -756,7 +792,7 @@ TEST_F(DfsSyncClientTest, DfsMetricsRecordUnavailableBackend) {
     std::string value(4096, 'T');
     std::vector<Slice> slices{{value.data(), value.size()}};
     auto result = client_without_backend->Put("dfs_metric_no_backend", slices,
-                                              DfsConfig());
+                                              DfsOnlyConfig());
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
     EXPECT_EQ(metric->dfs_write_errors.value(unavailable_label), 1);
@@ -802,14 +838,14 @@ TEST_F(DfsSyncClientTest, DfsOnlyPutGetRemoveAndReput) {
     ExpectDfsOnlyValue(key, larger);
 }
 
-TEST_F(DfsSyncClientTest, DfsOnlyBatchFailureOnlyRevokesFailedKey) {
+TEST_F(DfsSyncClientTest, DfsOnlyBatchUpsertFailureOnlyRevokesFailedKey) {
     std::vector<std::string> keys{"dfs_only_ok", "dfs_only_fail"};
     std::vector<std::string> values{std::string(4096, 'c'),
                                     std::string(4096, 'd')};
     auto slices = MakeSlices(values);
     adapter_->FailWriteCall(adapter_->WriteCalls() + 2);
 
-    auto results = writer_->BatchPut(keys, slices, DfsOnlyConfig());
+    auto results = writer_->BatchUpsert(keys, slices, DfsOnlyConfig());
     adapter_->ClearWriteFailure();
     ASSERT_EQ(results.size(), keys.size());
     EXPECT_TRUE(results[0].has_value());

@@ -1547,7 +1547,7 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
     DistributedStorageConfig config;
     config.fsdir = tmp.path();
     config.fs_adapter_type = "posix";
-    config.shard_count = 1;
+    config.shard_count = 3;
     config.shard_capacity = 64 * 1024;
     config.alignment = 4096;
     config.direct_read_enabled = false;
@@ -1555,7 +1555,9 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
     config.batch_timeout_fixed_ms = 0;
     config.batch_get_max_inflight_batches = 2;
     config.batch_get_max_inflight_bytes = 12288;
-    ASSERT_TRUE(PreallocateTimeoutTestShard(config));
+    for (int shard = 0; shard < config.shard_count; ++shard) {
+        ASSERT_TRUE(PreallocateTimeoutTestShard(config, shard));
+    }
 
     auto adapter = std::make_unique<BlockingReadPosixFsAdapter>();
     auto* adapter_ptr = adapter.get();
@@ -1563,10 +1565,16 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
         file_config, config, std::move(adapter), kTestDfsRootIdentity);
     ASSERT_TRUE(backend->Init().has_value());
 
-    const DistributedFSDescriptor descriptor{{}, 0, 4096, 4096, 0};
     std::string source(4096, 'R');
-    ASSERT_TRUE(backend->BatchWrite(
-        {{"limited_read", descriptor, {{source.data(), source.size()}}}})[0]);
+    // Separate shards keep per-shard I/O locking out of the admission check.
+    std::vector<DistributedFSDescriptor> descriptors;
+    for (int shard = 0; shard < config.shard_count; ++shard) {
+        descriptors.push_back({{}, 0, 4096, 4096, shard});
+        ASSERT_TRUE(
+            backend->BatchWrite({{"limited_read",
+                                  descriptors.back(),
+                                  {{source.data(), source.size()}}}})[0]);
+    }
 
     std::string first(4096, '1'), second(4096, '2'), third(4096, '3');
     std::atomic<size_t> released_owners{0};
@@ -1577,32 +1585,31 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
         released_owners.fetch_add(1);
     });
     adapter_ptr->BlockReads();
-    auto read = [&](std::string& destination,
-                    std::shared_ptr<void> owner = nullptr) {
-        return backend->BatchRead(
-            {{"limited_read", descriptor,
-              {{destination.data(), destination.size()}}, std::move(owner)}})[0];
+    auto read = [&](size_t shard, std::string& destination,
+                    std::shared_ptr<void> owner) {
+        return backend->BatchRead({{"limited_read",
+                                    descriptors[shard],
+                                    {{destination.data(), destination.size()}},
+                                    std::move(owner)}})[0];
     };
 
-    EXPECT_FALSE(read(first, first_owner).has_value());
+    EXPECT_FALSE(read(0, first, first_owner).has_value());
     first_owner.reset();
     ASSERT_TRUE(backend->ProbeRead().has_value());
-    EXPECT_FALSE(read(second, second_owner).has_value());
+    EXPECT_FALSE(read(1, second, second_owner).has_value());
     second_owner.reset();
     ASSERT_TRUE(backend->ProbeRead().has_value());
-    const auto started_before_admission_wait = adapter_ptr->StartedReads();
+    EXPECT_TRUE(adapter_ptr->WaitUntilStarted(2, std::chrono::seconds(2)));
     std::atomic<bool> third_returned{false};
     std::vector<tl::expected<void, ErrorCode>> third_result;
     std::thread third_reader([&] {
         third_result = backend->BatchRead(
-            {{"limited_read", descriptor,
-              {{third.data(), third.size()}}}});
+            {{"limited_read", descriptors[2], {{third.data(), third.size()}}}});
         third_returned.store(true);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     EXPECT_FALSE(third_returned.load());
-    EXPECT_EQ(started_before_admission_wait, 2u);
-    EXPECT_EQ(adapter_ptr->StartedReads(), started_before_admission_wait);
+    EXPECT_EQ(adapter_ptr->StartedReads(), 2u);
     adapter_ptr->ReleaseReads();
     third_reader.join();
     ASSERT_TRUE(

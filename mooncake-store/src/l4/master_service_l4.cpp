@@ -496,7 +496,7 @@ size_t MasterService::DropDfsReplicasAfterRootReplacement() {
             auto& metadata = accessor.Get();
             const auto previous_media = KvMediaSnapshot(metadata);
             const auto removed = EraseReplicasWithCacheTotalAccounting(
-                metadata, ref.key, [](const Replica& replica) {
+                accessor, [](const Replica& replica) {
                     return replica.is_dfs_replica();
                 });
             removed_replicas += removed;

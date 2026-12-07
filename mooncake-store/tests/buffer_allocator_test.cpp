@@ -15,9 +15,17 @@
 #include "allocator.h"
 #include "master_metric_manager.h"
 #include "replica.h"
+#include "test_buffer_allocator.h"
 #include "types.h"
 
 namespace mooncake {
+namespace test {
+struct AllocatedBufferTestPeer {
+    static bool HasProtocolOverride(const AllocatedBuffer& buffer) noexcept {
+        return buffer.protocol_ != nullptr;
+    }
+};
+}  // namespace test
 
 namespace {
 
@@ -25,6 +33,31 @@ LiveAllocation ToLiveAllocation(uintptr_t base,
                                 const AllocatedBuffer::Descriptor& descriptor) {
     return {descriptor.buffer_address_ - base, descriptor.size_};
 }
+
+// Supplies a protocol and endpoint for descriptor-restored buffers without
+// accounting an allocation: the buffer has no allocation record to release,
+// so a real allocator would underflow its usage counters on destruction.
+class ProtocolOnlyAllocator final : public BufferAllocatorBase {
+   public:
+    ProtocolOnlyAllocator(std::string protocol, std::string endpoint)
+        : protocol_(std::move(protocol)), endpoint_(std::move(endpoint)) {}
+
+    std::unique_ptr<AllocatedBuffer> allocate(size_t) override {
+        return nullptr;
+    }
+    void deallocate(AllocatedBuffer*) override {}
+    size_t capacity() const override { return 0; }
+    size_t size() const override { return 0; }
+    uintptr_t base() const override { return 0; }
+    std::string getSegmentName() const override { return "seg"; }
+    std::string getTransportEndpoint() const override { return endpoint_; }
+    std::string getTransportProtocol() const override { return protocol_; }
+    size_t getLargestFreeRegion() const override { return 0; }
+
+   private:
+    std::string protocol_;
+    std::string endpoint_;
+};
 
 }  // namespace
 
@@ -600,6 +633,111 @@ TEST_F(SimpleAllocatorTest, StressTest) {
     }
 }
 
+// A buffer allocated from a TCP segment describes itself as plain TCP.
+TEST(BufferProtocolTest, DefaultsToTcp) {
+    auto allocator =
+        std::make_shared<test::TestBufferAllocator>("seg", "endpoint", 4096);
+    auto buffer = allocator->allocate(1024);
+    ASSERT_NE(buffer, nullptr);
+
+    const auto descriptor = buffer->get_descriptor();
+    EXPECT_EQ(descriptor.protocol_, "tcp");
+    EXPECT_EQ(descriptor.transport_endpoint_, "endpoint");
+}
+
+// A CXL buffer transfers from its client segment name, not from the endpoint
+// of the allocator that owns the memory.
+TEST(BufferProtocolTest, CxlCarriesTheClientSegmentName) {
+    for (const auto* protocol : {"tcp", "cxl"}) {
+        SCOPED_TRACE(protocol);
+        auto allocator =
+            CreateBufferAllocator(BufferAllocatorType::OFFSET, "seg",
+                                  DEFAULT_CXL_BASE, 4096, "endpoint", protocol);
+        ASSERT_TRUE(allocator.has_value());
+        auto buffer = (*allocator)->allocate(1024);
+        ASSERT_NE(buffer, nullptr);
+        EXPECT_EQ(buffer->get_descriptor().protocol_, protocol);
+        void* host_address = buffer->data();
+
+        buffer->change_to_cxl("client-binding");
+
+        EXPECT_EQ(buffer->get_vaddr_from_cxl(), host_address);
+        const auto descriptor = buffer->get_descriptor();
+        EXPECT_EQ(descriptor.protocol_, "cxl");
+        EXPECT_EQ(descriptor.transport_endpoint_, "client-binding");
+        EXPECT_EQ(descriptor.buffer_address_,
+                  reinterpret_cast<uintptr_t>(host_address) - DEFAULT_CXL_BASE);
+    }
+}
+
+// Restoring a descriptor must preserve its protocol, including values this
+// build does not know, so a standby snapshot from another version round-trips.
+TEST(BufferProtocolTest, DescriptorProtocolsRoundTrip) {
+    auto allocator = std::make_shared<DummyBufferAllocator>("seg", "endpoint");
+    auto describe = [&allocator](std::string protocol, std::string endpoint) {
+        AllocatedBuffer::Descriptor descriptor{};
+        descriptor.size_ = 1024;
+        descriptor.buffer_address_ = 0x1000;
+        descriptor.protocol_ = std::move(protocol);
+        descriptor.transport_endpoint_ = std::move(endpoint);
+        AllocatedBuffer buffer(allocator, descriptor);
+        return buffer.get_descriptor();
+    };
+
+    const auto tcp = describe("tcp", "endpoint");
+    EXPECT_EQ(tcp.protocol_, "tcp");
+    EXPECT_EQ(tcp.transport_endpoint_, "endpoint");
+
+    const auto cxl = describe("cxl", "client-binding");
+    EXPECT_EQ(cxl.protocol_, "cxl");
+    EXPECT_EQ(cxl.transport_endpoint_, "client-binding");
+
+    const auto unknown = describe("nvmeof", "endpoint");
+    EXPECT_EQ(unknown.protocol_, "nvmeof");
+    EXPECT_EQ(unknown.transport_endpoint_, "endpoint");
+}
+
+// Replacing a buffer's storage uses the protocol of the newly mounted segment,
+// not the protocol stored in the old descriptor.
+TEST(BufferProtocolTest, ReplacementUsesNewBuffersProtocol) {
+    auto allocator =
+        std::make_shared<test::TestBufferAllocator>("seg", "endpoint", 1 << 20);
+    auto protocol_of = [](const Replica& replica) {
+        return replica.get_descriptor()
+            .get_memory_descriptor()
+            .buffer_descriptor.protocol_;
+    };
+
+    // An ordinary memory replica keeps plain TCP across a replacement.
+    Replica tcp_replica(allocator->allocate(1024), ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(tcp_replica.replace_memory_buffer(allocator->allocate(1024)));
+    EXPECT_EQ(protocol_of(tcp_replica), "tcp");
+
+    // A restored descriptor does not override the newly mounted protocol.
+    auto unknown_allocator =
+        std::make_shared<DummyBufferAllocator>("seg", "endpoint");
+    AllocatedBuffer::Descriptor unknown{};
+    unknown.size_ = 1024;
+    unknown.buffer_address_ = 0x1000;
+    unknown.protocol_ = "nvmeof";
+    unknown.transport_endpoint_ = "endpoint";
+    Replica unknown_replica(
+        std::make_unique<AllocatedBuffer>(unknown_allocator, unknown),
+        ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(
+        unknown_replica.replace_memory_buffer(allocator->allocate(1024)));
+    EXPECT_EQ(protocol_of(unknown_replica), "tcp");
+
+    // The replacement can also move from TCP to another mounted protocol.
+    auto mounted_allocator = CreateBufferAllocator(
+        BufferAllocatorType::OFFSET, "nvlink-segment", 0x1C0000000ULL, 1 << 20,
+        "nvlink-endpoint", "nvlink");
+    ASSERT_TRUE(mounted_allocator.has_value());
+    ASSERT_TRUE(tcp_replica.replace_memory_buffer(
+        (*mounted_allocator)->allocate(1024)));
+    EXPECT_EQ(protocol_of(tcp_replica), "nvlink");
+}
+
 TEST_F(BufferAllocatorTest, BuffersAdvertiseTheirSegmentsProtocol) {
     constexpr uintptr_t kBase = 0x1C0000000ULL;
     constexpr size_t kCapacity = 16 * 1024 * 1024;
@@ -621,6 +759,83 @@ TEST_F(BufferAllocatorTest, BuffersAdvertiseTheirSegmentsProtocol) {
     ASSERT_TRUE(restored.has_value());
     ASSERT_EQ(restored->buffers.size(), 1u);
     EXPECT_EQ(restored->buffers[0]->get_descriptor().protocol_, "rdma");
+    EXPECT_FALSE(test::AllocatedBufferTestPeer::HasProtocolOverride(
+        *restored->buffers[0]));
+}
+
+TEST(BufferProtocolTest, MountedProtocolsAvoidPerBufferProtocolAllocation) {
+    constexpr uintptr_t kBase = 0x1C0000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+
+    // "cxl" is deliberately absent: a mount may only advertise it through the
+    // shared CXL allocator, whose buffers are converted to CXL offsets. A
+    // normal allocator mounted as "cxl" is rejected by the master.
+    for (const auto* protocol : {"tcp", "rdma", "nvlink"}) {
+        SCOPED_TRACE(protocol);
+        for (auto type :
+             {BufferAllocatorType::CACHELIB, BufferAllocatorType::OFFSET}) {
+            auto allocator = CreateBufferAllocator(
+                type, "seg", kBase, kCapacity, "endpoint", protocol);
+            ASSERT_TRUE(allocator.has_value());
+            auto buffer = (*allocator)->allocate(4096);
+            ASSERT_NE(buffer, nullptr);
+            EXPECT_FALSE(
+                test::AllocatedBufferTestPeer::HasProtocolOverride(*buffer));
+            const auto descriptor = buffer->get_descriptor();
+            EXPECT_EQ(descriptor.protocol_, protocol);
+            EXPECT_EQ(descriptor.transport_endpoint_, "endpoint");
+        }
+    }
+
+    // Restoring a descriptor whose protocol matches the allocator avoids an
+    // override allocation; mismatched descriptors retain one.
+    std::shared_ptr<BufferAllocatorBase> rdma_allocator =
+        std::make_shared<ProtocolOnlyAllocator>("rdma", "rdma-endpoint");
+    AllocatedBuffer::Descriptor matching{};
+    matching.size_ = 1024;
+    matching.buffer_address_ = kBase;
+    matching.protocol_ = "rdma";
+    matching.transport_endpoint_ = "rdma-endpoint";
+    AllocatedBuffer matching_buf(rdma_allocator, matching);
+    EXPECT_FALSE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(matching_buf));
+    EXPECT_EQ(matching_buf.get_descriptor().protocol_, "rdma");
+
+    AllocatedBuffer::Descriptor mismatched = matching;
+    mismatched.protocol_ = "nvmeof";
+    AllocatedBuffer mismatched_buf(rdma_allocator, mismatched);
+    EXPECT_TRUE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(mismatched_buf));
+    EXPECT_EQ(mismatched_buf.get_descriptor().protocol_, "nvmeof");
+
+    auto cxl_cachelib = CreateBufferAllocator(BufferAllocatorType::CACHELIB,
+                                              "cxl-seg", DEFAULT_CXL_BASE,
+                                              kCapacity, "cxl-endpoint", "cxl");
+    ASSERT_TRUE(cxl_cachelib.has_value());
+    auto unconverted = (*cxl_cachelib)->allocate(4096);
+    ASSERT_NE(unconverted, nullptr);
+    EXPECT_FALSE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(*unconverted));
+    // Releasing an unconverted buffer on a CXL CacheLib segment frees the
+    // original host address rather than adding DEFAULT_CXL_BASE.
+    unconverted.reset();
+
+    auto converted = (*cxl_cachelib)->allocate(4096);
+    ASSERT_NE(converted, nullptr);
+    converted->change_to_cxl("client-binding");
+    EXPECT_TRUE(test::AllocatedBufferTestPeer::HasProtocolOverride(*converted));
+    EXPECT_EQ(converted->get_descriptor().protocol_, "cxl");
+    EXPECT_EQ(converted->get_descriptor().transport_endpoint_,
+              "client-binding");
+    converted.reset();
+}
+
+TEST(BufferProtocolTest, AllocatedBufferLayoutDropsDeadFields) {
+    // Expect weak_ptr (16) + SegmentLifetime (16) + ptr (8) + size (8) +
+    // unique_ptr (8) + optional<OffsetAllocationHandle> (48) = 104 B on LP64.
+    if constexpr (sizeof(void*) == 8) {
+        EXPECT_LE(sizeof(AllocatedBuffer), 104u);
+    }
 }
 
 }  // namespace mooncake

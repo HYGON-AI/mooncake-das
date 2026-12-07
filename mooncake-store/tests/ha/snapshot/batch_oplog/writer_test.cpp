@@ -797,6 +797,8 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     ASSERT_TRUE(accessor.Exists());
     EXPECT_EQ("opaque-unit", accessor.Get().ResidencyAffinityId());
     EXPECT_EQ("write-session", accessor.Get().SessionId());
+    EXPECT_EQ(tenant, accessor.GetTenantId());
+    EXPECT_EQ(key, accessor.GetKey());
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest, WritesAndVerifiesMultipleChunks) {

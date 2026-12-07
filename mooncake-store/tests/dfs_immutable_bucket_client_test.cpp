@@ -3,6 +3,7 @@
 #include <ylt/struct_json/json_reader.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -273,6 +274,11 @@ class DfsImmutableBucketClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_DFS_EVICTION_HIGH_WATERMARK", "0.1");
         SetEnv("MOONCAKE_DFS_EVICTION_LOW_WATERMARK", "0.0");
         SetEnv("MOONCAKE_DFS_SINGLE_TENANT", "true");
+        // Failure injection counts adapter calls; a private data-plane
+        // extension could merge adjacent objects into one call. The provider
+        // reads its configuration once per process, so disable it up front
+        // rather than restoring it in TearDown.
+        ::setenv("MOONCAKE_ENABLE_EXT", "0", 1);
 
         ASSERT_TRUE(
             master_.Start(InProcMasterConfigBuilder()
@@ -588,6 +594,11 @@ class DfsBucketClientTest : public ::testing::Test {
         // Keep the shard fields valid; they are unused in bucket mode.
         SetEnv("MOONCAKE_DFS_SHARD_COUNT", "1");
         SetEnv("MOONCAKE_DFS_SHARD_CAPACITY", "1048576");
+        // The failure-injection tests count adapter calls, which is one call
+        // per object only on the baseline write path. A private data-plane
+        // extension may merge adjacent objects into one call; disable it for
+        // the whole process because the provider reads its configuration once.
+        ::setenv("MOONCAKE_ENABLE_EXT", "0", 1);
         ConfigureClientEnvironment();
 
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
@@ -711,7 +722,7 @@ class DfsBucketClientTest : public ::testing::Test {
             return tl::make_unexpected(ErrorCode::INVALID_REPLICA);
         }
         return QueryResult(std::move(replicas), query->lease_timeout,
-                           query->object_checksum);
+                           query->object_checksum, query->resolved_tenant_id);
     }
 
     // The DFS write is asynchronous in bucket mode, so wait for the replica to
@@ -1218,7 +1229,7 @@ TEST_F(DfsBucketClientTest, StaleDfsReadRetryAllowsExistenceFilteredDfs) {
     replicas[0].get_dfs_descriptor().master_epoch = UUID{};
     std::vector<QueryResult> queries;
     queries.emplace_back(std::move(replicas), query->lease_timeout,
-                         query->object_checksum);
+                         query->object_checksum, query->resolved_tenant_id);
 
     ASSERT_TRUE(master_.service()->SetDfsFilterMode(1));
     std::string output(value.size(), '?');
@@ -2475,6 +2486,72 @@ TEST_F(DfsBucketClientTest, BatchIoFailureRevokesAllKeysInBatch) {
     ASSERT_TRUE(WaitForKeyGone(keys[1]));
 }
 
+// A partial failure inside one asynchronous batch must revoke only the key
+// whose write failed. BatchUpsert (the synchronous writer) is covered by the
+// DFS sync suite; this is the BatchPut path HiCache uses.
+TEST_F(DfsBucketClientTest, BatchPutPartialDfsFailureRevokesOnlyFailedKey) {
+    auto* metric = writer_->GetDfsMetricPtr();
+    const std::array<std::string, 1> write_fail_label{
+        toString(ErrorCode::FILE_WRITE_FAIL)};
+    const int64_t base_write_errors =
+        metric == nullptr
+            ? 0
+            : metric->dfs_write_errors.value(write_fail_label);
+
+    std::vector<std::string> keys{"partial_ok", "partial_fail"};
+    std::vector<std::string> values{std::string(4096, 'P'),
+                                    std::string(4096, 'Q')};
+    auto slices = MakeSlices(values);
+    // The baseline path writes one object per adapter call in request order,
+    // and the extension is disabled, so the second call is the second key.
+    adapter_->FailWriteCall(adapter_->WriteCalls() + 2);
+
+    auto results = writer_->BatchPut(keys, slices, DfsConfig());
+    ASSERT_EQ(results.size(), keys.size());
+    // BatchPut reports the memory replica; the DFS write is deferred.
+    ASSERT_TRUE(results[0].has_value());
+    ASSERT_TRUE(results[1].has_value());
+
+    // Query hides PROCESSING replicas, so settle the background task before
+    // deciding which replicas survived.
+    ASSERT_TRUE(WaitForAsyncDfsWrites());
+    ASSERT_TRUE(WaitForDfsReplica(keys[0]));
+    ExpectDfsValue(keys[0], values[0]);
+
+    auto failed_query = writer_->Query(keys[1]);
+    ASSERT_TRUE(failed_query.has_value());
+    ASSERT_FALSE(failed_query->replicas.empty());
+    for (const auto& replica : failed_query->replicas) {
+        EXPECT_TRUE(replica.is_memory_replica());
+        EXPECT_FALSE(replica.is_dfs_replica())
+            << "a failed DFS write must not leave a DFS replica behind";
+    }
+    std::string output(values[1].size(), '\0');
+    std::vector<Slice> output_slices{{output.data(), output.size()}};
+    ASSERT_TRUE(writer_->Get(keys[1], *failed_query, output_slices)
+                    .has_value());
+    EXPECT_EQ(output, values[1]);
+
+    if (metric != nullptr) {
+        EXPECT_EQ(metric->dfs_write_errors.value(write_fail_label),
+                  base_write_errors + 1);
+    }
+
+    // The failed key must be writable again. force=true skips the read lease
+    // the verification above just took.
+    ASSERT_TRUE(writer_->Remove(keys[1], /*force=*/true).has_value());
+    std::string retry_value(4096, 'R');
+    std::vector<std::string> retry_values{retry_value};
+    auto retry_slices = MakeSlices(retry_values);
+    auto retry_results =
+        writer_->BatchPut({keys[1]}, retry_slices, DfsConfig());
+    ASSERT_EQ(retry_results.size(), 1u);
+    ASSERT_TRUE(retry_results[0].has_value());
+    ASSERT_TRUE(WaitForAsyncDfsWrites());
+    ASSERT_TRUE(WaitForDfsReplica(keys[1]));
+    ExpectDfsValue(keys[1], retry_value);
+}
+
 TEST_F(DfsBucketClientTest, MissingBackendKeepsCompletedMemoryReplica) {
     auto client_without_backend = CreateClient("127.0.0.1:18203");
     ASSERT_NE(client_without_backend, nullptr);
@@ -2528,6 +2605,11 @@ TEST_F(DfsBucketClientTest, UpsertKeepsSynchronousDfsSemantics) {
     ASSERT_TRUE(initial_query.has_value());
     const auto initial_descriptor =
         initial_query->replicas[0].get_dfs_descriptor();
+    // The client computes lease_timeout when it sends the request, while the
+    // master starts the lease when it handles it. Sleep past the master's
+    // deadline too, or the upsert can still see OBJECT_HAS_LEASE.
+    std::this_thread::sleep_until(initial_query->lease_timeout +
+                                  std::chrono::milliseconds(100));
 
     // Upsert stays synchronous, so the new value is readable as soon as it
     // returns, but it must use a newly appended range.
@@ -2551,7 +2633,17 @@ TEST_F(DfsBucketClientTest, BatchUpsertKeepsSynchronousDfsSemantics) {
     auto put_results = writer_->BatchPut(keys, initial_slices, DfsConfig());
     ASSERT_EQ(put_results.size(), keys.size());
     for (const auto& result : put_results) ASSERT_TRUE(result.has_value());
-    for (const auto& key : keys) ASSERT_TRUE(WaitForDfsReplica(key));
+    auto last_lease = std::chrono::steady_clock::time_point{};
+    for (const auto& key : keys) {
+        ASSERT_TRUE(WaitForDfsReplica(key));
+        auto query = QueryDfsOnly(key);
+        ASSERT_TRUE(query);
+        last_lease = std::max(last_lease, query->lease_timeout);
+    }
+    // Same margin as above: the master starts the lease when it handles the
+    // request, later than the client-side deadline recorded here.
+    std::this_thread::sleep_until(last_lease +
+                                  std::chrono::milliseconds(100));
 
     std::vector<std::string> updated{std::string(4096, 'E'),
                                      std::string(4096, 'F')};

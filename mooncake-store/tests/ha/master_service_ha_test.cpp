@@ -980,12 +980,6 @@ class MasterServiceHATest : public ::testing::Test {
         return MasterServiceTestPeer::NeedMemEviction(service).load();
     }
 
-    static void ClearInvalidHandlesForTesting(
-        MasterService& service,
-        const std::unordered_set<UUID, boost::hash<UUID>>& alive_clients) {
-        MasterServiceTestPeer(service).ClearInvalidHandles(alive_clients);
-    }
-
     static void ClearInvalidHandlesForTesting(MasterService& service) {
         MasterServiceTestPeer(service).ClearInvalidHandles();
     }
@@ -2061,15 +2055,16 @@ TEST_F(MasterServiceHATest, RestoreWithChangedEndpointGetsFreshAllocator) {
                                              "standby_rebind_second"));
 }
 
-TEST_F(MasterServiceHATest, RestoreRejectsDfsMode) {
+TEST_F(MasterServiceHATest, RestoreAllowsDfsMode) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
     EnableDfsForTesting(service);
 
     auto result = service.RestoreFromStandbySnapshot({}, 0, {});
 
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(service.GetRestoreLifecycleState(),
+              MasterService::RestoreLifecycleState::kReady);
 }
 
 TEST_F(MasterServiceHATest, RestoreFromStandbyRebuildsTenantQuotaAccounting) {
@@ -4201,7 +4196,7 @@ TEST_F(MasterServiceHATest,
     ASSERT_TRUE(old_buffer);
     ASSERT_TRUE(old_buffer->isAvailable());
     const auto replacement = std::make_shared<ClientLivenessRecord>(
-        ClientLivenessRecord::Clock::now());
+        owner, ClientLivenessRecord::Clock::now());
     {
         std::unique_lock lock(MasterServiceTestPeer::ClientMutex(service));
         MasterServiceTestPeer::ClientLivenessRecords(service).at(owner) =
@@ -4210,9 +4205,8 @@ TEST_F(MasterServiceHATest,
     const auto second = MakeSegment("current_session", 0x400000000);
     ASSERT_TRUE(service.MountSegment(second, owner));
     ASSERT_TRUE(service.ReMountSegment({second}, owner));
-    // This version mutates the registration's liveness binding in place.
-    // Existing buffers continue to hold the original liveness record.
-    EXPECT_NE(old_buffer->getClientLiveness(), replacement);
+    // The original buffer remains bound to the retired incarnation.
+    EXPECT_NE(old_buffer->getClientSession(), replacement);
     {
         auto access = manager.getAllocatorAccess();
         allocators = access.SnapshotAllocatorManager();
@@ -4220,7 +4214,7 @@ TEST_F(MasterServiceHATest,
     auto new_buffer =
         allocators.getAllocators(first.name)->front()->Allocate(1024);
     ASSERT_TRUE(new_buffer);
-    EXPECT_EQ(new_buffer->getClientLiveness(), replacement);
+    EXPECT_EQ(new_buffer->getClientSession(), replacement);
 }
 
 TEST_F(MasterServiceHATest, RemountRejectsMismatchedExistingSegmentIdentity) {
@@ -5760,6 +5754,63 @@ TEST_F(MasterServiceBatchRecordE2ETest,
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       StaleCleanupOpLogLeavesOutTheStaleReplica) {
+    const std::string cluster_id = "test_batch_record_stale_payload";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    auto gone = PrepareSimpleSegment(service, "stale_payload_gone");
+    ReadBatchEventually(storage, 1, batch);
+    PrepareSimpleSegment(service, "stale_payload_kept",
+                         kDefaultSegmentBase + kDefaultSegmentSize);
+    ReadBatchEventually(storage, 2, batch);
+    const std::string key = "stale_payload_key";
+    ReplicateConfig config;
+    config.replica_num = 2;
+    ASSERT_TRUE(
+        service.PutStart(gone.client_id, key, kDefaultTenant, 1024, config)
+            .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(gone.client_id, key, kDefaultTenant, ReplicaType::MEMORY)
+            .has_value());
+    ReadBatchEventually(storage, 3, batch);
+
+    ASSERT_TRUE(
+        service.UnmountSegment(gone.segment_id, gone.client_id).has_value());
+
+    bool found = false;
+    for (uint64_t id = 4; id <= 6 && !found; ++id) {
+        ReadBatchEventually(storage, id, batch);
+        for (const auto& entry : batch.entries) {
+            if (entry.op_type != OpType::PUT_END || entry.object_key != key) {
+                continue;
+            }
+            found = true;
+            MetadataPayload payload;
+            ASSERT_EQ(struct_pack::errc::ok,
+                      struct_pack::deserialize_to(payload, entry.payload));
+            ASSERT_EQ(1u, payload.replicas.size());
+            EXPECT_EQ("stale_payload_kept",
+                      payload.replicas[0]
+                          .get_memory_descriptor()
+                          .buffer_descriptor.transport_endpoint_);
+        }
+    }
+    EXPECT_TRUE(found);
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,

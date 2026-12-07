@@ -1190,7 +1190,7 @@ TEST_F(RealClientDfsPrefetchTest, DuplicateDfsTimeoutKeepsTemporaryBuffersAlive)
         EXPECT_EQ(results, std::vector<int64_t>(
                                2, toInt(ErrorCode::DFS_BATCH_GET_TIMEOUT)));
         EXPECT_GE(reads->load(), 1u);
-        const size_t live_objects = chunk_size == 4096 ? 1 : 2;
+        const size_t live_objects = chunk_size == 8192 ? 2 : 1;
         EXPECT_LE(py_client_->client_buffer_allocator_->storageReport()
                       .totalFreeSpace,
                   free_before - live_objects * sources_[0].size());
@@ -4067,9 +4067,9 @@ TEST_F(RealClientTest, TestPutGetSessionAbnormal) {
         EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
     }
 
-    // --- Get: session range path rejects unsupported replica types ---
+    // --- Get: session range path propagates a local disk RPC failure ---
     {
-        const std::string key = "unsupported_local_disk_session";
+        const std::string key = "unreachable_local_disk_session";
         Replica::Descriptor replica;
         LocalDiskDescriptor local_disk;
         local_disk.object_size = kObjectSize;
@@ -4086,8 +4086,7 @@ TEST_F(RealClientTest, TestPutGetSessionAbnormal) {
         const auto unsupported = py_client_->batch_get_into_multi_buffer_ranges(
             {key}, {{buf.data()}}, {{kPage}}, {{0}});
         ASSERT_EQ(unsupported.size(), 1);
-        EXPECT_EQ(unsupported[0],
-                  static_cast<int>(toInt(ErrorCode::INVALID_REPLICA)));
+        EXPECT_EQ(unsupported[0], static_cast<int>(toInt(ErrorCode::RPC_FAIL)));
         EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
     }
 
@@ -4179,6 +4178,7 @@ TEST_F(RealClientTest, TestPutSessionStartRejectsDfsConfig) {
                                  "distributed_storage_backend");
     ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
                               "16777216");
+    ScopedEnvVar unified_buffer("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
     ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar dfs_allocator("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
@@ -4193,6 +4193,8 @@ TEST_F(RealClientTest, TestPutSessionStartRejectsDfsConfig) {
     ASSERT_NE(created, nullptr);
     ssd_path_ = created;
     ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+    ScopedEnvVar dfs_allowed_fs_types("MOONCAKE_DFS_ALLOWED_FS_TYPES",
+                                      ReadDfsFilesystemType(ssd_path_).c_str());
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";
@@ -5419,7 +5421,7 @@ TEST_F(RealClientTest, BatchIsExistMixed) {
     EXPECT_EQ(results[3], 0) << "also_missing should not exist";
 }
 
-TEST_F(RealClientTest, BatchIsExistMemoryOnlyHasNoReadSideEffects) {
+TEST_F(RealClientTest, BatchIsExistMemoryOnlyGrantsLeaseWithoutReadMetrics) {
     constexpr char kClientAddress[] = "localhost:17813";
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_default_kv_lease_ttl(60000)
@@ -5497,8 +5499,8 @@ TEST_F(RealClientTest, BatchIsExistMemoryOnlyHasNoReadSideEffects) {
 
     const auto cleared =
         py_client_->batch_replica_clear({first_key, second_key}, kClientAddress);
-    EXPECT_EQ(cleared.size(), 2u)
-        << "memory-only existence must not lease either grouped object";
+    EXPECT_TRUE(cleared.empty())
+        << "memory-only existence must still lease grouped objects";
 
     ReplicateConfig normal_config;
     normal_config.replica_num = 1;

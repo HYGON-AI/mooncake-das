@@ -67,6 +67,29 @@ class AllocationStrategyParameterizedTest
         return std::move(*allocator);
     }
 
+    // Registrations bound to the returned record are not serving.
+    static std::shared_ptr<ClientLivenessRecord> MakeSuspectedRecord() {
+        const auto initial = ClientLivenessRecord::TimePoint{};
+        auto record =
+            std::make_shared<ClientLivenessRecord>(generate_uuid(), initial);
+        EXPECT_EQ(
+            record->Evaluate(initial + std::chrono::seconds(1),
+                             std::chrono::seconds(1), std::chrono::seconds(10)),
+            ClientLivenessTransition::BECAME_SUSPECTED);
+        return record;
+    }
+
+    // Adds non-serving segments suspected<first> .. suspected<first+count-1>.
+    void AddSuspectedSegments(AllocatorManager& allocator_manager, size_t first,
+                              size_t count) {
+        const auto suspected = MakeSuspectedRecord();
+        for (size_t i = first; i < first + count; ++i) {
+            const auto name = "suspected" + std::to_string(i);
+            allocator_manager.addAllocator(
+                name, CreateTestAllocator(name, i * 64 * MiB), suspected);
+        }
+    }
+
     BufferAllocatorType allocator_type_;
     LocalSsdManager local_ssd_;
     std::shared_ptr<AllocationStrategy> strategy_;
@@ -100,6 +123,63 @@ INSTANTIATE_TEST_SUITE_P(
         return strategy_str + "_" + allocator_str;
     });
 
+TEST(AllocatorManagerTest, ReplacesDistinctRegistrationSlots) {
+    for (const std::string second_name : {"second", "first"}) {
+        SCOPED_TRACE(second_name);
+        auto first_allocator =
+            std::make_shared<DummyBufferAllocator>("first", "first");
+        auto second_allocator =
+            std::make_shared<DummyBufferAllocator>(second_name, second_name);
+        AllocatorManager manager;
+        const auto first = manager.addAllocator("first", first_allocator);
+        const auto second = manager.addAllocator(second_name, second_allocator);
+        AllocatorManager replacements;
+        const auto next_first =
+            replacements.addAllocator("first", first_allocator);
+        const auto next_second =
+            replacements.addAllocator(second_name, second_allocator);
+
+        // Cover both separate per-name vectors (including checked iterators)
+        // and distinct slots in the same vector.
+        ASSERT_TRUE(
+            manager.replaceRegistrations({{"first", first, next_first},
+                                          {second_name, second, next_second}}));
+        ASSERT_NE(manager.getAllocators("first"), nullptr);
+        ASSERT_NE(manager.getAllocators(second_name), nullptr);
+        EXPECT_EQ(manager.getAllocators("first")->front(), next_first);
+        EXPECT_EQ(manager.getAllocators(second_name)->back(), next_second);
+    }
+}
+
+TEST(AllocatorManagerTest,
+     DuplicateReplacementLeavesAllRegistrationsUnchanged) {
+    auto first_allocator =
+        std::make_shared<DummyBufferAllocator>("first", "first");
+    auto second_allocator =
+        std::make_shared<DummyBufferAllocator>("second", "second");
+    AllocatorManager manager;
+    const auto first = manager.addAllocator("first", first_allocator);
+    const auto second = manager.addAllocator("second", second_allocator);
+    AllocatorManager replacements;
+    const auto next_first = replacements.addAllocator("first", first_allocator);
+    const auto next_second =
+        replacements.addAllocator("second", second_allocator);
+
+    EXPECT_FALSE(manager.replaceRegistrations({{"first", first, next_first},
+                                               {"second", second, next_second},
+                                               {"first", first, next_first}}));
+    ASSERT_NE(manager.getAllocators("first"), nullptr);
+    ASSERT_NE(manager.getAllocators("second"), nullptr);
+    EXPECT_EQ(manager.getAllocators("first")->front(), first);
+    EXPECT_EQ(manager.getAllocators("second")->front(), second);
+
+    // A rejected batch must also leave both slots usable by a later batch.
+    ASSERT_TRUE(manager.replaceRegistrations(
+        {{"first", first, next_first}, {"second", second, next_second}}));
+    EXPECT_EQ(manager.getAllocators("first")->front(), next_first);
+    EXPECT_EQ(manager.getAllocators("second")->front(), next_second);
+}
+
 // Test basic functionality with empty allocators map (non-parameterized)
 TEST_F(AllocationStrategyTest, EmptyAllocatorsMap) {
     AllocatorManager allocator_manager;
@@ -125,12 +205,14 @@ TEST_F(AllocationStrategyTest, PreferredSegmentWithEmptyAllocators) {
 
 TEST_F(AllocationStrategyTest, SuspectedRegistrationIsSkipped) {
     const auto initial = ClientLivenessRecord::TimePoint{};
-    auto suspected = std::make_shared<ClientLivenessRecord>(initial);
+    auto suspected =
+        std::make_shared<ClientLivenessRecord>(generate_uuid(), initial);
     ASSERT_EQ(
         suspected->Evaluate(initial + std::chrono::seconds(1),
                             std::chrono::seconds(1), std::chrono::seconds(10)),
         ClientLivenessTransition::BECAME_SUSPECTED);
-    auto active = std::make_shared<ClientLivenessRecord>(initial);
+    auto active =
+        std::make_shared<ClientLivenessRecord>(generate_uuid(), initial);
 
     auto suspected_allocator = std::make_shared<OffsetBufferAllocator>(
         "shared", DEFAULT_CXL_BASE, 64 * MiB, "suspected", "tcp");
@@ -161,6 +243,61 @@ TEST_F(AllocationStrategyTest, SuspectedRegistrationIsSkipped) {
                       .buffer_descriptor.transport_endpoint_,
                   expected_endpoint);
     }
+}
+
+// With most segments unavailable at once (for example after a mass heartbeat
+// timeout), the sampled start must not always fall on the serving segment that
+// directly follows the unavailable run.
+TEST(AllocationStrategyFallbackTest, UnavailableRunKeepsServingStartUniform) {
+    const auto initial = ClientLivenessRecord::TimePoint{};
+    auto suspected =
+        std::make_shared<ClientLivenessRecord>(generate_uuid(), initial);
+    ASSERT_EQ(
+        suspected->Evaluate(initial + std::chrono::seconds(1),
+                            std::chrono::seconds(1), std::chrono::seconds(10)),
+        ClientLivenessTransition::BECAME_SUSPECTED);
+
+    AllocatorManager allocator_manager;
+    constexpr size_t kUnavailable = 256;
+    constexpr size_t kSegmentSize = 4 * MiB;
+    for (size_t i = 0; i < kUnavailable; ++i) {
+        const auto name = "down" + std::to_string(i);
+        // These registrations never hand out a buffer, so a stub keeps the
+        // run cheap; a real offset allocator reserves its capacity per segment.
+        allocator_manager.addAllocator(
+            name, std::make_shared<DummyBufferAllocator>(name, name),
+            suspected);
+    }
+    // Two serving segments sit right after the run, so a forward scan from a
+    // sampled non-serving index almost always reaches served0 first.
+    for (size_t i = 0; i < 2; ++i) {
+        const auto name = "served" + std::to_string(i);
+        allocator_manager.addAllocator(
+            name, std::make_shared<OffsetBufferAllocator>(
+                      name, 0x200000000ULL + i * kSegmentSize, kSegmentSize,
+                      name, "tcp"));
+    }
+
+    RandomAllocationStrategy strategy;
+    std::array<size_t, 2> picks{0, 0};
+    constexpr size_t kTrials = 200;
+    for (size_t trial = 0; trial < kTrials; ++trial) {
+        auto result = strategy.Allocate(allocator_manager, 1024, 1, {}, {});
+        ASSERT_TRUE(result.has_value());
+        ASSERT_EQ(result->size(), 1u);
+        const auto descriptor = (*result)[0].get_descriptor();
+        const std::string& endpoint =
+            descriptor.get_memory_descriptor()
+                .buffer_descriptor.transport_endpoint_;
+        ASSERT_TRUE(endpoint == "served0" || endpoint == "served1")
+            << endpoint;
+        ++picks[endpoint == "served0" ? 0 : 1];
+    }
+    // A forward scan from the last non-serving sample picks served1 only when
+    // that sample happened to be its index (~6% of trials with 17 draws), so
+    // both bounds fail loudly if the fallback regresses to a plain scan.
+    EXPECT_GT(picks[0], kTrials / 3);
+    EXPECT_GT(picks[1], kTrials / 3);
 }
 
 // Test preferred segment allocation when available
@@ -596,6 +733,96 @@ TEST_P(AllocationStrategyParameterizedTest,
             "segment1");  // Should not be allocated from excluded segments
         EXPECT_TRUE(segment_ep == "segment2" || segment_ep == "segment3");
         EXPECT_EQ(mem_desc.buffer_descriptor.size_, 1024);
+    }
+}
+
+TEST_P(AllocationStrategyParameterizedTest,
+       NonServingSegmentsDoNotUseUpRetries) {
+    AllocatorManager allocator_manager;
+    allocator_manager.addAllocator("serving",
+                                   CreateTestAllocator("serving-suspected", 0),
+                                   MakeSuspectedRecord());
+    allocator_manager.addAllocator("serving",
+                                   CreateTestAllocator("serving", 64 * MiB));
+    AddSuspectedSegments(allocator_manager, 2, 200);
+    // These fill FreeRatioFirst's candidate sample, so it falls back to the
+    // random walk.
+    std::set<std::string> excluded;
+    for (size_t i = 0; i < 6; ++i) {
+        const auto name = "excluded" + std::to_string(i);
+        allocator_manager.addAllocator(
+            name, CreateTestAllocator(name, (i + 202) * 64 * MiB));
+        excluded.insert(name);
+    }
+
+    for (int i = 0; i < 20; ++i) {
+        auto result =
+            strategy_->Allocate(allocator_manager, 1024, 1, {}, excluded);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ((*result)[0]
+                      .get_descriptor()
+                      .get_memory_descriptor()
+                      .buffer_descriptor.transport_endpoint_,
+                  "serving");
+    }
+}
+
+TEST_P(AllocationStrategyParameterizedTest,
+       NonServingRunDoesNotFavorTheNextSegment) {
+    AllocatorManager allocator_manager;
+    for (size_t i = 0; i < 12; ++i) {
+        if (i == 6) {
+            AddSuspectedSegments(allocator_manager, 12, 4);
+        }
+        const auto name = "serving" + std::to_string(i);
+        allocator_manager.addAllocator(name,
+                                       CreateTestAllocator(name, i * 64 * MiB));
+    }
+
+    constexpr int kAllocations = 3000;
+    std::unordered_map<std::string, int> picks;
+    for (int i = 0; i < kAllocations; ++i) {
+        auto result = strategy_->Allocate(allocator_manager, 1024);
+        ASSERT_TRUE(result.has_value());
+        ++picks[(*result)[0]
+                    .get_descriptor()
+                    .get_memory_descriptor()
+                    .buffer_descriptor.transport_endpoint_];
+    }
+    for (const auto& [name, count] : picks) {
+        EXPECT_LT(count, kAllocations * 15 / 100) << name;
+    }
+}
+
+TEST_P(AllocationStrategyParameterizedTest,
+       FreeRatioFirstRanksOnlyServingSegments) {
+    auto [strategy_type, allocator_type] = GetParam();
+    if (strategy_type != AllocationStrategyType::FREE_RATIO_FIRST) {
+        GTEST_SKIP();
+    }
+
+    auto busy = CreateTestAllocator("busy", 0);
+    std::vector<std::unique_ptr<AllocatedBuffer>> held;
+    for (int i = 0; i < 32; ++i) {
+        held.push_back(busy->allocate(MiB));
+        ASSERT_NE(held.back(), nullptr);
+    }
+
+    AllocatorManager allocator_manager;
+    allocator_manager.addAllocator("busy", busy);
+    AddSuspectedSegments(allocator_manager, 1, 100);
+    allocator_manager.addAllocator("idle",
+                                   CreateTestAllocator("idle", 101 * 64 * MiB));
+    AddSuspectedSegments(allocator_manager, 102, 100);
+
+    for (int i = 0; i < 20; ++i) {
+        auto result = strategy_->Allocate(allocator_manager, 1024);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ((*result)[0]
+                      .get_descriptor()
+                      .get_memory_descriptor()
+                      .buffer_descriptor.transport_endpoint_,
+                  "idle");
     }
 }
 

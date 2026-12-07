@@ -5,6 +5,7 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
+#include <algorithm>  // For std::max, std::min
 #include <atomic>  // For std::atomic
 #include <chrono>  // For std::chrono
 #include <csignal>
@@ -792,9 +793,15 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
     if (FLAGS_port != 50051) {  // 50051 is the default value
         LOG(WARNING) << "port is deprecated, use rpc_port instead";
     }
-    int server_thread_num =
-        std::min(FLAGS_max_threads,
-                 static_cast<int>(std::thread::hardware_concurrency()));
+    // Zero is never a usable thread count: the RPC handler pool below is sized
+    // from this value, and a zero-sized pool makes every pooled RPC hang. The
+    // deprecated --max_threads can be 0 (or negative, which wraps when stored
+    // as the unsigned config field), and hardware_concurrency() reports 0 when
+    // it cannot determine the CPU count.
+    const int hw_threads =
+        static_cast<int>(std::thread::hardware_concurrency());
+    int server_thread_num = std::max(
+        1, std::min(FLAGS_max_threads, hw_threads > 0 ? hw_threads : 1));
 
     // Handle backward compatibility for RPC configuration
     // Determine RPC server thread number with compatibility warnings
@@ -808,10 +815,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
                          << ". Please migrate to use rpc_thread_num only.";
         }
         master_config.rpc_thread_num = rpc_thread_num;
-    } else {
-        if (!conf_set) {
-            master_config.rpc_thread_num = server_thread_num;
-        }
+    } else if (!conf_set || master_config.rpc_thread_num == 0) {
+        // A config file without rpc_thread_num leaves it at the flag's 0,
+        // which must fall back like the command line does: the RPC handler
+        // worker pool below is sized from it.
+        master_config.rpc_thread_num = server_thread_num;
     }
 
     // Determine RPC server port with compatibility warnings
