@@ -334,6 +334,108 @@ TEST_F(RealClientTest, BatchGetIntoUsesSelectedLocalDiskEndpoint) {
     }
 }
 
+TEST_F(RealClientTest, DfsOnlySessionStartDoesNotLeaseMemoryReplica) {
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    const std::string key = "dfs_only_denied_memory";
+    ASSERT_EQ(py_client_->put(key, std::string(128, 'M')), 0);
+    const auto result = py_client_->batch_get_session_start_with_policy(
+        {key}, ReadSourcePolicy::DFS_ONLY);
+    EXPECT_EQ(result.codes,
+              std::vector<int>{toInt(ErrorCode::REPLICA_IS_NOT_READY)});
+    EXPECT_TRUE(py_client_->get_sessions_.empty());
+    EXPECT_TRUE(master_.service()->Remove(key, false, "default"));
+}
+
+TEST_F(RealClientTest, DefaultDfsSessionFailsWithoutReselectingMemory) {
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    const std::string key = "default_dfs_disabled";
+    const std::string value(4096, 'M');
+    ASSERT_EQ(py_client_->put(key, value), 0);
+
+    Replica::Descriptor replica;
+    DistributedFSDescriptor dfs;
+    dfs.file_path = "/unused-default-session.data";
+    dfs.object_size = value.size();
+    dfs.aligned_size = value.size();
+    replica.descriptor_variant = dfs;
+    replica.status = ReplicaStatus::COMPLETE;
+    py_client_->get_sessions_.emplace(
+        key, QueryResult(
+                 std::vector<Replica::Descriptor>{replica},
+                 std::chrono::steady_clock::now() + std::chrono::minutes(1)));
+    py_client_->client_->SetDfsAccessPolicy(false, true);
+
+    std::string destination(value.size(), '?');
+    ASSERT_EQ(
+        py_client_->register_buffer(destination.data(), destination.size()), 0);
+    EXPECT_EQ(py_client_->batch_get_into_multi_buffer_ranges(
+                  {key}, {{destination.data()}}, {{destination.size()}}, {{0}}),
+              std::vector<int>{toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE)});
+    EXPECT_EQ(destination, std::string(value.size(), '?'));
+    ASSERT_EQ(py_client_->get_sessions_.count(key), 1u);
+    EXPECT_TRUE(
+        py_client_->get_sessions_.at(key).replicas.front().is_dfs_replica());
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+}
+
+TEST_F(RealClientTest, SessionStartRejectsRemovedReadPolicy) {
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    const auto result = py_client_->batch_get_session_start_with_policy(
+        {"removed_policy"}, static_cast<ReadSourcePolicy>(3));
+    EXPECT_EQ(result.codes, std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)});
+    EXPECT_TRUE(py_client_->get_sessions_.empty());
+}
+
+TEST_F(RealClientTest, SessionRefreshFiltersBeforeGrantingLease) {
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    const std::string denied = "refresh_dfs_denied_memory";
+    const std::string allowed = "refresh_memory_allowed";
+    for (const auto& key : {denied, allowed}) {
+        ASSERT_EQ(py_client_->put(key, std::string(128, 'M')), 0);
+        auto query = py_client_->client_->QueryReadOnly(key);
+        ASSERT_TRUE(query);
+        py_client_->get_sessions_.emplace(key, *query);
+    }
+    EXPECT_EQ(py_client_->batch_get_session_refresh({denied, denied},
+                                                    ReadSourcePolicy::DFS_ONLY),
+              (std::vector<int>{toInt(ErrorCode::REPLICA_IS_NOT_READY),
+                                toInt(ErrorCode::REPLICA_IS_NOT_READY)}));
+    EXPECT_EQ(py_client_->batch_get_session_refresh(
+                  {allowed}, ReadSourcePolicy::MEMORY_ONLY),
+              std::vector<int>{0});
+    EXPECT_TRUE(master_.service()->Remove(denied, false, "default"));
+    const auto removal = master_.service()->Remove(allowed, false, "default");
+    ASSERT_FALSE(removal);
+    EXPECT_EQ(removal.error(), ErrorCode::OBJECT_HAS_LEASE);
+}
+
+TEST_F(RealClientTest, SessionRefreshUsesCallersSourcePolicy) {
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    const std::string key = "refresh_explicit_policy";
+    ASSERT_EQ(py_client_->put(key, std::string(128, 'M')), 0);
+    ASSERT_EQ(py_client_
+                  ->batch_get_session_start_with_policy(
+                      {key}, ReadSourcePolicy::MEMORY_ONLY)
+                  .codes,
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_refresh({key},
+                                                    ReadSourcePolicy::DFS_ONLY),
+              std::vector<int>{toInt(ErrorCode::REPLICA_IS_NOT_READY)});
+    EXPECT_TRUE(py_client_->get_sessions_.empty());
+    ASSERT_EQ(py_client_->batch_get_session_start({key}), std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_refresh(
+                  {key}, ReadSourcePolicy::MEMORY_ONLY),
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_refresh(
+                  {key}, static_cast<ReadSourcePolicy>(3)),
+              std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)});
+    EXPECT_EQ(py_client_->get_sessions_.count(key), 1u);
+    EXPECT_EQ(py_client_->batch_get_session_refresh({key}),
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+}
+
 TEST_F(RealClientTest, SessionRangesReadDfs) {
     ScopedEnvVar unified_buffer(
         "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "8589934592");
@@ -745,6 +847,7 @@ class RealClientDfsPrefetchTest : public RealClientTest {
                             std::chrono::steady_clock::time_point deadline) {
         std::lock_guard<std::mutex> lock(py_client_->session_mutex_);
         const auto snapshot = py_client_->get_sessions_.at(key);
+        const auto& query_result = snapshot;
         py_client_->get_sessions_.erase(key);
         py_client_->get_sessions_.emplace(
             key,
@@ -894,13 +997,15 @@ TEST_F(RealClientLeasePrefetchTest,
             } else {
                 std::lock_guard<std::mutex> lock(py_client_->session_mutex_);
                 const auto snapshot = py_client_->get_sessions_.at(keys[0]);
-                auto replicas = snapshot.replicas;
+                const auto& query_result = snapshot;
+                auto replicas = query_result.replicas;
                 replicas[0].get_dfs_descriptor().offset += 4096;
                 py_client_->get_sessions_.erase(keys[0]);
                 py_client_->get_sessions_.emplace(
                     keys[0],
-                    QueryResult(std::move(replicas), snapshot.lease_timeout,
-                                snapshot.object_checksum));
+                    QueryResult(std::move(replicas), query_result.lease_timeout,
+                                query_result.object_checksum,
+                                query_result.resolved_tenant_id));
             }
         }));
         EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),

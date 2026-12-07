@@ -16,6 +16,23 @@
 
 namespace mooncake {
 
+// DEFAULT preserves the existing Master statistics and DFS access tracking.
+enum class ReadSourcePolicy : uint8_t {
+    DEFAULT = 0,
+    MEMORY_ONLY = 1,
+    DFS_ONLY = 2,
+};
+
+constexpr bool IsValidReadSourcePolicy(ReadSourcePolicy policy) {
+    switch (policy) {
+        case ReadSourcePolicy::DEFAULT:
+        case ReadSourcePolicy::MEMORY_ONLY:
+        case ReadSourcePolicy::DFS_ONLY:
+            return true;
+    }
+    return false;
+}
+
 template <typename T>
 using WeightRpcResult =
     tl::expected<tl::expected<T, WeightManagementError>, ErrorCode>;

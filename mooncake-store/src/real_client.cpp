@@ -107,15 +107,13 @@ DEFINE_int32(http_port, 9300,
 
 namespace mooncake {
 
-using l4::NextDfsReadTraceId;
-using l4::DirectSourceForReplica;
-using l4::CompatibleSessionCacheRefresh;
-using l4::SameGetSessionSnapshot;
 using l4::AlignUp;
+using l4::CompatibleSessionCacheRefresh;
 using l4::DetachPrefetchedSessionBuffer;
+using l4::DirectSourceForReplica;
 using l4::FilterQueryResult;
-using l4::SelectSessionReplica;
-
+using l4::NextDfsReadTraceId;
+using l4::SameGetSessionSnapshot;
 
 namespace {
 UUID DfsSessionEpoch(const std::vector<Replica::Descriptor> &replicas) {
@@ -595,6 +593,29 @@ inline const Replica::Descriptor *SelectCompleteMemoryReplica(
     return first_memory;
 }
 
+const Replica::Descriptor *SelectMemoryOrDfsReplica(
+    const std::vector<Replica::Descriptor> &replicas,
+    const std::unordered_set<std::string> &local_endpoints, bool allow_memory,
+    bool allow_dfs) {
+    if (allow_memory) {
+        if (const auto *memory =
+                SelectCompleteMemoryReplica(replicas, local_endpoints)) {
+            return memory;
+        }
+    }
+
+    if (!allow_dfs) {
+        return nullptr;
+    }
+    for (const auto &replica : replicas) {
+        if (replica.status == ReplicaStatus::COMPLETE &&
+            replica.is_dfs_replica()) {
+            return &replica;
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 namespace l4 {
@@ -602,17 +623,11 @@ namespace l4 {
 const Replica::Descriptor *SelectSessionReplica(
     const std::vector<Replica::Descriptor> &replicas,
     const std::unordered_set<std::string> &local_endpoints, bool allow_dfs) {
-    if (const auto *memory =
-            SelectCompleteMemoryReplica(replicas, local_endpoints)) {
-        return memory;
+    if (const auto *replica = SelectMemoryOrDfsReplica(
+            replicas, local_endpoints, /*allow_memory=*/true, allow_dfs)) {
+        return replica;
     }
 
-    for (const auto &replica : replicas) {
-        if (allow_dfs && replica.status == ReplicaStatus::COMPLETE &&
-            replica.is_dfs_replica()) {
-            return &replica;
-        }
-    }
     for (const auto &replica : replicas) {
         if (replica.status == ReplicaStatus::COMPLETE &&
             (replica.is_local_disk_replica() || replica.is_disk_replica())) {
@@ -624,6 +639,20 @@ const Replica::Descriptor *SelectSessionReplica(
 
 
 }  // namespace l4
+
+const Replica::Descriptor *RealClient::SelectSessionReplica(
+    const std::vector<Replica::Descriptor> &replicas,
+    const std::unordered_set<std::string> &local_endpoints,
+    ReadSourcePolicy source_policy) const {
+    const bool allow_dfs = client_->DfsReadAllowed();
+    if (source_policy == ReadSourcePolicy::DEFAULT) {
+        return l4::SelectSessionReplica(replicas, local_endpoints, allow_dfs);
+    }
+
+    return SelectMemoryOrDfsReplica(
+        replicas, local_endpoints, source_policy != ReadSourcePolicy::DFS_ONLY,
+        allow_dfs && source_policy != ReadSourcePolicy::MEMORY_ONLY);
+}
 
 namespace {
 
@@ -7490,6 +7519,11 @@ std::vector<int> RealClient::batch_get_session_start(
 GetSessionStartResult
 RealClient::batch_get_session_start_with_sources(
     const std::vector<std::string> &keys) {
+    return batch_get_session_start_with_policy(keys, ReadSourcePolicy::DEFAULT);
+}
+
+GetSessionStartResult RealClient::batch_get_session_start_with_policy(
+    const std::vector<std::string> &keys, ReadSourcePolicy source_policy) {
     GetSessionStartResult result{
         std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS))),
@@ -7498,9 +7532,21 @@ RealClient::batch_get_session_start_with_sources(
         LOG(ERROR) << "Client is not initialized";
         return result;
     }
-    if (keys.empty()) return result;
+    if (keys.empty() || !IsValidReadSourcePolicy(source_policy)) {
+        return result;
+    }
 
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results =
+        client_->BatchQuery(keys, client_->tenant_id(), source_policy);
+    return StartGetSessions(keys, source_policy, query_results);
+}
+
+GetSessionStartResult RealClient::StartGetSessions(
+    const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
+    const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results) {
+    GetSessionStartResult result{
+        std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)),
+        std::vector<std::string>(keys.size(), "unknown"), false};
     if (query_results.size() != keys.size()) {
         LOG(ERROR) << "Session query result size mismatch: expected="
                    << keys.size() << ", got=" << query_results.size();
@@ -7546,8 +7592,7 @@ RealClient::batch_get_session_start_with_sources(
         }
 
         const auto *replica = SelectSessionReplica(
-            query_result.replicas, local_endpoints,
-            client_->DfsReadAllowed());
+            query_result.replicas, local_endpoints, source_policy);
         if (!replica) {
             result.all_memory = false;
             LOG(ERROR) << "No supported complete session replica for key: "
@@ -7670,17 +7715,22 @@ RealClient::prepare_session_range_read_requests(
         if (session_it == get_sessions_.end()) {
             continue;
         }
-        if (session_it->second.replicas.empty() ||
-            (!StoreHcaAffinityEnabled() && session_it->second.replicas.size() != 1)) {
+        const auto &query_result = session_it->second;
+        if (query_result.replicas.empty() ||
+            (!StoreHcaAffinityEnabled() && query_result.replicas.size() != 1)) {
             results[i] = static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
             continue;
         }
 
-        const auto &replica = session_it->second.replicas.front();
+        const auto &replica = query_result.replicas.front();
+        if (replica.is_dfs_replica() && !client_->DfsReadAllowed()) {
+            results[i] = toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            continue;
+        }
         if (context.record_access) {
             context.access_sources[i] = DirectSourceForReplica(replica);
         }
-        if (session_it->second.IsLeaseExpired(now)) {
+        if (query_result.IsLeaseExpired(now)) {
             if (context.record_access) {
                 const std::string source = DirectSourceForReplica(replica);
                 if (source != "unknown") {
@@ -7733,11 +7783,11 @@ RealClient::prepare_session_range_read_requests(
 
         results[i] = 0;
         requests.push_back(SessionRangeReadRequest{
-            keys[i], i, replica, session_it->second,
+            keys[i], i, replica, query_result,
             std::vector<void *>(buffers.begin(), buffers.end()),
             std::vector<size_t>(sizes.begin(), sizes.end()),
             std::vector<size_t>(offsets.begin(), offsets.end()),
-            session_it->second.lease_timeout});
+            query_result.lease_timeout});
     }
     for (auto &request : requests) {
         request.transferred_bytes = std::accumulate(request.sizes.begin(), request.sizes.end(), size_t{0});
@@ -8190,33 +8240,6 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     if (!validate_session_range_batch_arguments(keys, all_buffers, all_sizes,
                                                 all_src_offsets)) {
         return results;
-    }
-
-    // Re-select only captured DFS sessions after DFS is disabled. Other
-    // media retain the admitted snapshot and its original lease.
-    if (!client_->DfsReadAllowed()) {
-        std::vector<std::string> dfs_keys;
-        std::vector<size_t> dfs_indices;
-        {
-            std::lock_guard<std::mutex> lock(session_mutex_);
-            for (size_t i = 0; i < keys.size(); ++i) {
-                auto it = get_sessions_.find(keys[i]);
-                if (it != get_sessions_.end() && !it->second.replicas.empty() &&
-                    it->second.replicas.front().is_dfs_replica()) {
-                    dfs_keys.push_back(keys[i]);
-                    dfs_indices.push_back(i);
-                }
-            }
-        }
-        if (!dfs_keys.empty()) {
-            const auto reselected = batch_get_session_start(dfs_keys);
-            if (reselected.size() != dfs_keys.size()) {
-                return std::vector<int>(keys.size(), static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR)));
-            }
-            for (size_t i = 0; i < reselected.size(); ++i) {
-                if (reselected[i] != 0) results[dfs_indices[i]] = reselected[i];
-            }
-        }
     }
 
     SessionRangeReadContext context;

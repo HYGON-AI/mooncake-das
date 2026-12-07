@@ -89,6 +89,11 @@ struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaListWithPolicy> {
+    static constexpr const char* value = "BatchGetReplicaListWithPolicy";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::PutStart> {
     static constexpr const char* value = "PutStart";
 };
@@ -773,20 +778,29 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys) {
-    return BatchGetReplicaList(object_keys, tenant_id_.value());
+MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
+                                  ReadSourcePolicy policy) {
+    return BatchGetReplicaList(object_keys, tenant_id_.value(), policy);
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
-                                  const std::string& tenant_id) {
+                                  const std::string& tenant_id,
+                                  ReadSourcePolicy policy) {
     ScopedVLogTimer timer(1, "MasterClient::BatchGetReplicaList");
     timer.LogRequest("keys_count=", object_keys.size(),
                      ", tenant_id=", tenant_id);
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
-                                   GetReplicaListResponse>(
-        object_keys.size(), object_keys, tenant_id);
+    auto result =
+        policy == ReadSourcePolicy::DEFAULT
+            ? invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
+                               GetReplicaListResponse>(object_keys.size(),
+                                                       object_keys, tenant_id)
+            : invoke_batch_rpc<
+                  &WrappedMasterService::BatchGetReplicaListWithPolicy,
+                  GetReplicaListResponse>(object_keys.size(), object_keys,
+                                          tenant_id,
+                                          static_cast<uint8_t>(policy));
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }

@@ -3805,16 +3805,19 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "batch_get_session_refresh",
             [](MooncakeStorePyWrapper &self,
-               const std::vector<std::string> &keys) {
+               const std::vector<std::string> &keys, uint8_t read_policy) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_refresh(keys);
+                return self.store_->batch_get_session_refresh(
+                    keys, static_cast<mooncake::ReadSourcePolicy>(read_policy));
             },
-            py::arg("keys"),
-            "Refresh leases for active get sessions while preserving cached "
+            py::arg("keys"), py::arg("read_policy") = 0,
+            "Refresh active sessions with policy 0 (default), 1 (memory only), "
+            "or 2 (DFS only). The caller must supply its policy on every "
+            "refresh; it is not inherited from start. Preserve cached "
             "session objects; incompatible refreshed replicas fail and "
             "invalidate that session. Expiry returns "
             "SESSION_REFRESH_QUERY_LEASE_EXPIRED (-70703) before selection or "
@@ -3837,6 +3840,27 @@ PYBIND11_MODULE(_store, m) {
             py::arg("keys"),
             "Start get sessions and return each result with its selected "
             "source; expired queries return SESSION_START_LEASE_EXPIRED (-70702).")
+        .def(
+            "batch_get_session_start_with_policy",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys, uint8_t read_policy) {
+                if (!self.is_client_initialized()) {
+                    return std::make_pair(
+                        std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)),
+                        std::vector<std::string>(keys.size(), "unknown"));
+                }
+                py::gil_scoped_release release;
+                auto result = self.store_->batch_get_session_start_with_policy(
+                    keys, static_cast<mooncake::ReadSourcePolicy>(read_policy));
+                return std::make_pair(std::move(result.codes),
+                                      std::move(result.sources));
+            },
+            py::arg("keys"), py::arg("read_policy"),
+            "Start get sessions with a source policy: 0 for default selection, "
+            "1 for memory only, or 2 for DFS only. "
+            "Returns per-key status codes and selected sources. "
+            "The caller must serialize "
+            "start, range reads and end for overlapping keys on one Client.")
         .def(
             "batch_get_session_prefetch",
             [](MooncakeStorePyWrapper &self,

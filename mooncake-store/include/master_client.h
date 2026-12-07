@@ -255,10 +255,12 @@ class MasterClient {
      * @return ErrorCode indicating success/failure
      */
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-    BatchGetReplicaList(const std::vector<std::string>& object_keys);
+    BatchGetReplicaList(const std::vector<std::string>& object_keys,
+                        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& object_keys,
-                        const std::string& tenant_id);
+                        const std::string& tenant_id,
+                        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     /**
      * @brief Read-only variants of GetReplicaList / BatchGetReplicaList.

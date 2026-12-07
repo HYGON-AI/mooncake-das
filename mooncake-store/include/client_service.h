@@ -322,10 +322,12 @@ class Client {
      * timeouts
      */
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
-        const std::vector<std::string>& object_keys);
+        const std::vector<std::string>& object_keys,
+        ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
         const std::vector<std::string>& object_keys,
-        const std::string& tenant_id);
+        const std::string& tenant_id,
+        ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
 
     /**
      * @brief Read-only variant of BatchQuery(); see QueryReadOnly() for the

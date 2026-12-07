@@ -518,7 +518,8 @@ class MasterService {
      */
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& keys,
-                        const TenantId& tenant_id);
+                        const TenantId& tenant_id,
+                        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     /**
      * @brief Read-only batch replica list query for admin use.
@@ -2158,12 +2159,15 @@ class MasterService {
     // What ExistKey answers for an object: whether it has a replica to read,
     // granting it a read lease if it does and `grant_lease` is set.
     bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease) const;
+    void UpdateDfsAccess(const std::string& key,
+                         const std::vector<Replica::Descriptor>& replicas);
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.
     auto ReadReplicaList(const TenantId& tenant_id, const std::string& key,
                          const ObjectMetadata& metadata,
-                         ReadFollowUps& follow_ups)
+                         ReadFollowUps& follow_ups,
+                         ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
     // An admin read of an object, which leaves it as it is.
     auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const

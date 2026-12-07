@@ -327,11 +327,16 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys) override;
 
     std::vector<int> batch_get_session_refresh(
-        const std::vector<std::string> &keys) override;
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT) override;
 
     GetSessionStartResult
     batch_get_session_start_with_sources(
         const std::vector<std::string> &keys) override;
+
+    GetSessionStartResult batch_get_session_start_with_policy(
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy source_policy) override;
 
     bool all_get_sessions_memory(
         const std::vector<std::string> &keys) const override;
@@ -1547,6 +1552,13 @@ class RealClient : public PyClient {
     std::vector<int> PrefetchSessionKeys(
         const std::vector<std::string> &keys,
         const std::vector<size_t> *request_ids);
+    GetSessionStartResult StartGetSessions(
+        const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
+        const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results);
+    const Replica::Descriptor *SelectSessionReplica(
+        const std::vector<Replica::Descriptor> &replicas,
+        const std::unordered_set<std::string> &local_endpoints,
+        ReadSourcePolicy source_policy) const;
     // Called while session_mutex_ is held; detached owners stay in the caller.
     void CollectOrphanedDfsPrefetchBuffers(
         bool prefetch_cache_enabled, SessionRangeReadContext &context,

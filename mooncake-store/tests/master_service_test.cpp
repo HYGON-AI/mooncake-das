@@ -5783,6 +5783,48 @@ TEST_F(MasterServiceTest, DfsGetMetricsFollowFirstReadableReplica) {
         EXPECT_EQ(after_mixed.file_bytes, baseline.file_bytes);
         EXPECT_EQ(after_mixed.valid_gets, baseline.valid_gets + 3);
         EXPECT_EQ(after_mixed.total_gets, baseline.total_gets + 7);
+
+        // Promotion can append MEMORY after an existing DFS replica. The
+        // default policy retains the first-readable Master statistics.
+        {
+            std::shared_lock state_lock(
+                MasterServiceTestPeer::MasterStateMutex(service));
+            auto object = MasterServiceTestPeer::WriteObject(
+                service, {TenantId::Default(), "dfs_metrics_mixed"});
+            ASSERT_TRUE(object);
+            auto replicas = object->metadata().MutablePart(0).replicas();
+            ASSERT_EQ(replicas.size(), 2u);
+            ASSERT_TRUE(replicas[0].is_memory_replica());
+            ASSERT_TRUE(replicas[1].is_dfs_replica());
+            std::swap(replicas[0], replicas[1]);
+        }
+        auto explicit_default = service.BatchGetReplicaList(
+            {"dfs_metrics_mixed"}, TenantId::Default(),
+            ReadSourcePolicy::DEFAULT);
+        ASSERT_EQ(explicit_default.size(), 1u);
+        ASSERT_TRUE(explicit_default[0]);
+        ASSERT_EQ(explicit_default[0]->replicas.size(), 2u);
+        EXPECT_TRUE(explicit_default[0]->replicas.front().is_dfs_replica());
+        const auto after_policy = capture_metrics();
+        EXPECT_EQ(after_policy.mem_hits, after_mixed.mem_hits);
+        EXPECT_EQ(after_policy.mem_bytes, after_mixed.mem_bytes);
+        EXPECT_EQ(after_policy.dfs_hits, after_mixed.dfs_hits + 1);
+        EXPECT_EQ(after_policy.dfs_bytes, after_mixed.dfs_bytes + kMixedSize);
+        EXPECT_EQ(after_policy.file_hits, after_mixed.file_hits);
+        EXPECT_EQ(after_policy.file_bytes, after_mixed.file_bytes);
+        EXPECT_EQ(after_policy.valid_gets, after_mixed.valid_gets + 1);
+        EXPECT_EQ(after_policy.total_gets, after_mixed.total_gets + 1);
+
+        // Implicit and explicit DEFAULT preserve the same Master statistics.
+        auto legacy = service.BatchGetReplicaList({"dfs_metrics_mixed"},
+                                                  TenantId::Default());
+        ASSERT_EQ(legacy.size(), 1u);
+        ASSERT_TRUE(legacy[0]);
+        const auto after_legacy = capture_metrics();
+        EXPECT_EQ(after_legacy.mem_hits, after_policy.mem_hits);
+        EXPECT_EQ(after_legacy.mem_bytes, after_policy.mem_bytes);
+        EXPECT_EQ(after_legacy.dfs_hits, after_policy.dfs_hits + 1);
+        EXPECT_EQ(after_legacy.dfs_bytes, after_policy.dfs_bytes + kMixedSize);
     }
 
     std::error_code ec;

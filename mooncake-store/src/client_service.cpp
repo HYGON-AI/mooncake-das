@@ -1859,15 +1859,18 @@ tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
 }
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
-    const std::vector<std::string>& object_keys) {
-    return BatchQuery(object_keys, master_client_.tenant_id());
+    const std::vector<std::string>& object_keys,
+    ReadSourcePolicy source_policy) {
+    return BatchQuery(object_keys, master_client_.tenant_id(), source_policy);
 }
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
-    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const std::vector<std::string>& object_keys, const std::string& tenant_id,
+    ReadSourcePolicy source_policy) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
+    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id,
+                                                       source_policy);
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {

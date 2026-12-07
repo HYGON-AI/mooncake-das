@@ -470,9 +470,11 @@ class PyClient {
     }
 
     // Refresh leases for already-active get sessions without starting a new
-    // session or discarding its session-local object cache.
+    // session or discarding its session-local object cache. The caller supplies
+    // the policy on each refresh; it is not inherited from session start.
     virtual std::vector<int> batch_get_session_refresh(
-        const std::vector<std::string> &keys) {
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy = ReadSourcePolicy::DEFAULT) {
         return std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
@@ -480,6 +482,12 @@ class PyClient {
     virtual GetSessionStartResult
     batch_get_session_start_with_sources(const std::vector<std::string> &keys) {
         return {batch_get_session_start(keys),
+                std::vector<std::string>(keys.size(), "unknown"), false};
+    }
+
+    virtual GetSessionStartResult batch_get_session_start_with_policy(
+        const std::vector<std::string> &keys, ReadSourcePolicy) {
+        return {std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED)),
                 std::vector<std::string>(keys.size(), "unknown"), false};
     }
 
