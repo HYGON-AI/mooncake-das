@@ -1023,7 +1023,7 @@ void TransferEngineOperationState::wait_for_completion() {
             {
                 // result_ is shared with concurrent completion paths
                 // (is_completed()/check_task_status() hold mutex_ when they
-                // set it, and the event-driven branch below wraps its
+                // set it, and the event-driven branch above wraps its
                 // set_result_internal() in the same lock). Lock this path
                 // too, or a late completion racing the timeout is a data
                 // race on result_.

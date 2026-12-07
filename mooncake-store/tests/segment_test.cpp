@@ -277,6 +277,31 @@ TEST_F(SegmentTest, MountSegmentSuccess) {
     ValidateMountedSegment(segment_manager, segment, client_id);
 }
 
+TEST_F(SegmentTest, MountRejectsCxlProtocolWhenCxlDisabled) {
+    SegmentManager segment_manager(BufferAllocatorType::OFFSET,
+                                   /*enable_cxl=*/false);
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "cxl_disabled_segment";
+    segment.size = 16 * 1024 * 1024;
+    segment.base = 0x100000000;
+    segment.protocol = "cxl";
+
+    const UUID client_id = generate_uuid();
+    auto segment_access = segment_manager.getSegmentAccess();
+    // Without the shared CXL allocator the buffers of this mount would keep
+    // host addresses while advertising "cxl", so readers would treat them as
+    // CXL offsets. Reject the mount rather than publish them.
+    EXPECT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(HasAllocatorForSegment(segment_manager, segment.id));
+
+    segment.protocol = "tcp";
+    EXPECT_EQ(segment_access.MountSegment(segment, SessionFor(client_id)),
+              ErrorCode::OK);
+    ValidateMountedSegment(segment_manager, segment, client_id);
+}
+
 TEST_F(SegmentTest, MountAndRemountRequireOwnerSession) {
     SegmentManager manager(BufferAllocatorType::OFFSET);
     Segment segment;

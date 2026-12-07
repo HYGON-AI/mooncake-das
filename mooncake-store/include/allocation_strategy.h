@@ -510,7 +510,25 @@ class RandomAllocationStrategy : public AllocationStrategy {
              ++draw) {
             start_idx = randomIndex(names.size());
         }
-        return start_idx;
+        if (allocator_manager.isServing(names[start_idx])) {
+            return start_idx;
+        }
+        // Every draw landed on a non-serving segment, which happens when most
+        // segments are unavailable at once (for example after a mass client
+        // heartbeat timeout). Scanning forward from the last draw would hand
+        // almost every allocation to the serving segment right after the run,
+        // so pick the start uniformly among the serving names instead.
+        const std::vector<std::string> serving_names =
+            allocator_manager.getServingNames();
+        if (serving_names.empty()) {
+            return start_idx;
+        }
+        const std::string& chosen =
+            serving_names[randomIndex(serving_names.size())];
+        const auto it = std::find(names.begin(), names.end(), chosen);
+        return it == names.end()
+                   ? start_idx
+                   : static_cast<size_t>(std::distance(names.begin(), it));
     }
 
    private:

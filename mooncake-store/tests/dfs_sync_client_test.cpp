@@ -26,6 +26,10 @@
 
 namespace mooncake::test {
 
+// Fails every WriteAt from the Nth call on, so the asynchronous revoke path can
+// be exercised and a retry of the failed object cannot accidentally succeed.
+// The fixture keeps the private data-plane extension off, so one physical call
+// is one object write.
 class FailingPosixFsAdapter : public PosixFsAdapter {
    public:
     int WriteCalls() const { return write_calls_.load(); }
@@ -74,6 +78,12 @@ class DfsSyncClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_DFS_EVICTION_ENABLED", "0");
         SetEnv("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
         SetEnv("MOONCAKE_DFS_SINGLE_TENANT", "true");
+        // The fault-injection tests count adapter calls, which is one call per
+        // object only on the baseline write path. A private data-plane
+        // extension may merge adjacent objects into a single call, so disable
+        // it for this process instead of restoring it after each test: the
+        // provider reads its configuration once, when it is first loaded.
+        ::setenv("MOONCAKE_ENABLE_EXT", "0", 1);
 
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
         writer_ = CreateClient("127.0.0.1:18101");

@@ -21,7 +21,9 @@
 //
 // Copy, move, assignment, and heap allocation are deleted so views rely on
 // C++17/20 guaranteed copy elision at call boundaries and cannot be stored in
-// containers, class members, or asynchronous callbacks.
+// containers or asynchronous callbacks. A view can still be a member of an
+// aggregate that happens to be constructed in place from a factory result,
+// such as eviction::Candidate.
 
 #include <cstddef>
 #include <string>

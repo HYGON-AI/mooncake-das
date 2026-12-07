@@ -245,6 +245,61 @@ TEST_F(AllocationStrategyTest, SuspectedRegistrationIsSkipped) {
     }
 }
 
+// With most segments unavailable at once (for example after a mass heartbeat
+// timeout), the sampled start must not always fall on the serving segment that
+// directly follows the unavailable run.
+TEST(AllocationStrategyFallbackTest, UnavailableRunKeepsServingStartUniform) {
+    const auto initial = ClientLivenessRecord::TimePoint{};
+    auto suspected =
+        std::make_shared<ClientLivenessRecord>(generate_uuid(), initial);
+    ASSERT_EQ(
+        suspected->Evaluate(initial + std::chrono::seconds(1),
+                            std::chrono::seconds(1), std::chrono::seconds(10)),
+        ClientLivenessTransition::BECAME_SUSPECTED);
+
+    AllocatorManager allocator_manager;
+    constexpr size_t kUnavailable = 256;
+    constexpr size_t kSegmentSize = 4 * MiB;
+    for (size_t i = 0; i < kUnavailable; ++i) {
+        const auto name = "down" + std::to_string(i);
+        // These registrations never hand out a buffer, so a stub keeps the
+        // run cheap; a real offset allocator reserves its capacity per segment.
+        allocator_manager.addAllocator(
+            name, std::make_shared<DummyBufferAllocator>(name, name),
+            suspected);
+    }
+    // Two serving segments sit right after the run, so a forward scan from a
+    // sampled non-serving index almost always reaches served0 first.
+    for (size_t i = 0; i < 2; ++i) {
+        const auto name = "served" + std::to_string(i);
+        allocator_manager.addAllocator(
+            name, std::make_shared<OffsetBufferAllocator>(
+                      name, 0x200000000ULL + i * kSegmentSize, kSegmentSize,
+                      name, "tcp"));
+    }
+
+    RandomAllocationStrategy strategy;
+    std::array<size_t, 2> picks{0, 0};
+    constexpr size_t kTrials = 200;
+    for (size_t trial = 0; trial < kTrials; ++trial) {
+        auto result = strategy.Allocate(allocator_manager, 1024, 1, {}, {});
+        ASSERT_TRUE(result.has_value());
+        ASSERT_EQ(result->size(), 1u);
+        const auto descriptor = (*result)[0].get_descriptor();
+        const std::string& endpoint =
+            descriptor.get_memory_descriptor()
+                .buffer_descriptor.transport_endpoint_;
+        ASSERT_TRUE(endpoint == "served0" || endpoint == "served1")
+            << endpoint;
+        ++picks[endpoint == "served0" ? 0 : 1];
+    }
+    // A forward scan from the last non-serving sample picks served1 only when
+    // that sample happened to be its index (~6% of trials with 17 draws), so
+    // both bounds fail loudly if the fallback regresses to a plain scan.
+    EXPECT_GT(picks[0], kTrials / 3);
+    EXPECT_GT(picks[1], kTrials / 3);
+}
+
 // Test preferred segment allocation when available
 TEST_P(AllocationStrategyParameterizedTest, PreferredSegmentAllocation) {
     auto allocator1 = CreateTestAllocator("segment1", 0);

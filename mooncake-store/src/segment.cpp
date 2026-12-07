@@ -173,6 +173,18 @@ ErrorCode ScopedSegmentAccess::MountSegment(
     if (segment.locality && segment.locality->numa_node < 0) {
         return ErrorCode::INVALID_PARAMS;
     }
+    // A "cxl" mount only makes sense through the shared CXL allocator, which
+    // converts every buffer it hands out to a CXL offset (change_to_cxl).
+    // Without it the mount would fall through to the normal allocator, whose
+    // buffers keep client-mapped absolute addresses while still advertising
+    // protocol "cxl"; readers would then add DEFAULT_CXL_BASE to an address
+    // that is already absolute. Reject the mount instead of publishing it.
+    if (!segment_manager_->enable_cxl_ && segment.protocol == "cxl") {
+        LOG(ERROR) << "client_id=" << client_id
+                   << ", segment_name=" << segment.name
+                   << ", error=cxl_mount_with_cxl_disabled";
+        return ErrorCode::INVALID_PARAMS;
+    }
     const auto indexed_name =
         segment_manager_->segment_id_by_name_.find(segment.name);
     if (indexed_name != segment_manager_->segment_id_by_name_.end()) {

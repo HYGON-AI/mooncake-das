@@ -34,6 +34,31 @@ LiveAllocation ToLiveAllocation(uintptr_t base,
     return {descriptor.buffer_address_ - base, descriptor.size_};
 }
 
+// Supplies a protocol and endpoint for descriptor-restored buffers without
+// accounting an allocation: the buffer has no allocation record to release,
+// so a real allocator would underflow its usage counters on destruction.
+class ProtocolOnlyAllocator final : public BufferAllocatorBase {
+   public:
+    ProtocolOnlyAllocator(std::string protocol, std::string endpoint)
+        : protocol_(std::move(protocol)), endpoint_(std::move(endpoint)) {}
+
+    std::unique_ptr<AllocatedBuffer> allocate(size_t) override {
+        return nullptr;
+    }
+    void deallocate(AllocatedBuffer*) override {}
+    size_t capacity() const override { return 0; }
+    size_t size() const override { return 0; }
+    uintptr_t base() const override { return 0; }
+    std::string getSegmentName() const override { return "seg"; }
+    std::string getTransportEndpoint() const override { return endpoint_; }
+    std::string getTransportProtocol() const override { return protocol_; }
+    size_t getLargestFreeRegion() const override { return 0; }
+
+   private:
+    std::string protocol_;
+    std::string endpoint_;
+};
+
 }  // namespace
 
 // Test fixture for BufferAllocator tests
@@ -742,7 +767,10 @@ TEST(BufferProtocolTest, MountedProtocolsAvoidPerBufferProtocolAllocation) {
     constexpr uintptr_t kBase = 0x1C0000000ULL;
     constexpr size_t kCapacity = 16 * 1024 * 1024;
 
-    for (const auto* protocol : {"tcp", "rdma", "nvlink", "cxl"}) {
+    // "cxl" is deliberately absent: a mount may only advertise it through the
+    // shared CXL allocator, whose buffers are converted to CXL offsets. A
+    // normal allocator mounted as "cxl" is rejected by the master.
+    for (const auto* protocol : {"tcp", "rdma", "nvlink"}) {
         SCOPED_TRACE(protocol);
         for (auto type :
              {BufferAllocatorType::CACHELIB, BufferAllocatorType::OFFSET}) {
@@ -760,24 +788,22 @@ TEST(BufferProtocolTest, MountedProtocolsAvoidPerBufferProtocolAllocation) {
     }
 
     // Restoring a descriptor whose protocol matches the allocator avoids an
-    // override allocation; CXL and mismatched descriptors retain one.
-    auto rdma_allocator =
-        CreateBufferAllocator(BufferAllocatorType::OFFSET, "rdma-seg", kBase,
-                              kCapacity, "rdma-endpoint", "rdma");
-    ASSERT_TRUE(rdma_allocator.has_value());
+    // override allocation; mismatched descriptors retain one.
+    std::shared_ptr<BufferAllocatorBase> rdma_allocator =
+        std::make_shared<ProtocolOnlyAllocator>("rdma", "rdma-endpoint");
     AllocatedBuffer::Descriptor matching{};
     matching.size_ = 1024;
     matching.buffer_address_ = kBase;
     matching.protocol_ = "rdma";
     matching.transport_endpoint_ = "rdma-endpoint";
-    AllocatedBuffer matching_buf(*rdma_allocator, matching);
+    AllocatedBuffer matching_buf(rdma_allocator, matching);
     EXPECT_FALSE(
         test::AllocatedBufferTestPeer::HasProtocolOverride(matching_buf));
     EXPECT_EQ(matching_buf.get_descriptor().protocol_, "rdma");
 
     AllocatedBuffer::Descriptor mismatched = matching;
     mismatched.protocol_ = "nvmeof";
-    AllocatedBuffer mismatched_buf(*rdma_allocator, mismatched);
+    AllocatedBuffer mismatched_buf(rdma_allocator, mismatched);
     EXPECT_TRUE(
         test::AllocatedBufferTestPeer::HasProtocolOverride(mismatched_buf));
     EXPECT_EQ(mismatched_buf.get_descriptor().protocol_, "nvmeof");
