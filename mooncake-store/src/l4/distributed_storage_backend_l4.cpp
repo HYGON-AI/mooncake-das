@@ -220,6 +220,11 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
                     }
                     return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
                 }
+                if (op == MOONCAKE_EXT_IO_READ && direct_io &&
+                    result.error() == ErrorCode::FILE_INVALID_BUFFER) {
+                    *error_code = EFAULT;
+                    return MOONCAKE_EXT_STATUS_IO_ERROR;
+                }
                 *error_code = result.error() == ErrorCode::FILE_NOT_FOUND
                                   ? ENOENT
                                   : 0;
@@ -1428,6 +1433,36 @@ void DistributedStorageBackend::ExecuteReadTask(
     ExecuteSingleReadTask(task, requests, results);
 }
 
+tl::expected<DistributedStorageBackend::ResolvedTarget, ErrorCode>
+DistributedStorageBackend::ResolveBufferedReadFallback(
+    const DfsReadRequest& request) {
+    auto target = ResolveTarget(request.descriptor, request.key,
+                                /*for_read=*/true, /*prefer_direct=*/false);
+    if (target) {
+        LOG_FIRST_N(WARNING, 1)
+            << "DFS direct read returned EFAULT; retrying with buffered I/O";
+    }
+    return target;
+}
+
+tl::expected<size_t, ErrorCode> DistributedStorageBackend::ReadTaskAt(
+    const ReadTask& task, const DfsReadRequest& request, iovec* iov,
+    int iovcnt, int64_t offset) {
+    if (!task.direct_read) {
+        return fs_adapter_->ReadAt(task.target.fd, iov, iovcnt, offset);
+    }
+    auto direct = fs_adapter_->DirectReadAt(task.target.fd, iov, iovcnt, offset);
+    if (direct || direct.error() != ErrorCode::FILE_INVALID_BUFFER ||
+        distributed_config_.fs_adapter_type != "posix") {
+        return direct;
+    }
+    // O_DIRECT may reject an otherwise writable accelerator host mapping.
+    // Let the kernel validate the same destination on the buffered path.
+    auto target = ResolveBufferedReadFallback(request);
+    if (!target) return tl::make_unexpected(target.error());
+    return fs_adapter_->ReadAt(target->fd, iov, iovcnt, offset);
+}
+
 void DistributedStorageBackend::ExecuteSingleReadTask(
     const ReadTask& task, const std::vector<DfsReadRequest>& requests,
     std::vector<tl::expected<void, ErrorCode>>& results) {
@@ -1478,15 +1513,9 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
              j < iovs.size() && pending.size() < kMaxIovPerSyscall; ++j) {
             pending.push_back(iovs[j]);
         }
-        auto read_result = task.direct_read
-                               ? fs_adapter_->DirectReadAt(
-                                     task.target.fd, pending.data(),
-                                     static_cast<int>(pending.size()),
-                                     static_cast<int64_t>(entry.value_offset + done))
-                               : fs_adapter_->ReadAt(
-                                     task.target.fd, pending.data(),
-                                     static_cast<int>(pending.size()),
-                                     static_cast<int64_t>(entry.value_offset + done));
+        auto read_result = ReadTaskAt(
+            task, request, pending.data(), static_cast<int>(pending.size()),
+            static_cast<int64_t>(entry.value_offset + done));
         if (!read_result) {
             error = read_result.error();
             break;
@@ -1617,11 +1646,10 @@ void DistributedStorageBackend::ExecuteReadTasks(
         });
         return;
     }
-    // Only a shape/availability rejection is rerun on the baseline path. A
-    // real I/O error is final: retrying it would repeat the same failed
-    // adapter operation. The public executor synthesizes only the error codes
-    // needed to preserve baseline mappings.
+    // Shape/availability rejections use the baseline path. EFAULT from
+    // direct I/O changes the read mode for the affected requests.
     std::vector<size_t> fallback;
+    std::vector<size_t> buffered_fallback;
     for (size_t i = 0; i < io_results.size(); ++i) {
         const auto& task = tasks[task_indices[i]];
         const bool ok =
@@ -1636,6 +1664,12 @@ void DistributedStorageBackend::ExecuteReadTasks(
             fallback.push_back(i);
             continue;
         }
+        if (task.direct_read &&
+            io_results[i].status == MOONCAKE_EXT_STATUS_IO_ERROR &&
+            io_results[i].error_code == EFAULT) {
+            buffered_fallback.push_back(i);
+            continue;
+        }
         results[task.entries.front().request_index] = tl::make_unexpected(
             MapExtReadFailure(io_results[i].status, io_results[i].error_code));
     }
@@ -1645,6 +1679,18 @@ void DistributedStorageBackend::ExecuteReadTasks(
             ExecuteReadTask(tasks[task_indices[fallback[k]]], requests, results);
         });
     }
+    RunParallel(buffered_fallback.size(), kFallbackThreads, [&](size_t k) {
+        auto task = tasks[task_indices[buffered_fallback[k]]];
+        const size_t index = task.entries.front().request_index;
+        auto target = ResolveBufferedReadFallback(requests[index]);
+        if (!target) {
+            results[index] = tl::make_unexpected(target.error());
+            return;
+        }
+        task.target = std::move(*target);
+        task.direct_read = false;
+        ExecuteReadTask(task, requests, results);
+    });
 }
 
 ErrorCode DistributedStorageBackend::AcquireInflightReadUntil(

@@ -581,6 +581,9 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
     } while (ret < 0 && errno == EINTR);
     if (ret < 0) {
         const int saved_errno = errno;
+        if (saved_errno == EFAULT) {
+            return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
+        }
         return tl::make_unexpected(saved_errno == ENOENT
                                        ? ErrorCode::FILE_NOT_FOUND
                                        : ErrorCode::FILE_READ_FAIL);
