@@ -33,7 +33,7 @@ if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
             exit 1
         fi
     done
-    REQUIRE_ABI_SMOKE=1 EXPECT_PROVIDERS=all bash private/verify_release.sh "${PRIVATE_EXT_DIR}"
+    REQUIRE_ABI_SMOKE=1 EXPECT_PROVIDERS=all bash "${PRIVATE_EXT_DIR}/verify_release.sh" "${PRIVATE_EXT_DIR}"
 fi
 
 # Ensure LD_LIBRARY_PATH includes /usr/local/lib

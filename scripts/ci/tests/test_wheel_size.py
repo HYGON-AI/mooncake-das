@@ -221,6 +221,31 @@ patchelf() { printf '%s\n' "$TEST_STORE_NEEDED"; }
         self.assertFalse(old_wheel.exists())
         self.assertTrue(build_log.exists())
 
+    def test_private_release_gate_runs_from_plugins(self):
+        plugins = self.directory / "plugins"
+        plugins.mkdir()
+        for artifact in (
+            "libmooncake_dfe.so.1",
+            "libmooncake_ahe.so.1",
+            "mc_copy_kernel.co",
+        ):
+            (plugins / artifact).write_bytes(b"stub")
+        (plugins / "verify_release.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "release gate args: %s %s\\n" "$1" "$REQUIRE_ABI_SMOKE"\n'
+        )
+
+        result = self.run_block(
+            script_block(
+                'echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"',
+                "# Ensure LD_LIBRARY_PATH includes /usr/local/lib",
+            ),
+            BUNDLE_PRIVATE_EXT="1",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("release gate args:", result.stdout)
+        self.assertIn("REQUIRE_ABI_SMOKE=1", result.stdout)
+
     def test_empty_output_is_rejected(self):
         result = self.check_size()
         self.assertNotEqual(result.returncode, 0)

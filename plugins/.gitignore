@@ -4,3 +4,4 @@
 !libmooncake_dfe.so.1
 !libmooncake_ahe.so.1
 !mc_copy_kernel.co
+!verify_release.sh

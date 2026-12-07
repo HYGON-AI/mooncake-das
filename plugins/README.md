@@ -1,11 +1,11 @@
 # Private Mooncake wheel
 
-Stage these three Linux binaries next to this file in the private Mooncake
-checkout:
+Stage these files next to this README in the private Mooncake checkout:
 
 - `libmooncake_dfe.so.1`
 - `libmooncake_ahe.so.1`
 - `mc_copy_kernel.co`
+- `verify_release.sh` (release gate invoked by the wheel build)
 
 Build the providers against this checkout's Store ABI headers in the target
 Linux/HIP build environment. From the root of the transition branch:
@@ -35,7 +35,7 @@ Set `MOONCAKE_ENABLE_EXT=0` before starting Mooncake to run the baseline.
 ## What the release gate does and does not cover
 
 `BUNDLE_PRIVATE_EXT=1 bash scripts/build_wheel.sh ...` runs
-`private/verify_release.sh` over `plugins/` before packaging
+`plugins/verify_release.sh` over `plugins/` before packaging
 (`REQUIRE_ABI_SMOKE=1 EXPECT_PROVIDERS=all`). The gate fails on file layout,
 architecture, exported symbols, the DFE/AHE dependency boundary, an
 unresolvable `ldd` dependency, a failed ABI handshake, and the DFE
