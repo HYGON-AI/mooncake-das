@@ -19,7 +19,17 @@ class AheProvider {
    public:
     static AheProvider& Instance();
 
+    /** H2D copy capability. Independent of mapped allocation. */
     bool available() const { return ext_ != nullptr; }
+    /**
+     * Optional mapped-buffer allocation capability. A provider may implement
+     * the copy contract without it, and a mapped failure never disables
+     * `available()`.
+     */
+    bool mapped_available() const {
+        return ext_ != nullptr && ext_->alloc_mapped != nullptr &&
+               ext_->free_mapped != nullptr;
+    }
     const std::string& state() const { return state_; }
     const std::string& detail() const { return detail_; }
 

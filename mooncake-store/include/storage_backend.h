@@ -221,6 +221,11 @@ struct FileStorageConfig {
     // Unified pinned+mapped backing shared by DFS read, prefetch and write.
     int64_t unified_buffer_size = 12LL * 1024 * 1024 * 1024;
 
+    // Public unified-buffer admission policy.
+    double prefetch_capacity_ratio = 0.5;
+    int64_t read_protection_chunks = 4;
+    int64_t write_protection_chunks = 1;
+
     // Explicit FileStorage construction uses this captured local wait budget.
     int64_t dfs_read_arena_wait_ms = 10000;
 

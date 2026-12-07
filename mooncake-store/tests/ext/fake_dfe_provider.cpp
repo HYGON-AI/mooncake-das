@@ -18,6 +18,27 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
+int FakeInitialize(void*, const mooncake_ext_env* environment) {
+    if (environment == nullptr || environment->get == nullptr) {
+        return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+    }
+    if (std::getenv("FAKE_DFE_BAD_INIT") != nullptr) {
+        return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+    }
+    // The host must forward its environment getter verbatim: a variable set in
+    // this process has to be visible through the ABI, not just through getenv.
+    const char* seen = environment->get(environment->context, "FAKE_DFE_PROBE");
+    const char* expected = std::getenv("FAKE_DFE_PROBE");
+    if (expected != nullptr &&
+        (seen == nullptr || std::strcmp(seen, expected) != 0)) {
+        return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+    }
+    if (environment->log != nullptr) {
+        environment->log(environment->context, 0, "fake provider initialized");
+    }
+    return MOONCAKE_EXT_STATUS_OK;
+}
+
 int FakeIoBatch(void* /*user_data*/, const mooncake_ext_io_request* requests,
                 mooncake_ext_io_result* results, size_t request_count) {
     for (size_t i = 0; i < request_count; ++i) {
@@ -71,20 +92,6 @@ int FakeSealBucket(void* /*user_data*/, const char* bucket_path) {
                                   : MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
 }
 
-int FakeBufferPolicy(void* /*user_data*/,
-                     const mooncake_ext_buffer_policy_query* query,
-                     mooncake_ext_buffer_policy* result) {
-    if (query == nullptr || result == nullptr) {
-        return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
-    }
-    result->read_min_protection_bytes = 3 * query->read_chunk_bytes;
-    result->write_min_protection_bytes = 2 * query->write_chunk_bytes;
-    result->prefetch_limit_bytes = query->capacity_bytes / 3;
-    result->high_watermark_numerator = 7;
-    result->high_watermark_denominator = 10;
-    return MOONCAKE_EXT_STATUS_OK;
-}
-
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) int
@@ -98,10 +105,12 @@ mooncake_dfe_extension_get(mooncake_dfe_ext* extension) {
         return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
     }
     extension->user_data = nullptr;
+    extension->initialize = std::getenv("FAKE_DFE_NO_INITIALIZE") != nullptr
+                               ? nullptr
+                               : &FakeInitialize;
     extension->io_batch = &FakeIoBatch;
     extension->align_batch_offset = &FakeAlignBatchOffset;
     extension->prepare_bucket_write = &FakePrepareBucketWrite;
     extension->seal_bucket = &FakeSealBucket;
-    extension->buffer_policy = &FakeBufferPolicy;
     return MOONCAKE_EXT_STATUS_OK;
 }

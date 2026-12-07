@@ -50,7 +50,7 @@ echo " Private provider release gate"
 echo " directory: $EXT_DIR"
 echo "============================================================"
 
-echo "[1] 文件布局（期望: $EXPECT_PROVIDERS）"
+echo "[1] 文件布局（期望: ${EXPECT_PROVIDERS}）"
 if [ -f "$EXT_DIR/$DFE" ]; then
     say_ok "$DFE"
 elif [ "$EXPECT_PROVIDERS" = "ahe" ]; then
@@ -172,6 +172,18 @@ if [ -n "${header:-}" ] && need cc; then
 
 #include "mooncake_private_ext_abi.h"
 
+static const char* get_env(void* context, const char* name) {
+    (void)context;
+    return name == NULL ? NULL : getenv(name);
+}
+
+static int initialize_dfe(mooncake_dfe_ext* dfe) {
+    if (dfe->initialize == NULL) return 1;
+    mooncake_ext_env env = {get_env, NULL, NULL};
+    return dfe->initialize(dfe->user_data, &env) ==
+           MOONCAKE_EXT_STATUS_OK ? 0 : 1;
+}
+
 static int check(const char* path, const char* sym, uint32_t abi) {
     void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (handle == NULL) {
@@ -202,10 +214,14 @@ static int check(const char* path, const char* sym, uint32_t abi) {
     }
     if (strstr(sym, "dfe") != NULL) {
         mooncake_dfe_ext* dfe = &ext.dfe;
-        if (dfe->io_batch == NULL || dfe->align_batch_offset == NULL ||
-            dfe->prepare_bucket_write == NULL || dfe->seal_bucket == NULL ||
-            dfe->buffer_policy == NULL) {
+        if (dfe->initialize == NULL || dfe->io_batch == NULL ||
+            dfe->align_batch_offset == NULL ||
+            dfe->prepare_bucket_write == NULL || dfe->seal_bucket == NULL) {
             printf("  [FAIL] DFE required callbacks are incomplete\n");
+            return 1;
+        }
+        if (initialize_dfe(dfe) != 0) {
+            printf("  [FAIL] DFE initialize failed\n");
             return 1;
         }
     }
@@ -270,9 +286,15 @@ if [ -f "$EXT_DIR/$DFE" ] && [ -n "${header:-}" ] && need cc; then
     cat > "$tmpdir_align/align.c" <<'EOF'
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "mooncake_private_ext_abi.h"
+
+static const char* get_env(void* context, const char* name) {
+    (void)context;
+    return name == NULL ? NULL : getenv(name);
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
@@ -292,8 +314,14 @@ int main(int argc, char** argv) {
     memset(&ext, 0, sizeof(ext));
     ext.abi_version = MOONCAKE_DFE_ABI_VERSION;
     ext.struct_size = sizeof(ext);
-    if (get(&ext) != MOONCAKE_EXT_STATUS_OK || ext.align_batch_offset == NULL) {
+    if (get(&ext) != MOONCAKE_EXT_STATUS_OK || ext.initialize == NULL ||
+        ext.align_batch_offset == NULL) {
         printf("  [FAIL] ABI 握手失败\n");
+        return 1;
+    }
+    mooncake_ext_env env = {get_env, NULL, NULL};
+    if (ext.initialize(ext.user_data, &env) != MOONCAKE_EXT_STATUS_OK) {
+        printf("  [FAIL] DFE initialize 失败\n");
         return 1;
     }
     /* Production-like geometry: a large bucket and a small object appended

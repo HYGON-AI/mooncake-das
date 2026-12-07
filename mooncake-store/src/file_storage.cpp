@@ -15,8 +15,7 @@
 #include "common/client_buffer_allocation.h"
 #include "device/accelerator_registry.h"
 #include "environ.h"
-#include "ext/dfe_loader.h"
-#include "ext/mooncake_private_ext_abi.h"
+#include "ext/ahe_loader.h"
 #ifdef USE_URING
 #include "file_interface.h"
 #endif
@@ -27,33 +26,53 @@ namespace {
 
 bool UseMappedPinnedRestoreArena() {
 #if defined(USE_HIP)
-    return true;
+    // The unified buffer wants a device-visible alias, which only the
+    // accelerator extension produces. Without it, ask for plain pinned memory
+    // so the arena is not pinned twice and no failure is reported.
+    return ext::AheProvider::Instance().mapped_available();
 #else
     return false;
 #endif
 }
 
-// Baseline unified-buffer policy used when no extension provider is loaded.
-// These are the pre-change defaults: hold back four read chunks, carve one
-// write chunk out of the prefetch budget, let prefetch fill half the buffer and
-// warn above four fifths. Keeping them here means the no-library path behaves
-// like the accelerated one, only without the merge algorithm.
-mooncake_ext_buffer_policy DefaultDfsBufferPolicy(
-    const mooncake_ext_buffer_policy_query& query) {
-    constexpr uint64_t kReadProtectionChunks = 4;
-    constexpr uint64_t kWriteProtectionChunks = 1;
+struct DfsBufferPolicyQuery {
+    uint64_t capacity_bytes = 0;
+    uint64_t read_chunk_bytes = 0;
+    uint64_t write_chunk_bytes = 0;
+};
+
+struct DfsBufferPolicy {
+    uint64_t read_min_protection_bytes = 0;
+    uint64_t write_min_protection_bytes = 0;
+    uint64_t prefetch_limit_bytes = 0;
+    uint32_t high_watermark_numerator = 8;
+    uint32_t high_watermark_denominator = 10;
+};
+
+// Baseline unified-buffer policy. The budget is configured by the public
+// FileStorageConfig, independently of optional private providers.
+DfsBufferPolicy PublicDfsBufferPolicy(
+    const DfsBufferPolicyQuery& query,
+    int64_t read_protection_chunks,
+    int64_t write_protection_chunks,
+    double prefetch_capacity_ratio) {
+    // Validation rejects non-positive counts, so 0 never reaches here (the
+    // clamp would also turn it into 1, silently changing the policy).
+    const uint64_t read_chunks = static_cast<uint64_t>(read_protection_chunks);
+    const uint64_t write_chunks =
+        static_cast<uint64_t>(write_protection_chunks);
     const auto scaled = [](uint64_t bytes, uint64_t count) {
         return bytes > std::numeric_limits<uint64_t>::max() / count
                    ? std::numeric_limits<uint64_t>::max()
                    : bytes * count;
     };
-    mooncake_ext_buffer_policy policy{};
+    DfsBufferPolicy policy{};
     policy.read_min_protection_bytes = std::min(
-        scaled(query.read_chunk_bytes, kReadProtectionChunks),
-        query.capacity_bytes / 2);
+        scaled(query.read_chunk_bytes, read_chunks), query.capacity_bytes / 2);
     policy.write_min_protection_bytes =
-        scaled(query.write_chunk_bytes, kWriteProtectionChunks);
-    policy.prefetch_limit_bytes = query.capacity_bytes / 2;
+        scaled(query.write_chunk_bytes, write_chunks);
+    policy.prefetch_limit_bytes = static_cast<uint64_t>(
+        static_cast<double>(query.capacity_bytes) * prefetch_capacity_ratio);
     policy.high_watermark_numerator = 8;
     policy.high_watermark_denominator = 10;
     return policy;
@@ -161,15 +180,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                     static_cast<size_t>(std::max<int64_t>(
                         config_.write_chunk_size, 0)),
                     dfs_alignment);
-            mooncake_ext_buffer_policy_query policy_query{};
+            DfsBufferPolicyQuery policy_query{};
             policy_query.capacity_bytes = pinned_restore_arena_->capacity;
             policy_query.read_chunk_bytes = read_chunk_allocation_bytes;
             policy_query.write_chunk_bytes = write_chunk_allocation_bytes;
-            mooncake_ext_buffer_policy policy{};
-            if (!ext::DfeProvider::Instance().BufferPolicy(policy_query,
-                                                          &policy)) {
-                policy = DefaultDfsBufferPolicy(policy_query);
-            }
+            DfsBufferPolicy policy = PublicDfsBufferPolicy(
+                policy_query, config_.read_protection_chunks,
+                config_.write_protection_chunks,
+                config_.prefetch_capacity_ratio);
             usage_tracker_->ConfigureHighWatermark(
                 policy.high_watermark_numerator,
                 policy.high_watermark_denominator);

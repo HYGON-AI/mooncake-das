@@ -34,6 +34,7 @@
 
 #include "bool_parser.h"
 #include "config.h"
+#include "ext/ahe_loader.h"
 #include "ext/dfe_loader.h"
 #include "master_metric_manager.h"
 #include "read_plan.h"
@@ -684,7 +685,11 @@ std::string DfsPrefetchSource(size_t seed) {
 // the arena success tests; an unavailable arena is otherwise a failure.
 bool PinnedPrefetchMemorySupported(size_t required_bytes) {
 #if defined(USE_HIP)
-    constexpr bool kMappedRequired = true;
+    // The unified buffer keeps its mapped requirement only when the extension
+    // supplies mapped memory; otherwise FileStorage asks for plain pinned
+    // memory (see UseMappedPinnedRestoreArena), so probe the same way.
+    const bool kMappedRequired =
+        ext::AheProvider::Instance().mapped_available();
 #else
     constexpr bool kMappedRequired = false;
 #endif
