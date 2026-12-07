@@ -3274,8 +3274,21 @@ auto MasterService::ExistKeyImpl(const std::string& key,
 }
 
 bool MasterService::ReadExistence(const ObjectMetadata& metadata,
-                                  bool grant_lease) const {
-    if (!HasReadableReplica(metadata)) {
+                                  bool grant_lease,
+                                  ReadSourcePolicy policy) const {
+    const bool exists = metadata.HasReplica([this, policy](const Replica& replica) {
+        switch (policy) {
+            case ReadSourcePolicy::DEFAULT:
+                return IsReplicaReadable(replica);
+            case ReadSourcePolicy::MEMORY_ONLY:
+                return IsReplicaReadableForGet(replica) &&
+                       replica.is_memory_replica();
+            case ReadSourcePolicy::DFS_ONLY:
+                return IsReplicaReadable(replica) && replica.is_dfs_replica();
+        }
+        return false;
+    });
+    if (!exists) {
         return false;
     }
 
@@ -3290,8 +3303,9 @@ bool MasterService::ReadExistence(const ObjectMetadata& metadata,
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKey(
-    const std::vector<std::string>& keys, const TenantId& tenant_id) {
-    return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true);
+    const std::vector<std::string>& keys, const TenantId& tenant_id,
+    ReadSourcePolicy policy) {
+    return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true, policy);
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
@@ -3348,7 +3362,11 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
     const std::vector<std::string>& keys, const TenantId& tenant_id,
-    bool grant_lease) {
+    bool grant_lease, ReadSourcePolicy policy) {
+    if (!IsValidReadSourcePolicy(policy)) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     std::vector<tl::expected<bool, ErrorCode>> results(keys.size());
     if (keys.empty()) {
@@ -3364,7 +3382,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
             results[i] = false;
             continue;
         }
-        results[i] = ReadExistence(accessor.Get(), grant_lease);
+        results[i] = ReadExistence(accessor.Get(), grant_lease, policy);
     }
     return results;
 }

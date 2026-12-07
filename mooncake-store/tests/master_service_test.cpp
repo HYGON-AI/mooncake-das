@@ -9581,6 +9581,97 @@ TEST_F(MasterServiceTest,
     std::filesystem::remove_all(root, ec);
 }
 
+TEST_F(MasterServiceTest, BatchExistKeyWithReadPolicyFiltersAndGrantsLease) {
+    const auto dfs_root = MakeDfsTestRoot("batch_exist_policy");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+
+    {
+        auto master_cfg = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(60000)
+                              .build();
+        MasterService service(master_cfg);
+        const auto context = PrepareSimpleSegment(service);
+
+        ReplicateConfig mem_cfg;
+        mem_cfg.replica_num = 1;
+        mem_cfg.dfs_replica_num = 0;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "mem_only",
+                                  TenantId::Default(), 4096, mem_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "mem_only",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+
+        ReplicateConfig dfs_cfg;
+        dfs_cfg.replica_num = 0;
+        dfs_cfg.dfs_replica_num = 1;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "dfs_only",
+                                  TenantId::Default(), 4096, dfs_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "dfs_only",
+                                TenantId::Default(), ReplicaType::DFS)
+                        .has_value());
+
+        ReplicateConfig dual_cfg;
+        dual_cfg.replica_num = 1;
+        dual_cfg.dfs_replica_num = 1;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "both",
+                                  TenantId::Default(), 4096, dual_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "both", TenantId::Default(),
+                                ReplicaType::ALL)
+                        .has_value());
+
+        const std::vector<std::string> keys{"mem_only", "dfs_only", "both",
+                                            "missing"};
+        auto def_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::DEFAULT);
+        ASSERT_EQ(def_res.size(), 4u);
+        EXPECT_TRUE(def_res[0].value());
+        EXPECT_TRUE(def_res[1].value());
+        EXPECT_TRUE(def_res[2].value());
+        EXPECT_FALSE(def_res[3].value());
+
+        auto mem_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::MEMORY_ONLY);
+        ASSERT_EQ(mem_res.size(), 4u);
+        EXPECT_TRUE(mem_res[0].value());
+        EXPECT_FALSE(mem_res[1].value());
+        EXPECT_TRUE(mem_res[2].value());
+        EXPECT_FALSE(mem_res[3].value());
+
+        auto dfs_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::DFS_ONLY);
+        ASSERT_EQ(dfs_res.size(), 4u);
+        EXPECT_FALSE(dfs_res[0].value());
+        EXPECT_TRUE(dfs_res[1].value());
+        EXPECT_TRUE(dfs_res[2].value());
+        EXPECT_FALSE(dfs_res[3].value());
+
+        auto invalid_res = service.BatchExistKey(
+            keys, TenantId::Default(), static_cast<ReadSourcePolicy>(3));
+        ASSERT_EQ(invalid_res.size(), 4u);
+        for (const auto& item : invalid_res) {
+            ASSERT_FALSE(item.has_value());
+            EXPECT_EQ(item.error(), ErrorCode::INVALID_PARAMS);
+        }
+
+        // Lease is granted when matching policy hits (even on DFS_ONLY).
+        auto remove_dfs =
+            service.Remove("dfs_only", TenantId::Default(), false);
+        ASSERT_FALSE(remove_dfs.has_value());
+        EXPECT_EQ(remove_dfs.error(), ErrorCode::OBJECT_HAS_LEASE);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
 TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplicas) {
     for (const bool recovery : {false, true}) {
         for (const bool batch : {false, true}) {

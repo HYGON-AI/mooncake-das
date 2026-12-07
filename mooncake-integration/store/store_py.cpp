@@ -2559,8 +2559,24 @@ PYBIND11_MODULE(_store, m) {
         .export_values();
 
     py::class_<ExistOptions>(m, "ExistOptions")
-        .def(py::init<>())
+        .def(py::init([](bool prefetch_to_memory, uint8_t read_policy) {
+                 ExistOptions options;
+                 options.prefetch_to_memory = prefetch_to_memory;
+                 options.read_policy =
+                     static_cast<mooncake::ReadSourcePolicy>(read_policy);
+                 return options;
+             }),
+             py::arg("prefetch_to_memory") = false, py::arg("read_policy") = 0)
         .def_readwrite("prefetch_to_memory", &ExistOptions::prefetch_to_memory)
+        .def_property(
+            "read_policy",
+            [](const ExistOptions &options) {
+                return static_cast<uint8_t>(options.read_policy);
+            },
+            [](ExistOptions &options, uint8_t read_policy) {
+                options.read_policy =
+                    static_cast<mooncake::ReadSourcePolicy>(read_policy);
+            })
         .def("__str__", [](const ExistOptions &options) {
             std::ostringstream oss;
             oss << options;

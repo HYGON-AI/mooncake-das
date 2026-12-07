@@ -1558,6 +1558,8 @@ class RealClient : public PyClient {
     std::vector<int> PrefetchSessionKeys(
         const std::vector<std::string> &keys,
         const std::vector<size_t> *request_ids);
+    std::vector<tl::expected<bool, ErrorCode>> batchIsExistWithPolicy_internal(
+        const std::vector<std::string> &keys, ReadSourcePolicy source_policy);
     GetSessionStartResult StartGetSessions(
         const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
         const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results);
