@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <exception>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <string_view>
@@ -183,6 +186,86 @@ std::string EscapePrometheusLabel(std::string_view input) {
     return escaped;
 }
 
+// Renders a ratio in plain decimal notation. The JSON writer shipped with
+// ylt/iguana emits the shortest round-trip form, which turns values below 1
+// into scientific notation (0.9 becomes "9E-1") and makes CLI output of the
+// tuning endpoints hard to read. This wrapper keeps the wire format a plain
+// decimal fraction while staying a JSON number, so readers keep parsing it as
+// a double.
+class JsonRatio {
+   public:
+    JsonRatio() = default;
+    explicit JsonRatio(double value) : value_(value) {}
+
+    double value() const { return value_; }
+
+   private:
+    double value_{0.0};
+};
+
+// Plain-decimal text that parses back to exactly the same double. The caller
+// only passes watermarks, which are validated into [0, 1].
+//
+// Streams are explicitly imbued with the classic locale: the master can be
+// embedded in a host process (embedded_master.cpp also starts this server), and
+// a comma decimal separator from the host's LC_NUMERIC would emit "0,9", which
+// is not valid JSON. Each precision is tried in increasing order and the first
+// one that round-trips wins. This is not always the mathematically shortest
+// form -- where adjacent doubles are unevenly spaced (powers of two) one extra
+// digit can survive -- but it is short enough to read and never longer than
+// needed to stay exact. Fixed notation needs up to 324 fractional digits for
+// the smallest denormal (5e-324), so the loop covers the whole [0, 1] range.
+std::string FormatJsonRatio(double value) {
+    // A non-finite value here would mean state corruption rather than a user
+    // typo. Report it as 0 rather than leaking "nan"/"inf" into the JSON body,
+    // which would make the whole response unparseable. Log it because silently
+    // reporting a watermark of 0 reads like "always evicting" and is harder to
+    // trace back than a log line.
+    if (!std::isfinite(value)) {
+        LOG(ERROR) << "Non-finite DFS bucket tuning ratio reported, value="
+                   << value << "; emitting 0.0 instead";
+        return "0.0";
+    }
+    constexpr int kMaxFixedDecimals = 330;
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    for (int decimals = 0; decimals <= kMaxFixedDecimals; ++decimals) {
+        out.str("");
+        out.clear();
+        out << std::fixed << std::setprecision(decimals) << value;
+        std::istringstream parsed(out.str());
+        parsed.imbue(std::locale::classic());
+        double readback = 0.0;
+        parsed >> readback;
+        // A denormal underflow sets failbit while still yielding the exact
+        // value, so the numeric comparison is the only reliable check.
+        if (readback == value) {
+            std::string text = out.str();
+            // Keep the value visibly fractional so callers do not mistake it
+            // for an integer knob.
+            if (text.find('.') == std::string::npos) text += ".0";
+            return text;
+        }
+    }
+    // Unreachable for the validated [0, 1] range. Fall back to a form that is
+    // correct for any finite double rather than reporting a wrong 0, even
+    // though it may use an exponent.
+    LOG(ERROR) << "Failed to format DFS bucket tuning ratio as a plain decimal, "
+                  "falling back to default notation, value="
+               << value;
+    std::ostringstream fallback;
+    fallback.imbue(std::locale::classic());
+    fallback << std::setprecision(std::numeric_limits<double>::max_digits10)
+             << value;
+    return fallback.str();
+}
+
+template <bool Is_writing_escape, typename Stream>
+void to_json_impl(Stream& ss, const JsonRatio& ratio) {
+    const std::string text = FormatJsonRatio(ratio.value());
+    ss.append(text.data(), text.size());
+}
+
 struct HttpDfsShardCountResponse {
     bool success{true};
     int shard_count{0};
@@ -301,12 +384,14 @@ YLT_REFL(HttpDfsBucketTuningUpdate, ready_bucket_count,
          eviction_low_watermark, eviction_check_interval_seconds);
 
 // GET and PUT share this shape so a caller can diff old/new field by field.
+// The watermarks are ratios in [0, 1] and are serialised as plain decimals so
+// the terminal shows "0.9" instead of "9E-1".
 struct HttpDfsBucketTuningResponse {
     bool success{true};
     int64_t ready_bucket_count{0};
     int64_t bucket_allocation_timeout_ms{0};
-    double eviction_high_watermark{0.0};
-    double eviction_low_watermark{0.0};
+    JsonRatio eviction_high_watermark{};
+    JsonRatio eviction_low_watermark{};
     int64_t eviction_check_interval_seconds{0};
     // False when the allocator cannot honour a change at runtime; the value is
     // still reported so the caller sees what the process is really using.
@@ -1846,8 +1931,9 @@ HttpDfsBucketTuningResponse ToWireTuning(
     HttpDfsBucketTuningResponse response;
     response.ready_bucket_count = tuning.ready_bucket_count;
     response.bucket_allocation_timeout_ms = tuning.bucket_allocation_timeout_ms;
-    response.eviction_high_watermark = tuning.eviction_high_watermark;
-    response.eviction_low_watermark = tuning.eviction_low_watermark;
+    response.eviction_high_watermark =
+        JsonRatio(tuning.eviction_high_watermark);
+    response.eviction_low_watermark = JsonRatio(tuning.eviction_low_watermark);
     response.eviction_check_interval_seconds =
         tuning.eviction_check_interval_seconds;
     response.ready_bucket_count_dynamic_mutable =
