@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -302,6 +303,27 @@ class MasterAdminServerTest : public ::testing::Test {
         int http_status;
         std::string body;
     };
+
+    // Returns the body of one object member, brace-matched, so assertions can
+    // target old_value and new_value independently. Searching the whole body
+    // cannot tell the two apart, and a bug confined to one of them would slip
+    // through.
+    static std::string ObjectMember(const std::string& json,
+                                    const std::string& name) {
+        const std::string key = "\"" + name + "\":{";
+        const auto at = json.find(key);
+        if (at == std::string::npos) return {};
+        const auto begin = at + key.size();
+        int depth = 1;
+        for (auto i = begin; i < json.size(); ++i) {
+            if (json[i] == '{') {
+                ++depth;
+            } else if (json[i] == '}' && --depth == 0) {
+                return json.substr(begin, i - begin);
+            }
+        }
+        return {};
+    }
 
     void SetUp() override {}
 
@@ -2178,6 +2200,18 @@ TEST_F(DfsBucketTuningAdminTest, GetReportsCurrentValues) {
     EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
     EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
     EXPECT_EQ(tuning.eviction_check_interval_seconds, 5);
+    // The watermarks are ratios, so they must be readable decimal fractions on
+    // the wire rather than the writer's default scientific notation ("9E-1").
+    // Match through the trailing comma so a longer form such as
+    // "0.90000000000000002" cannot satisfy the assertion. A bare search for
+    // 'e'/'E' in the body would not work: the key names themselves contain
+    // "eviction".
+    EXPECT_NE(response.body.find(R"("eviction_high_watermark":0.9,)"),
+              std::string::npos)
+        << response.body;
+    EXPECT_NE(response.body.find(R"("eviction_low_watermark":0.7,)"),
+              std::string::npos)
+        << response.body;
     // The startup target was 0, so enabling the ready pool would need a
     // restart and the response says so.
     EXPECT_FALSE(tuning.ready_bucket_count_dynamic_mutable);
@@ -2217,12 +2251,156 @@ TEST_F(DfsBucketTuningAdminTest, PutAppliesOnlySuppliedFields) {
                                "eviction_high_watermark":0.8,
                                "eviction_low_watermark":0.5})");
     ASSERT_EQ(response.http_status, 200);
+    // The nested old/new snapshots go through the same serialiser as GET, so
+    // check the raw text as well as the decoded values. Split them first: a
+    // whole-body search would match either snapshot and could not catch a bug
+    // in one of them.
+    {
+        const std::string old_value =
+            ObjectMember(response.body, "old_value");
+        ASSERT_FALSE(old_value.empty()) << response.body;
+        // This call did not touch the watermarks, so the old snapshot still
+        // carries the startup values.
+        EXPECT_NE(old_value.find(R"("eviction_high_watermark":0.9,)"),
+                  std::string::npos)
+            << old_value;
+        EXPECT_NE(old_value.find(R"("eviction_low_watermark":0.7,)"),
+                  std::string::npos)
+            << old_value;
+    }
+    {
+        const std::string new_value =
+            ObjectMember(response.body, "new_value");
+        ASSERT_FALSE(new_value.empty()) << response.body;
+        EXPECT_NE(new_value.find(R"("eviction_high_watermark":0.8,)"),
+                  std::string::npos)
+            << new_value;
+        EXPECT_NE(new_value.find(R"("eviction_low_watermark":0.5,)"),
+                  std::string::npos)
+            << new_value;
+    }
     struct_json::from_json(updated, response.body);
     EXPECT_EQ(updated.new_value.eviction_check_interval_seconds, 30);
     EXPECT_DOUBLE_EQ(updated.new_value.eviction_high_watermark, 0.8);
     EXPECT_DOUBLE_EQ(updated.new_value.eviction_low_watermark, 0.5);
     // The timeout set by the previous call is preserved.
     EXPECT_EQ(updated.new_value.bucket_allocation_timeout_ms, 45000);
+
+    // The range boundaries must also render as plain decimals: 1.0 and 0.0
+    // would otherwise lose their fractional form or pick up an exponent.
+    response = HttpPutJson(port, "/api/v1/dfs/bucket_tuning",
+                           R"({"eviction_high_watermark":1.0,
+                               "eviction_low_watermark":0.0})");
+    ASSERT_EQ(response.http_status, 200);
+    {
+        const std::string old_value =
+            ObjectMember(response.body, "old_value");
+        ASSERT_FALSE(old_value.empty()) << response.body;
+        // The previous call's values are echoed back in the old snapshot.
+        EXPECT_NE(old_value.find(R"("eviction_high_watermark":0.8,)"),
+                  std::string::npos)
+            << old_value;
+        EXPECT_NE(old_value.find(R"("eviction_low_watermark":0.5,)"),
+                  std::string::npos)
+            << old_value;
+    }
+    {
+        const std::string new_value =
+            ObjectMember(response.body, "new_value");
+        ASSERT_FALSE(new_value.empty()) << response.body;
+        EXPECT_NE(new_value.find(R"("eviction_high_watermark":1.0,)"),
+                  std::string::npos)
+            << new_value;
+        EXPECT_NE(new_value.find(R"("eviction_low_watermark":0.0,)"),
+                  std::string::npos)
+            << new_value;
+    }
+    struct_json::from_json(updated, response.body);
+    EXPECT_DOUBLE_EQ(updated.old_value.eviction_high_watermark, 0.8);
+    EXPECT_DOUBLE_EQ(updated.old_value.eviction_low_watermark, 0.5);
+    EXPECT_DOUBLE_EQ(updated.new_value.eviction_high_watermark, 1.0);
+    EXPECT_DOUBLE_EQ(updated.new_value.eviction_low_watermark, 0.0);
+
+    admin.Stop();
+}
+
+// A watermark far below the range that a 17-fractional-digit loop can express.
+// It is accepted by both the startup validation and the PUT validation, so the
+// serialiser must still render it as a plain decimal rather than falling back
+// to an exponent form.
+TEST_F(DfsBucketTuningAdminTest, PutRendersTinyWatermarkAsPlainDecimal) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto response = HttpPutJson(port, "/api/v1/dfs/bucket_tuning",
+                                R"({"eviction_low_watermark":1e-300})");
+    ASSERT_EQ(response.http_status, 200) << response.body;
+
+    const std::string new_value = ObjectMember(response.body, "new_value");
+    ASSERT_FALSE(new_value.empty()) << response.body;
+    const std::string key = R"("eviction_low_watermark":)";
+    const auto at = new_value.find(key);
+    ASSERT_NE(at, std::string::npos) << new_value;
+    const auto from = at + key.size();
+    const auto to = new_value.find(',', from);
+    const std::string text = new_value.substr(from, to - from);
+    EXPECT_EQ(text.rfind("0.000", 0), 0u) << text;
+    EXPECT_EQ(text.find('e'), std::string::npos) << text;
+    EXPECT_EQ(text.find('E'), std::string::npos) << text;
+
+    HttpDfsBucketTuningUpdateResponse updated;
+    struct_json::from_json(updated, response.body);
+    EXPECT_EQ(updated.new_value.eviction_low_watermark, 1e-300);
+
+    admin.Stop();
+}
+
+// The master can run inside a host process, so its JSON must not depend on the
+// host's LC_NUMERIC. A comma decimal separator would produce invalid JSON.
+TEST_F(DfsBucketTuningAdminTest, GetIgnoresHostNumericLocale) {
+    if (std::setlocale(LC_NUMERIC, "de_DE.UTF-8") == nullptr &&
+        std::setlocale(LC_NUMERIC, "fr_FR.UTF-8") == nullptr) {
+        GTEST_SKIP() << "no comma-decimal locale installed on this host";
+    }
+    // Restore whatever the process had before this test changed it.
+    struct LocaleRestore {
+        ~LocaleRestore() { std::setlocale(LC_NUMERIC, "C"); }
+    } restore;
+
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto response = HttpGet(port, "/api/v1/dfs/bucket_tuning");
+    ASSERT_EQ(response.http_status, 200);
+    EXPECT_NE(response.body.find(R"("eviction_high_watermark":0.9,)"),
+              std::string::npos)
+        << response.body;
+    EXPECT_EQ(response.body.find(';'), std::string::npos) << response.body;
+
+    // The body must still parse, which is what a comma separator would break.
+    HttpDfsBucketTuningResponse tuning;
+    ASSERT_NO_THROW(struct_json::from_json(tuning, response.body))
+        << response.body;
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
 
     admin.Stop();
 }

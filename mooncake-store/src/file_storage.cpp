@@ -142,6 +142,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                              distributed_backend_->UsesKvcs();
     }
 
+    // A zero-sized unified buffer is a supported configuration
+    // (MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES=0): DFS is on but has no staging
+    // space. Reads and writes still work for host data, while every path that
+    // needs a unified allocation degrades -- async DFS writes keep only the
+    // memory replica and a synchronous write of an object holding GPU slices
+    // loses its DFS replica. Startup stays quiet about it because the setting
+    // is deliberate, and the degraded paths report themselves when they are
+    // actually taken.
     if (config_.enable_dfs && config_.unified_buffer_size > 0) {
         const size_t arena_size =
             static_cast<size_t>(config_.unified_buffer_size);
@@ -277,18 +285,6 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                 "Unified DFS buffer allocation failed while "
                 "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES is non-zero");
         }
-    } else if (config_.enable_dfs && config_.unified_buffer_size == 0) {
-        // DFS is on but has no staging space. Reads and writes still work for
-        // host data, but every path that needs a unified allocation degrades:
-        // async DFS writes keep only the memory replica, and a synchronous
-        // write of an object holding GPU slices loses its DFS replica. Warn
-        // because the configuration looks valid yet silently weakens DFS.
-        LOG(WARNING) << "Unified DFS buffer disabled by configuration "
-                        "(MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES=0): DFS "
-                        "writes have no staging space, so async DFS writes "
-                        "keep only memory replicas and GPU-slice synchronous "
-                        "writes lose their DFS replica; only host-only "
-                        "synchronous writes still reach DFS";
     }
 
     if (auto distributed_backend = distributed_backend_) {
