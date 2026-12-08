@@ -6,7 +6,7 @@ name: HCU PR Build & Test
 on:
   pull_request_target:
     branches:
-      - v0.3.14_dev
+      - v0.3.14
     types: [opened, synchronize, reopened, labeled]
 
 permissions:
