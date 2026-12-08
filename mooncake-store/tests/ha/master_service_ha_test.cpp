@@ -3726,6 +3726,118 @@ TEST_F(MasterServiceHATest, RestoreFromStandbyPreservesCxlBufferDescriptor) {
 }
 
 TEST_F(MasterServiceHATest,
+       StorageFreeRemountAndPingCompleteWhileStateReadersContinue) {
+    for (const bool enable_ha : {false, true}) {
+        SCOPED_TRACE(enable_ha);
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_enable_ha(enable_ha)
+                                  .set_enable_oplog(false)
+                                  .build());
+        const UUID consumer = generate_uuid();
+        const UUID online = generate_uuid();
+        const auto segment = MakeSegment("storage_free_remount_online");
+        ASSERT_TRUE(service.MountSegment(segment, online));
+        ASSERT_TRUE(service.ReMountSegment({segment}, online));
+        const auto before = service.Ping(consumer);
+        ASSERT_TRUE(before);
+        EXPECT_EQ(before->client_status, ClientStatus::NEED_REMOUNT);
+
+        // BatchEvict holds state shared. Keep a reader alive so any exclusive
+        // state acquisition deterministically prevents registration finishing.
+        std::future<tl::expected<void, ErrorCode>> remount;
+        std::future<tl::expected<PingResponse, ErrorCode>> ping;
+        std::shared_lock state_reader(
+            MasterServiceTestPeer::MasterStateMutex(service));
+        remount = std::async(std::launch::async, [&] {
+            return service.ReMountSegment({}, consumer);
+        });
+        const auto remount_status = remount.wait_for(std::chrono::seconds(2));
+        ping = std::async(std::launch::async,
+                          [&] { return service.Ping(online); });
+        const auto ping_status = ping.wait_for(std::chrono::seconds(2));
+        // Release the blocker before checking results, including on regression.
+        state_reader.unlock();
+        EXPECT_EQ(remount_status, std::future_status::ready);
+        EXPECT_EQ(ping_status, std::future_status::ready);
+        ASSERT_TRUE(remount.get());
+        const auto online_ping = ping.get();
+        ASSERT_TRUE(online_ping);
+        EXPECT_EQ(online_ping->client_status, ClientStatus::OK);
+        const auto after = service.Ping(consumer);
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->client_status, ClientStatus::OK);
+        EXPECT_FALSE(ClientRecordForTesting(service, consumer)
+                         ->NeedsMetadataCleanup());
+
+        std::shared_lock duplicate_reader(
+            MasterServiceTestPeer::MasterStateMutex(service));
+        auto duplicate = std::async(std::launch::async, [&] {
+            return service.ReMountSegment({}, consumer);
+        });
+        const auto duplicate_status =
+            duplicate.wait_for(std::chrono::seconds(2));
+        duplicate_reader.unlock();
+        EXPECT_EQ(duplicate_status, std::future_status::ready);
+        EXPECT_TRUE(duplicate.get());
+    }
+}
+
+TEST_F(MasterServiceHATest, EmptyRemountRebindsOmittedStorageToNewRecord) {
+    MasterService service;
+    const UUID owner = generate_uuid();
+    const auto segment = MakeSegment("empty_remount_omitted_storage");
+    ASSERT_TRUE(service.MountSegment(segment, owner));
+    // A fresh record alone is insufficient: old segments can still belong to
+    // this UUID and need rebinding by the exclusive recovery path.
+    const auto replacement = std::make_shared<ClientLivenessRecord>(
+        ClientLivenessRecord::Clock::now());
+    {
+        std::unique_lock lock(MasterServiceTestPeer::ClientMutex(service));
+        MasterServiceTestPeer::ClientLivenessRecords(service).at(owner) =
+            replacement;
+    }
+    std::shared_lock state_reader(
+        MasterServiceTestPeer::MasterStateMutex(service));
+    auto remount = std::async(
+        std::launch::async, [&] { return service.ReMountSegment({}, owner); });
+    const auto status = remount.wait_for(std::chrono::milliseconds(100));
+    state_reader.unlock();
+    EXPECT_EQ(status, std::future_status::timeout);
+    ASSERT_TRUE(remount.get());
+    auto access =
+        MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+    EXPECT_TRUE(access.IsSegmentMountedForClientRecord(segment.id, replacement));
+    EXPECT_TRUE(replacement->NeedsMetadataCleanup());
+}
+
+TEST_F(MasterServiceHATest,
+       EmptyRemountWithHistoricalStorageStillRequiresExclusiveState) {
+    for (const bool memory_storage : {false, true}) {
+        SCOPED_TRACE(memory_storage);
+        MasterService service(
+            MasterServiceConfig::builder().set_enable_offload(true).build());
+        const UUID owner = generate_uuid();
+        if (memory_storage) {
+            const auto segment = MakeSegment("empty_remount_retired_storage");
+            ASSERT_TRUE(service.MountSegment(segment, owner));
+            ASSERT_TRUE(service.UnmountSegment(segment.id, owner));
+        } else {
+            ASSERT_TRUE(service.MountLocalDiskSegment(owner, true));
+        }
+        ASSERT_TRUE(ClientRecordForTesting(service, owner)
+                        ->NeedsMetadataCleanup());
+        std::shared_lock state_reader(
+            MasterServiceTestPeer::MasterStateMutex(service));
+        auto remount = std::async(
+            std::launch::async, [&] { return service.ReMountSegment({}, owner); });
+        const auto status = remount.wait_for(std::chrono::milliseconds(100));
+        state_reader.unlock();
+        EXPECT_EQ(status, std::future_status::timeout);
+        EXPECT_TRUE(remount.get());
+    }
+}
+
+TEST_F(MasterServiceHATest,
        FreshMountedRemountCompletesWhileEvictionAndStateReadersContinue) {
     MasterService service(MasterServiceConfig::builder()
                               .set_enable_ha(true)
