@@ -6,7 +6,7 @@ name: Release HCU
 on:
   push:
     branches:
-      - v0.3.14_dev
+      - v0.3.14
   workflow_dispatch:
 
 jobs:

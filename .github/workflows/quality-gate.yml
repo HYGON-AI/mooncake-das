@@ -4,7 +4,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
-      - v0.3.14_dev
+      - v0.3.14
 
 permissions:
   contents: read
