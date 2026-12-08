@@ -1511,6 +1511,9 @@ TEST_F(FileStorageTest, ExplicitBackendTypeOverridesEnvironment) {
     options.distributed_storage_config.fs_adapter_type = "kvcs-lowlevel";
     EXPECT_TRUE(options.Validate());
     EXPECT_TRUE(options.Validate(false));
+    options.distributed_storage_config.fs_adapter_type = "cmx";
+    EXPECT_TRUE(options.Validate());
+    EXPECT_TRUE(options.Validate(false));
     options.storage_backend_type = static_cast<StorageBackendType>(99);
     EXPECT_FALSE(options.Validate());
 }

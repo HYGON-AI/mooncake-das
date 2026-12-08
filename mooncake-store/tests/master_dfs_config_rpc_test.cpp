@@ -158,7 +158,7 @@ TEST_F(DfsConfigRpcTest, DisabledAndUnreadyRemainDistinct) {
     EXPECT_FALSE(disabled_result->dfs_config->enabled);
     EXPECT_TRUE(disabled_result->dfs_config->root_identity.empty());
 
-    // KVCS implies configuration even without MOONCAKE_ENABLE_DFS. The
+    // KVCS and CMX imply configuration even without MOONCAKE_ENABLE_DFS. The
     // response reads the environment at request time, as production does.
     Set("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
     auto kvcs_result = disabled_client.GetStorageConfig();
@@ -166,6 +166,12 @@ TEST_F(DfsConfigRpcTest, DisabledAndUnreadyRemainDistinct) {
     ASSERT_TRUE(kvcs_result->dfs_config);
     EXPECT_TRUE(kvcs_result->dfs_config->enabled);
     EXPECT_EQ(kvcs_result->dfs_config->fs_adapter_type, "kvcs-lowlevel");
+    Set("MOONCAKE_DFS_FS_ADAPTER", "cmx");
+    auto cmx_result = disabled_client.GetStorageConfig();
+    ASSERT_TRUE(cmx_result);
+    ASSERT_TRUE(cmx_result->dfs_config);
+    EXPECT_TRUE(cmx_result->dfs_config->enabled);
+    EXPECT_EQ(cmx_result->dfs_config->fs_adapter_type, "cmx");
     Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     disabled.Stop();
 

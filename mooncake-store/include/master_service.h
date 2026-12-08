@@ -81,6 +81,7 @@ struct DistributedStorageConfig;
 class ShardAllocator;
 class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
+class ObjectDfsCapacityProvider;
 class KvcsCapacityProvider;
 
 // Forward declarations
@@ -1770,9 +1771,9 @@ class MasterService {
                                         const std::string& identity);
     size_t DropDfsReplicasAfterRootReplacement();
     void ReconcileDfsRootFiles();
-    void InitKvcsDfsEviction();
-    void RefreshKvcsDfsUsage();
-    void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
+    void InitObjectDfsEviction();
+    void RefreshObjectDfsUsage();
+    void RunObjectDfsEviction(const DfsUsageSnapshot& usage);
     /**
      * @brief Helper to release space of expired discarded replicas.
      * @return Number of released objects that have memory replicas
@@ -1813,7 +1814,7 @@ class MasterService {
     DeadlineScheduler<GracefulUnmountDeadlineRecord>
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
-    BackgroundWorker kvcs_capacity_refresh_worker_;
+    BackgroundWorker object_dfs_capacity_refresh_worker_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -1879,8 +1880,8 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
-    struct KvcsDfsEviction;
-    std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
+    struct ObjectDfsEviction;
+    std::unique_ptr<ObjectDfsEviction> object_dfs_eviction_;
 
     std::mutex dfs_runtime_tuning_mutex_;
     static thread_local std::string dfs_last_tuning_error_;
@@ -2418,14 +2419,14 @@ class MasterService {
     // Legacy probes in the DFS root are scanned only once per master lifetime,
     // after the first full cleanup interval has elapsed.
     bool dfs_health_probe_initial_scan_pending_{true};
-    bool use_kvcs_{false};
-    std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
-    std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
-    bool dfs_kvcs_eviction_enabled_{false};
-    double dfs_kvcs_eviction_high_watermark_{0.9};
-    double dfs_kvcs_eviction_low_watermark_{0.7};
-    mutable std::mutex dfs_kvcs_usage_mutex_;
-    DfsUsageSnapshot dfs_kvcs_usage_;
+    bool use_object_dfs_{false};
+    std::unique_ptr<ObjectDfsCapacityProvider> dfs_object_capacity_provider_;
+    std::chrono::seconds dfs_object_capacity_check_interval_{5};
+    bool dfs_object_eviction_enabled_{false};
+    double dfs_object_eviction_high_watermark_{0.9};
+    double dfs_object_eviction_low_watermark_{0.7};
+    mutable std::mutex dfs_object_usage_mutex_;
+    DfsUsageSnapshot dfs_object_usage_;
     ShardAllocator* shard_allocator_{nullptr};
     std::mutex dfs_bucket_recovery_mutex_;
 

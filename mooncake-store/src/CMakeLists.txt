@@ -29,6 +29,8 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp
+    storage/distributed/cmx/cmx_config.cpp
+    storage/distributed/cmx/cmx_sdk_driver.cpp
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
@@ -76,6 +78,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     storage/distributed/shard_allocator.cpp
     storage/distributed/immutable_bucket_allocator.cpp
     storage/distributed/kvcs/kvcs_capacity_provider.cpp
+    storage/distributed/cmx/cmx_capacity_provider.cpp
     ha/leadership/leader_coordinator_factory.cpp
     ha/leadership/backends/etcd/etcd_leader_coordinator.cpp
     ha/common/redis/redis_connection.cpp
@@ -125,6 +128,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     master_client.cpp
     storage_backend.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
+    storage/distributed/cmx/cmx_object_storage_adapter.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp
@@ -210,6 +214,25 @@ else()
 endif()
 set(MOONCAKE_KVCS_SDK_FOUND
     ${MOONCAKE_KVCS_SDK_FOUND}
+    PARENT_SCOPE)
+
+# CMX is optional so builds without the vendor CMX-SDK continue to work.
+# The SDK driver supplies an explicit NOT_SUPPORTED stub in that case.
+set(MOONCAKE_CMX_SDK_FOUND OFF)
+if(PkgConfig_FOUND)
+  pkg_check_modules(CMX QUIET IMPORTED_TARGET "cmx")
+endif()
+if(TARGET PkgConfig::CMX)
+  set(MOONCAKE_CMX_SDK_FOUND ON)
+  message(STATUS "CMX SDK found: CMX object storage adapter enabled")
+else()
+  message(
+    STATUS
+      "CMX SDK not found: CMX object storage adapter builds with unsupported stub"
+  )
+endif()
+set(MOONCAKE_CMX_SDK_FOUND
+    ${MOONCAKE_CMX_SDK_FOUND}
     PARENT_SCOPE)
 
 # RISC-V toolchains may implement 16-byte atomic operations in libatomic rather
@@ -585,6 +608,11 @@ if(MOONCAKE_KVCS_SDK_FOUND)
                              PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)
   target_link_libraries(mooncake_store_shared_objects PRIVATE PkgConfig::KVCS)
 endif()
+if(MOONCAKE_CMX_SDK_FOUND)
+  target_compile_definitions(mooncake_store_shared_objects
+                             PRIVATE MOONCAKE_HAVE_CMX_SDK=1)
+  target_link_libraries(mooncake_store_shared_objects PRIVATE PkgConfig::CMX)
+endif()
 if(STORE_USE_ETCD)
   add_dependencies(mooncake_store_shared_objects build_etcd_wrapper)
 endif()
@@ -733,6 +761,9 @@ endif()
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_link_libraries(mooncake_store_master PRIVATE PkgConfig::KVCS)
 endif()
+if(MOONCAKE_CMX_SDK_FOUND)
+  target_link_libraries(mooncake_store_master PRIVATE PkgConfig::CMX)
+endif()
 if(USE_NOF)
   # The master-side NoF heartbeat probe path (master_service.cpp) goes through
   # the neutral interface in nof/nof_runtime.cpp (shared sources) into the
@@ -769,6 +800,9 @@ if(USE_NOF)
 endif()
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_link_libraries(mooncake_store PRIVATE PkgConfig::KVCS)
+endif()
+if(MOONCAKE_CMX_SDK_FOUND)
+  target_link_libraries(mooncake_store PRIVATE PkgConfig::CMX)
 endif()
 if(KV_EVENTS_ZMQ_FOUND)
   target_link_libraries(mooncake_store PRIVATE Mooncake::libzmq)

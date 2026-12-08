@@ -483,7 +483,15 @@ void DistributedStorageBackend::ResetFailedInitializationLocked() {
 tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeRead() {
     auto initialized = TryEnsureInitialized();
     if (!initialized) return initialized;
-    if (UsesObjectStorage()) return {};
+    if (UsesObjectStorage()) {
+        if (UsesCmx() && object_storage_adapter_) {
+            auto health = object_storage_adapter_->CheckHealth();
+            if (!health && health.error() != ErrorCode::NOT_SUPPORTED) {
+                return health;
+            }
+        }
+        return {};
+    }
     const auto binding = std::atomic_load(&root_binding_);
     auto validated = ValidateRootIdentity(*binding, root_dir_);
     if (!validated) return validated;
@@ -540,7 +548,15 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeRead() {
 tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeWrite() {
     auto initialized = TryEnsureInitialized();
     if (!initialized) return initialized;
-    if (UsesObjectStorage()) return {};
+    if (UsesObjectStorage()) {
+        if (UsesCmx() && object_storage_adapter_) {
+            auto health = object_storage_adapter_->CheckHealth();
+            if (!health && health.error() != ErrorCode::NOT_SUPPORTED) {
+                return health;
+            }
+        }
+        return {};
+    }
 
     std::lock_guard probe_lock(health_probe_write_mutex_);
     const std::string probe_directory =

@@ -5,6 +5,7 @@
 #include <limits>
 #include <mutex>
 
+#include "storage/distributed/object_dfs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 
 namespace mooncake::test {
@@ -54,17 +55,28 @@ void MasterServiceTestPeer::RunDfsEvictionForTesting() {
 void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
     std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
     double high_watermark, double low_watermark) {
+    ConfigureObjectDfsCapacityForTesting(std::move(provider), eviction_enabled,
+                                         high_watermark, low_watermark);
+}
+
+void MasterServiceTestPeer::ConfigureObjectDfsCapacityForTesting(
+    std::unique_ptr<ObjectDfsCapacityProvider> provider, bool eviction_enabled,
+    double high_watermark, double low_watermark) {
     service_.enable_dfs_ = true;
-    service_.use_kvcs_ = true;
-    service_.dfs_kvcs_capacity_provider_ = std::move(provider);
-    service_.dfs_kvcs_eviction_enabled_ = eviction_enabled;
-    service_.dfs_kvcs_eviction_high_watermark_ = high_watermark;
-    service_.dfs_kvcs_eviction_low_watermark_ = low_watermark;
-    service_.InitKvcsDfsEviction();
+    service_.use_object_dfs_ = true;
+    service_.dfs_object_capacity_provider_ = std::move(provider);
+    service_.dfs_object_eviction_enabled_ = eviction_enabled;
+    service_.dfs_object_eviction_high_watermark_ = high_watermark;
+    service_.dfs_object_eviction_low_watermark_ = low_watermark;
+    service_.InitObjectDfsEviction();
 }
 
 void MasterServiceTestPeer::RefreshKvcsDfsUsageForTesting() {
-    service_.RefreshKvcsDfsUsage();
+    RefreshObjectDfsUsageForTesting();
+}
+
+void MasterServiceTestPeer::RefreshObjectDfsUsageForTesting() {
+    service_.RefreshObjectDfsUsage();
 }
 
 void MasterServiceTestPeer::CleanupHttpMetadataForTesting(

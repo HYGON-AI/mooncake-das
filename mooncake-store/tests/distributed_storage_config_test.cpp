@@ -49,6 +49,7 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar fs_adapter{"MOONCAKE_DFS_FS_ADAPTER"};
     ScopedEnvVar legacy_fs_adapter{"MOONCAKE_DISTRIBUTED_FS_TYPE"};
     ScopedEnvVar kvcs_efc_config{"MOONCAKE_KVCS_EFC_CONFIG"};
+    ScopedEnvVar cmx_config{"MOONCAKE_CMX_CONFIG"};
     ScopedEnvVar kvcs_socket{"MOONCAKE_KVCS_EFC_SOCKET"};
     ScopedEnvVar health_check{"MOONCAKE_DISTRIBUTED_HEALTH_CHECK"};
     ScopedEnvVar shard_count{"MOONCAKE_DFS_SHARD_COUNT"};
@@ -279,7 +280,23 @@ TEST_F(DistributedStorageConfigTest, ExplicitKvcsAdapterSelectsLowLevel) {
 
     EXPECT_EQ(config.fs_adapter_type, "kvcs-lowlevel");
     EXPECT_EQ(config.object_storage_config_path, "/etc/kvcs/efc.yaml");
+    EXPECT_TRUE(config.UsesKvcs());
+    EXPECT_TRUE(config.UsesObjectDfsReplica());
     EXPECT_FALSE(config.enable_health_check);
+}
+
+TEST_F(DistributedStorageConfigTest, ExplicitCmxAdapterSelectsCmx) {
+    env.fs_adapter.Set("cmx");
+    env.cmx_config.Set("/etc/cmx/cmx.yaml");
+
+    const auto config = DistributedStorageConfig::FromEnvironment();
+
+    EXPECT_EQ(config.fs_adapter_type, "cmx");
+    EXPECT_EQ(config.object_storage_config_path, "/etc/cmx/cmx.yaml");
+    EXPECT_TRUE(config.UsesObjectStorage());
+    EXPECT_TRUE(config.UsesCmx());
+    EXPECT_TRUE(config.UsesObjectDfsReplica());
+    EXPECT_TRUE(config.Validate());
 }
 
 TEST_F(DistributedStorageConfigTest, EmptyPreferredRootOverridesAlias) {

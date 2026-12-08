@@ -51,6 +51,7 @@ struct FdGuard {
 }  // namespace
 
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/cmx/cmx_object_storage_adapter.h"
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #ifdef HAVE_OSS_ADAPTER
@@ -5873,6 +5874,10 @@ CreateStorageBackend(const FileStorageConfig& config,
             } else if (distributed_config.UsesKvcs()) {
                 object_storage_adapter =
                     std::make_unique<KvcsObjectStorageAdapter>(
+                        distributed_config.object_storage_config_path);
+            } else if (distributed_config.UsesCmx()) {
+                object_storage_adapter =
+                    std::make_unique<CmxObjectStorageAdapter>(
                         distributed_config.object_storage_config_path);
             } else {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

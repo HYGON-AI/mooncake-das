@@ -294,12 +294,13 @@ bool FileStorageConfig::Validate() const {
     }
     const bool require_storage_path_available =
         storage_backend_type != StorageBackendType::kDistributed;
-    const bool uses_kvcs =
+    const bool uses_object_dfs_replica =
         storage_backend_type == StorageBackendType::kDistributed &&
         (distributed_storage_config
-             ? distributed_storage_config->UsesKvcs()
-             : DistributedStorageConfig::FromEnvironment().UsesKvcs());
-    if (!uses_kvcs &&
+             ? distributed_storage_config->UsesObjectDfsReplica()
+             : DistributedStorageConfig::FromEnvironment()
+                   .UsesObjectDfsReplica());
+    if (!uses_object_dfs_replica &&
         !ValidatePath(storage_filepath, require_storage_path_available)) {
         return false;
     }

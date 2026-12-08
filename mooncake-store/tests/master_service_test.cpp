@@ -19,6 +19,8 @@
 #include "config/replica_selection_config.h"
 #include "master_service/master_service_test_peer.h"
 #include "rpc_service.h"
+#include "storage/distributed/cmx/cmx_capacity_provider.h"
+#include "storage/distributed/cmx/cmx_driver.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
 
@@ -392,6 +394,46 @@ class KvcsWatermarkDriver final : public KvcsDriver {
     std::shared_ptr<KvcsWatermarkDriverState> state_;
 };
 
+class CmxWatermarkDriver final : public CmxDriver {
+   public:
+    explicit CmxWatermarkDriver(
+        std::shared_ptr<KvcsWatermarkDriverState> state)
+        : state_(std::move(state)) {}
+
+    tl::expected<void, ErrorCode> Init() override { return {}; }
+    uint64_t MaxValueSize() const override { return 4 * 1024 * 1024; }
+    tl::expected<CmxCapacityStat, ErrorCode> GetCapacity() override {
+        return CmxCapacityStat{.total_bytes = 100, .used_bytes = 95};
+    }
+    CmxIoResults BatchPut(std::span<const CmxIoRequest> requests) override {
+        return CmxIoResults(requests.size(),
+                            tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    CmxIoResults BatchGet(std::span<const CmxIoRequest> requests) override {
+        return CmxIoResults(requests.size(),
+                            tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    CmxIoResults BatchDelete(std::span<const ObjectKey> keys) override {
+        CmxIoResults results;
+        results.reserve(keys.size());
+        for (const auto& key : keys) {
+            state_->deleted_keys.push_back(key);
+            if (state_->fail_delete) {
+                results.emplace_back(tl::make_unexpected(ErrorCode::RPC_FAIL));
+            } else {
+                results.emplace_back();
+            }
+        }
+        return results;
+    }
+    tl::expected<bool, ErrorCode> Exists(const ObjectKey&) override {
+        return false;
+    }
+
+   private:
+    std::shared_ptr<KvcsWatermarkDriverState> state_;
+};
+
 TEST_F(MasterServiceTest,
        KvcsStorageModeSkipsFilesystemAllocatorRecoveryRestriction) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
@@ -405,6 +447,65 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(MasterServiceTestPeer::EnableDfs(service));
     EXPECT_EQ(MasterServiceTestPeer::DfsAllocator(service), nullptr);
     EXPECT_TRUE(MasterServiceTestPeer::UsesKvcs(service));
+}
+
+TEST_F(MasterServiceTest,
+       CmxStorageModeSkipsFilesystemAllocatorRecoveryRestriction) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar cmx_adapter("MOONCAKE_DFS_FS_ADAPTER", "cmx");
+    MasterServiceConfig config;
+    config.enable_ha = true;
+    config.enable_oplog = true;
+    config.ha_backend_type = "etcd";
+    MasterService service(config);
+    EXPECT_TRUE(MasterServiceTestPeer::EnableDfs(service));
+    EXPECT_EQ(MasterServiceTestPeer::DfsAllocator(service), nullptr);
+    EXPECT_TRUE(MasterServiceTestPeer::UsesObjectDfs(service));
+}
+
+TEST_F(MasterServiceTest,
+       CmxCapacityWatermarkEvictsDfsReplicaAndProviderData) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 1;
+    config.default_kv_soft_pin_ttl = 1;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer peer(service);
+    peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
+    if (peer.EvictionThread(service).joinable()) {
+        peer.EvictionThread(service).join();
+    }
+
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureObjectDfsCapacityForTesting(
+        std::make_unique<CmxCapacityProvider>(
+            std::make_unique<CmxWatermarkDriver>(driver_state)),
+        true, 0.9, 0.7);
+
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.dfs_replica_num = 1;
+    constexpr std::string_view key = "cmx-watermark";
+    ASSERT_TRUE(service.PutStart(context.client_id, std::string(key),
+                                 TenantId::Default(), 64, replicate));
+    ASSERT_TRUE(service.PutEnd(context.client_id, std::string(key),
+                               TenantId::Default(), ReplicaType::ALL));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    peer.RefreshObjectDfsUsageForTesting();
+
+    auto remaining =
+        service.GetReplicaList(std::string(key), TenantId::Default());
+    ASSERT_TRUE(remaining);
+    ASSERT_EQ(remaining->replicas.size(), 1u);
+    EXPECT_TRUE(remaining->replicas.front().is_memory_replica());
+    ASSERT_EQ(driver_state->deleted_keys.size(), 1u);
+    EXPECT_EQ(driver_state->deleted_keys.back(), EncodeCmxKey(key));
 }
 
 TEST_F(MasterServiceTest,

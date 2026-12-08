@@ -98,9 +98,11 @@ struct DistributedStorageConfig {
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||
-               fs_adapter_type == "kvcs-lowlevel";
+               fs_adapter_type == "kvcs-lowlevel" || fs_adapter_type == "cmx";
     }
     bool UsesKvcs() const { return fs_adapter_type == "kvcs-lowlevel"; }
+    bool UsesCmx() const { return fs_adapter_type == "cmx"; }
+    bool UsesObjectDfsReplica() const { return UsesKvcs() || UsesCmx(); }
 
     bool Validate() const;
     bool ValidateForAllocator() const;

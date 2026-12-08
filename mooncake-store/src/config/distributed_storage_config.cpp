@@ -66,15 +66,15 @@ const char* ToString(DfsAllocatorType type) {
 }
 
 bool DistributedStorageConfig::Validate() const {
-    if (UsesKvcs()) {
+    if (UsesObjectDfsReplica()) {
         if (!single_tenant) {
-            LOG(ERROR) << "DistributedStorageConfig: KVCS currently requires "
-                          "single_tenant=true";
+            LOG(ERROR) << "DistributedStorageConfig: " << fs_adapter_type
+                       << " currently requires single_tenant=true";
             return false;
         }
         if (eviction_check_interval.count() <= 0) {
-            LOG(ERROR) << "DistributedStorageConfig: KVCS capacity check "
-                          "interval must be positive, seconds="
+            LOG(ERROR) << "DistributedStorageConfig: " << fs_adapter_type
+                       << " capacity check interval must be positive, seconds="
                        << eviction_check_interval.count();
             return false;
         }
@@ -167,6 +167,10 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MOONCAKE_DFS_FS_ADAPTER, legacy_fs_adapter);
     config.object_storage_config_path = Environ::ReadOr(
         Variables::MOONCAKE_KVCS_EFC_CONFIG, config.object_storage_config_path);
+    if (config.UsesCmx()) {
+        config.object_storage_config_path = Environ::ReadOr(
+            Variables::MOONCAKE_CMX_CONFIG, std::string{});
+    }
     config.enable_health_check =
         Environ::ReadOr(Variables::MOONCAKE_DISTRIBUTED_HEALTH_CHECK,
                         config.enable_health_check);

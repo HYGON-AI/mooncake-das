@@ -139,7 +139,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         std::dynamic_pointer_cast<DistributedStorageBackend>(storage_backend_);
     if (distributed_backend_) {
         config_.enable_dfs = !distributed_backend_->UsesObjectStorage() ||
-                             distributed_backend_->UsesKvcs();
+                             distributed_backend_->UsesObjectDfsReplica();
     }
 
     // A zero-sized unified buffer is a supported configuration

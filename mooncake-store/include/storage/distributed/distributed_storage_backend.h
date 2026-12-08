@@ -98,6 +98,13 @@ class DistributedStorageBackend
     bool UsesKvcs() const {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
+    bool UsesCmx() const {
+        return UsesObjectStorage() && distributed_config_.UsesCmx();
+    }
+    bool UsesObjectDfsReplica() const {
+        return UsesObjectStorage() &&
+               distributed_config_.UsesObjectDfsReplica();
+    }
 
     tl::expected<void, ErrorCode> Init() override;
 

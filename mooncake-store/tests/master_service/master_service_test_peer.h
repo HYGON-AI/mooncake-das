@@ -296,7 +296,12 @@ class MasterServiceTestPeer {
         std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
         double high_watermark, double low_watermark);
 
+    void ConfigureObjectDfsCapacityForTesting(
+        std::unique_ptr<ObjectDfsCapacityProvider> provider,
+        bool eviction_enabled, double high_watermark, double low_watermark);
+
     void RefreshKvcsDfsUsageForTesting();
+    void RefreshObjectDfsUsageForTesting();
 
     // Queue one segment through the private HTTP metadata cleanup path, as the
     // client monitor does when a client times out.
@@ -413,7 +418,11 @@ class MasterServiceTestPeer {
     }
 
     static bool UsesKvcs(const MasterService& service) {
-        return service.use_kvcs_;
+        return service.use_object_dfs_;
+    }
+
+    static bool UsesObjectDfs(const MasterService& service) {
+        return service.use_object_dfs_;
     }
 
     static auto& EnableOplog(MasterService& service) {
