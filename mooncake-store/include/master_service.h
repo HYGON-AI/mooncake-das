@@ -2709,9 +2709,10 @@ class MasterService {
 
     ErrorCode ValidateStandbyRemountSegment(const Segment& segment) const;
 
-    // Caller keeps shared master state and the segment access through the
-    // readiness commit; no allocator import or session rebinding is allowed.
-    bool CanCompleteMountedRemount(
+    // Storage-free clients and mounted segments can publish readiness without
+    // recovery. Caller keeps shared master state and segment access through
+    // the commit; no allocator import or session rebinding is allowed.
+    bool CanCompleteRemountWithoutRestore(
         const std::vector<Segment>& segments, const UUID& client_id,
         const std::shared_ptr<ClientLivenessRecord>& owner_record,
         const ScopedSegmentAccess& segment_access) const;

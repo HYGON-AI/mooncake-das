@@ -1351,12 +1351,19 @@ ErrorCode MasterService::ValidateStandbyRemountSegment(
     return ErrorCode::OK;
 }
 
-bool MasterService::CanCompleteMountedRemount(
+bool MasterService::CanCompleteRemountWithoutRestore(
     const std::vector<Segment>& segments, const UUID& client_id,
     const std::shared_ptr<ClientLivenessRecord>& owner_record,
     const ScopedSegmentAccess& segment_access) const {
     if (segments.empty()) {
-        return false;
+        // An empty request alone does not imply a storage-free client: it
+        // may omit mounted segments or follow an unmount with stale replicas.
+        // Only publish readiness without recovery when this incarnation has
+        // never owned storage and there are no segments to rebind.
+        std::vector<Segment> mounted;
+        return !owner_record->NeedsMetadataCleanup() &&
+               segment_access.GetClientSegments(client_id, mounted) ==
+                   ErrorCode::SEGMENT_NOT_FOUND;
     }
     const auto mounted_without_restore = [&](const Segment& segment) {
         // Restore keeps an allocator for each invalid alias. Accounting is
@@ -1453,8 +1460,8 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
             const auto validation = validate_segments(segment_access);
             if (validation != ErrorCode::OK) return reject(validation);
             if (already_ready) return false;
-            if (CanCompleteMountedRemount(segments, client_id, record,
-                                          segment_access)) {
+            if (CanCompleteRemountWithoutRestore(segments, client_id, record,
+                                                segment_access)) {
                 const auto error =
                     segment_access.ReMountSegment(segments, record);
                 if (error != ErrorCode::OK) return reject(error);
