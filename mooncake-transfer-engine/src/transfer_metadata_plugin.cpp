@@ -24,6 +24,10 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <set>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <random>
 
 #ifdef USE_REDIS
@@ -818,6 +822,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     SocketHandShakePlugin() : listener_running_(false), listen_fd_(-1) {
         auto &config = globalConfig();
         listen_backlog_ = config.handshake_listen_backlog;
+        worker_threads_ = config.handshake_worker_threads;
     }
 
     void closeListen() {
@@ -828,11 +833,25 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
     }
 
-    virtual ~SocketHandShakePlugin() {
-        if (listener_running_) {
+    virtual ~SocketHandShakePlugin() { stopDaemon(); }
+
+    void stopDaemon() {
+        {
+            std::lock_guard<std::mutex> lock(pending_conns_mutex_);
             listener_running_ = false;
-            listener_.join();
+            // Interrupt socket waits before joining. Workers own close(), so
+            // no descriptor can be reused while it is in active_conns_.
+            if (listen_fd_ >= 0) shutdown(listen_fd_, SHUT_RDWR);
+            for (int fd : active_conns_) shutdown(fd, SHUT_RDWR);
+            for (auto &conn : pending_conns_) close(conn.fd);
+            pending_conns_.clear();
         }
+        pending_conns_ready_cv_.notify_all();
+        pending_conns_space_cv_.notify_all();
+        if (listener_.joinable()) listener_.join();
+        for (auto &worker : workers_)
+            if (worker.joinable()) worker.join();
+        workers_.clear();
         closeListen();
     }
 
@@ -926,120 +945,170 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
 
         listener_running_ = true;
-        listener_ = std::thread([this]() {
-            while (listener_running_) {
-                sockaddr_in addr;
-                socklen_t addr_len = sizeof(sockaddr_in);
-                int conn_fd = accept(listen_fd_, (sockaddr *)&addr, &addr_len);
-                if (conn_fd < 0) {
-                    if (errno != EWOULDBLOCK && errno != EINTR)
-                        PLOG(ERROR) << "SocketHandShakePlugin: accept()";
-                    continue;
-                }
-
-                if (addr.sin_family != AF_INET && addr.sin_family != AF_INET6) {
-                    LOG(ERROR) << "SocketHandShakePlugin: unsupported socket "
-                                  "type, should be AF_INET or AF_INET6";
-                    close(conn_fd);
-                    continue;
-                }
-
-                struct timeval timeout;
-                timeout.tv_sec = 5;
-                timeout.tv_usec = 0;
-                if (setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                               sizeof(timeout))) {
-                    PLOG(ERROR)
-                        << "SocketHandShakePlugin: setsockopt(SO_RCVTIMEO)";
-                    close(conn_fd);
-                    continue;
-                }
-                if (setsockopt(conn_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
-                               sizeof(timeout))) {
-                    PLOG(ERROR)
-                        << "SocketHandShakePlugin: setsockopt(SO_SNDTIMEO)";
-                    close(conn_fd);
-                    continue;
-                }
-
-                auto peer_hostname =
-                    getNetworkAddress((struct sockaddr *)&addr);
-
-                Json::Value local, peer;
-
-                auto [type, json_str] = readString(conn_fd);
-                if (type == HandShakeRequestType::Invalid) {
-                    close(conn_fd);
-                    continue;
-                }
-
-                std::string errs;
-                if (!parseJsonString(json_str, peer, &errs)) {
-                    LOG(ERROR)
-                        << "SocketHandShakePlugin: failed to receive "
-                           "handshake message, "
-                           "malformed json format: "
-                        << errs << ", json string length: " << json_str.size()
-                        << ", json string content: " << json_str;
-                    close(conn_fd);
-                    continue;
-                }
-
-                // old protocol equals Connection type
-                if (type == HandShakeRequestType::Connection ||
-                    type == HandShakeRequestType::OldProtocol) {
-                    if (on_connection_callback_)
-                        on_connection_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Metadata) {
-                    if (on_metadata_callback_)
-                        on_metadata_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Notify) {
-                    if (on_notify_callback_) on_notify_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Probe) {
-                    if (on_probe_callback_) on_probe_callback_(peer, local);
-                } else {
-                    LOG(ERROR) << "SocketHandShakePlugin: unexpected handshake "
-                                  "message type";
-                    close(conn_fd);
-                    continue;
-                }
-
-                int ret =
-                    writeString(conn_fd, type, Json::FastWriter{}.write(local));
-                if (ret) {
-                    LOG(ERROR) << "SocketHandShakePlugin: failed to send "
-                                  "message: "
-                                  "malformed json format, check tcp connection";
-                    close(conn_fd);
-                    continue;
-                }
-
-                ret = shutdown(conn_fd, SHUT_WR);
-                if (ret) {
-                    PLOG(ERROR) << "SocketHandShakePlugin: shutdown() failed, "
-                                   "connection may be incomplete";
-                    close(conn_fd);
-                    continue;
-                }
-
-                // Wait for the client to close the connection
-                char byte;
-                ssize_t rc = read(conn_fd, &byte, sizeof(byte));
-                if (rc > 0) {
-                    LOG(ERROR) << "Unexpected socket read result: " << rc
-                               << ", byte: " << int(byte);
-                } else if (rc < 0) {
-                    PLOG(ERROR)
-                        << "Socket read failed while waiting client to close";
-                }
-                // else rc == 0, client close the connection, safe to close.
-
-                close(conn_fd);
+        try {
+            // Passive handshakes are served by a worker pool so that a slow
+            // callback or a peer that is slow to close does not stall every
+            // other peer behind it in the accept queue.
+            for (int i = 0; i < worker_threads_; ++i) {
+                workers_.emplace_back([this]() { serveConnections(); });
             }
-            return;
-        });
+            listener_ = std::thread([this]() {
+                while (listener_running_) {
+                    sockaddr_in addr;
+                    socklen_t addr_len = sizeof(sockaddr_in);
+                    int conn_fd =
+                        accept(listen_fd_, (sockaddr *)&addr, &addr_len);
+                    if (conn_fd < 0) {
+                        if (errno != EWOULDBLOCK && errno != EINTR)
+                            PLOG(ERROR) << "SocketHandShakePlugin: accept()";
+                        continue;
+                    }
+
+                    if (addr.sin_family != AF_INET &&
+                        addr.sin_family != AF_INET6) {
+                        LOG(ERROR)
+                            << "SocketHandShakePlugin: unsupported socket "
+                               "type, should be AF_INET or AF_INET6";
+                        close(conn_fd);
+                        continue;
+                    }
+
+                    struct timeval timeout;
+                    timeout.tv_sec = 5;
+                    timeout.tv_usec = 0;
+                    if (setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                                   sizeof(timeout))) {
+                        PLOG(ERROR)
+                            << "SocketHandShakePlugin: setsockopt(SO_RCVTIMEO)";
+                        close(conn_fd);
+                        continue;
+                    }
+                    if (setsockopt(conn_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                                   sizeof(timeout))) {
+                        PLOG(ERROR)
+                            << "SocketHandShakePlugin: setsockopt(SO_SNDTIMEO)";
+                        close(conn_fd);
+                        continue;
+                    }
+
+                    PendingConn conn{conn_fd, addr};
+                    std::unique_lock<std::mutex> lock(pending_conns_mutex_);
+                    // Bound accepted-but-unserved sockets so a burst cannot
+                    // exhaust file descriptors; the kernel backlog absorbs the
+                    // rest as it did before.
+                    pending_conns_space_cv_.wait(lock, [this]() {
+                        return !listener_running_ ||
+                               pending_conns_.size() <
+                                   static_cast<size_t>(listen_backlog_);
+                    });
+                    if (!listener_running_) {
+                        close(conn_fd);
+                        break;
+                    }
+                    pending_conns_.push_back(conn);
+                    lock.unlock();
+                    pending_conns_ready_cv_.notify_one();
+                }
+                return;
+            });
+
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "Cannot start handshake workers: " << e.what();
+            stopDaemon();
+            return ERR_SOCKET;
+        }
 
         return 0;
+    }
+
+    void serveConnections() {
+        while (true) {
+            PendingConn conn;
+            {
+                std::unique_lock<std::mutex> lock(pending_conns_mutex_);
+                pending_conns_ready_cv_.wait(lock, [this]() {
+                    return !listener_running_ || !pending_conns_.empty();
+                });
+                // Sockets still queued at shutdown are closed by the
+                // destructor.
+                if (!listener_running_) return;
+                conn = pending_conns_.front();
+                pending_conns_.pop_front();
+                active_conns_.insert(conn.fd);
+            }
+            pending_conns_space_cv_.notify_one();
+            try {
+                handleConnection(conn.fd, conn.addr);
+            } catch (const std::exception &e) {
+                LOG(ERROR) << "Handshake worker failed: " << e.what();
+            }
+            std::lock_guard<std::mutex> lock(pending_conns_mutex_);
+            active_conns_.erase(conn.fd);
+            close(conn.fd);
+        }
+    }
+
+    void handleConnection(int conn_fd, sockaddr_in addr) {
+        auto peer_hostname = getNetworkAddress((struct sockaddr *)&addr);
+
+        Json::Value local, peer;
+
+        auto [type, json_str] = readString(conn_fd);
+        if (type == HandShakeRequestType::Invalid) {
+            return;
+        }
+
+        std::string errs;
+        if (!parseJsonString(json_str, peer, &errs)) {
+            LOG(ERROR) << "SocketHandShakePlugin: failed to receive "
+                          "handshake message, "
+                          "malformed json format: "
+                       << errs << ", json string length: " << json_str.size()
+                       << ", json string content: " << json_str;
+            return;
+        }
+
+        // old protocol equals Connection type
+        if (type == HandShakeRequestType::Connection ||
+            type == HandShakeRequestType::OldProtocol) {
+            if (on_connection_callback_) on_connection_callback_(peer, local);
+        } else if (type == HandShakeRequestType::Metadata) {
+            if (on_metadata_callback_) on_metadata_callback_(peer, local);
+        } else if (type == HandShakeRequestType::Notify) {
+            if (on_notify_callback_) on_notify_callback_(peer, local);
+        } else if (type == HandShakeRequestType::Probe) {
+            if (on_probe_callback_) on_probe_callback_(peer, local);
+        } else {
+            LOG(ERROR) << "SocketHandShakePlugin: unexpected handshake "
+                          "message type";
+            return;
+        }
+
+        int ret = writeString(conn_fd, type, Json::FastWriter{}.write(local));
+        if (ret) {
+            LOG(ERROR) << "SocketHandShakePlugin: failed to send "
+                          "message: "
+                          "malformed json format, check tcp connection";
+            return;
+        }
+
+        ret = shutdown(conn_fd, SHUT_WR);
+        if (ret) {
+            PLOG(ERROR) << "SocketHandShakePlugin: shutdown() failed, "
+                           "connection may be incomplete";
+            return;
+        }
+
+        // Wait for the client to close the connection
+        char byte;
+        ssize_t rc = read(conn_fd, &byte, sizeof(byte));
+        if (rc > 0) {
+            LOG(ERROR) << "Unexpected socket read result: " << rc
+                       << ", byte: " << int(byte);
+        } else if (rc < 0) {
+            PLOG(ERROR) << "Socket read failed while waiting client to close";
+        }
+        // else rc == 0, client close the connection, safe to close.
     }
 
     virtual int sendNotify(std::string ip_or_host_name, uint16_t rpc_port,
@@ -1454,6 +1523,19 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     std::thread listener_;
     int listen_fd_;
     int listen_backlog_;
+    int worker_threads_;
+
+    struct PendingConn {
+        int fd = -1;
+        sockaddr_in addr{};
+    };
+    std::vector<std::thread> workers_;
+    // Accepted sockets waiting for a worker; guarded by pending_conns_mutex_.
+    std::mutex pending_conns_mutex_;
+    std::condition_variable pending_conns_ready_cv_;
+    std::condition_variable pending_conns_space_cv_;
+    std::deque<PendingConn> pending_conns_;
+    std::set<int> active_conns_;
 
     OnReceiveCallBack on_connection_callback_;
     OnReceiveCallBack on_metadata_callback_;
