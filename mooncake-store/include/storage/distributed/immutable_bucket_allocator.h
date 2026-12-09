@@ -21,6 +21,8 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "common/shrink_buckets.h"
+#include "common/transparent_string_hash.h"
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/fs_adapter.h"
 #include "storage/distributed/dfs_allocator_interface.h"
@@ -585,7 +587,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     uint64_t bucket_capacity_ = 0;
     uint64_t alignment_ = 4096;
     uint64_t bucket_batch_alignment_ = 0;
-    int64_t max_bucket_count_ = 0;
+    // Written under mutex_ and read lock-free by GetTotalCapacity().
+    std::atomic<int64_t> max_bucket_count_{0};
     size_t ready_bucket_target_ = 4;
     size_t bucket_create_concurrency_ = 2;
     size_t bucket_delete_concurrency_ = 8;
@@ -631,12 +634,93 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // recovery is disabled. Joined by StopBucketWorkers().
     std::thread legacy_cleanup_worker_;
     std::function<void()> before_bucket_preallocate_hook_for_testing_;
+    // Sharded key index guarded by mutex_. Keeps TransparentStringHash without
+    // per-node hash caching (~800MB saved at 100M keys) because 1024 shards
+    // already cap single-shard rehashes to ~100k entries (ms-scale).
+    class ShardedKeyIndex {
+       public:
+        static constexpr size_t kShards = 1024;
+        static_assert((kShards & (kShards - 1)) == 0,
+                      "kShards must be a power of two");
+
+        void Clear() {
+            for (auto& shard : shards_) {
+                shard.clear();
+            }
+        }
+
+        std::optional<int64_t> FindBucket(std::string_view key) const {
+            const auto& shard = ShardOf(key);
+            auto it = shard.find(key);
+            if (it == shard.end()) return std::nullopt;
+            return it->second;
+        }
+
+        bool Contains(std::string_view key) const {
+            const auto& shard = ShardOf(key);
+            return shard.find(key) != shard.end();
+        }
+
+        void InsertOrAssign(std::string_view key, int64_t bucket_id) {
+            ShardOf(key).insert_or_assign(key, bucket_id);
+        }
+
+        bool EraseIfMatches(std::string_view key, int64_t bucket_id) {
+            auto& shard = ShardOf(key);
+            auto it = shard.find(key);
+            if (it == shard.end() || it->second != bucket_id) {
+                return false;
+            }
+            shard.erase(it);
+            ShrinkBucketsIfSparse(shard);
+            return true;
+        }
+
+       private:
+        using ShardMap = std::unordered_map<std::string_view, int64_t,
+                                            TransparentStringHash,
+                                            std::equal_to<>>;
+
+        static size_t ShardIndex(std::string_view key) noexcept {
+            return TransparentStringHash{}(key) & (kShards - 1);
+        }
+
+        ShardMap& ShardOf(std::string_view key) noexcept {
+            return shards_[ShardIndex(key)];
+        }
+
+        const ShardMap& ShardOf(std::string_view key) const noexcept {
+            return shards_[ShardIndex(key)];
+        }
+
+        std::array<ShardMap, kShards> shards_;
+    };
+
+    void SyncBucketCountLocked() noexcept {
+        bucket_count_.store(buckets_.size(), std::memory_order_release);
+    }
+
+    void AddUsedBytesLocked(uint64_t bytes) noexcept {
+        total_used_bytes_.store(
+            total_used_bytes_.load(std::memory_order_relaxed) + bytes,
+            std::memory_order_release);
+    }
+
+    void SubUsedBytesLocked(uint64_t bytes) noexcept {
+        total_used_bytes_.store(
+            total_used_bytes_.load(std::memory_order_relaxed) - bytes,
+            std::memory_order_release);
+    }
+
     std::unordered_map<int64_t, BucketPtr> buckets_;
-    std::unordered_map<std::string, int64_t> key_index_;
+    std::atomic<size_t> bucket_count_{0};
+    // Non-owning views into BucketState::entries keys; must stay declared
+    // after buckets_ so key_index_ is destroyed before the owning nodes.
+    ShardedKeyIndex key_index_;
     int64_t next_bucket_id_ = 0;
     int64_t active_bucket_id_ = -1;
     uint64_t next_generation_ = 1;
-    uint64_t total_used_bytes_ = 0;
+    std::atomic<uint64_t> total_used_bytes_{0};
     size_t evicting_bucket_count_ = 0;
     size_t failed_delete_bucket_count_ = 0;
     // Once the high watermark is crossed, keep evicting until usage falls
