@@ -412,44 +412,59 @@ bool Client::StageDfsWriteData(
 }
 
 void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
-    std::vector<DfsWriteRequest> requests;
-    requests.reserve(context->keys.size());
-    for (size_t i = 0; i < context->keys.size(); ++i) {
-        requests.push_back(DfsWriteRequest{
-            context->keys[i], context->descriptors[i], context->slices[i]});
-    }
+    // The deadline was created before staging and enqueueing, so a task that
+    // reaches a worker late is already doomed: writing it would spend I/O
+    // bandwidth and staging capacity on a replica that is revoked on return.
+    // Skip the physical write and let the revoke path reclaim it instead.
+    const bool expired_before_io =
+        context->deadline != std::chrono::steady_clock::time_point::max() &&
+        std::chrono::steady_clock::now() > context->deadline;
 
+    std::vector<DfsWriteRequest> requests;
     // Every request gets a definite outcome: a missing or short result vector is
     // treated as failure for the affected keys rather than silently ignored.
-    std::vector<ErrorCode> outcomes(requests.size(),
+    std::vector<ErrorCode> outcomes(context->keys.size(),
                                     ErrorCode::INTERNAL_ERROR);
     const auto write_started = std::chrono::steady_clock::now();
     std::vector<tl::expected<void, ErrorCode>> results;
-    try {
-        results = context->backend->BatchWrite(requests);
-    } catch (const std::exception& e) {
-        LOG(ERROR) << "Async DFS BatchWrite failed: " << e.what();
-        results.assign(requests.size(),
-                       tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
-    } catch (...) {
-        LOG(ERROR) << "Async DFS BatchWrite failed";
-        results.assign(requests.size(),
-                       tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+    if (expired_before_io) {
+        std::fill(outcomes.begin(), outcomes.end(),
+                  ErrorCode::DFS_BATCH_PUT_TIMEOUT);
+    } else {
+        requests.reserve(context->keys.size());
+        for (size_t i = 0; i < context->keys.size(); ++i) {
+            requests.push_back(DfsWriteRequest{
+                context->keys[i], context->descriptors[i],
+                context->slices[i]});
+        }
+        try {
+            results = context->backend->BatchWrite(requests);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "Async DFS BatchWrite failed: " << e.what();
+            results.assign(requests.size(),
+                           tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        } catch (...) {
+            LOG(ERROR) << "Async DFS BatchWrite failed";
+            results.assign(requests.size(),
+                           tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        }
+        // Once the worker observes a result, it owns outcome classification.
+        // The reporter must not turn a timely result into a timeout while we
+        // process it.
+        context->io_completed.store(true);
     }
-    // Once the worker observes a result, it owns outcome classification. The
-    // reporter must not turn a timely result into a timeout while we process
-    // it.
-    context->io_completed.store(true);
     const double write_duration_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                       write_started)
             .count();
     uint64_t successful_bytes = 0;
-    bool all_succeeded = !requests.empty() && results.size() == requests.size();
-    if (results.size() != requests.size()) {
+    bool all_succeeded =
+        !expired_before_io && !requests.empty() &&
+        results.size() == requests.size();
+    if (!expired_before_io && results.size() != requests.size()) {
         LOG(ERROR) << "Async DFS BatchWrite response size mismatch: expected "
                    << requests.size() << ", got " << results.size();
-    } else {
+    } else if (!expired_before_io) {
         for (size_t i = 0; i < results.size(); ++i) {
             outcomes[i] = results[i] ? ErrorCode::OK : results[i].error();
             if (results[i]) {
@@ -463,25 +478,40 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
     }
 
     // Count physical backend outcomes before the publication deadline can
-    // turn an otherwise successful write into a logical timeout.
+    // turn an otherwise successful write into a logical timeout. A task that
+    // never reached the backend has no physical outcome to count, so only its
+    // expiry is recorded.
     if (auto* dfs_metric = GetDfsMetricPtr()) {
-        const auto successful_keys = static_cast<int64_t>(std::count(outcomes.begin(), outcomes.end(), ErrorCode::OK));
-        if (successful_keys > 0) {
-            dfs_metric->ObserveWrite(successful_keys, successful_bytes,
-                                     static_cast<uint64_t>(write_duration_seconds * 1e6));
-        }
-        for (auto outcome : outcomes) {
-            if (outcome != ErrorCode::OK) dfs_metric->RecordWriteErrors(toString(outcome));
+        if (expired_before_io) {
+            dfs_metric->RecordWriteErrors(
+                toString(ErrorCode::DFS_BATCH_PUT_TIMEOUT),
+                static_cast<int64_t>(outcomes.size()));
+        } else {
+            const auto successful_keys = static_cast<int64_t>(
+                std::count(outcomes.begin(), outcomes.end(), ErrorCode::OK));
+            if (successful_keys > 0) {
+                dfs_metric->ObserveWrite(
+                    successful_keys, successful_bytes,
+                    static_cast<uint64_t>(write_duration_seconds * 1e6));
+            }
+            for (auto outcome : outcomes) {
+                if (outcome != ErrorCode::OK) {
+                    dfs_metric->RecordWriteErrors(toString(outcome));
+                }
+            }
         }
     }
 
     const bool timed_out =
-        context->deadline != std::chrono::steady_clock::time_point::max() &&
-        std::chrono::steady_clock::now() > context->deadline;
+        expired_before_io ||
+        (context->deadline != std::chrono::steady_clock::time_point::max() &&
+         std::chrono::steady_clock::now() > context->deadline);
     if (timed_out) {
         // The foreground has already published any successful memory replica.
         // Do not publish a DFS replica whose write missed its deadline; revoke
-        // only that replica after the blocking I/O has actually returned.
+        // only that replica. When the deadline expired before I/O, no physical
+        // write happened at all, so there is nothing to reclaim beyond the
+        // allocation the revoke below releases.
         std::fill(outcomes.begin(), outcomes.end(),
                   ErrorCode::DFS_BATCH_PUT_TIMEOUT);
         all_succeeded = false;
@@ -490,9 +520,13 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
 
     CompleteAsyncDfsWriteMetrics(context, outcomes);
 
-    ObserveDirectIo("write", DirectStorageMetricSource(ReplicaType::DFS),
-                    all_succeeded, successful_bytes,
-                    write_duration_seconds);
+    // A task that never reached the backend has no I/O latency to observe;
+    // recording one would make the direct-IO series look faster than it is.
+    if (!expired_before_io) {
+        ObserveDirectIo("write", DirectStorageMetricSource(ReplicaType::DFS),
+                        all_succeeded, successful_bytes,
+                        write_duration_seconds);
+    }
 
     // BatchWrite is synchronous: once it returns, neither the backend nor the
     // local request views use the staging bytes. Release the slot before the
@@ -501,83 +535,183 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
     context->slices.clear();
     context->ReleaseStagingBuffer();
 
-    // Report each key individually so one failure cannot revoke its neighbours.
-    // The RPCs are idempotent on the master side, so a bounded retry is safe.
+    // Completing a write used to cost one synchronous RPC per key on the same
+    // worker that performed the I/O. Send bounded batches instead, so a worker
+    // waits on a few round trips rather than hundreds. The batch APIs still
+    // return one result per input: one failed key neither revokes its
+    // neighbours nor forces already-completed keys to be sent again.
+    constexpr size_t kCompletionBatchSize = 128;
     constexpr int kMaxCompletionAttempts = 3;
-    for (size_t i = 0; i < outcomes.size(); ++i) {
-        const auto& key = context->keys[i];
-        const bool succeeded = outcomes[i] == ErrorCode::OK;
-        if (!succeeded) {
-            static DfsLogLimiter log_limiter;
-            if (auto suppressed = log_limiter.ShouldLog()) {
-                LOG(ERROR) << "Async DFS write failed for key " << key
-                           << ", error=" << toString(outcomes[i])
-                           << "; revoking the DFS replica"
-                           << ", suppressed=" << *suppressed;
+    static DfsLogLimiter failure_log_limiter;
+
+    // The key was removed or rewritten while this write was in flight.
+    // Generation fencing produced its intended outcome: the successor keeps its
+    // own state, so retrying cannot help and must not disturb it.
+    const auto is_terminal_completion_error = [](ErrorCode error) {
+        return error == ErrorCode::OBJECT_NOT_FOUND ||
+               error == ErrorCode::INVALID_WRITE ||
+               error == ErrorCode::ILLEGAL_CLIENT;
+    };
+
+    auto report_exhausted_completion = [&](size_t index, ErrorCode error,
+                                           bool revoke) {
+        if (auto suppressed = failure_log_limiter.ShouldLog()) {
+            LOG(ERROR) << "Failed to " << (revoke ? "revoke" : "finalize")
+                       << " async DFS write for key " << context->keys[index]
+                       << ", error=" << toString(error)
+                       << "; the master will reclaim the PROCESSING replica via "
+                          "its put-start timeout, suppressed="
+                       << *suppressed;
+        }
+    };
+
+    // One batch RPC carries a single dfs_epoch, so keys of different epochs
+    // must not travel in the same request.
+    auto for_each_epoch_group = [&](std::vector<size_t> indices, auto&& fn) {
+        while (!indices.empty()) {
+            const auto epoch =
+                context->descriptors[indices.front()].MasterEpoch();
+            std::vector<size_t> group;
+            std::vector<size_t> rest;
+            group.reserve(indices.size());
+            rest.reserve(indices.size());
+            for (const size_t index : indices) {
+                if (context->descriptors[index].MasterEpoch() == epoch) {
+                    group.push_back(index);
+                } else {
+                    rest.push_back(index);
+                }
+            }
+            fn(epoch, group);
+            indices = std::move(rest);
+        }
+    };
+
+    // Retry only the keys whose completion failed transiently. A short response
+    // leaves the missing keys unresolved, which is treated as a failure so that
+    // every key ends with a definite outcome.
+    auto run_completion_batch = [&](const UUID& epoch,
+                                    const std::vector<size_t>& indices,
+                                    bool revoke) {
+        std::vector<size_t> pending = indices;
+        for (int attempt = 0;
+             attempt < kMaxCompletionAttempts && !pending.empty(); ++attempt) {
+            std::vector<ObjectMetaV2> end_metas;
+            std::vector<RevokeObjectMetaV2> revoke_metas;
+            if (revoke) {
+                revoke_metas.reserve(pending.size());
+                for (const size_t index : pending) {
+                    revoke_metas.push_back(RevokeObjectMetaV2{
+                        context->keys[index],
+                        context->descriptors[index].AllocationGeneration()});
+                }
+            } else {
+                end_metas.reserve(pending.size());
+                for (const size_t index : pending) {
+                    end_metas.push_back(ObjectMetaV2{
+                        context->keys[index], context->object_checksums[index],
+                        context->descriptors[index].AllocationGeneration()});
+                }
+            }
+
+            auto results = revoke ? master_client_.BatchPutRevokeV2(
+                                        revoke_metas, ReplicaType::DFS, epoch)
+                                  : master_client_.BatchPutEndV2(
+                                        end_metas, ReplicaType::DFS, epoch);
+
+            const bool last_attempt = attempt + 1 == kMaxCompletionAttempts;
+            std::vector<size_t> retry;
+            retry.reserve(pending.size());
+            for (size_t i = 0; i < pending.size(); ++i) {
+                const size_t index = pending[i];
+                const auto error =
+                    i < results.size()
+                        ? (results[i] ? ErrorCode::OK : results[i].error())
+                        : ErrorCode::RPC_FAIL;
+                if (error == ErrorCode::OK) continue;
+                if (is_terminal_completion_error(error)) {
+                    VLOG(1) << "Async DFS " << (revoke ? "revoke" : "completion")
+                            << " for key " << context->keys[index]
+                            << " was superseded, error=" << toString(error);
+                } else if (last_attempt) {
+                    report_exhausted_completion(index, error, revoke);
+                } else {
+                    retry.push_back(index);
+                }
+            }
+            pending = std::move(retry);
+        }
+    };
+
+    for (size_t begin = 0; begin < outcomes.size();
+         begin += kCompletionBatchSize) {
+        const size_t end =
+            std::min(begin + kCompletionBatchSize, outcomes.size());
+        std::vector<size_t> end_indices;
+        std::vector<size_t> revoke_indices;
+        end_indices.reserve(end - begin);
+        revoke_indices.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            if (outcomes[i] == ErrorCode::OK) {
+                end_indices.push_back(i);
+            } else {
+                if (auto suppressed = failure_log_limiter.ShouldLog()) {
+                    LOG(ERROR) << "Async DFS write failed for key "
+                               << context->keys[i] << ", error="
+                               << toString(outcomes[i])
+                               << "; revoking the DFS replica"
+                               << ", suppressed=" << *suppressed;
+                }
+                revoke_indices.push_back(i);
             }
         }
 
-        tl::expected<void, ErrorCode> completion =
-            tl::make_unexpected(ErrorCode::RPC_FAIL);
-        const auto object_checksum = context->object_checksums[i];
-        // Echo the allocation this write owns. If the key was rewritten while
-        // the data was in flight, the master answers INVALID_WRITE and this
-        // task stops instead of committing or revoking its successor. A
-        // generation of 0 means the allocation predates fencing, so the V2
-        // call downgrades itself to the classic form.
-        const auto& dfs_descriptor = context->descriptors[i];
-        const uint64_t dfs_generation = dfs_descriptor.AllocationGeneration();
-        for (int attempt = 0; attempt < kMaxCompletionAttempts; ++attempt) {
-            if (succeeded) {
-                completion = context->is_upsert
-                                 ? master_client_.UpsertEnd(
-                                       ObjectMeta{key, object_checksum},
-                                       ReplicaType::DFS,
-                                       dfs_descriptor.MasterEpoch())
-                                 : master_client_.PutEndV2(
-                                       ObjectMetaV2{key, object_checksum,
-                                                    dfs_generation},
-                                       ReplicaType::DFS,
-                                       dfs_descriptor.MasterEpoch());
-            } else {
-                completion =
-                    context->is_upsert
-                        ? master_client_.UpsertRevoke(
-                              key, ReplicaType::DFS,
-                              dfs_descriptor.MasterEpoch())
-                        : master_client_.PutRevokeV2(
-                              RevokeObjectMetaV2{key, dfs_generation},
-                              ReplicaType::DFS, dfs_descriptor.MasterEpoch());
-            }
-            if (completion) break;
-            // OBJECT_NOT_FOUND / INVALID_WRITE mean the object already moved on
-            // (removed, or replaced by a newer generation). Retrying cannot help
-            // and must not disturb the new state.
-            const auto error = completion.error();
-            if (error == ErrorCode::OBJECT_NOT_FOUND ||
-                error == ErrorCode::INVALID_WRITE ||
-                error == ErrorCode::ILLEGAL_CLIENT) {
-                break;
-            }
-        }
-        if (!completion) {
-            const auto error = completion.error();
-            if (error == ErrorCode::OBJECT_NOT_FOUND ||
-                error == ErrorCode::INVALID_WRITE ||
-                error == ErrorCode::ILLEGAL_CLIENT) {
-                // The key moved on before this completion landed. That is the
-                // outcome generation fencing exists to produce: the successor
-                // keeps its own state and nothing is left to reclaim, because
-                // this write owned no replica any more. Not an error.
-                VLOG(1) << "Async DFS completion for key " << key
-                        << " was superseded, error=" << toString(error);
-                continue;
-            }
-            LOG(ERROR) << "Failed to finalize async DFS write for key " << key
-                       << " (" << (succeeded ? "PutEnd" : "PutRevoke")
-                       << "), error=" << toString(error)
-                       << "; the master will reclaim the PROCESSING replica via "
-                          "its put-start timeout";
+        if (context->is_upsert) {
+            // The batch upsert forms act on ReplicaType::ALL, so they cannot
+            // carry the DFS-only intent of this path. Upsert stays per key.
+            auto complete_upsert = [&](const std::vector<size_t>& indices,
+                                       bool revoke) {
+                for (const size_t index : indices) {
+                    const auto& descriptor = context->descriptors[index];
+                    tl::expected<void, ErrorCode> completion =
+                        tl::make_unexpected(ErrorCode::RPC_FAIL);
+                    for (int attempt = 0; attempt < kMaxCompletionAttempts;
+                         ++attempt) {
+                        completion =
+                            revoke
+                                ? master_client_.UpsertRevoke(
+                                      context->keys[index], ReplicaType::DFS,
+                                      descriptor.MasterEpoch())
+                                : master_client_.UpsertEnd(
+                                      ObjectMeta{context->keys[index],
+                                                 context->object_checksums[index]},
+                                      ReplicaType::DFS,
+                                      descriptor.MasterEpoch());
+                        if (completion ||
+                            is_terminal_completion_error(completion.error())) {
+                            break;
+                        }
+                    }
+                    if (!completion &&
+                        !is_terminal_completion_error(completion.error())) {
+                        report_exhausted_completion(index, completion.error(),
+                                                    revoke);
+                    }
+                }
+            };
+            complete_upsert(end_indices, false);
+            complete_upsert(revoke_indices, true);
+        } else {
+            for_each_epoch_group(
+                std::move(end_indices),
+                [&](const UUID& epoch, const std::vector<size_t>& group) {
+                    run_completion_batch(epoch, group, false);
+                });
+            for_each_epoch_group(
+                std::move(revoke_indices),
+                [&](const UUID& epoch, const std::vector<size_t>& group) {
+                    run_completion_batch(epoch, group, true);
+                });
         }
     }
 }
