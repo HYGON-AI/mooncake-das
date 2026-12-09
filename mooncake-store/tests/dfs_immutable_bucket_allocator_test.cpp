@@ -2648,6 +2648,15 @@ TEST(BucketEntryLayoutTest, ComputesAlignedEntriesAndRejectsOverflow) {
     EXPECT_TRUE(IsValidBucketAlignment(4096));
     EXPECT_FALSE(IsValidBucketAlignment(0));
     EXPECT_FALSE(IsValidBucketAlignment(3000));
+
+    EXPECT_TRUE(IsValidBucketBatchAlignment(512 * 1024, 4096,
+                                            256 * 1024 * 1024));
+    EXPECT_FALSE(IsValidBucketBatchAlignment(3 * 1024 * 1024, 4096,
+                                             256 * 1024 * 1024));
+    EXPECT_FALSE(IsValidBucketBatchAlignment(512 * 1024, 1024 * 1024,
+                                             256 * 1024 * 1024));
+    EXPECT_FALSE(IsValidBucketBatchAlignment(512 * 1024, 4096,
+                                             300 * 1024 * 1024 + 4096));
 }
 
 TEST(BucketEntryLayoutTest, RebuildMatchesComputeAndRejectsMisalignment) {

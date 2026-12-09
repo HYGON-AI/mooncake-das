@@ -57,6 +57,16 @@ Set the same DFS root, adapter, allocator selection, alignment, and
 DFS replicas. `MOONCAKE_DFS_MAX_BUCKET_COUNT` and the bucket eviction settings
 are consumed only by the master allocator.
 
+`MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` is read independently by both sides: the
+master uses it to place batch starts, and a client that writes DFS bucket
+replicas uses it to decide where to cut a write that would cross the 4 MiB run
+cap. Set the same value on the master and on every client; the master does not
+push its effective value down, and a mismatch only misaligns the cut points
+(it does not corrupt data). During a rolling upgrade the write path falls back
+to whole-object runs whenever the local value is unusable, so data stays
+correct but the boundary is not honoured. A value the bucket geometry cannot
+honour is disabled with a warning on each side rather than failing startup.
+
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `MOONCAKE_DFS_ALLOCATOR` | `shard` | Select `bucket` to enable this allocator, or `shard` for the existing allocator. |
@@ -65,7 +75,7 @@ are consumed only by the master allocator.
 | `MOONCAKE_DFS_ROOT_DIR` | `/mnt/3fs/mooncake` | Shared directory containing bucket files. |
 | `MOONCAKE_DFS_FS_ADAPTER` | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. |
 | `MOONCAKE_DFS_ALIGNMENT` | `4096` | Power-of-two entry alignment; must divide bucket capacity. |
-| `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` | `524288` (512 KiB) | Bucket batch boundary, consumed by the master allocator only and applied only with the `posix` adapter. Set to `0` for the legacy per-key layout. Any value the bucket geometry cannot honor (not a power-of-two multiple of the entry alignment, larger than bucket capacity, or not dividing it) is disabled with a warning instead of failing startup; clients and non-POSIX adapters ignore it. |
+| `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` | `524288` (512 KiB) | Bucket batch boundary. The master allocator applies it to batch starts and a writing client applies it when cutting a write run that would cross the 4 MiB cap; both only with the `posix` adapter. Set the same value on the master and every client. Set to `0` for the legacy per-key layout. Any value the bucket geometry cannot honor (not a power-of-two multiple of the entry alignment, larger than bucket capacity, or not dividing it) is disabled with a warning instead of failing startup. |
 | `MOONCAKE_DFS_EVICTION_ENABLED` | `true` | Enable bucket-level eviction. |
 | `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK` | `0.9` | Usage ratio that starts normal eviction. |
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | `0.7` | Usage ratio at which normal eviction stops. |
