@@ -1,0 +1,64 @@
+# TC-CLNT-02 Client disconnect during read/write (SIGKILL)
+#
+# The counterpart of TC-CLNT-01: an abnormal disconnect, the process does not unmount its segment,
+# and master can only wait for TTL reclamation. Each client also mounts an 8GiB segment of its own,
+# so after the disconnect that segment stays in the allocation list for a while and writes from the
+# remaining clients may land on the dead segment — that is exactly the risk to expose.
+#
+# Checks:
+#   1) error_budget: allow MISS/-704/-800 (writes to the dead segment fail), but total failure ratio <= 5%,
+#      and forbid -901 timeout / -600 / -601 / -703.
+#   2) capacity_drop: after the TTL expires, total capacity must drop by the 8GiB segment of client-3.
+#      The TTL window is longer than graceful unmount, hence 60s.
+#   3) max_p99: a single disconnect must not drag the run down.
+#
+# rwmixread=90: mixed_rw stops early once its write budget is exhausted (regardless of --runtime),
+# so the write budget must outlive the TTL window, otherwise the run wraps up before sampling sees the capacity drop.
+
+[case]
+id       = TC-CLNT-02
+title    = Client disconnect during read/write
+description = SIGKILL a client mid read/write: writes to its dead segment may fail with -800, but the cluster must keep serving and release the segment within the TTL.
+conf     = s3
+gates    = release
+engine   = bench
+scenario = mixed_rw
+
+[params]
+io_api              = zcopy
+batch_size          = 8
+value_size          = 65536
+rwmixread           = 90
+nr_objects          = 200000
+prepare_objects     = 20000
+global_segment_size = 8GiB
+memory_replica_num  = 2
+
+[matrix.1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at     = 10s
+action = kill
+target = client-3
+signal = KILL
+
+[check.1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703
+max_failed_ratio = 0.05
+
+[check.2]
+type    = capacity_drop
+target  = client-3
+within  = 60s
+
+[check.3]
+type     = max_p99
+limit_ms = 3000

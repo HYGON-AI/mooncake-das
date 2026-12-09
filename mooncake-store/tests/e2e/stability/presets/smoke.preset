@@ -1,0 +1,6 @@
+[preset]
+name        = smoke
+description = Smoke: correctness first, then the orchestration path, within a few minutes
+gates       = smoke
+duration    = 10
+repeat      = 1

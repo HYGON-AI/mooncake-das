@@ -1,0 +1,53 @@
+# TC-BASIC-03 Absent-key semantics under a mixed put / get / exist / remove workload
+#
+# Goal: the "key does not exist" side of the contract, at scale and from several clients:
+#   - get on a key that was never written must report MISS, not a stale or garbage payload;
+#   - remove on an absent key must not corrupt anything or report a hard error;
+#   - exist must return 0;
+#   - put must succeed, and when it fails the object must still be findable (the bench checks
+#     `is_exist` after a failed put instead of trusting the return code alone).
+#
+# How it is judged: every operation is checked against a per-lane model of expected presence.
+# A get that returns data for an absent key, a payload that does not match the object id, or an
+# exist that disagrees with the model fails the operation; the bench exits 22 when any operation
+# failed, so the case cannot PASS on a percentage.
+#
+# Important limitation: the bench generates **one operation per object id** in this scenario
+# (`_mixed_metadata`: one choice per id in the lane's slice), so there is no put -> remove -> get
+# chain on the same key here. Chained transitions are covered by TC-BASIC-02 (write then remove)
+# and, once a wait-aware scenario exists, by the read-lease case. This case is about the absent-key
+# paths and about holding up under 200k interleaved operations from three clients.
+#
+# Mix: bench defaults put 40% / get 40% / exist 10% / remove 10% (the driver passes no override).
+#
+# Why s3: three clients share one master but have disjoint key prefixes, so the master sees
+# concurrent hits on absent keys, creates, and no-op removes from three writers at once.
+#
+# Cost: about 5 seconds at 200k operations (measured 42k ops/s).
+
+[case]
+id       = TC-BASIC-03
+title    = Absent-key semantics under mixed put / get / exist / remove
+description = 200k mixed put/get/exist/remove operations; get on an absent key must MISS, remove on it must be harmless, exist must return 0.
+conf     = s3
+gates    = release
+tags     = basic, correctness, metadata
+engine   = bench
+scenario = mixed_metadata
+
+[params]
+io_api     = zcopy
+value_size = 65536
+nr_objects = 200000
+
+[matrix.1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check.1]
+type = zero_error
+
+[check.2]
+type     = max_p99
+limit_ms = 1000

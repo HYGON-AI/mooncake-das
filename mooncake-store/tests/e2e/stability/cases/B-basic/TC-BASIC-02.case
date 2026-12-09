@@ -1,0 +1,51 @@
+# TC-BASIC-02 Write then remove: every key must be gone afterwards
+#
+# Goal: the delete contract at scale. Every object is written, then removed one by one, and after
+# each remove the bench checks `is_exist == 0` for that key. A remove that reports success but
+# leaves the object behind, or one that fails outright, fails the case.
+#
+# Why not "get after remove" in the same round: a `get` grants a 10s read lease
+# (`default_kv_lease_ttl=10000`), and `CheckRemovable` rejects a remove while that lease is alive
+# with `-706 OBJECT_HAS_LEASE` (master_service.cpp). The bench's metadata_smoke sequence
+# put/exist/get/remove therefore cannot pass by design on a default-lease master. That contract
+# (remove blocked by an active read lease, then allowed after the TTL) needs a dedicated scenario
+# with a wait, and is tracked separately; this case stays on the delete path that must work
+# unconditionally.
+#
+# Why s3: three clients write and remove their own keys against one master, so the delete path is
+# exercised from several writers and across both segments.
+#
+# Not covered: get-after-remove (see above), and remove of a key that never existed (covered by
+# the absent-key path in TC-BASIC-03).
+#
+# Cost: about 1.5 minutes (36.6GiB written, then 600k removes).
+
+[case]
+id       = TC-BASIC-02
+title    = Write then remove: every key must be gone afterwards
+description = After writing 600k objects, every key is removed and checked with is_exist==0; a remove that leaves the object behind fails.
+conf     = s3
+gates    = smoke, release
+tags     = basic, correctness, delete
+engine   = bench
+scenario = remove_perf
+
+[params]
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+nr_objects         = 200000
+prepare_objects    = 200000
+memory_replica_num = 1
+
+[matrix.1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check.1]
+type = zero_error
+
+[check.2]
+type     = max_p99
+limit_ms = 1000

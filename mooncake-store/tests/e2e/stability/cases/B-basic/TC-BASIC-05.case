@@ -1,0 +1,69 @@
+# TC-BASIC-05 Cross-client, cross-node visibility of the same key
+#
+# Goal: an object written by one process must be readable, byte for byte, by a
+# different process on a different machine. Every other case in the suite uses a
+# per-client key prefix, so it only ever reads its own writes; this is the one case
+# that proves the store is a shared namespace and not three private ones.
+#
+# Shape (three clients on s3):
+#   writer A  client-2 (.72, holder-a)  writes ids [0, 30000)
+#   writer B  client-3 (.73, holder-b)  writes ids [30000, 60000)
+#   reader    client-1 (.70, no holder) reads  ids [0, 60000) and verifies payloads
+#
+# Why a dedicated reader: it writes nothing at all, so a single successful get can
+# only mean "written by someone else". With rotating shards a reader also writes,
+# which leaves room for "did I read my own object?".
+#
+# Why the reader sits on the holder-less machine: every byte it reads has to come
+# over the network from .72 or .73, so the cross-node property is guaranteed by
+# topology, not asserted in a comment.
+#
+# Why two phases instead of a barrier: the driver starts the writers, waits for the
+# processes to exit (rc==0), then starts the reader. Synchronization is process exit,
+# so no shared filesystem, no ready/go files, no polling, no sleeps. It also matches
+# how the store is used in practice: prefill finishes a block, decode reads it later.
+#
+# Key consistency: the driver passes one prefix, one key_size and explicit id ranges
+# to all three processes, and each summary records role/prefix/key_size/tenant/range.
+# The driver then checks that the ranges tile [0, nr) and that every process agreed on
+# the prefix (the implicit `shared_keyspace` check). A mismatch cannot pass silently:
+# the reader wrote nothing, so a wrong key is a MISS, and MISS fails `zero_error`.
+#
+# Why 60k objects x 64KiB: 3.66GiB in total, which fits the trial 4GiB x 2 segment
+# layout with headroom (no eviction). Raise nr_objects together with the segment size
+# when running the full 64GiB tier.
+#
+# Not covered: read/write concurrency (the reader starts after the writers finish);
+# a replica landing on the reader's own machine (it has no segment, so this cannot
+# happen here); cross-tenant isolation.
+#
+# Cost: about 1.5 minutes at 4GiB segments (3.66GiB written + 3.66GiB read back).
+
+[case]
+id       = TC-BASIC-05
+title    = Cross-client, cross-node visibility of the same key
+description = Two writers fill disjoint id ranges under one shared prefix; a third client on a holder-less machine reads the whole range and must return every payload intact.
+conf     = s3
+gates    = release
+tags     = basic, correctness, multinode
+keyspace = shared
+engine   = bench
+scenario = shared_verify
+
+[params]
+io_api     = zcopy
+batch_size = 8
+value_size = 65536
+nr_objects = 60000
+
+[matrix.1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check.1]
+type = zero_error
+
+[check.2]
+type     = max_p99
+limit_ms = 1000

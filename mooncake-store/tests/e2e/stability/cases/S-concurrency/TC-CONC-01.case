@@ -1,0 +1,66 @@
+# TC-CONC-01 Multi-node concurrency scaling and latency
+# SFMEA: S-10 (S-01 is Master RPC saturation; the two have swapped contents)
+#
+# Scope note: this case varies the lane count on ONE fixed topology; it does not
+# compare node counts, so it is not a "node linearity" measurement.
+#
+# Check design notes (why not "p99 must not exceed N times that of 1 lane"):
+#   When the lane count grows 32x, the queueing time of requests grows linearly
+#   with concurrency (Little's law), so absolute p99 growth is normal. What really
+#   indicates "system degradation" is the normalized p99/lane: it is roughly
+#   constant under pure queueing, and only explodes with lock/resource contention.
+
+[case]
+id       = TC-CONC-01
+title    = Multi-node concurrency scaling and latency
+description = 1/8/32-lane ladder on one three-node topology: concurrency must buy throughput and normalized p99 per lane must stay flat.
+conf     = s3
+gates    = smoke, release
+tags     = multinode, perf, store
+engine   = bench
+scenario = mixed_rw
+
+[params]
+io_api              = zcopy
+batch_size          = 8
+value_size          = 65536
+rwmixread           = 70
+# Capacity constraint: 3 clients x nr_objects x value_size must stay below the total
+# segment capacity (s3: 2 x 64GiB). 200000 x 64KiB x 3 is about 36.6 GiB; raising it
+# to 1e6 blows the segments out, the master logs "insufficient space", and the last
+# round fails to start a client for lack of space.
+nr_objects          = 200000
+prepare_objects     = 50000
+global_segment_size = 0
+protocol            = tcp
+
+[matrix.1]
+name    = 1 lane
+numjobs = 1
+iodepth = 1
+
+[matrix.2]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[matrix.3]
+name    = 32 lanes
+numjobs = 4
+iodepth = 8
+
+[check.1]
+type = zero_error
+
+[check.2]
+type           = throughput_scaling
+min_speedup    = 1.5
+max_regression = 0.85
+
+[check.3]
+type       = latency_per_lane
+max_growth = 3.0
+
+[check.4]
+type     = max_p99
+limit_ms = 5000

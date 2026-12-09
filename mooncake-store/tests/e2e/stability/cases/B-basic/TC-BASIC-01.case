@@ -1,0 +1,54 @@
+# TC-BASIC-01 Write, read back, verify payload
+#
+# Goal: the most basic store contract -- what was written must come back byte-identical.
+# It is the precondition of every other conclusion: if the payload is wrong, throughput from
+# S-* and "no data loss" from F-* mean nothing.
+#
+# Why verify_write: the bench writes nr_objects with strict=True (a single failed put aborts
+# the phase with a non-zero exit code), then reads every object back sequentially and compares
+# it with the payload regenerated from the object id. A mismatch makes the bench exit 20, a
+# miss surfaces as an error code, so corruption and loss both fail the case instead of being
+# averaged into a percentage.
+#
+# Why s3: three clients write into one master over three independent connections. One client
+# (s1) cannot expose metadata that is only correct for a single writer, and one segment cannot
+# show cross-segment allocation. 3 x 200000 x 64KiB = 36.6GiB against 128GiB of segments, far
+# below the 90% byte watermark, so no -200 eviction noise leaks into zero_error.
+#
+# Why 1 replica: this case checks the data path itself. With two replicas a corrupted copy
+# could be masked by the healthy one; replication under failure is TC-CLNT-01/02's job.
+#
+# Not covered: cross-client reuse (write from client-1, read from client-2). The bench gives
+# every client its own key prefix by design, so this case does not pretend to test shared
+# object visibility.
+#
+# Cost: about 1.5 minutes (36.6GiB written + 36.6GiB read back, plus process startup).
+
+[case]
+id       = TC-BASIC-01
+title    = Write, read back, verify payload
+description = Three clients write 200k x 64KiB objects each, then read every object back and compare the payload byte for byte; one mismatch or MISS fails the case.
+conf     = s3
+gates    = smoke, release
+tags     = basic, correctness, store
+engine   = bench
+scenario = verify_write
+
+[params]
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+nr_objects         = 200000
+memory_replica_num = 1
+
+[matrix.1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check.1]
+type = zero_error
+
+[check.2]
+type     = max_p99
+limit_ms = 1000

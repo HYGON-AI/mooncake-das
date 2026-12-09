@@ -1,0 +1,52 @@
+# TC-BASIC-04 Smallest legal value (64B) written and read back
+#
+# Goal: the lower boundary of the value size. TC-BASIC-01 runs 64KiB objects; the store also
+# has to be correct when the value is as small as the alignment rule allows (64B, the allocator's
+# minimum slice), where the per-object metadata dominates and a size mix-up shows up as a wrong
+# length or a truncated payload.
+#
+# How it is judged: same contract as TC-BASIC-01 -- strict write (a failed put aborts the
+# phase), then a sequential read that compares every payload with the bytes regenerated from
+# the object id. A short read or a mismatched payload makes the bench exit 20, a miss becomes
+# an error code, so `zero_error` fails.
+#
+# Why 200,000 objects per client: at 64B the data volume is only 36.6MiB in total, so the
+# object count, not the bytes, is what makes this meaningful -- it pushes 600k keys through
+# allocation and metadata lookup in about a minute.
+#
+# Why s3: the same three-writer setup as TC-BASIC-01, so the small-value path is also exercised
+# from several clients against one master.
+#
+# Not covered: values below 64B (not 64B aligned; use io_api = plain), oversized values (a
+# capacity question, TC-CAP-01), and cross-client reads (each client has its own key prefix).
+#
+# Cost: about 1 minute.
+
+[case]
+id       = TC-BASIC-04
+title    = Smallest legal value (64B) written and read back
+description = The write/read-back contract with 64B values: 600k keys through the metadata path, every payload compared byte for byte.
+conf     = s3
+gates    = smoke, release
+tags     = basic, correctness, boundary
+engine   = bench
+scenario = verify_write
+
+[params]
+io_api             = zcopy
+batch_size         = 8
+value_size         = 64
+nr_objects         = 200000
+memory_replica_num = 1
+
+[matrix.1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check.1]
+type = zero_error
+
+[check.2]
+type     = max_p99
+limit_ms = 1000

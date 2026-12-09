@@ -1,0 +1,6 @@
+[preset]
+name        = nightly
+description = Nightly: expensive cases whose conclusion rarely changes (object-count ceiling, key scale, long soak)
+gates       = nightly
+duration    = 30
+repeat      = 1

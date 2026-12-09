@@ -1,0 +1,49 @@
+# TC-BASIC-06 Write -> exists -> read back, chained on every key
+#
+# Goal: the chain that TC-BASIC-03 (mixed_metadata) never exercises. There, each
+# object id receives exactly one operation, so its presence model starts and stays
+# empty: every get hits a key that was never written and every remove deletes a
+# nonexistent key. This case builds the chain explicitly for every id:
+#
+#   put -> exist (must be 1) -> get (must return the exact payload)
+#
+# Any failed put, an exist that does not see the key, a MISS, or a payload that
+# does not match the object id fails the operation; the bench exits 22 when any
+# operation failed, so the case cannot pass on a percentage.
+#
+# Remove is deliberately absent: a get takes a 10s read lease
+# (default_kv_lease_ttl=10000) and CheckRemovable rejects a remove inside that
+# window with -706 OBJECT_HAS_LEASE. Delete-after-write is covered by TC-BASIC-02
+# (remove_perf), which performs no read first.
+#
+# Why s3: three clients put 200k keys each into the shared store, so the chain is
+# exercised on several independent write paths.
+#
+# Cost: about 1.5 minutes (600k puts + 600k exists + 600k gets in total).
+
+[case]
+id       = TC-BASIC-06
+title    = Write -> exists -> read back, chained on every key
+description = For every key: put, then exist must be 1, then get must return the exact payload; the chain mixed_metadata never builds.
+conf     = s3
+gates    = release
+tags     = basic, correctness, metadata
+engine   = bench
+scenario = metadata_chain
+
+[params]
+io_api     = zcopy
+value_size = 65536
+nr_objects = 200000
+
+[matrix.1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check.1]
+type = zero_error
+
+[check.2]
+type     = max_p99
+limit_ms = 1000

@@ -1,0 +1,17 @@
+[preset]
+name        = release
+description = Release gate: all cases whose gates include release (new cases are picked up automatically once marked)
+gates       = release
+duration    = 30
+repeat      = 2
+
+# Fault cases need a longer window than a throughput case: TTL reclamation was
+# measured at ~32s, so a 30s round ends before capacity_drop can see it. They also
+# must not repeat: the holder they unmount is not restarted between rounds.
+[override TC-CLNT-01]
+duration_sec = 90
+repeat       = 1
+
+[override TC-CLNT-02]
+duration_sec = 90
+repeat       = 1

@@ -1,0 +1,71 @@
+# TC-META-01 Segment object-count ceiling and eviction after filling up
+#
+# Goal: with four segments on two machines and four concurrent writers, confirm
+#   (a) the cluster-wide ceiling is sum(segment capacity) / 1KiB per object,
+#   (b) eviction after filling up is stable and keeps reclaiming space,
+#   (c) how much is evicted, how often, and when the first eviction happens.
+#
+# Why multi-node (meta3): one client cannot fill four segments evenly, and the master
+# sits on a third machine that hosts neither holder nor client, so metadata traffic
+# crosses the network the same way it does in the real deployment. The old single
+# 32GiB single-client run was only a calibration of the 1KiB/object rule.
+#
+# Scaling: 4 x 8GiB = 32GiB of segments => 2^25 objects. The check uses
+# expect_per_gib, so --segment-size 4GiB (16GiB in total => 2^24) scales without
+# editing the case.
+#
+# Why 64B values: bytes occupy only 6.25% of the segment capacity, so the
+# object-count ceiling is reached long before the 90% byte watermark and the two
+# eviction triggers do not mix.
+#
+# Why not zero_error: hitting the ceiling momentarily yields -200 (NO_AVAILABLE_HANDLE),
+# which is expected.
+#
+# min_drop = 0.02: one eviction round reclaims about 10% of ONE segment, which is
+# only 2.5% of the cluster-wide key count when there are four holders. The old 0.05
+# was calibrated for a single holder and would reject every round here.
+#
+# The eviction_rounds detail also reports the first eviction time, the eviction
+# window, the cumulative GiB reclaimed and the keys/s rate.
+#
+# Cost: about 12-15 minutes. nr_objects is PER CLIENT: 4 clients x 18M = 72M
+# objects in total, which is ~2x the 2^25 ceiling at 4 x 8GiB, so eviction runs for
+# several rounds without turning the nightly into an hours-long job.
+
+[case]
+id       = TC-META-01
+title    = Segment object-count ceiling and eviction after filling up
+description = Four writers fill four 8GiB segments with 64B values until the object-count ceiling; checks the ceiling and eviction rounds, and reports first eviction time, GiB reclaimed and keys/s.
+conf     = meta3
+gates    = nightly
+engine   = bench
+scenario = fill
+
+[params]
+io_api                = plain
+value_size            = 64
+batch_size            = 512
+nr_objects            = 18000000
+
+[matrix.1]
+name    = fill
+numjobs = 4
+iodepth = 8
+
+[metrics]
+interval = 2
+
+[check.1]
+type           = key_count_ceiling
+expect_per_gib = 1048576
+tolerance      = 0.02
+
+[check.2]
+type       = eviction_rounds
+min_rounds = 3
+min_drop   = 0.02
+
+[check.3]
+type           = rss_limit
+max_mb         = 300000
+max_kb_per_key = 2.0

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "mooncake-store-stability",
+  "description": "Bootstrap tiers from a node list, run the Mooncake Store multi-node stability suite, and produce a report (smoke/release/nightly gates, correctness, concurrency, capacity/metadata, fault cases).",
+  "author": {
+    "name": "Mooncake Team"
+  },
+  "homepage": "https://kvcache-ai.github.io/Mooncake/skills/mooncake-store-stability.html",
+  "repository": "https://github.com/kvcache-ai/Mooncake",
+  "license": "Apache-2.0",
+  "keywords": ["mooncake", "stability", "multinode", "load-test", "fault-injection"]
+}
