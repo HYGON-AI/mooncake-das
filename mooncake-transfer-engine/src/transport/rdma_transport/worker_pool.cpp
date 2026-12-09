@@ -904,10 +904,28 @@ void WorkerPool::performPostSend(int thread_id) {
                     return performPollCq(thread_id, true);
                 });
             if (!setup_result.endpoint_current) {
-                LOG(WARNING)
-                    << "Worker: Endpoint changed while active handshake was "
-                       "outstanding: "
-                    << entry.first << ", retrying queued slices";
+                // A failed ready ACK can retire this endpoint without removing
+                // it from the store. The lifecycle gate is held again here:
+                // remove only that same inactive object, never a replacement
+                // installed by a passive handshake while the RPC was running.
+                auto current_endpoint = context_.findEndpoint(entry.first);
+                if (current_endpoint.get() == endpoint.get() &&
+                    (!endpoint->active() || endpoint->retired())) {
+                    LOG(WARNING)
+                        << "Worker: Removing inactive endpoint after active "
+                           "handshake: "
+                        << entry.first << ", retrying queued slices";
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+                    adaptive_congestion_control_.retireEndpoint(entry.first,
+                                                                endpoint.get());
+#endif
+                    context_.deleteEndpointByPtr(endpoint.get());
+                } else {
+                    LOG(WARNING) << "Worker: Endpoint changed while active "
+                                    "handshake was "
+                                    "outstanding: "
+                                 << entry.first << ", retrying queued slices";
+                }
 #ifdef CONFIG_CACHE_ENDPOINT
                 endpoint.reset();
 #endif
@@ -917,6 +935,14 @@ void WorkerPool::performPostSend(int thread_id) {
                 continue;
             }
             int setup_ret = setup_result.ret;
+            if (setup_ret == ERR_HANDSHAKE_SUPERSEDED) {
+                // The current QPs are still connecting; an old RPC result is
+                // not a reason to delete them or pause this peer.
+                for (auto &slice : entry.second)
+                    failed_slice_list.push_back(slice);
+                entry.second.clear();
+                continue;
+            }
             if (setup_ret) {
                 // Active handshake setup failures are ambiguous: the failed
                 // side may be the peer rail, or this local RNIC may have just

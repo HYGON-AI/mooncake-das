@@ -1005,6 +1005,9 @@ int RdmaEndPoint::setupConnectionsByActive() {
         if (should_send_ready_ack) {
             int ack_ret = sendReadyAck(peer_server_name, ready_ack_desc);
             RWSpinlock::WriteGuard guard(lock_);
+            // Neither a late success nor a late failure may change newer QPs.
+            if (qp_generation != qp_generation_)
+                return connected() ? 0 : ERR_HANDSHAKE_SUPERSEDED;
             if (ack_ret) {
                 resetConnection("failed to send ready ACK");
                 return ack_ret;
