@@ -759,19 +759,30 @@ DistributedStorageBackend::BatchWriteBucket(
                     previous.total < dfs_write_run::kMaxMergedRun) {
                     const uint64_t room =
                         dfs_write_run::kMaxMergedRun - previous.total;
-                    if (remaining <= room) {
+                    const uint64_t boundary_room =
+                        dfs_write_run::CutToBoundary(
+                            previous.offset + previous.total, room,
+                            batch_alignment);
+                    if (remaining <= room &&
+                        (boundary_room == 0 || remaining <= boundary_room ||
+                         pos + 1 == end)) {
+                        take = remaining;
+                    } else if (boundary_room > 0) {
+                        // Even when the whole object fits under the cap, do not
+                        // cross an absolute batch boundary if more objects
+                        // follow. This keeps the next run out of the same
+                        // filesystem range-lock unit. The final object may
+                        // retain its tail in this run to avoid an unnecessary
+                        // extra syscall.
+                        take = boundary_room;
+                    } else if (remaining <= room) {
                         take = remaining;
                     } else {
                         // The object no longer fits whole. Take only up to the
-                        // last batch boundary inside the cap so this run ends
-                        // aligned. Zero means no boundary is reachable without
-                        // crossing the cap, so the object starts a fresh run,
-                        // which is the pre-change behaviour.
-                        take = dfs_write_run::CutToBoundary(
-                            previous.offset + previous.total, room,
-                            batch_alignment);
-                        if (take > remaining) take = remaining;
+                        // last batch boundary inside the cap.
+                        take = 0;
                     }
+                    if (take > remaining) take = remaining;
                 }
             }
 

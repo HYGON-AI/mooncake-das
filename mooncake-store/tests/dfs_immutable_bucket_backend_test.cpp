@@ -2044,13 +2044,17 @@ class DfsBucketWriteRunTest : public ::testing::Test {
 
     void SetUp() override {
         tmp_ = std::make_unique<BucketTempDir>("dfs_bucket_write_run");
-        auto config = MakeBucketConfig(tmp_->path());
-        config.bucket_capacity = kLargeBucketCapacity;
-        config.shard_capacity = kLargeBucketCapacity;
-        config.max_bucket_count = 8;
-        config.bucket_batch_alignment = kBatchAlignment;
-        config_ = config;
+        config_ = MakeBucketConfig(tmp_->path());
+        config_.bucket_capacity = kLargeBucketCapacity;
+        config_.shard_capacity = kLargeBucketCapacity;
+        config_.max_bucket_count = 8;
+        config_.bucket_batch_alignment = kBatchAlignment;
+        RebuildBackend();
+    }
 
+    void RebuildBackend() {
+        backend_.reset();
+        allocator_.reset();
         allocator_ = std::make_unique<ImmutableBucketAllocator>();
         ASSERT_TRUE(allocator_->Init(config_).has_value());
 
@@ -2138,12 +2142,10 @@ TEST_F(DfsBucketWriteRunTest, RunsCutOnAbsoluteBoundaryWhenObjectStartsOffBounda
     // A 512 KiB boundary divides every 4 MiB-aligned start, so the off-boundary
     // case is only reachable with a coarse boundary. Reconfigure the fixture.
     config_.bucket_batch_alignment = kFourMiB;
-    allocator_.reset();
-    allocator_ = std::make_unique<ImmutableBucketAllocator>();
-    ASSERT_TRUE(allocator_->Init(config_).has_value());
+    RebuildBackend();
 
-    // Allocate a 5 MiB object first; the bucket's first segment is aligned to
-    // the boundary, so the next object starts at 5 MiB, off the boundary.
+    // Allocate a 5 MiB object first; the next object then starts at 5 MiB,
+    // off the 4 MiB boundary.
     auto front = Allocate("front", 5ULL * 1024 * 1024);
     ASSERT_TRUE(front.has_value());
     const std::string key = "off_boundary";
@@ -2178,12 +2180,82 @@ TEST_F(DfsBucketWriteRunTest, RunsCutOnAbsoluteBoundaryWhenObjectStartsOffBounda
     EXPECT_EQ(out, value);
 }
 
-// A batch whose objects are contiguous: the object that straddles the cap must
-// fail as a whole when the run carrying its tail fails, while objects in the
-// earlier run stay successful.
+TEST_F(DfsBucketWriteRunTest,
+       AppendedObjectsDoNotCrossBoundaryFromAnOffBoundaryStart) {
+    constexpr uint64_t kObjectSize = 2ULL * 1024 * 1024;
+    const std::vector<std::string> keys{
+        "invalid_prefix", "boundary_a", "boundary_b", "boundary_tail"};
+    const std::vector<uint64_t> sizes{4 * 1024, kObjectSize, kObjectSize,
+                                      1ULL * 1024 * 1024};
+    std::vector<BatchAllocateRequest> requests;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        requests.push_back({keys[i], sizes[i]});
+    }
+    auto allocations = allocator_->BatchAllocate(requests);
+    ASSERT_EQ(allocations.size(), keys.size());
+    for (const auto& allocation : allocations) {
+        ASSERT_TRUE(allocation.success);
+    }
+    // The first allocation starts at 512 KiB, so the second starts at 516 KiB.
+    ASSERT_EQ(allocations[0].descriptor.offset, kBatchAlignment);
+    ASSERT_EQ(allocations[1].descriptor.offset,
+              kBatchAlignment + sizes[0]);
+
+    std::vector<std::string> values;
+    values.emplace_back(sizes[0], 'X');
+    values.emplace_back(sizes[1], 'A');
+    values.emplace_back(sizes[2], 'B');
+    values.emplace_back(sizes[3], 'C');
+    std::vector<std::vector<Slice>> slices(keys.size());
+    slices[0] = {{nullptr, 0}};  // Exclude only the 4 KiB prefix from planning.
+    for (size_t i = 1; i < keys.size(); ++i) {
+        slices[i] = {{values[i].data(), values[i].size()}};
+    }
+    std::vector<DfsWriteRequest> writes;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        writes.push_back({keys[i], allocations[i].descriptor, slices[i]});
+    }
+
+    adapter_->ClearRecordedWrites();
+    auto results = backend_->BatchWrite(writes);
+    ASSERT_EQ(results.size(), keys.size());
+    EXPECT_FALSE(results[0].has_value());
+    for (size_t i = 1; i < results.size(); ++i) {
+        ASSERT_TRUE(results[i].has_value()) << "object " << i;
+    }
+
+    const auto recorded = adapter_->RecordedWrites();
+    ASSERT_GE(recorded.size(), 2u);
+    EXPECT_EQ(recorded.front().offset,
+              static_cast<int64_t>(allocations[1].descriptor.offset));
+    // The first run begins at 516 KiB. It must split the second 2 MiB object
+    // at the next 512 KiB boundary (4608 KiB), rather than append it whole and
+    // end at 4612 KiB.
+    const uint64_t first_end =
+        static_cast<uint64_t>(recorded[0].offset) + recorded[0].bytes();
+    EXPECT_EQ(first_end, 4608ULL * 1024);
+    EXPECT_EQ(first_end % kBatchAlignment, 0u);
+
+    for (size_t i = 1; i < recorded.size(); ++i) {
+        const uint64_t start = static_cast<uint64_t>(recorded[i].offset);
+        const uint64_t previous_end =
+            static_cast<uint64_t>(recorded[i - 1].offset) +
+            recorded[i - 1].bytes();
+        EXPECT_EQ(start, previous_end);
+        if (i + 1 < recorded.size()) {
+            EXPECT_EQ(start + recorded[i].bytes(),
+                      ((start + recorded[i].bytes()) / kBatchAlignment) *
+                          kBatchAlignment);
+        }
+    }
+}
+
+// A batch whose objects are contiguous: an object that starts from an
+// off-boundary run must not be appended across the next absolute batch
+// boundary when the full object still fits under the 4 MiB cap.
 TEST_F(DfsBucketWriteRunTest, StraddlingObjectFailsWhenItsSecondRunFails) {
-    constexpr uint64_t kObjectSize = 256 * 1024;
-    constexpr size_t kCount = 40;  // 10 MiB, so the batch spans three runs.
+    constexpr uint64_t kObjectSize = 300 * 1024;
+    constexpr size_t kCount = 40;  // 12 MiB, so one object crosses the cap.
     std::vector<std::string> keys;
     std::vector<std::string> values;
     for (size_t i = 0; i < kCount; ++i) {
@@ -2216,9 +2288,14 @@ TEST_F(DfsBucketWriteRunTest, StraddlingObjectFailsWhenItsSecondRunFails) {
     auto results = backend_->BatchWrite(writes);
     ASSERT_EQ(results.size(), kCount);
 
+    bool saw_crossing_object = false;
     size_t success = 0;
     for (size_t i = 0; i < kCount; ++i) {
-        const uint64_t end = allocations[i].descriptor.offset + kObjectSize;
+        const uint64_t begin = allocations[i].descriptor.offset;
+        const uint64_t end =
+            begin + allocations[i].descriptor.aligned_size;
+        const bool crosses_cap = begin < first_offset + kCap &&
+                                 end > first_offset + kCap;
         if (end <= first_offset + kCap) {
             EXPECT_TRUE(results[i].has_value())
                 << "object " << i << " lies entirely in the first run";
@@ -2227,7 +2304,10 @@ TEST_F(DfsBucketWriteRunTest, StraddlingObjectFailsWhenItsSecondRunFails) {
             EXPECT_FALSE(results[i].has_value())
                 << "object " << i << " spans or follows the failed cap";
         }
+        saw_crossing_object = saw_crossing_object || crosses_cap;
     }
+    EXPECT_TRUE(saw_crossing_object)
+        << "test setup must contain an object crossing the run boundary";
     EXPECT_GT(success, 0u);
     EXPECT_LT(success, kCount);
 }
