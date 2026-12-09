@@ -7,27 +7,30 @@ namespace mooncake {
 /**
  * @brief Boundary arithmetic for merging DFS bucket writes into runs.
  *
- * A merged run is capped so that one syscall round trip never pins a large
- * temporary buffer or a long latency. On the write path a run is additionally
- * expected to end on a batch boundary: the master may align the first object of
- * each BatchPut to `bucket_batch_alignment`, and ending the run there keeps a
- * single write inside one filesystem range-lock unit.
+ * A merged run is capped so that one syscall round trip never spans an unbounded
+ * amount of data or a very long latency. On the write path a run additionally
+ * ends on a batch boundary whenever one is reachable under the cap: the master
+ * may align the first object of each BatchPut to `bucket_batch_alignment`, and
+ * ending the run there stops two adjacent runs of the same batch from sharing
+ * a filesystem range-lock unit.
  *
  * Both rules are pure arithmetic that is easy to get subtly wrong, so they live
- * here where the backend and its unit test share one implementation.
+ * here where the backend can share one implementation.
  */
 namespace dfs_write_run {
 
-// Bound one merged run so a single syscall round trip never pins a large
-// temporary buffer or a long latency. Larger batches become a few contiguous
-// runs rather than one oversized transfer.
+// Bound one merged run. Larger batches become a few contiguous runs rather than
+// one oversized transfer. This is the write-run cap; it is separate from the
+// batch boundary, which defaults to 512 KiB.
 inline constexpr uint64_t kMaxMergedRun = 4ULL * 1024 * 1024;
 
 /**
  * @brief Largest multiple of `alignment` that still fits the merge cap.
  *
- * An alignment that does not divide the cap evenly, or that exceeds it, keeps
- * the full cap so a run can always make progress.
+ * A validated batch boundary is always a power-of-two multiple of the entry
+ * alignment, so in production this either divides the cap exactly or exceeds it
+ * (returning the full cap); `run_capacity` is therefore always the cap itself.
+ * The floor branch only matters for callers that pass an unvalidated value.
  */
 inline uint64_t RunCapacity(uint64_t alignment) {
     if (alignment == 0 || alignment > kMaxMergedRun) return kMaxMergedRun;
@@ -36,13 +39,14 @@ inline uint64_t RunCapacity(uint64_t alignment) {
 }
 
 /**
- * @brief Bytes to move into a run that currently ends at `end`, out of the
- * `room` bytes still available under the cap.
+ * @brief Largest aligned end reachable from a run that currently ends at `end`,
+ * within `room` more bytes.
  *
- * The run grows to the largest batch boundary that fits, so it ends aligned and
- * the request's tail starts one too. Returns 0 when no boundary is reachable
- * without crossing the cap, or when alignment is off; the caller then starts a
- * fresh run, which is the pre-change behaviour.
+ * Used both when appending to an existing run and when sizing a new one, so a
+ * run always ends on an absolute file-offset boundary even when the group
+ * itself started off-boundary. Returns 0 when no boundary is reachable within
+ * `room`, or when alignment is off; the caller then falls back to filling the
+ * cap, which is the pre-change behaviour.
  */
 inline uint64_t CutToBoundary(uint64_t end, uint64_t room,
                               uint64_t alignment) {
@@ -51,21 +55,6 @@ inline uint64_t CutToBoundary(uint64_t end, uint64_t room,
     const uint64_t aligned_end = max_end - (max_end % alignment);
     if (aligned_end <= end) return 0;
     return aligned_end - end;
-}
-
-/**
- * @brief Reject a batch boundary the bucket entry layout cannot honour.
- *
- * Entries start on a multiple of the entry alignment, so a boundary that is not
- * also a multiple of it can never be reached from an entry start. Returning 0
- * disables cutting, which restores the whole-object merge.
- *
- * @param entry_alignment The configured bucket entry alignment; 0 means the
- *        geometry is unknown and no boundary is trusted.
- */
-inline uint64_t UsableAlignment(uint64_t alignment, uint64_t entry_alignment) {
-    if (alignment == 0 || entry_alignment == 0) return 0;
-    return alignment % entry_alignment == 0 ? alignment : 0;
 }
 
 }  // namespace dfs_write_run

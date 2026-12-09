@@ -22,11 +22,14 @@ inline bool IsValidBucketAlignment(uint64_t alignment) {
     return alignment != 0 && (alignment & (alignment - 1)) == 0;
 }
 
+// A nonzero `batch_alignment` that is a power-of-two multiple of the entry
+// alignment and divides the bucket capacity is the only shape both the master
+// placement and the client write-run cutting can honour.
 inline bool IsValidBucketBatchAlignment(uint64_t batch_alignment,
                                         uint64_t entry_alignment,
                                         uint64_t bucket_capacity) {
     return batch_alignment != 0 && IsValidBucketAlignment(batch_alignment) &&
-           entry_alignment != 0 && batch_alignment >= entry_alignment &&
+           entry_alignment != 0 &&
            batch_alignment % entry_alignment == 0 &&
            batch_alignment <= bucket_capacity &&
            bucket_capacity % batch_alignment == 0;

@@ -13,6 +13,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -291,6 +292,35 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
     int AlignedDirectReads() const { return aligned_direct_reads_.load(); }
     int StagedDirectReads() const { return staged_direct_reads_.load(); }
 
+    // One recorded positional write: the fd, start offset, and the exact byte
+    // ranges the backend asked for. Assertions use these instead of a byte
+    // count so two runs pointing at the same payload cannot pass.
+    struct RecordedWrite {
+        int fd = -1;
+        int64_t offset = 0;
+        std::vector<std::pair<const char*, size_t>> iovs;
+        size_t bytes() const {
+            size_t total = 0;
+            for (const auto& iov : iovs) total += iov.second;
+            return total;
+        }
+    };
+
+    std::vector<RecordedWrite> RecordedWrites() {
+        std::lock_guard<std::mutex> lock(record_mutex_);
+        return recorded_writes_;
+    }
+    void ClearRecordedWrites() {
+        std::lock_guard<std::mutex> lock(record_mutex_);
+        recorded_writes_.clear();
+    }
+    void FailWriteAfterOffset(int64_t offset) {
+        fail_write_after_offset_.store(offset);
+    }
+    void FailWriteWithZeroProgress(bool enable) {
+        zero_progress_writes_.store(enable);
+    }
+
     tl::expected<int, ErrorCode> OpenFileDirect(
         const std::string& path) override {
         if (direct_open_disabled_.load()) {
@@ -303,6 +333,23 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
                                             int iovcnt,
                                             int64_t offset) override {
         const int call = ++write_calls_;
+        {
+            RecordedWrite record;
+            record.fd = fd;
+            record.offset = offset;
+            record.iovs.reserve(static_cast<size_t>(iovcnt));
+            for (int i = 0; i < iovcnt; ++i) {
+                record.iovs.push_back(
+                    {static_cast<const char*>(iov[i].iov_base), iov[i].iov_len});
+            }
+            std::lock_guard<std::mutex> lock(record_mutex_);
+            recorded_writes_.push_back(std::move(record));
+        }
+        if (zero_progress_writes_.load()) return size_t{0};
+        const int64_t fail_after = fail_write_after_offset_.load();
+        if (fail_after >= 0 && offset >= fail_after) {
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
         if (call == fail_write_call_.load() ||
             offset == fail_write_offset_.load()) {
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -368,6 +415,10 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
     std::atomic<int> fail_read_call_{-1};
     std::atomic<int> short_write_call_{-1};
     std::atomic<size_t> short_write_bytes_{0};
+    std::atomic<int64_t> fail_write_after_offset_{-1};
+    std::atomic<bool> zero_progress_writes_{false};
+    std::mutex record_mutex_;
+    std::vector<RecordedWrite> recorded_writes_;
 };
 
 DistributedStorageConfig MakeBucketConfig(const std::string& fsdir) {
@@ -1980,6 +2031,245 @@ TEST_F(DfsBucketBackendTest, MergedBatchReadUsesIndependentIoTasks) {
     // With a single bucket, two contiguous reads merge into one task and the
     // third read runs as an independent task.
     EXPECT_EQ(adapter_->ReadCalls(), 2);
+}
+
+// Exercises the production run planner by driving BatchWriteBucket through the
+// backend. The bucket is large enough (16 MiB) for objects to cross the 4 MiB
+// merge cap, and the batch boundary is the shipped 512 KiB default.
+class DfsBucketWriteRunTest : public ::testing::Test {
+   protected:
+    static constexpr uint64_t kCap = 4ULL * 1024 * 1024;
+    static constexpr uint64_t kBatchAlignment = 512ULL * 1024;
+    static constexpr uint64_t kLargeBucketCapacity = 16ULL * 1024 * 1024;
+
+    void SetUp() override {
+        tmp_ = std::make_unique<BucketTempDir>("dfs_bucket_write_run");
+        auto config = MakeBucketConfig(tmp_->path());
+        config.bucket_capacity = kLargeBucketCapacity;
+        config.shard_capacity = kLargeBucketCapacity;
+        config.max_bucket_count = 8;
+        config.bucket_batch_alignment = kBatchAlignment;
+        config_ = config;
+
+        allocator_ = std::make_unique<ImmutableBucketAllocator>();
+        ASSERT_TRUE(allocator_->Init(config_).has_value());
+
+        FileStorageConfig file_config;
+        file_config.storage_backend_type = StorageBackendType::kDistributed;
+        file_config.storage_filepath = tmp_->path();
+        auto adapter = std::make_unique<FaultyPosixFsAdapter>();
+        adapter_ = adapter.get();
+        backend_ = MakeTestBackend(file_config, config_, std::move(adapter));
+        ASSERT_TRUE(backend_->Init().has_value());
+    }
+
+    void TearDown() override {
+        backend_.reset();
+        allocator_.reset();
+        tmp_.reset();
+    }
+
+    // Allocates a descriptor for `size` bytes from the (large) test bucket.
+    tl::expected<DistributedFSDescriptor, ErrorCode> Allocate(
+        const std::string& key, uint64_t size) {
+        return allocator_->Allocate(key, size);
+    }
+
+    std::unique_ptr<BucketTempDir> tmp_;
+    DistributedStorageConfig config_;
+    std::unique_ptr<ImmutableBucketAllocator> allocator_;
+    std::shared_ptr<DistributedStorageBackend> backend_;
+    FaultyPosixFsAdapter* adapter_ = nullptr;
+};
+
+// A single object larger than the 4 MiB cap used to be issued as one oversized
+// pwritev. It must now become several capped runs whose byte ranges tile the
+// object exactly, and the written bytes plus zero padding must read back.
+TEST_F(DfsBucketWriteRunTest, ObjectLargerThanCapIsSplitIntoCappedRuns) {
+    const std::string key = "large_object";
+    const uint64_t size = 10ULL * 1024 * 1024;
+    std::string value(size, 'Q');
+    auto desc = Allocate(key, size);
+    ASSERT_TRUE(desc.has_value()) << toString(desc.error());
+
+    adapter_->ClearRecordedWrites();
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    auto results = backend_->BatchWrite({{key, *desc, slices}});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0].has_value()) << toString(results[0].error());
+
+    const auto writes = adapter_->RecordedWrites();
+    ASSERT_EQ(writes.size(), 3u);
+    // Each run stays within the cap and the runs tile the object with no gap
+    // and no overlap, starting at the descriptor offset.
+    EXPECT_EQ(writes[0].offset, static_cast<int64_t>(desc->offset));
+    EXPECT_EQ(writes[0].bytes() + writes[1].bytes() + writes[2].bytes(),
+              static_cast<size_t>(size));
+    for (const auto& write : writes) {
+        EXPECT_LE(write.bytes(), kCap);
+        EXPECT_FALSE(write.iovs.empty());
+    }
+    for (size_t i = 1; i < writes.size(); ++i) {
+        EXPECT_EQ(static_cast<uint64_t>(writes[i].offset),
+                  static_cast<uint64_t>(writes[i - 1].offset) +
+                      writes[i - 1].bytes());
+    }
+    EXPECT_EQ(writes[0].bytes(), kCap);
+    EXPECT_EQ(writes[1].bytes(), kCap);
+    // The tail run carries whatever is left after the two capped runs, which
+    // for a 10 MiB object is 2 MiB.
+    EXPECT_EQ(writes[2].bytes(), size - 2 * kCap);
+
+    // Every byte of the object must be readable back from the descriptor.
+    std::string out(desc->object_size, '\0');
+    std::vector<Slice> read_slices{{out.data(), out.size()}};
+    auto read_results = backend_->BatchRead({{key, *desc, read_slices}});
+    ASSERT_EQ(read_results.size(), 1u);
+    ASSERT_TRUE(read_results[0].has_value());
+    EXPECT_EQ(out, value);
+}
+
+// One 5 MiB object that starts off the batch boundary must still be cut on an
+// absolute boundary, not at "start + 4 MiB". With a 4 MiB batch boundary and an
+// object starting at 5 MiB the runs must be [5,8) + [8,10): the second run
+// starts at 8 MiB rather than 9 MiB.
+TEST_F(DfsBucketWriteRunTest, RunsCutOnAbsoluteBoundaryWhenObjectStartsOffBoundary) {
+    constexpr uint64_t kFourMiB = 4ULL * 1024 * 1024;
+    // A 512 KiB boundary divides every 4 MiB-aligned start, so the off-boundary
+    // case is only reachable with a coarse boundary. Reconfigure the fixture.
+    config_.bucket_batch_alignment = kFourMiB;
+    allocator_.reset();
+    allocator_ = std::make_unique<ImmutableBucketAllocator>();
+    ASSERT_TRUE(allocator_->Init(config_).has_value());
+
+    // Allocate a 5 MiB object first; the bucket's first segment is aligned to
+    // the boundary, so the next object starts at 5 MiB, off the boundary.
+    auto front = Allocate("front", 5ULL * 1024 * 1024);
+    ASSERT_TRUE(front.has_value());
+    const std::string key = "off_boundary";
+    const uint64_t size = 5ULL * 1024 * 1024;
+    std::string value(size, 'O');
+    auto desc = Allocate(key, size);
+    ASSERT_TRUE(desc.has_value());
+    ASSERT_NE(desc->offset % kFourMiB, 0u)
+        << "object must start off the 4 MiB boundary";
+
+    adapter_->ClearRecordedWrites();
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    auto results = backend_->BatchWrite({{key, *desc, slices}});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0].has_value()) << toString(results[0].error());
+
+    const auto recorded = adapter_->RecordedWrites();
+    ASSERT_EQ(recorded.size(), 2u) << "5 MiB object in a 4 MiB cap needs 2 runs";
+    EXPECT_EQ(recorded.front().offset, static_cast<int64_t>(desc->offset));
+    const uint64_t first_end =
+        static_cast<uint64_t>(recorded[0].offset) + recorded[0].bytes();
+    EXPECT_EQ(first_end % kFourMiB, 0u) << "first run ends on the boundary";
+    EXPECT_EQ(first_end, 8ULL * 1024 * 1024)
+        << "must cut at 8 MiB, not at start + cap = 9 MiB";
+    EXPECT_EQ(static_cast<uint64_t>(recorded[1].offset), first_end);
+
+    std::string out(desc->object_size, '\0');
+    std::vector<Slice> read_slices{{out.data(), out.size()}};
+    auto read_results = backend_->BatchRead({{key, *desc, read_slices}});
+    ASSERT_EQ(read_results.size(), 1u);
+    ASSERT_TRUE(read_results[0].has_value());
+    EXPECT_EQ(out, value);
+}
+
+// A batch whose objects are contiguous: the object that straddles the cap must
+// fail as a whole when the run carrying its tail fails, while objects in the
+// earlier run stay successful.
+TEST_F(DfsBucketWriteRunTest, StraddlingObjectFailsWhenItsSecondRunFails) {
+    constexpr uint64_t kObjectSize = 256 * 1024;
+    constexpr size_t kCount = 40;  // 10 MiB, so the batch spans three runs.
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    for (size_t i = 0; i < kCount; ++i) {
+        keys.push_back("straddle_" + std::to_string(i));
+        values.emplace_back(kObjectSize, static_cast<char>('a' + i % 26));
+    }
+
+    std::vector<BatchAllocateRequest> requests;
+    for (size_t i = 0; i < kCount; ++i) {
+        requests.push_back({keys[i], kObjectSize});
+    }
+    auto allocations = allocator_->BatchAllocate(requests);
+    ASSERT_EQ(allocations.size(), kCount);
+    for (const auto& allocation : allocations) {
+        ASSERT_TRUE(allocation.success);
+    }
+
+    std::vector<std::vector<Slice>> slices(kCount);
+    std::vector<DfsWriteRequest> writes;
+    for (size_t i = 0; i < kCount; ++i) {
+        slices[i] = {{values[i].data(), values[i].size()}};
+        writes.push_back({keys[i], allocations[i].descriptor, slices[i]});
+    }
+
+    // Fail every write that starts at or after the 4 MiB cap, i.e. the second
+    // and later runs. The object straddling the cap must fail entirely.
+    const uint64_t first_offset = allocations.front().descriptor.offset;
+    adapter_->FailWriteAfterOffset(static_cast<int64_t>(first_offset + kCap));
+
+    auto results = backend_->BatchWrite(writes);
+    ASSERT_EQ(results.size(), kCount);
+
+    size_t success = 0;
+    for (size_t i = 0; i < kCount; ++i) {
+        const uint64_t end = allocations[i].descriptor.offset + kObjectSize;
+        if (end <= first_offset + kCap) {
+            EXPECT_TRUE(results[i].has_value())
+                << "object " << i << " lies entirely in the first run";
+            ++success;
+        } else {
+            EXPECT_FALSE(results[i].has_value())
+                << "object " << i << " spans or follows the failed cap";
+        }
+    }
+    EXPECT_GT(success, 0u);
+    EXPECT_LT(success, kCount);
+}
+
+// A short write on the first run must be completed by the backend, so the
+// object stays readable.
+TEST_F(DfsBucketWriteRunTest, ShortWriteOnFirstRunStillCompletes) {
+    const std::string key = "short_write";
+    const uint64_t size = 9ULL * 1024 * 1024;
+    std::string value(size, 'S');
+    auto desc = Allocate(key, size);
+    ASSERT_TRUE(desc.has_value());
+
+    // Step 1: shrink the very first pwritev so the backend has to loop.
+    adapter_->ShortWriteCall(1, 1ULL * 1024 * 1024);
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    auto results = backend_->BatchWrite({{key, *desc, slices}});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0].has_value()) << toString(results[0].error());
+
+    std::string out(desc->object_size, '\0');
+    std::vector<Slice> read_slices{{out.data(), out.size()}};
+    auto read_results = backend_->BatchRead({{key, *desc, read_slices}});
+    ASSERT_EQ(read_results.size(), 1u);
+    ASSERT_TRUE(read_results[0].has_value());
+    EXPECT_EQ(out, value);
+}
+
+// A write system call that makes no progress must fail the request instead of
+// looping forever.
+TEST_F(DfsBucketWriteRunTest, ZeroProgressWriteFailsInsteadOfSpinning) {
+    const std::string key = "zero_progress";
+    const std::string value(128 * 1024, 'Z');
+    auto desc = Allocate(key, value.size());
+    ASSERT_TRUE(desc.has_value());
+
+    adapter_->FailWriteWithZeroProgress(true);
+    std::vector<Slice> slices{
+        {const_cast<char*>(value.data()), value.size()}};
+    auto results = backend_->BatchWrite({{key, *desc, slices}});
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_FALSE(results[0].has_value());
 }
 
 }  // namespace mooncake::test

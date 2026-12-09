@@ -716,13 +716,14 @@ DistributedStorageBackend::BatchWriteBucket(
         std::vector<Contribution> contributions;
     };
 
-    // Keep a merged run inside one filesystem range-lock unit. Cutting is only
-    // meaningful when the master also aligns batch starts, and only when the
-    // boundary is expressible in the bucket entry geometry. The master drops
-    // the boundary for non-POSIX adapters (only the POSIX write context relies
-    // on it), so mirror that here: aligning without the master's matching
-    // placement would only waste padding.
-    const uint64_t configured_alignment =
+    // Keep two adjacent runs of one batch from sharing a filesystem range-lock
+    // unit. Cutting is only meaningful when both sides agree on the value: the
+    // master drops the boundary for non-POSIX adapters (only the POSIX write
+    // context relies on it), so mirror that here, and reject any value the
+    // bucket geometry cannot honour. The master does not push its effective
+    // value down, so an unusable local value simply disables cutting instead of
+    // misplacing data.
+    const uint64_t batch_alignment =
         distributed_config_.fs_adapter_type == "posix" &&
                 IsValidBucketBatchAlignment(
                     distributed_config_.bucket_batch_alignment,
@@ -730,8 +731,6 @@ DistributedStorageBackend::BatchWriteBucket(
                     distributed_config_.bucket_capacity)
             ? distributed_config_.bucket_batch_alignment
             : 0;
-    const uint64_t batch_alignment = dfs_write_run::UsableAlignment(
-        configured_alignment, distributed_config_.alignment);
     const uint64_t run_capacity = dfs_write_run::RunCapacity(batch_alignment);
     constexpr size_t kMaxIov = 1024;
 
@@ -784,10 +783,15 @@ DistributedStorageBackend::BatchWriteBucket(
                 previous.total += take;
                 previous.contributions.push_back({pos, take});
             } else {
-                // A new run is capped too, so a single object larger than the
-                // merge cap becomes several cap-sized runs instead of one
-                // oversized transfer.
-                take = std::min(remaining, run_capacity);
+                // A new run is capped too. Use the absolute file offset when a
+                // boundary is available so a group that starts off-boundary
+                // still gets the same cut rule as an appended run.
+                const uint64_t boundary_take =
+                    dfs_write_run::CutToBoundary(offset, run_capacity,
+                                                 batch_alignment);
+                take = boundary_take == 0
+                           ? std::min(remaining, run_capacity)
+                           : std::min(remaining, boundary_take);
                 WriteRun run;
                 run.offset = offset;
                 run.total = take;
@@ -863,6 +867,21 @@ DistributedStorageBackend::BatchWriteBucket(
         if (error == ErrorCode::OK && written != run.total) {
             error = ErrorCode::FILE_WRITE_FAIL;
         }
+        if (error != ErrorCode::OK) {
+            // Without this a failed run is silent, and the caller only sees the
+            // per-key revocation. Keep it rate limited: a persistent filesystem
+            // error can fire once per run.
+            static DfsLogLimiter log_limiter;
+            if (auto suppressed = log_limiter.ShouldLog()) {
+                LOG(WARNING)
+                    << "DFS bucket write run failed: offset=" << run.offset
+                    << ", bytes=" << run.total
+                    << ", written=" << written
+                    << ", requests=" << run.contributions.size()
+                    << ", error=" << toString(error)
+                    << ", suppressed=" << *suppressed;
+            }
+        }
         for (const auto& contribution : run.contributions) {
             Tally& tally = tallies[contribution.index];
             if (error == ErrorCode::OK) {
@@ -883,7 +902,12 @@ DistributedStorageBackend::BatchWriteBucket(
         runs.reserve(end - group_begin);
         plan_runs(group_begin, end, runs);
         for (const auto& run : runs) {
-            write_run(run);
+            const bool only_failed_requests = std::all_of(
+                run.contributions.begin(), run.contributions.end(),
+                [&](const Contribution& contribution) {
+                    return tallies[contribution.index].failed;
+                });
+            if (!only_failed_requests) write_run(run);
         }
         group_begin = end;
     };
@@ -905,8 +929,10 @@ DistributedStorageBackend::BatchWriteBucket(
         } else if (tally.ok_bytes == prepared[i].payload.size()) {
             results[index] = {};
         } else {
-            // A request whose contributions came up short was not transferred
-            // in full; the caller must not commit it.
+            // Defensive: plan_runs makes each request's contributions sum to its
+            // payload size and a run either fully succeeds or fully fails, so a
+            // short tally should be unreachable. Treat it as a failure anyway
+            // rather than let the caller commit a partial object.
             results[index] = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
     }
