@@ -208,11 +208,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     if (fs_adapter_type_ != "posix") {
         bucket_batch_alignment_ = 0;
     } else if (bucket_batch_alignment_ != 0 &&
-               (!IsValidBucketAlignment(bucket_batch_alignment_) ||
-                bucket_batch_alignment_ < alignment_ ||
-                bucket_batch_alignment_ % alignment_ != 0 ||
-                bucket_batch_alignment_ > bucket_capacity_ ||
-                bucket_capacity_ % bucket_batch_alignment_ != 0)) {
+               !IsValidBucketBatchAlignment(bucket_batch_alignment_,
+                                            alignment_, bucket_capacity_)) {
         // The batch boundary is a master-side placement hint only. A value that
         // the current bucket geometry cannot honor must not stop the master, so
         // fall back to the legacy per-key allocation instead of failing Init().

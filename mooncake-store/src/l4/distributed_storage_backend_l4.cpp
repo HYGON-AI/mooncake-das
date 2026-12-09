@@ -21,6 +21,7 @@
 #include "environ.h"
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/dfs_io_timeout.h"
+#include "storage/distributed/dfs_write_run.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/dfs_read_probe.h"
@@ -43,8 +44,9 @@ std::string CanonicalizePath(const std::string& path) {
 
 // Bound temporary memory and I/O latency while still collapsing the common
 // BatchAllocate output to one read. Larger batches become a few contiguous
-// reads rather than one read per object.
-constexpr uint64_t kMaxMergedIo = 4ULL * 1024 * 1024;
+// reads rather than one read per object. The write path plans its own runs
+// through dfs_write_run so it can additionally cut them on batch boundaries.
+constexpr uint64_t kMaxMergedIo = dfs_write_run::kMaxMergedRun;
 constexpr char kDfsHealthProbePayload[] = "mooncake-dfs-health-v1\n";
 
 struct MergedReadScratch {
@@ -698,81 +700,193 @@ DistributedStorageBackend::BatchWriteBucket(
                             std::move(payload)});
     }
 
-    auto write_run = [&](size_t begin, size_t end) {
+    // A request can span several runs: a run that would cross the merge cap is
+    // cut at the batch boundary, so the request's tail continues in the next
+    // run starting on a boundary too. Outcome reporting therefore sums each
+    // request's contributions and fails the whole request when any run carrying
+    // it failed, instead of committing a half-written object.
+    struct Contribution {
+        size_t index;
+        uint64_t bytes;
+    };
+    struct WriteRun {
+        uint64_t offset = 0;
+        uint64_t total = 0;
+        std::vector<iovec> iovs;
+        std::vector<Contribution> contributions;
+    };
+
+    // Keep a merged run inside one filesystem range-lock unit. Cutting is only
+    // meaningful when the master also aligns batch starts, and only when the
+    // boundary is expressible in the bucket entry geometry. The master drops
+    // the boundary for non-POSIX adapters (only the POSIX write context relies
+    // on it), so mirror that here: aligning without the master's matching
+    // placement would only waste padding.
+    const uint64_t configured_alignment =
+        distributed_config_.fs_adapter_type == "posix" &&
+                IsValidBucketBatchAlignment(
+                    distributed_config_.bucket_batch_alignment,
+                    distributed_config_.alignment,
+                    distributed_config_.bucket_capacity)
+            ? distributed_config_.bucket_batch_alignment
+            : 0;
+    const uint64_t batch_alignment = dfs_write_run::UsableAlignment(
+        configured_alignment, distributed_config_.alignment);
+    const uint64_t run_capacity = dfs_write_run::RunCapacity(batch_alignment);
+    constexpr size_t kMaxIov = 1024;
+
+    // Slices one contiguous group of objects into runs. Objects are consumed
+    // byte by byte so a run can end exactly on a batch boundary even when that
+    // boundary falls inside an object.
+    auto plan_runs = [&](size_t begin, size_t end,
+                         std::vector<WriteRun>& runs) {
         size_t pos = begin;
+        // Bytes of prepared[pos]'s payload already placed into earlier runs.
+        uint64_t consumed = 0;
         while (pos < end) {
-            size_t stop = pos;
-            uint64_t total_size = 0;
-            constexpr size_t kMaxIov = 1024;
-            while (stop < end && stop - pos < kMaxIov &&
-                   (stop == pos || total_size + prepared[stop].payload.size() <=
-                                       kMaxMergedIo)) {
-                total_size += prepared[stop].payload.size();
-                ++stop;
-            }
+            const uint64_t payload_size = prepared[pos].payload.size();
+            const uint64_t offset = prepared[pos].offset + consumed;
+            const uint64_t remaining = payload_size - consumed;
 
-            std::vector<iovec> iovs;
-            iovs.reserve(stop - pos);
-            for (size_t j = pos; j < stop; ++j) {
-                iovs.push_back(
-                    {prepared[j].payload.data(), prepared[j].payload.size()});
-            }
-
-            uint64_t written = 0;
-            size_t iov_index = 0;
-            uint64_t iov_consumed = 0;
-            ErrorCode error = ErrorCode::OK;
-            while (written < total_size) {
-                std::vector<iovec> pending;
-                pending.reserve(iovs.size() - iov_index);
-                pending.push_back(
-                    {static_cast<char*>(iovs[iov_index].iov_base) +
-                         iov_consumed,
-                     iovs[iov_index].iov_len - iov_consumed});
-                for (size_t j = iov_index + 1; j < iovs.size(); ++j) {
-                    pending.push_back(iovs[j]);
-                }
-                auto result = fs_adapter_->WriteAt(
-                    prepared[pos].target.fd, pending.data(),
-                    static_cast<int>(pending.size()),
-                    static_cast<int64_t>(prepared[pos].offset + written));
-                if (!result) {
-                    error = result.error();
-                    break;
-                }
-                if (*result == 0) {
-                    error = ErrorCode::FILE_WRITE_FAIL;
-                    break;
-                }
-                uint64_t advanced = *result;
-                written += advanced;
-                while (advanced != 0 && iov_index < iovs.size()) {
-                    const uint64_t available =
-                        iovs[iov_index].iov_len - iov_consumed;
-                    const uint64_t step =
-                        std::min<uint64_t>(advanced, available);
-                    iov_consumed += step;
-                    advanced -= step;
-                    if (iov_consumed == iovs[iov_index].iov_len) {
-                        ++iov_index;
-                        iov_consumed = 0;
+            uint64_t take = 0;
+            if (!runs.empty()) {
+                WriteRun& previous = runs.back();
+                // A run stops merging before it would exceed the kernel's
+                // iovec limit, which WriteAt applies per syscall.
+                const bool contiguous =
+                    previous.offset + previous.total == offset &&
+                    previous.iovs.size() < kMaxIov;
+                if (contiguous &&
+                    previous.total < dfs_write_run::kMaxMergedRun) {
+                    const uint64_t room =
+                        dfs_write_run::kMaxMergedRun - previous.total;
+                    if (remaining <= room) {
+                        take = remaining;
+                    } else {
+                        // The object no longer fits whole. Take only up to the
+                        // last batch boundary inside the cap so this run ends
+                        // aligned. Zero means no boundary is reachable without
+                        // crossing the cap, so the object starts a fresh run,
+                        // which is the pre-change behaviour.
+                        take = dfs_write_run::CutToBoundary(
+                            previous.offset + previous.total, room,
+                            batch_alignment);
+                        if (take > remaining) take = remaining;
                     }
                 }
             }
-            if (error == ErrorCode::OK && written == total_size) {
-                for (size_t j = pos; j < stop; ++j) {
-                    results[prepared[j].index] = {};
-                }
+
+            if (take > 0) {
+                WriteRun& previous = runs.back();
+                previous.iovs.push_back(
+                    {prepared[pos].payload.data() + consumed,
+                     static_cast<size_t>(take)});
+                previous.total += take;
+                previous.contributions.push_back({pos, take});
             } else {
-                if (error == ErrorCode::OK) error = ErrorCode::FILE_WRITE_FAIL;
-                for (size_t j = pos; j < stop; ++j) {
-                    results[prepared[j].index] = tl::make_unexpected(error);
-                }
+                // A new run is capped too, so a single object larger than the
+                // merge cap becomes several cap-sized runs instead of one
+                // oversized transfer.
+                take = std::min(remaining, run_capacity);
+                WriteRun run;
+                run.offset = offset;
+                run.total = take;
+                run.iovs.push_back(
+                    {prepared[pos].payload.data() + consumed,
+                     static_cast<size_t>(take)});
+                run.contributions.push_back({pos, take});
+                runs.push_back(std::move(run));
             }
-            pos = stop;
+
+            consumed += take;
+            if (consumed == payload_size) {
+                ++pos;
+                consumed = 0;
+            }
         }
     };
-    size_t run = 0;
+
+    struct Tally {
+        uint64_t ok_bytes = 0;
+        bool failed = false;
+        ErrorCode error = ErrorCode::OK;
+    };
+    std::vector<Tally> tallies(prepared.size());
+
+    // Writes one planned run, tolerating short transfers exactly as the
+    // object-grouped path did.
+    auto write_run = [&](const WriteRun& run) {
+        // Every run belongs to one contiguous group, so any prepared entry in
+        // it carries the group's fd.
+        const size_t anchor = run.contributions.front().index;
+        uint64_t written = 0;
+        size_t iov_index = 0;
+        uint64_t iov_consumed = 0;
+        ErrorCode error = ErrorCode::OK;
+        while (written < run.total) {
+            std::vector<iovec> pending;
+            pending.reserve(run.iovs.size() - iov_index);
+            pending.push_back(
+                {static_cast<char*>(run.iovs[iov_index].iov_base) +
+                     iov_consumed,
+                 run.iovs[iov_index].iov_len - iov_consumed});
+            for (size_t j = iov_index + 1; j < run.iovs.size(); ++j) {
+                pending.push_back(run.iovs[j]);
+            }
+            auto result = fs_adapter_->WriteAt(
+                prepared[anchor].target.fd, pending.data(),
+                static_cast<int>(pending.size()),
+                static_cast<int64_t>(run.offset + written));
+            if (!result) {
+                error = result.error();
+                break;
+            }
+            if (*result == 0) {
+                error = ErrorCode::FILE_WRITE_FAIL;
+                break;
+            }
+            uint64_t advanced = *result;
+            written += advanced;
+            while (advanced != 0 && iov_index < run.iovs.size()) {
+                const uint64_t available =
+                    run.iovs[iov_index].iov_len - iov_consumed;
+                const uint64_t step =
+                    std::min<uint64_t>(advanced, available);
+                iov_consumed += step;
+                advanced -= step;
+                if (iov_consumed == run.iovs[iov_index].iov_len) {
+                    ++iov_index;
+                    iov_consumed = 0;
+                }
+            }
+        }
+        if (error == ErrorCode::OK && written != run.total) {
+            error = ErrorCode::FILE_WRITE_FAIL;
+        }
+        for (const auto& contribution : run.contributions) {
+            Tally& tally = tallies[contribution.index];
+            if (error == ErrorCode::OK) {
+                tally.ok_bytes += contribution.bytes;
+            } else if (!tally.failed) {
+                // First failure wins: a later run succeeding must not report a
+                // partially written object as complete.
+                tally.failed = true;
+                tally.error = error;
+            }
+        }
+    };
+
+    size_t group_begin = 0;
+    auto flush_group = [&](size_t end) {
+        if (group_begin >= end) return;
+        std::vector<WriteRun> runs;
+        runs.reserve(end - group_begin);
+        plan_runs(group_begin, end, runs);
+        for (const auto& run : runs) {
+            write_run(run);
+        }
+        group_begin = end;
+    };
     for (size_t i = 1; i <= prepared.size(); ++i) {
         bool contiguous =
             i < prepared.size() &&
@@ -780,9 +894,20 @@ DistributedStorageBackend::BatchWriteBucket(
             prepared[i - 1].target.mutex == prepared[i].target.mutex &&
             prepared[i].offset ==
                 prepared[i - 1].offset + prepared[i - 1].payload.size();
-        if (!contiguous) {
-            if (run < i) write_run(run, i);
-            run = i;
+        if (!contiguous) flush_group(i);
+    }
+
+    for (size_t i = 0; i < prepared.size(); ++i) {
+        const Tally& tally = tallies[i];
+        const size_t index = prepared[i].index;
+        if (tally.failed) {
+            results[index] = tl::make_unexpected(tally.error);
+        } else if (tally.ok_bytes == prepared[i].payload.size()) {
+            results[index] = {};
+        } else {
+            // A request whose contributions came up short was not transferred
+            // in full; the caller must not commit it.
+            results[index] = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
     }
     return results;

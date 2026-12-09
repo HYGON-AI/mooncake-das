@@ -22,6 +22,16 @@ inline bool IsValidBucketAlignment(uint64_t alignment) {
     return alignment != 0 && (alignment & (alignment - 1)) == 0;
 }
 
+inline bool IsValidBucketBatchAlignment(uint64_t batch_alignment,
+                                        uint64_t entry_alignment,
+                                        uint64_t bucket_capacity) {
+    return batch_alignment != 0 && IsValidBucketAlignment(batch_alignment) &&
+           entry_alignment != 0 && batch_alignment >= entry_alignment &&
+           batch_alignment % entry_alignment == 0 &&
+           batch_alignment <= bucket_capacity &&
+           bucket_capacity % batch_alignment == 0;
+}
+
 inline std::optional<uint64_t> CheckedAlignUp(uint64_t value,
                                               uint64_t alignment) {
     if (!IsValidBucketAlignment(alignment) ||
