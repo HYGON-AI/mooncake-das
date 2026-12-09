@@ -204,3 +204,54 @@ TEST(CqTimeoutDiagnostic, NeverPolledPoolHasNoPollGap) {
     EXPECT_FALSE(verdict.report);
     EXPECT_EQ(verdict.poll_gap_ms, 0u);
 }
+
+TEST(CqTimeoutDiagnostic, BusinessOutstandingDropsInflightProbes) {
+    EXPECT_EQ(mooncake::BusinessCqOutstanding(0, 3), 0);
+    EXPECT_EQ(mooncake::BusinessCqOutstanding(-1, 1), -1);
+    EXPECT_EQ(mooncake::BusinessCqOutstanding(4, 4), 0);
+    EXPECT_EQ(mooncake::BusinessCqOutstanding(4, 5), 0);
+    EXPECT_EQ(mooncake::BusinessCqOutstanding(5, 2), 3);
+}
+
+// A stuck business WR still times out while probes complete every second.
+TEST(CqTimeoutDiagnostic, ProbeCompletionsDoNotClearBusinessTimeout) {
+    CqTimeoutDiagnostic business;
+    CqTimeoutDiagnostic masked;
+    const uint64_t processed = 10;
+    uint64_t now = 100 * kSec;
+    ASSERT_FALSE(business.observe(now, 1, processed, now).report);
+    ASSERT_FALSE(masked.observe(now, 1, processed, now).report);
+
+    for (int sec = 1; sec < 30; ++sec) {
+        now += kSec;
+        EXPECT_FALSE(business
+                         .observe(now, mooncake::BusinessCqOutstanding(1, 0),
+                                  processed, now)
+                         .report);
+        EXPECT_FALSE(
+            masked.observe(now, 1, processed + static_cast<uint64_t>(sec), now)
+                .report);
+    }
+    now += kSec;
+    const auto verdict = business.observe(
+        now, mooncake::BusinessCqOutstanding(1, 0), processed, now);
+    EXPECT_TRUE(verdict.report);
+    EXPECT_EQ(verdict.no_progress_age_ms, 30000u);
+    EXPECT_FALSE(masked.observe(now, 1, processed + 30, now).report);
+}
+
+// Probe-only outstanding is not business work, so it never times out.
+TEST(CqTimeoutDiagnostic, ProbeOnlyOutstandingDoesNotReport) {
+    CqTimeoutDiagnostic diag;
+    uint64_t now = 100 * kSec;
+    const uint64_t processed = 7;
+    int reports = 0;
+    for (int sec = 0; sec <= 40; ++sec) {
+        if (diag.observe(now, mooncake::BusinessCqOutstanding(3, 3), processed,
+                         now)
+                .report)
+            ++reports;
+        now += kSec;
+    }
+    EXPECT_EQ(reports, 0);
+}
