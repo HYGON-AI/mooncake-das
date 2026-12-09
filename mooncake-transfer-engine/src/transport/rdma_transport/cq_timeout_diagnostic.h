@@ -19,6 +19,16 @@
 
 namespace mooncake {
 
+// Business outstanding with in-flight probes removed, so a probe-only CQ
+// stays quiet and a probe completion cannot clear a stuck business WR.
+inline int64_t BusinessCqOutstanding(int64_t cq_outstanding,
+                                     uint64_t keepalive_outstanding) {
+    if (cq_outstanding <= 0) return cq_outstanding;
+    if (static_cast<uint64_t>(cq_outstanding) <= keepalive_outstanding)
+        return 0;
+    return cq_outstanding - static_cast<int64_t>(keepalive_outstanding);
+}
+
 // Tracks CQ timeout windows independently from WorkerPool so the decision can
 // be tested deterministically without RDMA hardware or wall-clock sleeps.
 // Poll timestamps stop advancing while an idle worker is parked, so a stale

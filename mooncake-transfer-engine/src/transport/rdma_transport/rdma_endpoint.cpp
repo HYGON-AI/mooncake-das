@@ -1308,7 +1308,8 @@ const std::string RdmaEndPoint::toString() const {
         return "EndPoint: local " + context_.nicPath() + " (unconnected)";
 }
 
-int RdmaEndPoint::postKeepalive() {
+int RdmaEndPoint::postKeepalive(bool *posted) {
+    if (posted) *posted = false;
     RWSpinlock::WriteGuard guard(lock_);
     if (!context_.active() || !active_.load(std::memory_order_acquire) ||
         status_.load(std::memory_order_relaxed) != CONNECTED ||
@@ -1355,6 +1356,8 @@ int RdmaEndPoint::postKeepalive() {
         if (use_fifo) posted_fifo_[0].pop_back();
         wr_depth_list_[0].fetch_sub(1, std::memory_order_acq_rel);
         cq_outstanding_->fetch_sub(1, std::memory_order_acq_rel);
+    } else if (posted) {
+        *posted = true;
     }
     return rc;
 }

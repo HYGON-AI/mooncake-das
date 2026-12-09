@@ -226,8 +226,9 @@ class WorkerPool {
     // Endpoint keepalives, one schedule per posting thread and touched only by
     // it. Endpoints created on other threads (passive setup) arrive through
     // keepalive_inbox_, guarded by worker_slice_queue_lock_.
-    // Probe completions are progress for CQ diagnostics, never business work.
+    // In-flight probes are subtracted from the business CQ timeout window.
     std::atomic<uint64_t> keepalive_completed_count_{0};
+    std::atomic<uint64_t> keepalive_outstanding_count_{0};
     std::atomic<bool> keepalive_enabled_{true};
     std::vector<KeepaliveSchedule<RdmaEndPoint>> keepalive_schedule_;
     std::vector<std::vector<std::weak_ptr<RdmaEndPoint>>> keepalive_inbox_;

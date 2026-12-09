@@ -206,8 +206,9 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
         return last_used_ns_.load(std::memory_order_relaxed);
     }
     // Returns a verbs error on post failure; otherwise posts at most one probe
-    // only when all data QPs are idle and ready ACK has completed.
-    int postKeepalive();
+    // only when all data QPs are idle and ready ACK has completed. *posted is
+    // true only when a probe was actually queued.
+    int postKeepalive(bool *posted = nullptr);
     bool isKeepaliveSlice(const Transport::Slice *slice) const {
         return keepalive_slice_ && slice == keepalive_slice_.get();
     }

@@ -1178,13 +1178,24 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             wc_list.push_back(expanded);
         }
     }
+    if (keepalives_completed) {
+        keepalive_completed_count_.fetch_add(keepalives_completed,
+                                             std::memory_order_relaxed);
+        // Release probes first so a torn sample cannot hide a stalled WR.
+        uint64_t current =
+            keepalive_outstanding_count_.load(std::memory_order_relaxed);
+        while (current > 0) {
+            const uint64_t dec =
+                current < keepalives_completed ? current : keepalives_completed;
+            if (keepalive_outstanding_count_.compare_exchange_weak(
+                    current, current - dec, std::memory_order_relaxed,
+                    std::memory_order_relaxed))
+                break;
+        }
+    }
     if (wr_retired)
         context_.cqOutstandingCount(cq_index)->fetch_sub(
             wr_retired, std::memory_order_acq_rel);
-
-    if (keepalives_completed)
-        keepalive_completed_count_.fetch_add(keepalives_completed,
-                                             std::memory_order_relaxed);
 
     for (const auto &endpoint : failed_keepalives) {
         const auto path = endpoint->peerNicPath();
@@ -1657,7 +1668,12 @@ void WorkerPool::serviceKeepalives(int thread_id, uint64_t now_ns) {
     }
     schedule.service(now_ns, idle_ns, [this](RdmaEndPoint &endpoint) {
         if (!keepalive_enabled_.load(std::memory_order_relaxed)) return;
-        if (int rc = endpoint.postKeepalive()) disableKeepalives(strerror(rc));
+        bool posted = false;
+        if (int rc = endpoint.postKeepalive(&posted))
+            disableKeepalives(strerror(rc));
+        else if (posted)
+            keepalive_outstanding_count_.fetch_add(1,
+                                                   std::memory_order_relaxed);
     });
 }
 
@@ -2044,18 +2060,17 @@ void WorkerPool::monitorWorker() {
             submitted_slice_count_.load(std::memory_order_relaxed);
         const uint64_t last_poll_ts =
             last_poll_ts_ns_.load(std::memory_order_relaxed);
-        // Many idle endpoints can keep the sampled CQ continuously nonempty.
-        // Successful probe draining must not look like 30 s without progress,
-        // but must also not change business completion/parking counters.
-        const uint64_t completion_progress =
-            processed_count +
-            keepalive_completed_count_.load(std::memory_order_relaxed);
+        // Business WRs only; probe completions must not reset the 30s window.
+        const int64_t business_outstanding = BusinessCqOutstanding(
+            cq_outstanding,
+            keepalive_outstanding_count_.load(std::memory_order_relaxed));
         const auto timeout = cq_timeout_diagnostic.observe(
-            current_ts, cq_outstanding, completion_progress, last_poll_ts);
+            current_ts, business_outstanding, processed_count, last_poll_ts);
         if (timeout.report) {
             LOG(ERROR)
                 << "CQ completion timeout diagnostic: context="
                 << context_.deviceName() << ", outstanding=" << cq_outstanding
+                << ", business_outstanding=" << business_outstanding
                 << ", cq_nonzero_age_ms=" << timeout.cq_nonzero_age_ms
                 << ", no_progress_age_ms=" << timeout.no_progress_age_ms
                 << ", poll_gap_ms=" << timeout.poll_gap_ms

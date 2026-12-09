@@ -117,6 +117,9 @@ class WorkerPoolTestPeer {
     static uint64_t probeProgress(WorkerPool &pool) {
         return pool.keepalive_completed_count_.load();
     }
+    static uint64_t probeOutstanding(WorkerPool &pool) {
+        return pool.keepalive_outstanding_count_.load();
+    }
     static uint64_t processed(WorkerPool &pool) {
         return pool.processed_slice_count_.load();
     }
@@ -435,6 +438,7 @@ TEST_P(KeepaliveCompletionTest,
     EXPECT_EQ(RdmaEndPointTestPeer::fifoSize(*ep_), 0u);
     EXPECT_EQ(WorkerPoolTestPeer::processed(*pool_), 0u);
     EXPECT_EQ(WorkerPoolTestPeer::probeProgress(*pool_), 1u);
+    EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 0u);
     EXPECT_TRUE(WorkerPoolTestPeer::enabled(*pool_));
     EXPECT_EQ(store_->getSize(), 1u);
     EXPECT_EQ(ep_->postKeepalive(), 0);
@@ -518,6 +522,7 @@ TEST_P(KeepaliveCompletionTest, FailedPostRollsBackFifoAndDisablesContext) {
     WorkerPoolTestPeer::service(*pool_, now);
     WorkerPoolTestPeer::service(*pool_, now + 2 * kSecond);
     EXPECT_EQ(posts_, 1);
+    EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 0u);
     EXPECT_FALSE(WorkerPoolTestPeer::enabled(*pool_));
     EXPECT_EQ(RdmaEndPointTestPeer::fifoSize(*ep_), 0u);
     EXPECT_EQ(ctx_->cqOutstandingCount(0)->load(), 0);
@@ -545,6 +550,22 @@ TEST_P(KeepaliveCompletionTest, RealDataPostAfterProbeArmsBackoff) {
     EXPECT_TRUE(ctx_->isConnectPaused(path_));
     EXPECT_TRUE(ep_->retired());
     EXPECT_EQ(ctx_->cqOutstandingCount(0)->load(), 1);
+}
+
+TEST_P(KeepaliveCompletionTest, ServiceTracksInflightProbeUntilCompletion) {
+    pool_->registerEndpointForKeepalive(ep_, path_);
+    const uint64_t now = getCurrentTimeInNano();
+    WorkerPoolTestPeer::service(*pool_, now);
+    EXPECT_EQ(posts_, 0);
+    EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 0u);
+    WorkerPoolTestPeer::service(*pool_, now + 2 * kSecond);
+    EXPECT_EQ(posts_, 1);
+    EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 1u);
+    EXPECT_EQ(ctx_->cqOutstandingCount(0)->load(), 1);
+    complete(IBV_WC_SUCCESS);
+    EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 0u);
+    EXPECT_EQ(WorkerPoolTestPeer::probeProgress(*pool_), 1u);
+    EXPECT_EQ(ctx_->cqOutstandingCount(0)->load(), 0);
 }
 
 TEST_P(KeepaliveCompletionTest, DisabledSettingPostsNothing) {
