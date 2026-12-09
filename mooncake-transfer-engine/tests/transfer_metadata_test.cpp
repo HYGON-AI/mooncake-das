@@ -28,7 +28,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <future>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -1147,6 +1149,214 @@ TEST(HandshakeNotifyTest, BoundedQueueEvictsOldestUnderFlood) {
     // The oldest 64 frames were evicted; the survivors keep arrival order.
     EXPECT_EQ(drained.front().notify_msg, "m64");
     EXPECT_EQ(drained.back().notify_msg, "m" + std::to_string(total - 1));
+}
+
+// A passive handshake that is slow to finish (QP setup on a busy NIC, a peer
+// that is slow to close) used to hold the only listener thread, so every
+// other peer waited behind it and a burst of new endpoints timed out (#6024).
+// With the worker pool another handshake completes while the first one is
+// still inside its callback.
+TEST(HandshakeDaemonTest, SlowHandshakeDoesNotBlockOtherPeers) {
+    TransferMetadata server(P2PHANDSHAKE);
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_NE(port, 0);
+    const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+    const std::string server_name =
+        maybeWrapIpV6(host) + ":" + std::to_string(port);
+
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = host;
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry("slow-handshake-test", rpc), 0);
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool slow_entered = false;
+    bool release_slow = false;
+    ASSERT_EQ(server.startHandshakeDaemon(
+                  [&](const TransferMetadata::HandShakeDesc &peer,
+                      TransferMetadata::HandShakeDesc &local) {
+                      if (peer.payload == "slow") {
+                          std::unique_lock<std::mutex> lock(mutex);
+                          slow_entered = true;
+                          cv.notify_all();
+                          cv.wait_for(lock, std::chrono::seconds(10),
+                                      [&]() { return release_slow; });
+                      }
+                      local.payload = "reply:" + peer.payload;
+                      return 0;
+                  },
+                  port, sockfd),
+              0);
+
+    TransferMetadata client(P2PHANDSHAKE);
+    auto handshake = [&](const std::string &payload) {
+        TransferMetadata::HandShakeDesc request, response;
+        request.payload = payload;
+        int rc = client.sendHandshake(server_name, request, response);
+        return std::make_pair(rc, response.payload);
+    };
+
+    auto slow = std::async(std::launch::async, handshake, "slow");
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10),
+                                [&]() { return slow_entered; }));
+    }
+
+    auto fast = std::async(std::launch::async, handshake, "fast");
+    const auto fast_status = fast.wait_for(std::chrono::seconds(5));
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release_slow = true;
+    }
+    cv.notify_all();
+
+    EXPECT_EQ(fast_status, std::future_status::ready)
+        << "a slow passive handshake blocked an unrelated peer";
+    auto [fast_rc, fast_reply] = fast.get();
+    EXPECT_EQ(fast_rc, 0);
+    EXPECT_EQ(fast_reply, "reply:fast");
+    auto [slow_rc, slow_reply] = slow.get();
+    EXPECT_EQ(slow_rc, 0);
+    EXPECT_EQ(slow_reply, "reply:slow");
+}
+
+class HandshakePoolTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        workers_ = globalConfig().handshake_worker_threads;
+        backlog_ = globalConfig().handshake_listen_backlog;
+        ipv6_ = globalConfig().use_ipv6;
+        globalConfig().handshake_worker_threads = 2;
+        globalConfig().handshake_listen_backlog = 4;
+        globalConfig().use_ipv6 = false;
+    }
+    void TearDown() override {
+        server_.reset();
+        for (int fd : sockets_) close(fd);
+        globalConfig().handshake_worker_threads = workers_;
+        globalConfig().handshake_listen_backlog = backlog_;
+        globalConfig().use_ipv6 = ipv6_;
+    }
+    void start(HandShakePlugin::OnReceiveCallBack callback) {
+        int fd = -1;
+        port_ = findAvailableTcpPort(fd);
+        ASSERT_NE(port_, 0);
+        // Exercise adoption of a socket whose accept() has no timeout.
+        timeval unlimited{};
+        ASSERT_EQ(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &unlimited,
+                             sizeof(unlimited)),
+                  0);
+        server_ = HandShakePlugin::Create("");
+        server_->registerOnConnectionCallBack(std::move(callback));
+        ASSERT_EQ(server_->startDaemon(port_, fd), 0);
+    }
+    int connectPeer() {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        sockets_.push_back(fd);
+        timeval timeout{2, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port_);
+        inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+        return connect(fd, reinterpret_cast<sockaddr *>(&address),
+                       sizeof(address)) == 0
+                   ? fd
+                   : -1;
+    }
+    static int echo(const Json::Value &peer, Json::Value &local) {
+        local = peer;
+        return 0;
+    }
+    int workers_, backlog_;
+    bool ipv6_;
+    uint16_t port_ = 0;
+    std::shared_ptr<HandShakePlugin> server_;
+    std::vector<int> sockets_;
+};
+
+TEST_F(HandshakePoolTest, TypedAndLegacyClientsReceiveCompleteReplies) {
+    ASSERT_NO_FATAL_FAILURE(start(echo));
+    for (auto type : {HandShakeRequestType::Connection,
+                      HandShakeRequestType::OldProtocol}) {
+        int fd = connectPeer();
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ(writeString(fd, type, "{\"answer\":42}"), 0);
+        auto [reply_type, reply] = readString(fd);
+        EXPECT_EQ(reply_type, type);
+        EXPECT_NE(reply.find("42"), std::string::npos);
+        shutdown(fd, SHUT_RDWR);
+    }
+}
+
+TEST_F(HandshakePoolTest, ShutdownInterruptsActiveAndQueuedSocketWaits) {
+    ASSERT_NO_FATAL_FAILURE(start(echo));
+    // Both workers send a reply and then wait for FIN; do not send FIN.
+    for (int i = 0; i < 2; ++i) {
+        int fd = connectPeer();
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ(writeString(fd, HandShakeRequestType::Connection, "{}"), 0);
+        ASSERT_EQ(readString(fd).first, HandShakeRequestType::Connection);
+    }
+    for (int i = 0; i < 4; ++i) ASSERT_GE(connectPeer(), 0);
+    auto begin = std::chrono::steady_clock::now();
+    server_.reset();
+    EXPECT_LT(std::chrono::steady_clock::now() - begin,
+              std::chrono::seconds(2));
+}
+
+TEST_F(HandshakePoolTest, ShutdownWakesIdleAdoptedListener) {
+    ASSERT_NO_FATAL_FAILURE(start(echo));
+    auto begin = std::chrono::steady_clock::now();
+    server_.reset();
+    EXPECT_LT(std::chrono::steady_clock::now() - begin,
+              std::chrono::seconds(2));
+}
+
+TEST_F(HandshakePoolTest, ConcurrentCallbacksStayWithinWorkerLimit) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int active = 0, maximum = 0, entered = 0;
+    bool release = false;
+    ASSERT_NO_FATAL_FAILURE(
+        start([&](const Json::Value &peer, Json::Value &local) {
+            std::unique_lock<std::mutex> lock(mutex);
+            maximum = std::max(maximum, ++active);
+            ++entered;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+            --active;
+            local = peer;
+            return 0;
+        }));
+    std::vector<std::future<int>> requests;
+    for (int i = 0; i < 8; ++i) {
+        requests.push_back(std::async(std::launch::async, [&, i] {
+            auto client = HandShakePlugin::Create("");
+            Json::Value request, response;
+            request["id"] = i;
+            int ret = client->send("127.0.0.1", port_, request, response);
+            return ret ? ret : (response["id"].asInt() == i ? 0 : -1);
+        }));
+    }
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(2),
+                                [&] { return entered >= 2; }));
+        EXPECT_EQ(active, 2);
+        release = true;
+    }
+    cv.notify_all();
+    for (auto &request : requests) EXPECT_EQ(request.get(), 0);
+    EXPECT_EQ(entered, 8);
+    EXPECT_EQ(maximum, 2);
+    server_.reset();
 }
 
 namespace {

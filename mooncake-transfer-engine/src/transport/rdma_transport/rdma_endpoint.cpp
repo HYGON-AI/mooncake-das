@@ -92,7 +92,8 @@ RdmaEndPoint::RdmaEndPoint(RdmaContext &context)
       wr_depth_list_(nullptr),
       active_(true),
       cq_(nullptr),
-      cq_outstanding_(nullptr) {}
+      cq_outstanding_(nullptr),
+      last_used_ns_(getCurrentTimeInNano()) {}
 
 RdmaEndPoint::~RdmaEndPoint() {
     // In normal flow, beginDestroy()+finishDestroy() should have been
@@ -1005,6 +1006,9 @@ int RdmaEndPoint::setupConnectionsByActive() {
         if (should_send_ready_ack) {
             int ack_ret = sendReadyAck(peer_server_name, ready_ack_desc);
             RWSpinlock::WriteGuard guard(lock_);
+            // Neither a late success nor a late failure may change newer QPs.
+            if (qp_generation != qp_generation_)
+                return connected() ? 0 : ERR_HANDSHAKE_SUPERSEDED;
             if (ack_ret) {
                 resetConnection("failed to send ready ACK");
                 return ack_ret;
@@ -1025,6 +1029,10 @@ int RdmaEndPoint::setupConnectionsByActive() {
 int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
                                             HandShakeDesc &local_desc) {
     RWSpinlock::WriteGuard guard(lock_);
+    if (retired() || !active_.load(std::memory_order_acquire)) {
+        local_desc.reply_msg = "RDMA endpoint is retired";
+        return ERR_ENDPOINT;
+    }
     if (peer_desc.ready_ack) {
         if (!connected()) {
             local_desc.reply_msg =
@@ -1300,6 +1308,68 @@ const std::string RdmaEndPoint::toString() const {
         return "EndPoint: local " + context_.nicPath() + " (unconnected)";
 }
 
+int RdmaEndPoint::postKeepalive(bool *posted) {
+    if (posted) *posted = false;
+    RWSpinlock::WriteGuard guard(lock_);
+    if (!context_.active() || !active_.load(std::memory_order_acquire) ||
+        status_.load(std::memory_order_relaxed) != CONNECTED ||
+        qp_list_.empty())
+        return 0;
+    // One persistent slice must never describe two outstanding probes. Check
+    // all QPs so probes do not preempt pending business failure handling.
+    for (size_t i = 0; i < qp_list_.size(); ++i)
+        if (wr_depth_list_[i].load(std::memory_order_acquire) != 0) return 0;
+    const uint64_t idle_ns =
+        globalConfig().endpoint_idle_timeout_s * 1000000000ull;
+    const uint64_t now = getCurrentTimeInNano();
+    if (!idle_ns || now < lastUsedNs() || now - lastUsedNs() < idle_ns ||
+        cq_outstanding_->load(std::memory_order_relaxed) >=
+            int(globalConfig().max_cqe))
+        return 0;
+    if (!keepalive_slice_) {
+        keepalive_slice_ = std::make_unique<Transport::Slice>();
+        keepalive_slice_->opcode = Transport::TransferRequest::WRITE;
+        keepalive_slice_->length = 0;
+        keepalive_slice_->task = nullptr;
+        keepalive_slice_->rdma = {};
+        keepalive_slice_->rdma.endpoint = this;
+    }
+    auto *slice = keepalive_slice_.get();
+    slice->peer_nic_path = peer_nic_path_;
+    slice->rdma.qp_depth = &wr_depth_list_[0];
+    slice->rdma.qp_index = 0;
+    keepalive_business_generation_ = business_post_generation_;
+    ibv_send_wr wr{};
+    ibv_send_wr *bad_wr = nullptr;
+    wr.wr_id = reinterpret_cast<uint64_t>(slice);
+    wr.opcode = IBV_WR_RDMA_WRITE;
+    wr.num_sge = 0;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    // Share the selective-signaling FIFO with data WRs. Its CQE must retire
+    // exactly one probe and must not strand the following business WRs.
+    const bool use_fifo = globalConfig().rdma_signal_interval > 1;
+    if (use_fifo) posted_fifo_[0].push_back(slice);
+    wr_depth_list_[0].fetch_add(1, std::memory_order_acq_rel);
+    cq_outstanding_->fetch_add(1, std::memory_order_acq_rel);
+    const int rc = ibv_post_send(qp_list_[0], &wr, &bad_wr);
+    if (rc) {
+        if (use_fifo) posted_fifo_[0].pop_back();
+        wr_depth_list_[0].fetch_sub(1, std::memory_order_acq_rel);
+        cq_outstanding_->fetch_sub(1, std::memory_order_acq_rel);
+    } else if (posted) {
+        *posted = true;
+    }
+    return rc;
+}
+
+bool RdmaEndPoint::retireAfterKeepaliveFailure(bool &pause_connect) {
+    RWSpinlock::WriteGuard guard(lock_);
+    if (retired()) return false;
+    pause_connect = business_post_generation_ != keepalive_business_generation_;
+    beginDestroyLocked();
+    return true;
+}
+
 size_t RdmaEndPoint::collectPostedCompletions(
     Transport::Slice *completed, std::vector<Transport::Slice *> &out) {
     RWSpinlock::WriteGuard guard(lock_);
@@ -1440,6 +1510,10 @@ int RdmaEndPoint::submitPostSend(
             wr_depth_list_[qp_index].fetch_sub(failed_count,
                                                std::memory_order_acq_rel);
             cq_outstanding_->fetch_sub(failed_count, std::memory_order_acq_rel);
+        }
+        if (posted > 0 && globalConfig().endpoint_idle_timeout_s) {
+            last_used_ns_.store(post_ts, std::memory_order_relaxed);
+            ++business_post_generation_;
         }
         if (use_fifo && posted > 0) {
             auto &q = posted_fifo_[qp_index];
