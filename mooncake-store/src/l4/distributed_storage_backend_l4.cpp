@@ -757,15 +757,27 @@ DistributedStorageBackend::BatchWriteBucket(
                     previous.iovs.size() < kMaxIov;
                 if (contiguous &&
                     previous.total < dfs_write_run::kMaxMergedRun) {
+                    const uint64_t prev_end = previous.offset + previous.total;
                     const uint64_t room =
                         dfs_write_run::kMaxMergedRun - previous.total;
                     const uint64_t boundary_room =
-                        dfs_write_run::CutToBoundary(
-                            previous.offset + previous.total, room,
-                            batch_alignment);
-                    if (remaining <= room &&
-                        (boundary_room == 0 || remaining <= boundary_room ||
-                         pos + 1 == end)) {
+                        dfs_write_run::CutToBoundary(prev_end, room,
+                                                     batch_alignment);
+                    const bool at_boundary =
+                        batch_alignment != 0 &&
+                        (prev_end % batch_alignment == 0);
+                    if (at_boundary && boundary_room == 0 &&
+                        (remaining > room || pos + 1 < end)) {
+                        // The run already ended on a batch boundary (e.g. a
+                        // preceding cut from an off-boundary start) and the
+                        // remaining cap room cannot reach the next boundary.
+                        // Close it here so the tail starts a fresh run on that
+                        // boundary instead of stepping back off it.
+                        take = 0;
+                    } else if (remaining <= room &&
+                               (boundary_room == 0 ||
+                                remaining <= boundary_room ||
+                                pos + 1 == end)) {
                         take = remaining;
                     } else if (boundary_room > 0) {
                         // Even when the whole object fits under the cap, do not
@@ -775,14 +787,12 @@ DistributedStorageBackend::BatchWriteBucket(
                         // retain its tail in this run to avoid an unnecessary
                         // extra syscall.
                         take = boundary_room;
-                    } else if (remaining <= room) {
-                        take = remaining;
                     } else {
-                        // The object no longer fits whole. Take only up to the
-                        // last batch boundary inside the cap.
+                        // No boundary is reachable within the remaining cap
+                        // room, and the object does not fit whole. Start a
+                        // fresh run.
                         take = 0;
                     }
-                    if (take > remaining) take = remaining;
                 }
             }
 

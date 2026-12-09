@@ -2182,6 +2182,12 @@ TEST_F(DfsBucketWriteRunTest, RunsCutOnAbsoluteBoundaryWhenObjectStartsOffBounda
 
 TEST_F(DfsBucketWriteRunTest,
        AppendedObjectsDoNotCrossBoundaryFromAnOffBoundaryStart) {
+    // Advance append_offset off zero so BatchAllocate aligns the next batch to
+    // kBatchAlignment (512 KiB) instead of placing it at offset 0.
+    auto seed = Allocate("seed_offset", 4 * 1024);
+    ASSERT_TRUE(seed.has_value());
+    ASSERT_EQ(seed->offset, 0u);
+
     constexpr uint64_t kObjectSize = 2ULL * 1024 * 1024;
     const std::vector<std::string> keys{
         "invalid_prefix", "boundary_a", "boundary_b", "boundary_tail"};
