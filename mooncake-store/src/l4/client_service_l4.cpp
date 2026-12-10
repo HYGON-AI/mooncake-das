@@ -412,6 +412,14 @@ bool Client::StageDfsWriteData(
 }
 
 void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
+    // Always collect timings so timeouts remain diagnosable with trace off.
+    const auto worker_started = std::chrono::steady_clock::now();
+    const bool trace_enabled = dfs_read_trace_enabled();
+    const auto queue_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            worker_started - context->enqueued_at)
+            .count());
+    DfsWriteStageTimings backend_timings;
     // The deadline was created before staging and enqueueing, so a task that
     // reaches a worker late is already doomed: writing it would spend I/O
     // bandwidth and staging capacity on a replica that is revoked on return.
@@ -430,6 +438,9 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
     if (expired_before_io) {
         std::fill(outcomes.begin(), outcomes.end(),
                   ErrorCode::DFS_BATCH_PUT_TIMEOUT);
+        // No backend call happens on this path, so mark it explicitly rather
+        // than leaving the backend_* fields looking like a fast zero-cost I/O.
+        backend_timings.aborted_before_io = true;
     } else {
         requests.reserve(context->keys.size());
         for (size_t i = 0; i < context->keys.size(); ++i) {
@@ -438,7 +449,7 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                 context->slices[i]});
         }
         try {
-            results = context->backend->BatchWrite(requests);
+            results = context->backend->BatchWrite(requests, &backend_timings);
         } catch (const std::exception& e) {
             LOG(ERROR) << "Async DFS BatchWrite failed: " << e.what();
             results.assign(requests.size(),
@@ -502,10 +513,64 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
         }
     }
 
+    const auto decision_at = std::chrono::steady_clock::now();
     const bool timed_out =
         expired_before_io ||
         (context->deadline != std::chrono::steady_clock::time_point::max() &&
-         std::chrono::steady_clock::now() > context->deadline);
+         decision_at > context->deadline);
+    const auto overrun_ms =
+        timed_out
+            ? std::max<int64_t>(
+                  0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                         decision_at - context->deadline)
+                         .count())
+            : 0;
+    // Preserve physical outcomes before publication expiry overwrites them.
+    std::map<ErrorCode, size_t> backend_outcomes;
+    if (!expired_before_io && (trace_enabled || timed_out)) {
+        for (const auto error : outcomes) ++backend_outcomes[error];
+    }
+    const auto backend_summary = [&]() {
+        std::string summary;
+        for (const auto& [error, count] : backend_outcomes) {
+            if (!summary.empty()) summary += ",";
+            summary += toString(error) + ":" + std::to_string(count);
+        }
+        return expired_before_io ? std::string("skipped") : summary;
+    };
+    bool emit_timing = trace_enabled;
+    uint64_t suppressed_timeouts = 0;
+    if (!trace_enabled && timed_out) {
+        // Queue expiry must not consume the diagnostic quota of tasks that
+        // entered the backend and may explain why the queue accumulated.
+        static DfsLogLimiter expired_timing_limiter;
+        static DfsLogLimiter backend_timing_limiter;
+        auto& limiter =
+            expired_before_io ? expired_timing_limiter : backend_timing_limiter;
+        if (auto suppressed = limiter.ShouldLog()) {
+            emit_timing = true;
+            suppressed_timeouts = *suppressed;
+        }
+    }
+    if (timed_out && emit_timing) {
+        LOG(ERROR)
+            << "DFS write timing: phase=before_completion, timed_out=true"
+            << ", expired_before_io=" << expired_before_io
+            << ", keys=" << context->keys.size()
+            << ", deadline_ms=" << context->timeout_ms
+            << ", deadline_overrun_ms=" << overrun_ms
+            << ", total_us=" << elapsed_us_since(context->submission_started)
+            << ", buffer_wait_us=" << context->buffer_wait_us
+            << ", staging_us=" << context->staging_us
+            << ", queue_wait_us=" << queue_us
+            << ", identity_us=" << backend_timings.epoch_validate_us
+            << ", prepare_us=" << backend_timings.prepare_us
+            << ", dfs_write_us=" << backend_timings.io_us
+            << ", io_requests=" << backend_timings.io_request_count
+            << ", aborted_before_io=" << backend_timings.aborted_before_io
+            << ", backend_outcomes=" << backend_summary()
+            << ", suppressed=" << suppressed_timeouts;
+    }
     if (timed_out) {
         // The foreground has already published any successful memory replica.
         // Do not publish a DFS replica whose write missed its deadline; revoke
@@ -553,8 +618,12 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                error == ErrorCode::ILLEGAL_CLIENT;
     };
 
+    size_t end_ok = 0, revoke_ok = 0;
+    size_t end_terminal = 0, revoke_terminal = 0;
+    size_t end_exhausted = 0, revoke_exhausted = 0;
     auto report_exhausted_completion = [&](size_t index, ErrorCode error,
                                            bool revoke) {
+        ++(revoke ? revoke_exhausted : end_exhausted);
         if (auto suppressed = failure_log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to " << (revoke ? "revoke" : "finalize")
                        << " async DFS write for key " << context->keys[index]
@@ -614,10 +683,51 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                 }
             }
 
+            const auto rpc_started = std::chrono::steady_clock::now();
             auto results = revoke ? master_client_.BatchPutRevokeV2(
                                         revoke_metas, ReplicaType::DFS, epoch)
                                   : master_client_.BatchPutEndV2(
                                         end_metas, ReplicaType::DFS, epoch);
+            const auto rpc_elapsed =
+                std::chrono::steady_clock::now() - rpc_started;
+            if (rpc_elapsed > std::chrono::seconds(1)) {
+                static DfsLogLimiter end_limiter;
+                static DfsLogLimiter revoke_limiter;
+                auto& limiter = revoke ? revoke_limiter : end_limiter;
+                if (auto suppressed = limiter.ShouldLog()) {
+                    size_t rpc_errors = pending.size() > results.size()
+                                            ? pending.size() - results.size()
+                                            : 0;
+                    std::string first_error = "OK";
+                    for (const auto& result : results) {
+                        if (!result) {
+                            ++rpc_errors;
+                            if (first_error == "OK")
+                                first_error = toString(result.error());
+                        }
+                    }
+                    if (first_error == "OK" && rpc_errors)
+                        first_error = "RPC_FAIL";
+                    const bool fenced = std::any_of(
+                        pending.begin(), pending.end(), [&](size_t index) {
+                            return context->descriptors[index]
+                                       .AllocationGeneration() != 0;
+                        });
+                    LOG(WARNING)
+                        << "Slow async DFS bucket "
+                        << (revoke ? "BatchPutRevokeV2" : "BatchPutEndV2")
+                        << ": elapsed_ms="
+                        << std::chrono::duration_cast<
+                               std::chrono::milliseconds>(rpc_elapsed)
+                               .count()
+                        << ", keys=" << pending.size()
+                        << ", protocol=" << (fenced ? "V2" : "classic")
+                        << ", errors=" << rpc_errors
+                        << ", first_error=" << first_error
+                        << ", attempt=" << attempt + 1
+                        << ", suppressed=" << *suppressed;
+                }
+            }
 
             const bool last_attempt = attempt + 1 == kMaxCompletionAttempts;
             std::vector<size_t> retry;
@@ -628,8 +738,12 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                     i < results.size()
                         ? (results[i] ? ErrorCode::OK : results[i].error())
                         : ErrorCode::RPC_FAIL;
-                if (error == ErrorCode::OK) continue;
+                if (error == ErrorCode::OK) {
+                    ++(revoke ? revoke_ok : end_ok);
+                    continue;
+                }
                 if (is_terminal_completion_error(error)) {
+                    ++(revoke ? revoke_terminal : end_terminal);
                     VLOG(1) << "Async DFS " << (revoke ? "revoke" : "completion")
                             << " for key " << context->keys[index]
                             << " was superseded, error=" << toString(error);
@@ -643,6 +757,7 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
         }
     };
 
+    const auto completion_started = std::chrono::steady_clock::now();
     for (size_t begin = 0; begin < outcomes.size();
          begin += kCompletionBatchSize) {
         const size_t end =
@@ -692,8 +807,12 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                             break;
                         }
                     }
-                    if (!completion &&
-                        !is_terminal_completion_error(completion.error())) {
+                    if (completion) {
+                        ++(revoke ? revoke_ok : end_ok);
+                    } else if (is_terminal_completion_error(
+                                   completion.error())) {
+                        ++(revoke ? revoke_terminal : end_terminal);
+                    } else {
                         report_exhausted_completion(index, completion.error(),
                                                     revoke);
                     }
@@ -713,6 +832,46 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                     run_completion_batch(epoch, group, true);
                 });
         }
+    }
+
+    if (emit_timing) {
+        const auto completion_us = elapsed_us_since(completion_started);
+        const auto total_us = elapsed_us_since(context->submission_started);
+        LOG_IF(INFO, !timed_out)
+            << "DFS write timing: keys=" << context->keys.size()
+            << ", timed_out=false, deadline_ms=" << context->timeout_ms
+            << ", total_us=" << total_us
+            << ", buffer_wait_us=" << context->buffer_wait_us
+            << ", staging_us=" << context->staging_us
+            << ", queue_wait_us=" << queue_us
+            << ", identity_us=" << backend_timings.epoch_validate_us
+            << ", prepare_us=" << backend_timings.prepare_us
+            << ", dfs_write_us=" << backend_timings.io_us
+            << ", backend_outcomes=" << backend_summary()
+            << ", completion_us=" << completion_us << ", end_ok=" << end_ok
+            << ", revoke_ok=" << revoke_ok << ", end_terminal=" << end_terminal
+            << ", revoke_terminal=" << revoke_terminal
+            << ", end_exhausted=" << end_exhausted
+            << ", revoke_exhausted=" << revoke_exhausted;
+        LOG_IF(ERROR, timed_out)
+            << "DFS write timing: error=DFS_BATCH_PUT_TIMEOUT, keys="
+            << context->keys.size() << ", deadline_ms=" << context->timeout_ms
+            << ", deadline_overrun_ms=" << overrun_ms
+            << ", expired_before_io=" << expired_before_io
+            << ", total_us=" << total_us
+            << ", buffer_wait_us=" << context->buffer_wait_us
+            << ", staging_us=" << context->staging_us
+            << ", queue_wait_us=" << queue_us
+            << ", identity_us=" << backend_timings.epoch_validate_us
+            << ", prepare_us=" << backend_timings.prepare_us
+            << ", dfs_write_us=" << backend_timings.io_us
+            << ", backend_outcomes=" << backend_summary()
+            << ", completion_us=" << completion_us << ", end_ok=" << end_ok
+            << ", revoke_ok=" << revoke_ok << ", end_terminal=" << end_terminal
+            << ", revoke_terminal=" << revoke_terminal
+            << ", end_exhausted=" << end_exhausted
+            << ", revoke_exhausted=" << revoke_exhausted
+            << ", suppressed=" << suppressed_timeouts;
     }
 }
 

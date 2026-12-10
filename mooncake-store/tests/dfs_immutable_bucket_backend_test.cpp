@@ -618,6 +618,53 @@ class DfsBucketBackendTest : public ::testing::Test {
     FaultyPosixFsAdapter* adapter_ = nullptr;
 };
 
+// A cold-open confirmation failure must remain visible as preparation time,
+// without being mistaken for physical storage I/O.
+TEST_F(DfsBucketBackendTest, ColdOpenConfirmationFailureReportsPrepareTiming) {
+    const std::string key = "cold_open_timing";
+    std::string value(4096, 'T');
+    auto desc = allocator_->Allocate(key, value.size());
+    ASSERT_TRUE(desc);
+    const UUID epoch{9, 1};
+    backend_->SetMasterEpochProvider(
+        [&]() -> tl::expected<UUID, ErrorCode> { return epoch; });
+    ASSERT_TRUE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    {
+        auto guard = backend_->AcquireBucketEpoch(epoch);
+        ASSERT_TRUE(guard);
+    }
+    desc->master_epoch = epoch;
+    backend_->SetMasterEpochProvider([]() -> tl::expected<UUID, ErrorCode> {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+    });
+    const auto writes_before = adapter_->WriteCalls();
+    DfsWriteStageTimings timings;
+    const auto results = backend_->BatchWrite(
+        {{key, *desc, {{value.data(), value.size()}}}}, &timings);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::RPC_TIMEOUT);
+    EXPECT_GE(timings.prepare_us, 10000u);
+    EXPECT_EQ(timings.io_request_count, 0u);
+    EXPECT_TRUE(timings.aborted_before_io);
+    EXPECT_EQ(adapter_->WriteCalls(), writes_before);
+}
+
+TEST_F(DfsBucketBackendTest, WriteTimingCountsPreparedObjects) {
+    const std::string key = "write_timing";
+    std::string value(4096, 'T');
+    auto desc = allocator_->Allocate(key, value.size());
+    ASSERT_TRUE(desc);
+    DfsWriteStageTimings timings;
+    const auto results = backend_->BatchWrite(
+        {{key, *desc, {{value.data(), value.size()}}}}, &timings);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0]);
+    EXPECT_EQ(timings.io_request_count, 1u);
+    EXPECT_FALSE(timings.aborted_before_io);
+}
+
 TEST_F(DfsBucketBackendTest, HeartbeatBindingKeepsMountAndCachedEpochChecks) {
     const std::string key = "identity_binding";
     const std::string value(4096, 'A');
