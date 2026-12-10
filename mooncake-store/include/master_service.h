@@ -2397,17 +2397,6 @@ class MasterService {
     std::function<void()> dfs_batch_reservation_hook_;
     // Test boundary after per-key validation, before logical bucket commit.
     std::function<void()> dfs_bucket_after_validation_hook_;
-    // Per-eviction-round lease tracker for non-grouped keys across the
-    // validation -> deadline-aggregation window. Each concurrent bucket
-    // eviction registers its own scope so rounds never clobber one another.
-    struct DfsEvictionLeaseScope {
-        TenantId tenant_id;
-        std::unordered_map<std::string, std::chrono::system_clock::time_point>
-            deadlines;
-    };
-    std::atomic<uint32_t> dfs_eviction_active_scope_count_{0};
-    std::mutex dfs_eviction_lease_mutex_;
-    std::vector<DfsEvictionLeaseScope*> dfs_eviction_active_scopes_;
     // Test-only fault injection for the root stat call. A non-zero value is
     // treated as the errno from a failed stat; zero uses the real filesystem.
     std::atomic<int> dfs_root_stat_error_for_testing_{0};
