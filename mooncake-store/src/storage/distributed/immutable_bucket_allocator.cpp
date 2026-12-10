@@ -214,7 +214,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     fs_adapter_type_ = config.fs_adapter_type;
     bucket_capacity_ = config.bucket_capacity;
     alignment_ = config.alignment;
-    max_bucket_count_ = config.max_bucket_count;
+    max_bucket_count_.store(config.max_bucket_count, std::memory_order_release);
     ready_bucket_target_ = static_cast<size_t>(config.ready_bucket_target);
     bucket_create_concurrency_ =
         static_cast<size_t>(config.bucket_create_concurrency);
@@ -438,7 +438,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     LOG(INFO) << "DFS bucket allocator initialized, fsdir=" << fsdir_
               << ", bucket_capacity=" << bucket_capacity_
               << ", alignment=" << alignment_
-              << ", max_bucket_count=" << max_bucket_count_
+              << ", max_bucket_count="
+              << max_bucket_count_.load(std::memory_order_relaxed)
               << ", ready_bucket_target=" << ready_bucket_target_
               << ", bucket_create_concurrency=" << bucket_create_concurrency_
               << ", bucket_delete_concurrency=" << bucket_delete_concurrency_
@@ -474,15 +475,16 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         }
         ready_bucket_ids_.clear();
         delete_queue_.clear();
-        key_index_.clear();
+        key_index_.Clear();
         buckets_.clear();
+        SyncBucketCountLocked();
         lru_list_.clear();
         lru_index_.clear();
         low_utilization_buckets_.clear();
         low_utilization_index_.clear();
         recovered_replicas_.clear();
         active_bucket_id_ = -1;
-        total_used_bytes_ = 0;
+        total_used_bytes_.store(0, std::memory_order_release);
         evicting_bucket_count_ = 0;
         failed_delete_bucket_count_ = 0;
         async_deletes_in_flight_ = 0;
@@ -670,22 +672,24 @@ void ImmutableBucketAllocator::DeleteBucketFiles(int64_t bucket_id) {
 size_t ImmutableBucketAllocator::EffectiveReadyTargetLocked() const {
     const size_t ready_count = ready_bucket_ids_.size();
     const size_t non_ready_count = buckets_.size() - ready_count;
-    if (max_bucket_count_ > 0 &&
-        non_ready_count >= static_cast<size_t>(max_bucket_count_)) {
+    const int64_t max_buckets =
+        max_bucket_count_.load(std::memory_order_relaxed);
+    if (max_buckets > 0 &&
+        non_ready_count >= static_cast<size_t>(max_buckets)) {
         return 0;
     }
     const size_t available =
-        max_bucket_count_ > 0
-            ? static_cast<size_t>(max_bucket_count_) - non_ready_count
-            : ready_bucket_target_;
+        max_buckets > 0 ? static_cast<size_t>(max_buckets) - non_ready_count
+                        : ready_bucket_target_;
     return std::min(ready_bucket_target_, available);
 }
 
 bool ImmutableBucketAllocator::CanReserveBucketCreationLocked() const {
     if (stop_bucket_workers_ || next_bucket_id_ > kMaxBucketId) return false;
-    return max_bucket_count_ <= 0 ||
-           buckets_.size() + bucket_creations_in_flight_ <
-               static_cast<size_t>(max_bucket_count_);
+    const int64_t max_buckets =
+        max_bucket_count_.load(std::memory_order_relaxed);
+    return max_buckets <= 0 || buckets_.size() + bucket_creations_in_flight_ <
+                                   static_cast<size_t>(max_buckets);
 }
 
 std::optional<ImmutableBucketAllocator::BucketCreationReservation>
@@ -720,8 +724,9 @@ void ImmutableBucketAllocator::RollbackBucketPublicationLocked(
     if (active_bucket_id_ == bucket_id) active_bucket_id_ = -1;
     auto it = buckets_.find(bucket_id);
     if (it != buckets_.end() && it->second == bucket) {
-        total_used_bytes_ -= it->second->append_offset;
+        SubUsedBytesLocked(it->second->append_offset);
         buckets_.erase(it);
+        SyncBucketCountLocked();
         PublishBucketIdSnapshotLocked();
     }
 }
@@ -788,8 +793,9 @@ std::vector<int64_t> ImmutableBucketAllocator::DetachReadyBucketsLocked() {
         auto it = buckets_.find(bucket_id);
         if (it == buckets_.end() || !it->second->ready) continue;
         bucket_ids.push_back(bucket_id);
-        total_used_bytes_ -= it->second->append_offset;
+        SubUsedBytesLocked(it->second->append_offset);
         buckets_.erase(it);
+        SyncBucketCountLocked();
     }
     ready_bucket_ids_.clear();
     return bucket_ids;
@@ -972,10 +978,12 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
                 .observe_dfs_bucket_create_latency_us(create_latency_us);
             lock.lock();
 
+            const int64_t max_buckets =
+                max_bucket_count_.load(std::memory_order_relaxed);
             const bool within_capacity =
-                max_bucket_count_ <= 0 ||
+                max_buckets <= 0 ||
                 buckets_.size() + bucket_creations_in_flight_ <=
-                    static_cast<size_t>(max_bucket_count_);
+                    static_cast<size_t>(max_buckets);
             const bool within_target =
                 ready_bucket_ids_.size() + bucket_creations_in_flight_ <=
                 EffectiveReadyTargetLocked();
@@ -992,6 +1000,7 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
                 const bool inserted =
                     buckets_.emplace(bucket->bucket_id, bucket).second;
                 if (!inserted) throw std::runtime_error("duplicate bucket id");
+                SyncBucketCountLocked();
                 ready_bucket_ids_.push_back(bucket->bucket_id);
                 PublishBucketIdSnapshotLocked();
                 bucket_creation_retry_after_ =
@@ -1011,7 +1020,7 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
             reservation.reset();
             const size_t ready_count = ready_bucket_ids_.size();
             const size_t in_flight = bucket_creations_in_flight_;
-            const int64_t max_bucket_count = max_bucket_count_;
+            const int64_t max_bucket_count = max_buckets;
             UpdateBucketPoolMetricsLocked();
             lock.unlock();
 
@@ -1097,10 +1106,12 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
             create_latency_us);
         lock.lock();
 
+        const int64_t max_buckets =
+            max_bucket_count_.load(std::memory_order_relaxed);
         const bool within_capacity =
-            max_bucket_count_ <= 0 ||
+            max_buckets <= 0 ||
             buckets_.size() + bucket_creations_in_flight_ <=
-                static_cast<size_t>(max_bucket_count_);
+                static_cast<size_t>(max_buckets);
         publish = preallocated && within_capacity && !stop_bucket_workers_;
         if (publish) {
             bucket = std::make_shared<BucketState>();
@@ -1110,6 +1121,7 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
             const bool inserted =
                 buckets_.emplace(bucket->bucket_id, bucket).second;
             if (!inserted) throw std::runtime_error("duplicate bucket id");
+            SyncBucketCountLocked();
             SealActiveBucketLocked();
             active_bucket_id_ = bucket->bucket_id;
             TouchLruLocked(bucket->bucket_id, bucket->last_access_ns);
@@ -1262,7 +1274,8 @@ ImmutableBucketAllocator::EnsureActiveBucket(
                     << ", in_flight=" << bucket_creations_in_flight_
                     << ", waiting_allocators=" << waiting_allocators_
                     << ", active_bucket_id=" << active_bucket_id_
-                    << ", max_bucket_count=" << max_bucket_count_
+                    << ", max_bucket_count="
+                    << max_bucket_count_.load(std::memory_order_relaxed)
                     << ", suppressed=" << *suppressed;
             }
         }
@@ -1423,7 +1436,7 @@ ImmutableBucketAllocator::ApplyBatchPlacementLocked(
         // release mutex_ while creating the next bucket, allowing another batch
         // to append and commit entries in this bucket; the padding cannot then
         // be safely distinguished from that batch's state during rollback.
-        total_used_bytes_ += placement_offset - bucket->append_offset;
+        AddUsedBytesLocked(placement_offset - bucket->append_offset);
         bucket->append_offset = placement_offset;
     }
     // Only reached after the offset was validated, so the boundary really is in
@@ -1567,9 +1580,8 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
     if (existing_it != bucket.entries.end() && IsLive(existing_it->second.state)) {
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
-    auto existing_index_it = key_index_.find(key);
-    if (existing_index_it != key_index_.end() &&
-        existing_index_it->second != bucket.bucket_id) {
+    if (auto existing_bucket = key_index_.FindBucket(key);
+        existing_bucket && *existing_bucket != bucket.bucket_id) {
         // The key already belongs to a different bucket. Reserving here would
         // overwrite key_index_ and leave the prior bucket holding an orphan.
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
@@ -1577,12 +1589,12 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
 
     auto [entry_it, inserted] = bucket.entries.insert_or_assign(key, entry);
     (void)inserted;
-    total_used_bytes_ += layout->end() - bucket.append_offset;
+    AddUsedBytesLocked(layout->end() - bucket.append_offset);
     bucket.append_offset = layout->end();
     bucket.live_bytes += layout->aligned_size;
     ++bucket.pending_entries;
-    key_index_.insert_or_assign(std::string_view(entry_it->first),
-                                bucket.bucket_id);
+    key_index_.InsertOrAssign(std::string_view(entry_it->first),
+                              bucket.bucket_id);
 
     // Reservations in the active bucket touch no file at all. A reservation in
     // an already sealed bucket cannot happen (it accepts no allocations), but
@@ -1609,7 +1621,7 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     if (bucket.append_offset == entry_end) {
         // Only the most recent reservation can give its space back, which is
         // exactly how BatchAllocate unwinds (reverse order).
-        total_used_bytes_ -= bucket.append_offset - entry.entry_offset;
+        SubUsedBytesLocked(bucket.append_offset - entry.entry_offset);
         bucket.append_offset = entry.entry_offset;
     }
     if (bucket.live_bytes >= entry.reserved_size) {
@@ -1626,17 +1638,8 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     // rewritten without this entry.
     MarkMetaDirtyLocked(bucket);
 
-    auto index_it = key_index_.find(key);
-    const bool erased_index =
-        index_it != key_index_.end() && index_it->second == bucket.bucket_id;
-    if (erased_index) {
-        key_index_.erase(index_it);
-    }
-
+    key_index_.EraseIfMatches(key, bucket.bucket_id);
     bucket.entries.erase(entry_it);
-    if (erased_index) {
-        ShrinkBucketsIfSparse(key_index_);
-    }
 }
 
 ImmutableBucketAllocator::BucketEntry*
@@ -1653,9 +1656,9 @@ ImmutableBucketAllocator::FindMatchingEntryLocked(
     if (desc.shard_idx < 0) return fail("invalid_bucket_id");
     const int64_t bucket_id = static_cast<int64_t>(desc.shard_idx);
 
-    auto index_it = key_index_.find(key);
-    if (index_it == key_index_.end()) return fail("key_not_indexed");
-    if (index_it->second != bucket_id) return fail("key_index_bucket_mismatch");
+    const auto indexed_bucket = key_index_.FindBucket(key);
+    if (!indexed_bucket) return fail("key_not_indexed");
+    if (*indexed_bucket != bucket_id) return fail("key_index_bucket_mismatch");
     auto bucket_it = buckets_.find(bucket_id);
     if (bucket_it == buckets_.end()) return fail("bucket_not_found");
 
@@ -1806,7 +1809,7 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
         // be live either from a prior generation still PENDING in this bucket
         // or from a concurrent batch that reserved it during the previous
         // iteration's EnsureActiveBucket window; either way, skip it.
-        if (key_index_.count(request.key) != 0) {
+        if (key_index_.Contains(request.key)) {
             results[index].success = false;
             results[index].descriptor = DistributedFSDescriptor{};
             results[index].error = ErrorCode::OBJECT_ALREADY_EXISTS;
@@ -1991,12 +1994,7 @@ void ImmutableBucketAllocator::Free(const std::string& key,
         bucket->live_bytes = 0;
     }
     TrackLowUtilizationLocked(*bucket);
-    auto index_it = key_index_.find(key);
-    const bool erased_index =
-        index_it != key_index_.end() && index_it->second == bucket->bucket_id;
-    if (erased_index) {
-        key_index_.erase(index_it);
-    }
+    key_index_.EraseIfMatches(key, bucket->bucket_id);
     // The tombstone must survive a restart so the key cannot come back, but the
     // master calls Free() while holding a metadata shard lock, so no I/O may
     // happen here. Mark the bucket instead and let FlushDirtyMetadata() rewrite
@@ -2007,9 +2005,6 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     // revives COMMITTED entries, and the master's own metadata (which no longer
     // references the key) is the authority on visibility.
     MarkMetaDirtyLocked(*bucket);
-    if (erased_index) {
-        ShrinkBucketsIfSparse(key_index_);
-    }
 }
 
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
@@ -2169,22 +2164,24 @@ uint64_t ImmutableBucketAllocator::GetTotalCapacity() const {
     // A fixed denominator: watermarks must not move as buckets come and go,
     // or deleting a bucket would shrink capacity in lockstep with usage and
     // eviction would never converge.
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (max_bucket_count_ > 0) {
-        return static_cast<uint64_t>(max_bucket_count_) * bucket_capacity_;
+    const int64_t max_buckets =
+        max_bucket_count_.load(std::memory_order_acquire);
+    if (max_buckets > 0) {
+        return static_cast<uint64_t>(max_buckets) * bucket_capacity_;
     }
-    return static_cast<uint64_t>(buckets_.size()) * bucket_capacity_;
+    return static_cast<uint64_t>(
+               bucket_count_.load(std::memory_order_acquire)) *
+           bucket_capacity_;
 }
 
 uint64_t ImmutableBucketAllocator::UsedBytesLocked() const {
     // Physical reservation, not live bytes: an append-only bucket keeps its
     // whole reserved prefix until the bucket itself is evicted.
-    return total_used_bytes_;
+    return total_used_bytes_.load(std::memory_order_relaxed);
 }
 
 uint64_t ImmutableBucketAllocator::GetUsedBytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return UsedBytesLocked();
+    return total_used_bytes_.load(std::memory_order_acquire);
 }
 
 tl::expected<ImmutableBucketAllocator::MaxBucketCountResult, ErrorCode>
@@ -2199,8 +2196,9 @@ ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
     int64_t old = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        old = max_bucket_count_;
-        max_bucket_count_ = new_max_bucket_count;
+        old = max_bucket_count_.load(std::memory_order_relaxed);
+        max_bucket_count_.store(new_max_bucket_count,
+                                std::memory_order_release);
 
         while (new_max_bucket_count > 0 &&
                buckets_.size() > static_cast<size_t>(new_max_bucket_count) &&
@@ -2209,8 +2207,9 @@ ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
             ready_bucket_ids_.pop_back();
             auto it = buckets_.find(bucket_id);
             if (it == buckets_.end() || !it->second->ready) continue;
-            total_used_bytes_ -= it->second->append_offset;
+            SubUsedBytesLocked(it->second->append_offset);
             buckets_.erase(it);
+            SyncBucketCountLocked();
             removed_ready_buckets.push_back(bucket_id);
         }
         if (!removed_ready_buckets.empty()) PublishBucketIdSnapshotLocked();
@@ -2307,9 +2306,10 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuningUpdate& update,
         const size_t previous_ready_target = ready_bucket_target_;
         // max_bucket_count_ <= 0 means unlimited, so it cannot bound the
         // ready target. Only a positive cap imposes a ceiling.
-        if (update.ready_bucket_target.has_value() &&
-            max_bucket_count_ > 0 &&
-            *update.ready_bucket_target > max_bucket_count_) {
+        const int64_t max_buckets =
+            max_bucket_count_.load(std::memory_order_relaxed);
+        if (update.ready_bucket_target.has_value() && max_buckets > 0 &&
+            *update.ready_bucket_target > max_buckets) {
             return invalid("ready_bucket_target cannot exceed "
                            "max_bucket_count");
         }
@@ -2390,8 +2390,7 @@ void ImmutableBucketAllocator::DeleteBucketFilesForRuntimeTuning(
 }
 
 size_t ImmutableBucketAllocator::GetBucketCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return buckets_.size();
+    return bucket_count_.load(std::memory_order_acquire);
 }
 
 uint64_t ImmutableBucketAllocator::GetFileCount() const {
@@ -2418,8 +2417,9 @@ bool ImmutableBucketAllocator::DiscardMissingBucketIfEmpty(int64_t bucket_id) {
         if (ready_it != ready_bucket_ids_.end()) {
             ready_bucket_ids_.erase(ready_it);
         }
-        total_used_bytes_ -= it->second->append_offset;
+        SubUsedBytesLocked(it->second->append_offset);
         buckets_.erase(it);
+        SyncBucketCountLocked();
         RemoveFromLruLocked(bucket_id);
         RemoveFromLowUtilizationLocked(bucket_id);
         if (active_bucket_id_ == bucket_id) active_bucket_id_ = -1;
@@ -2454,9 +2454,7 @@ void ImmutableBucketAllocator::PublishBucketIdSnapshotLocked() {
 std::optional<int64_t> ImmutableBucketAllocator::GetBucketIdForKey(
     const std::string& key) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = key_index_.find(key);
-    if (it == key_index_.end()) return std::nullopt;
-    return it->second;
+    return key_index_.FindBucket(key);
 }
 
 std::vector<ImmutableBucketAllocator::RecoveredReplica>
@@ -2615,9 +2613,11 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
         }
         if (DeleteFailureBacklogFullLocked(force_one)) return pending;
 
+        const int64_t max_buckets =
+            max_bucket_count_.load(std::memory_order_relaxed);
         const uint64_t capacity =
-            max_bucket_count_ > 0
-                ? static_cast<uint64_t>(max_bucket_count_) * bucket_capacity_
+            max_buckets > 0
+                ? static_cast<uint64_t>(max_buckets) * bucket_capacity_
                 : static_cast<uint64_t>(buckets_.size()) * bucket_capacity_;
         if (capacity == 0) return pending;
 
@@ -2753,11 +2753,7 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     for (const auto& candidate : pending.candidates_) {
-        auto indexed = key_index_.find(candidate.key);
-        if (indexed != key_index_.end() &&
-            indexed->second == pending.bucket_id_) {
-            key_index_.erase(indexed);
-        }
+        key_index_.EraseIfMatches(candidate.key, pending.bucket_id_);
     }
     it->second->evicting = true;
     ++evicting_bucket_count_;
@@ -2768,7 +2764,6 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
     bucket.bucket_id_ = pending.bucket_id_;
     bucket.identity_ = std::move(pending.bucket_identity_);
     pending.owner_ = nullptr;
-    ShrinkBucketsIfSparse(key_index_);
     return bucket;
 }
 
@@ -2844,7 +2839,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::DeleteEvictedBucket(
         auto it = buckets_.find(bucket.bucket_id_);
         if (it != buckets_.end()) {
             const auto& state = *it->second;
-            total_used_bytes_ -= state.append_offset;
+            SubUsedBytesLocked(state.append_offset);
             if (state.delete_in_flight) {
                 if (async_deletes_in_flight_ > 0) --async_deletes_in_flight_;
                 async_delete_bytes_ =
@@ -2860,6 +2855,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::DeleteEvictedBucket(
                 -1, -static_cast<int64_t>(state.append_offset));
             RemoveFromLowUtilizationLocked(bucket.bucket_id_);
             buckets_.erase(it);
+            SyncBucketCountLocked();
             ++async_delete_completion_seq_;
         }
         PublishBucketIdSnapshotLocked();
@@ -3291,8 +3287,9 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             }
         }
 
-        total_used_bytes_ += bucket->append_offset;
+        AddUsedBytesLocked(bucket->append_offset);
         buckets_.emplace(bucket_id, std::move(bucket));
+        SyncBucketCountLocked();
     }
 
     // Drop entries that lost the duplicate-key race, then index the winners.
@@ -3313,7 +3310,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 }
                 continue;
             }
-            key_index_.insert_or_assign(std::string_view(key), bucket_id);
+            key_index_.InsertOrAssign(std::string_view(key), bucket_id);
 
             auto layout = RebuildBucketEntryLayout(
                 entry.entry_offset, entry.value_size, alignment_);
