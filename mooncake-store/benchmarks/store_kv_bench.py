@@ -12,6 +12,7 @@ import math
 import os
 import random
 import statistics
+import struct
 import threading
 import time
 from collections import Counter
@@ -46,8 +47,10 @@ def build_parser() -> argparse.ArgumentParser:
             "mixed_rw",
             "metadata_smoke",
             "mixed_metadata",
+            "metadata_chain",
             "remove_perf",
             "replay",
+            "shared_verify",
         ],
         help="Benchmark scenario to execute.",
     )
@@ -137,6 +140,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--prepare-mode", choices=["auto", "none", "write"], default="auto"
     )
     parser.add_argument("--rwmixread", type=int, default=70)
+
+    parser.add_argument(
+        "--shared-role",
+        choices=["writer", "reader"],
+        default="writer",
+        help="shared_verify only: writer writes its own id range, reader reads "
+             "a range written by other clients and verifies every payload",
+    )
 
     parser.add_argument(
         "--phase-gap-mode",
@@ -313,12 +324,18 @@ class PayloadFactory:
     def build(self, object_id: int) -> bytes:
         if self.pattern:
             return self._pattern_payload
+        # Embed the whole id: keying the payload on `id & 0xFF` made
+        # "byte-for-byte" verify only the low 8 bits, so an object written under
+        # id+256, a truncated value, or a shifted payload could still match.
+        head = struct.pack("<Q", object_id)
+        if self.value_size <= len(head):
+            return head[: self.value_size]
         fill_byte = object_id & 0xFF
-        payload = self._default_cache.get(fill_byte)
-        if payload is None:
-            payload = bytes([fill_byte]) * self.value_size
-            self._default_cache[fill_byte] = payload
-        return payload
+        tail = self._default_cache.get(fill_byte)
+        if tail is None:
+            tail = bytes([fill_byte]) * (self.value_size - len(head))
+            self._default_cache[fill_byte] = tail
+        return head + tail
 
     def verify_payload(self, object_id: int, payload: bytes) -> bool:
         return payload == self.build(object_id)
@@ -330,8 +347,8 @@ class DatasetState:
         self.ids_lock = threading.Lock()
         self.cursor_lock = threading.Lock()
         self.next_write_id = object_id_start
-        self.prepared_ids: tuple[int, ...] = ()
-        self.written_ids: tuple[int, ...] = ()
+        self.prepared_ids: List[int] = []
+        self.written_ids: List[int] = []
         self.read_cursor = 0
 
     def reserve_write_ids(self, count: int, upper_bound: int) -> List[int]:
@@ -348,15 +365,17 @@ class DatasetState:
         if not ids:
             return
         with self.ids_lock:
-            self.prepared_ids = self.prepared_ids + ids
-            self.written_ids = self.written_ids + ids
+            # Concatenating tuples is O(history) per batch; a long steady-state
+            # write would degrade to O(n^2).
+            self.prepared_ids.extend(ids)
+            self.written_ids.extend(ids)
 
     def mark_runtime_written(self, ids: Iterable[int]) -> None:
         ids = tuple(ids)
         if not ids:
             return
         with self.ids_lock:
-            self.written_ids = self.written_ids + ids
+            self.written_ids.extend(ids)
 
     def written_count(self) -> int:
         with self.ids_lock:
@@ -540,21 +559,40 @@ class StoreSession:
         if operation == "put":
             payload = self.payload_factory.build(object_id)
             result_code = self.store.put(key, payload, config=self.config)
-            actual_present = result_code == 0 or self.store.is_exist(key) == 1
-            success = result_code == 0 or (expected_present and actual_present)
+            # Do not trust the return code alone: a put that reports 0 but leaves
+            # nothing behind used to count as success (the old code short-circuited
+            # on result_code == 0 and never asked the store).
+            existence_result = self.store.is_exist(key)
+            actual_present = existence_result == 1
+            success = actual_present and (result_code == 0 or expected_present)
+            if existence_result < 0:
+                result_code = existence_result
             bytes_processed = len(payload) if success else 0
         elif operation == "get":
             payload = self.store.get(key)
             actual_present = payload not in (None, b"")
-            success = actual_present == expected_present
-            if actual_present and not self.payload_factory.verify_payload(
-                object_id, payload
-            ):
-                success = False
-                verify_failures = 1
-                result_code = "VERIFY_FAIL"
-            elif not success:
-                result_code = "PRESENCE_MISMATCH"
+            if actual_present:
+                if not self.payload_factory.verify_payload(object_id, payload):
+                    success = False
+                    verify_failures = 1
+                    result_code = "VERIFY_FAIL"
+                elif not expected_present:
+                    success = False
+                    result_code = "PRESENCE_MISMATCH"
+                else:
+                    success = True
+            else:
+                # None is ambiguous: a real miss (is_exist == 0) or a transport
+                # error (negative code). Treating every None as a correct MISS
+                # turned failed reads into passes.
+                existence_result = self.store.is_exist(key)
+                if existence_result < 0:
+                    success = False
+                    result_code = existence_result
+                else:
+                    success = (existence_result == 0 and not expected_present)
+                    if not success:
+                        result_code = "PRESENCE_MISMATCH"
             bytes_processed = len(payload) if actual_present else 0
         elif operation == "exist":
             result_code = self.store.is_exist(key)
@@ -1033,9 +1071,12 @@ class BenchmarkRunner:
             raise ValueError("phase-gap-file must be set when phase-gap-mode=file")
         if self.args.scenario == "mixed_rw" and self.args.runtime <= 0:
             raise ValueError("mixed_rw requires --runtime > 0")
-        if self._scenario_has_write() and self.args.value_size % 512 != 0:
+        if (self._scenario_has_write()
+                and self.args.io_api == "zcopy"
+                and self.args.value_size % 64 != 0):
             raise ValueError(
-                "write-involved scenarios require value-size to be 512B aligned"
+                "zcopy requires value-size to be 64B aligned; "
+                "use io_api = plain for unaligned values"
             )
         make_key(self.args.key_prefix, self.args.key_size, self.args.object_id_start)
 
@@ -1047,8 +1088,10 @@ class BenchmarkRunner:
             "mixed_rw",
             "metadata_smoke",
             "mixed_metadata",
+            "metadata_chain",
             "remove_perf",
             "replay",
+            "shared_verify",
         }
 
     def _write_budget(self) -> int:
@@ -1173,7 +1216,10 @@ class BenchmarkRunner:
         stats.misses += request.misses
         stats.verify_failures += request.verify_failures
         stats.bytes_processed += request.bytes_processed
-        stats.error_counts.update(request.error_counts)
+        # Error codes come back from C++ as ints; the MISS the bench adds itself
+        # is a str. Mixing them makes json.dump(sort_keys=True) raise TypeError.
+        stats.error_counts.update(
+            dict((str(k), v) for k, v in request.error_counts.items()))
 
     def _run_metadata_operations(
         self, phase_name: str, operations_by_lane
@@ -1238,6 +1284,31 @@ class BenchmarkRunner:
         stats = self._run_metadata_operations("metadata_smoke", operations)
         if stats.failed_kvs:
             raise RuntimeError(f"metadata_smoke failed operations={stats.failed_kvs}")
+        return stats
+
+    def _metadata_chain(self) -> PhaseStats:
+        """put -> exist -> get on every id.
+
+        mixed_metadata issues one operation per id, so its presence model never
+        leaves the empty state and no chain is ever exercised. This scenario builds
+        the chain explicitly: the put must make the key visible, exist must see it,
+        and get must return the exact payload. Remove is deliberately absent: a get
+        takes a 10s read lease and a remove inside it is rejected with -706.
+        """
+        start = self.args.object_id_start
+        end = start + self.args.nr_objects
+
+        def operations(lane_id: int):
+            ops = []
+            for object_id in range(start + lane_id, end, self.lane_count):
+                ops.append(("put", object_id))
+                ops.append(("exist", object_id))
+                ops.append(("get", object_id))
+            return ops
+
+        stats = self._run_metadata_operations("metadata_chain", operations)
+        if stats.failed_kvs:
+            raise RuntimeError(f"metadata_chain failed operations={stats.failed_kvs}")
         return stats
 
     def _mixed_metadata(self) -> PhaseStats:
@@ -1320,6 +1391,24 @@ class BenchmarkRunner:
                     "ok": overall.failed_kvs == 0 and overall.verify_failures == 0,
                     "phases": {phase.name: summarize_stats(phase) for phase in phases},
                     "overall": summarize_stats(overall),
+                    # Shared-keyspace evidence: the driver checks that every process
+                    # agreed on prefix / key_size / tenant and that the written ranges
+                    # tile [0, nr) without gaps, so a silently wrong range cannot pass.
+                    "keyspace": {
+                        "role": self.args.shared_role,
+                        "key_prefix": self.args.key_prefix,
+                        "key_size": self.args.key_size,
+                        "tenant": self.args.tenant_id,
+                        "object_id_start": self.args.object_id_start,
+                        "nr_objects": self.args.nr_objects,
+                        "key_first": make_key(
+                            self.args.key_prefix, self.args.key_size,
+                            self.args.object_id_start),
+                        "key_last": make_key(
+                            self.args.key_prefix, self.args.key_size,
+                            self.args.object_id_start
+                            + max(0, self.args.nr_objects - 1)),
+                    },
                     "journal_records": len(records),
                 },
             )
@@ -1459,6 +1548,30 @@ class BenchmarkRunner:
 
         return self._run_threads(phase_name, worker)
 
+    def _run_read_range(self, phase_name: str, start: int, count: int) -> PhaseStats:
+        """Read an explicit id range (shared_verify reader).
+
+        Unlike _run_read_phase this does not rely on ids written by this process:
+        the range was written by other clients, which is the whole point of the
+        shared-keyspace case. Every payload is verified against the object id.
+        """
+        end = start + count
+
+        def worker(session: StoreSession, lane_id: int) -> Callable[[PhaseStats], None]:
+            def run(stats: PhaseStats) -> None:
+                ids = list(range(start + lane_id, end, self.lane_count))
+                step = max(1, self.args.batch_size)
+                for offset in range(0, len(ids), step):
+                    batch = ids[offset:offset + step]
+                    begin = time.perf_counter()
+                    result = session.get_ids(batch, True)
+                    self._record(stats, time.perf_counter() - begin, result,
+                                 len(batch))
+
+            return run
+
+        return self._run_threads(phase_name, worker)
+
     def _run_mixed_phase(self, phase_name: str, extra_write_budget: int) -> PhaseStats:
         deadline = time.time() + self.args.runtime
         write_upper = self.dataset.next_write_id + extra_write_budget
@@ -1583,6 +1696,10 @@ class BenchmarkRunner:
             phases.append(self._mixed_metadata())
             return phases
 
+        if self.args.scenario == "metadata_chain":
+            phases.append(self._metadata_chain())
+            return phases
+
         if self.args.scenario == "remove_perf":
             phases.append(
                 self._run_fixed_write(
@@ -1593,6 +1710,26 @@ class BenchmarkRunner:
                 )
             )
             phases.append(self._remove_prepared())
+            return phases
+
+        if self.args.scenario == "shared_verify":
+            if self.args.shared_role == "writer":
+                phases.append(
+                    self._run_fixed_write(
+                        "shared_write",
+                        self._write_budget(),
+                        strict=True,
+                        write_scope="prepared",
+                    )
+                )
+            else:
+                phases.append(
+                    self._run_read_range(
+                        "shared_read",
+                        self.args.object_id_start,
+                        self.args.nr_objects,
+                    )
+                )
             return phases
 
         if self.args.scenario == "replay":
@@ -1639,9 +1776,15 @@ def main() -> int:
         runner.write_outputs(phases)
         if any(phase.verify_failures > 0 for phase in phases):
             return 20
-        if args.verify and any(
+        if (args.verify or args.scenario == "verify_write") and any(
             phase.misses > 0 for phase in phases if "read" in phase.name
         ):
+            return 21
+        # The shared_verify reader wrote nothing: any miss means the object written
+        # by another client was not visible, which is exactly the failure this
+        # scenario exists to catch.
+        if (args.scenario == "shared_verify" and args.shared_role == "reader"
+                and any(phase.misses > 0 for phase in phases)):
             return 21
         if args.scenario in {
             "metadata_smoke",
