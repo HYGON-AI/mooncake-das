@@ -13,7 +13,7 @@ mooncake-store/tests/e2e/multinode_test/
 ├── runtime/              node-side components
 │   ├── env.sh            idempotent environment probing (if it works, do nothing)
 │   └── holder.py         segment provider (graceful unmount on SIGTERM)
-├── conf/nodes.conf       the single node inventory (no processes, no tiers)
+├── conf/nodes.conf       the inventory template (ten placeholder nodes)
 ├── cases/                grouped into three directions, see cases/README.md
 │   ├── functional/       the store contract itself (write/read, remove, boundaries, cross-node)
 │   ├── stress/           healthy system pushed along one dimension (concurrency, capacity, scale)
@@ -37,7 +37,7 @@ mooncake-store/tests/e2e/multinode_test/
 
 | Layer | File | Content |
 | --- | --- | --- |
-| Node inventory | `conf/nodes.conf` | One file: how to enter each machine. No process layout, no tiers. |
+| Node inventory | `conf/nodes.conf` | One file: how to enter each machine. Shipped with ten placeholder nodes; `conf ensure` overwrites it and `git checkout` restores the template. |
 | Case | `cases/{functional,stress,reliability}/*.case` | The experiment: `nodes`, `[proc]` layout, parameters, checks, faults |
 | Selection | `presets/*.preset` | Which cases to run this time (fixed list or gates marker), parameter overrides |
 
@@ -45,23 +45,35 @@ mooncake-store/tests/e2e/multinode_test/
 
 ```ini
 [env]
-access    = ssh                       # ssh | exec
+access    = ssh                          # ssh | exec
 python    = python3
-container = pzm_mooncake_test_1120    # default for every node
-repo      = /workspace/mooncake-das   # default for every node
+container = mooncake_multinode_test      # example name; use your own container
+repo      = /workspace/mooncake-das      # default for every node
 
-[node1 10.1.12.70]
+[node1 10.0.0.1]
 container = -                          # "-" inherits the [env] default
 repo      = -
 
-[node2 10.1.12.72]
+[node2 10.0.0.2]
 container = -                          # or override this node:
 repo      = -                          # container = other; repo = /workspace/other
 
-[node3 10.1.12.73]
+[node3 10.0.0.3]
 container = -
 repo      = -
 ```
+
+The addresses and the container name above are placeholders. `conf/nodes.conf` ships with the same
+ten placeholder nodes and is the template itself: `conf ensure` overwrites it with the real
+inventory, and before committing you restore it with:
+
+```bash
+git checkout -- mooncake-store/tests/e2e/multinode_test/conf/nodes.conf
+```
+
+Never commit a real testbed's addresses or container name. The template lists ten nodes to show
+that the inventory is not limited to the three nodes used by the current cases; a case only needs
+the aliases it declares.
 
 - `container` and `repo` are required in every node section; `-` inherits the `[env]` value,
   anything else overrides it.
@@ -73,20 +85,23 @@ python3 driver/mcs_ctl.py conf list
 ```
 
 ```text
-NODE    ADDRESS           CONTAINER               REPO
-node1   10.1.12.70        pzm_mooncake_test_1120  /workspace/mooncake-das
-node2   10.1.12.72        pzm_mooncake_test_1120  /workspace/mooncake-das
-node3   10.1.12.73        pzm_mooncake_test_1120  /workspace/mooncake-das
+NODE    ADDRESS           CONTAINER                  REPO
+node1   10.0.0.1          mooncake_multinode_test    /workspace/mooncake-das
+node2   10.0.0.2          mooncake_multinode_test    /workspace/mooncake-das
+node3   10.0.0.3          mooncake_multinode_test    /workspace/mooncake-das
 ```
 
 `conf ensure` writes this single file from a machine list; there is no tier to generate and no
 `--conf` to pass:
 
 ```bash
-python3 $D conf ensure --nodes 10.1.12.70,10.1.12.72,10.1.12.73 \
-    --container pzm_mooncake_test_1120 --repo /workspace/mooncake-das
+python3 $D conf ensure --nodes 10.0.0.1,10.0.0.2,10.0.0.3 \
+    --container mooncake_multinode_test --repo /workspace/mooncake-das
 python3 $D run --preset smoke
 ```
+
+`conf ensure` overwrites `conf/nodes.conf` in place. Because that file is committed with placeholder
+values, restore it with `git checkout --` before committing; there is no second template file.
 
 A different cluster is a different `conf/nodes.conf` (or a path passed with `--nodes-file`).
 
@@ -119,7 +134,7 @@ Key points:
   executable environment", not "one physical machine": with multiple containers on one machine, write two
   `[node]` blocks, give the same `addr` explicitly and different `container`s, and the ports must be
   globally unique (the driver validates duplicate `listen`). In that case the node name cannot be the
-  duplicated IP — write `[node 10.1.12.2-a]` + `addr = 10.1.12.2`;
+  duplicated IP — write `[node 10.0.0.2-a]` + `addr = 10.0.0.2`;
 - The prefix of the process names `holder-a` / `client-1` is the role; you can also write `role = ` explicitly;
 - With `access = exec`, a template hooks into the scheduler, e.g.
   `exec_cmd = srun -w {addr} --container-image={container} --container-workdir={repo} -- bash -lc {qcmd}`.
@@ -291,8 +306,8 @@ Run from the repo root:
 ```bash
 D=mooncake-store/tests/e2e/multinode_test/driver/mcs_ctl.py
 
-python3 $D conf ensure --nodes 10.1.12.70,10.1.12.72,10.1.12.73 \
-    --container pzm_mooncake_test_1120 --repo /workspace/mooncake-das
+python3 $D conf ensure --nodes 10.0.0.1,10.0.0.2,10.0.0.3 \
+    --container mooncake_multinode_test --repo /workspace/mooncake-das
 python3 $D conf list                          # resolved node mapping
 python3 $D check                              # inventory + every case layout
 python3 $D cases list                         # cases, required nodes, layout summary

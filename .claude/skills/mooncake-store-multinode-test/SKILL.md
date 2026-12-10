@@ -18,8 +18,13 @@ agent reference.
 
 ## The normal request
 
-> 我有 10.1.12.70 / 10.1.12.72 / 10.1.12.73 三个节点，容器是 pzm_mooncake_test_1120，
-> 用 .73 上 mooncake-das 里的 multinode test skill 跑一下 smoke，把最终报告给我。
+> 我有 10.0.0.1 / 10.0.0.2 / 10.0.0.3 三个节点，容器是 mooncake_multinode_test，
+> 用 .3 上 mooncake-das 里的 multinode test skill 跑一下 smoke，把最终报告给我。
+
+Container names and addresses are environment-specific. The examples above are placeholders; use
+the values the user gives you. Never commit a real testbed's inventory: `conf/nodes.conf` ships with
+ten placeholder nodes and `conf ensure` overwrites it in place, so restore the template before
+committing with `git checkout -- <suite>/conf/nodes.conf`.
 
 This is a **zero-config** flow. Do not ask the user to write a conf, and do not clone anything:
 
@@ -33,20 +38,20 @@ This is a **zero-config** flow. Do not ask the user to write a conf, and do not 
 
 ```bash
 python3 <suite>/driver/mcs_ctl.py conf ensure \
-  --nodes 10.1.12.70,10.1.12.72,10.1.12.73 \
-  --container pzm_mooncake_test_1120 \
+  --nodes 10.0.0.1,10.0.0.2,10.0.0.3 \
+  --container mooncake_multinode_test \
   --repo /workspace/mooncake-das
 ```
 
 - Writes exactly one file: `<suite>/conf/nodes.conf`, with `node1..nodeN` in the order given.
 - There are no tiers and no process layouts in conf; every case carries its own `[proc]` sections.
 - An existing file with the same nodes/container/repo is left untouched.
-- `conf list` shows the node mapping (`node1 -> 10.1.12.70`, ...).
+- `conf list` shows the node mapping (`node1 -> 10.0.0.1`, ...).
 - A case that declares a node missing from this file is `SKIP`ped, not failed.
 
 For a connection shape the generator cannot express (`access = exec`, several containers on one
-machine, custom ssh aliases), copy the template at `conf/nodes.example.conf` (beside this skill)
-to `<suite>/conf/nodes.conf`, or pass its path with `--nodes-file`.
+machine, custom ssh aliases), edit `<suite>/conf/nodes.conf` by hand in the shipped shape, or point
+`--nodes-file` at another file.
 
 ### 2. Check
 
@@ -121,8 +126,8 @@ use the old `TC-<AREA>-<NN>` ids; `cases/README.md` has the legacy map.
 
 | Fragment | Means | Resolution |
 |---|---|---|
-| `10.1.12.70`, `scnh4`, "三个节点" | machine list | `--nodes` for `conf ensure` |
-| `pzm_mooncake_test_1120` | container on every machine | `--container` |
+| `10.0.0.1`, `scnh4`, "三个节点" | machine list | `--nodes` for `conf ensure` |
+| `mooncake_multinode_test` | container on every machine (use the user's actual name) | `--container` |
 | `/workspace/mooncake-das` | repo path **inside** the container | `--repo` |
 | `mooncake-das` | repo on the host | `<host-workdir>/mooncake-das` |
 | `stability_test` / `mooncake-store-multinode-test` | this suite / skill | do not look for a directory with that name |

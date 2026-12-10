@@ -202,7 +202,7 @@ def cmd_conf_ensure(args, stability_dir):
     nodes = [x.strip() for x in (args.nodes or "").split(",") if x.strip()]
     if not nodes:
         die("conf ensure needs --nodes, e.g. "
-            "--nodes 10.1.12.70,10.1.12.72,10.1.12.73")
+            "--nodes 10.0.0.1,10.0.0.2,10.0.0.3")
     seen = set()
     uniq = []
     for name in nodes:
@@ -304,7 +304,7 @@ class Node(object):
         if not addr and _is_ip(name):
             addr = name
         if not addr:
-            die("[%s] has no address; use [node1 10.1.12.70]" % name)
+            die("[%s] has no address; use [node1 10.0.0.1]" % name)
         self.addr = addr
         self.ssh_host = (raw.get("ssh") or self.addr).strip()
         raw_ctr = (raw.get("container") or "").strip()
@@ -352,7 +352,7 @@ class NodeSet(object):
             low = sec.lower()
             if low.startswith("node "):
                 die("%s uses the old [node <address>] format; use "
-                    "[node1 10.1.12.70] (run `conf ensure` to regenerate)"
+                    "[node1 10.0.0.1] (run `conf ensure` to regenerate)"
                     % conf_path)
             parts = sec.split()
             if low.startswith("node") and len(parts) == 2:
@@ -828,11 +828,15 @@ def load_cases(stability_dir):
                 "pick another id; ids must be globally unique."
                 % (cid, out[cid]["path"], path))
 
-        engine = (head.get("engine") or "bench").strip()
+        engine = (head.get("engine") or "store_kv_bench").strip()
         scenario = (head.get("scenario") or "mixed_rw").strip()
         keyspace = (head.get("keyspace") or "client").strip()
-        if engine != "bench":
-            die("%s: engine=%r is not supported (only bench)" % (path, engine))
+        if engine == "bench":
+            die("%s: engine = bench was renamed to store_kv_bench "
+                "(the load engine is benchmarks/store_kv_bench.py)" % path)
+        if engine != "store_kv_bench":
+            die("%s: engine=%r is not supported (only store_kv_bench)"
+                % (path, engine))
         if scenario not in KNOWN_SCENARIOS:
             die("%s: unknown scenario=%r. Valid: %s"
                 % (path, scenario, ", ".join(KNOWN_SCENARIOS)))
@@ -1106,11 +1110,11 @@ def cmd_cases(stability_dir):
     if not cases:
         print("(no cases)")
         return 0
-    print("%-32s%-24s%-18s%-6s%-8s%-16s%s"
+    print("%-32s%-24s%-18s%-6s%-15s%-16s%s"
           % ("ID", "NODES", "GATES", "FAULT", "ENGINE", "LAYOUT", "TITLE"))
     for cid in sorted(cases, key=case_sort_key):
         case = cases[cid]
-        print("%-32s%-24s%-18s%-6s%-8s%-16s%s"
+        print("%-32s%-24s%-18s%-6s%-15s%-16s%s"
               % (cid,
                  ",".join(case["nodes"]),
                  ",".join(case["gates"]) or "-",
@@ -2753,7 +2757,7 @@ def cmd_run(nodeset, stability_dir, args, preset=None, all_cases=None):
         "case_meta": dict((c["id"], {
             "title": c["title"], "description": c.get("description", ""),
             "gates": c["gates"], "scenario": c["scenario"],
-            "keyspace": c.get("keyspace", "client"),
+            "engine": c["engine"], "keyspace": c.get("keyspace", "client"),
             "nodes": c["nodes"],
             "procs": [{"name": p.name, "role": p.role, "node": p.node.name,
                        "listen": p.listen, "segment": p.segment}

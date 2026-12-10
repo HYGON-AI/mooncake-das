@@ -2,7 +2,7 @@
 """Mount a Mooncake global segment and stay alive (the "segment provider" role for the bench).
 
 Usage:
-  python3 holder.py --master 10.1.12.39:5001 --local-hostname 10.1.12.75:17800 --size 16GiB
+  python3 holder.py --master 10.0.0.1:5001 --local-hostname 10.0.0.2:17800 --size 16GiB
 On SIGTERM it calls close() explicitly, which really sends UnmountSegment (instead of being SIGKILLed).
 """
 
