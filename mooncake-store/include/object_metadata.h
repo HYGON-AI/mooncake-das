@@ -81,6 +81,7 @@ struct ObjectMetadata {
           put_start_time(put_start_time_),
           data_type(data_type_),
           hard_pinned(enable_hard_pin),
+          local_lease_(group_id_.empty() ? std::make_shared<Lease>() : nullptr),
           soft_pin_timeout(std::move(committed_soft_pin_timeout)),
           part_(value_length, std::move(reps)) {
         if (!group_id_.empty() || !residency_affinity_id_.empty()) {
@@ -202,16 +203,25 @@ struct ObjectMetadata {
     }
 
     // Group membership changes only under the enclosing object's write lock.
-    // Ungrouped reads update the local atomic deadline in-place.
-    mutable Lease local_lease_;
+    // Ungrouped objects own a heap Lease so background eviction can retain a
+    // shared_ptr<const Lease> without a global side-table or mutex; grouped
+    // objects share the group's NamedGroupLease and release local_lease_.
+    std::shared_ptr<Lease> local_lease_;
     const std::shared_ptr<NamedGroupLease>& GroupLease() const {
         static const std::shared_ptr<NamedGroupLease> none;
         return attributes_ ? attributes_->group_lease : none;
+    }
+    std::shared_ptr<const Lease> SharedLease() const {
+        if (attributes_ && attributes_->group_lease) {
+            return attributes_->group_lease;
+        }
+        return local_lease_;
     }
     void BindGroupLease(std::shared_ptr<NamedGroupLease> lease) noexcept {
         assert(attributes_ && lease && lease->group_id == GroupId());
         auto& attrs = *attributes_;
         attrs.group_lease = std::move(lease);
+        local_lease_.reset();
         if (attrs.labels) {
             if (attrs.labels->session.empty() &&
                 attrs.labels->affinity.empty()) {
@@ -222,9 +232,11 @@ struct ObjectMetadata {
         }
     }
     Lease& ActiveLease() const {
-        return attributes_ && attributes_->group_lease
-                   ? *attributes_->group_lease
-                   : local_lease_;
+        if (attributes_ && attributes_->group_lease) {
+            return *attributes_->group_lease;
+        }
+        assert(local_lease_ != nullptr);
+        return *local_lease_;
     }
     mutable std::optional<std::chrono::system_clock::time_point>
         soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
