@@ -130,20 +130,27 @@ enum class BucketEntryState : int32_t {
  * torn destroys both the old and the new content, a crash during a rewrite has
  * the same effect for that one bucket.
  *
- * Lock ownership
- * --------------
- * `mutex_` guards every mutable allocator member: `buckets_`, `key_index_`,
- * `active_bucket_id_`, `next_bucket_id_`, `lru_list_`/`lru_index_` and the
- * eviction bookkeeping. Bucket state lives behind shared_ptr and is only
- * mutated while `mutex_` is held, so no per-bucket mutex is needed.
+ * Lock ownership and order
+ * ------------------------
+ * Locks are partitioned into six strictly ordered levels. A thread may only
+ * acquire locks moving downward (from smaller to larger level numbers) and
+ * never holds two `BucketState::mutex` locks simultaneously:
+ *   1. `metadata_io_root_mutex_` -> `metadata_io_stripes_[i]`
+ *   2. `pool_mutex_` (pool queues, creation/deletion in-flight state,
+ *      `active_bucket_id_` writes, runtime tuning)
+ *   3. `buckets_mutex_` (`std::shared_mutex`, guards `buckets_` map; readers
+ *      take `shared_lock`, copy `BucketPtr`, and unlock immediately)
+ *   4. `BucketState::mutex` (per-bucket `std::shared_mutex`, guards `entries`
+ *      map structure and non-atomic per-bucket fields)
+ *   5. `ShardedKeyIndex::Shard::lock` (1024 independent `std::shared_mutex`
+ *      shards; multi-key operations sort by shard index `0..1023` ascending)
+ *   6. `lru_mutex_` (leaf lock for `lru_list_` / `low_utilization_buckets_`;
+ *      acquires no other lock)
  *
  * Slow DFS I/O (preallocation, metadata writes, deletes) is always performed
- * with `mutex_` released: the caller snapshots the state it needs under the
- * lock, does the I/O, then reacquires the lock and re-validates the captured
- *
- * BucketState object identity before publishing the result. No RPC, callback
- * or
- * filesystem call ever happens while `mutex_` is held.
+ * with pool/buckets/bucket/index/lru locks released. Bucket destruction is
+ * performed outside `buckets_mutex_` and `pool_mutex_` by transferring the
+ * `BucketPtr` to a local variable and resetting it after unlocking.
  */
 class ImmutableBucketAllocator final : public DfsAllocatorInterface {
    public:
@@ -234,7 +241,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::optional<int64_t> eviction_check_interval_seconds;
     };
 
-    /** Complete runtime tuning snapshot, read under mutex_. */
+    /** Complete runtime tuning snapshot, read under pool_mutex_. */
     struct RuntimeTuning {
         int64_t ready_bucket_target = 0;
         int64_t bucket_allocation_timeout_ms = 0;
@@ -243,7 +250,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         int64_t eviction_check_interval_seconds = 0;
     };
 
-    /** Current values, read under mutex_. */
+    /** Current values, read under pool_mutex_. */
     RuntimeTuning GetRuntimeTuning() const;
 
     struct RuntimeTuningResult {
@@ -477,8 +484,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::optional<int64_t> GetBucketIdForKey(const std::string& key) const;
 
     // Test-only synchronization point for exercising retirement while a
-    // synchronous bucket creation is outside mutex_. Install before starting
-    // the allocating thread and do not replace it concurrently.
+    // synchronous bucket creation is outside pool_mutex_. Install before
+    // starting the allocating thread and do not replace it concurrently.
     void SetBeforeBucketPreallocateHookForTesting(std::function<void()> hook) {
         before_bucket_preallocate_hook_for_testing_ = std::move(hook);
     }
@@ -497,7 +504,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     PendingEviction PrepareEvictionInternal(
         bool force_one, double low_utilization_threshold = -1.0);
     PendingEviction PrepareInvalidationInternal(int64_t bucket_id);
-    bool DeleteFailureBacklogFullLocked(bool force_one = false) const;
+    bool DeleteFailureBacklogFull(bool force_one = false) const;
 
     // Shared implementation of AbortEviction. `demote` distinguishes an
     // explicit master rejection (return the bucket at the warm end so the scan
@@ -506,50 +513,64 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void AbortEviction(PendingEviction&& pending, bool demote);
 
     struct BucketEntry {
+        BucketEntry() = default;
+        BucketEntry(uint64_t entry_offset_in, uint64_t key_size_in,
+                    uint64_t value_size_in, uint64_t reserved_size_in,
+                    uint64_t generation_in, BucketEntryState state_in) noexcept
+            : entry_offset(entry_offset_in),
+              key_size(key_size_in),
+              value_size(value_size_in),
+              reserved_size(reserved_size_in),
+              generation(generation_in),
+              state(static_cast<int32_t>(state_in)) {}
+
         uint64_t entry_offset = 0;
         uint64_t key_size = 0;
         uint64_t value_size = 0;
         uint64_t reserved_size = 0;
         uint64_t generation = 0;
-        BucketEntryState state = BucketEntryState::PENDING;
+        std::atomic<int32_t> state{
+            static_cast<int32_t>(BucketEntryState::PENDING)};
     };
 
     struct BucketState {
         int64_t bucket_id = 0;
         uint64_t capacity = 0;
-        uint64_t append_offset = 0;
+        mutable std::shared_mutex mutex;
+        std::atomic<uint64_t> append_offset{0};
         // Bytes reserved by entries that are still live (PENDING or
         // COMMITTED). A failed PutStart must Free() its PENDING entry before
         // this value can represent reclaimable live capacity.
-        uint64_t live_bytes = 0;
-        uint64_t pending_entries = 0;
-        int64_t last_access_ns = 0;
+        std::atomic<uint64_t> live_bytes{0};
+        std::atomic<uint64_t> pending_entries{0};
+        std::atomic<int64_t> last_access_ns{0};
+        std::atomic<int64_t> last_lru_touch_ns{0};
         // Set between PrepareEviction and Commit/Abort. A frozen bucket
         // accepts no new allocations and cannot be selected again.
-        bool frozen = false;
+        std::atomic<bool> frozen{false};
         // Logical eviction is irreversible; keep this state in buckets_ until
         // both files are deleted. An unset deadline awaits the master's
         // verdict.
-        bool evicting = false;
-        bool delete_in_flight = false;
+        std::atomic<bool> evicting{false};
+        std::atomic<bool> delete_in_flight{false};
         std::optional<std::chrono::system_clock::time_point> delete_after;
         std::chrono::steady_clock::time_point delete_retry_after{};
         uint8_t delete_failures = 0;
         // A ready bucket owns a fully preallocated data file but has never
         // accepted an allocation. Ready buckets are absent from the LRU.
-        bool ready = false;
+        std::atomic<bool> ready{false};
         // True once the bucket has been sealed (it is no longer the active
         // bucket), which is when its `.meta` file starts to exist.
-        bool sealed = false;
+        std::atomic<bool> sealed{false};
         // Set when the in-memory state differs from what the `.meta` file
         // holds, cleared once the file has been rewritten. Only meaningful for
         // a sealed bucket: an unsealed one is deliberately not persisted at
         // all.
-        bool meta_dirty = false;
+        std::atomic<bool> meta_dirty{false};
         // Set when a sealed bucket needs provider finalization.
-        bool mtime_dirty = false;
+        std::atomic<bool> mtime_dirty{false};
         // Tombstoned entries, kept for eviction bookkeeping.
-        uint64_t tombstones = 0;
+        std::atomic<uint64_t> tombstones{0};
         // Must remain a node-based std::unordered_map so rehashes never move
         // std::string keys (including <=15B SSO strings) referenced by
         // key_index_.
@@ -562,14 +583,18 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         int64_t bucket_id = -1;
     };
 
-    // --- helpers, called with mutex_ held only where the name says Locked ---
+    // --- helpers ---
 
     std::string BucketDataPath(int64_t bucket_id) const;
     std::string BucketMetaPath(int64_t bucket_id) const;
 
+    // Copies the `BucketPtr` for `bucket_id` under `shared_lock(buckets_mutex_)`
+    // and releases `buckets_mutex_` immediately.
+    BucketPtr FindBucket(int64_t bucket_id) const;
+
     // Serializes `bucket` into a PersistedBucketMetadata snapshot. Taken under
-    // `mutex_`; the file write happens outside it.
-    PersistedBucketMetadata SnapshotLocked(BucketState& bucket);
+    // `shared_lock(bucket.mutex)`; the file write happens outside it.
+    PersistedBucketMetadata SnapshotLocked(const BucketState& bucket) const;
 
     // Overwrites `bucket_id`'s single `.meta` file in place and syncs it.
     tl::expected<void, ErrorCode> PersistMetadata(
@@ -577,17 +602,18 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     // Marks `bucket` as needing its `.meta` file (re)written. A bucket that is
     // still active is never persisted, so the flag is only set once sealed.
-    void MarkMetaDirtyLocked(BucketState& bucket) const;
+    void MarkMetaDirty(BucketState& bucket) const;
 
     // Seals the currently active bucket - it stops accepting allocations - and
-    // marks it for persistence. Requires `mutex_`.
+    // marks it for persistence. Requires `pool_mutex_`, without `buckets_mutex_`
+    // or any `BucketState::mutex`.
     void SealActiveBucketLocked();
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
-    // It reserves identity under the lock, preallocates outside it, then
+    // Reserves identity under `pool_mutex_`, preallocates outside it, then
     // publishes the bucket as active without rolling back the monotonic id.
     tl::expected<BucketPtr, ErrorCode> CreateBucketUnlocked(
-        std::unique_lock<std::mutex>& lock);
+        std::unique_lock<std::mutex>& pool_lock);
 
     bool CanReserveBucketCreationLocked() const;
     std::optional<BucketCreationReservation> ReserveBucketCreationLocked();
@@ -599,6 +625,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     bool ActiveBucketHasSpaceLocked(uint64_t required,
                                     BucketPtr* bucket = nullptr,
                                     uint64_t allocation_alignment = 0) const;
+    bool BucketHasSpaceLocked(const BucketState& bucket, uint64_t required,
+                              uint64_t allocation_alignment = 0) const;
     void RequestRefillLocked();
     void RecordBucketCreationFailureLocked(ErrorCode error);
     void BucketCreateWorker();
@@ -621,18 +649,18 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // is the budget BatchAllocate snapshotted when it computed `deadline`; the
     // timeout log reports it so the message matches the wait that actually
     // happened, even if the tunable value changed mid-batch.
+    // Acquires `pool_mutex_` internally and returns with no locks held.
     tl::expected<BucketPtr, ErrorCode> EnsureActiveBucket(
-        std::unique_lock<std::mutex>& lock, uint64_t required,
-        std::chrono::steady_clock::time_point deadline,
+        uint64_t required, std::chrono::steady_clock::time_point deadline,
         uint64_t allocation_alignment, int64_t batch_timeout_ms);
 
     // Asks the private DFS extension where this batch should start and applies
-    // the answer. The provider owns every placement rule; this side only
-    // validates that the returned offset stays inside the bucket, keeps the
-    // entry alignment, and leaves room for the object. Without a provider, or
-    // when the provider roll is unusable, the compact append offset is kept.
-    tl::expected<BucketPtr, ErrorCode> ApplyBatchPlacementLocked(
-        std::unique_lock<std::mutex>& lock, BucketPtr bucket,
+    // the answer while holding `bucket_lock` (`unique_lock(bucket->mutex)`).
+    // If placement requires rolling over to a replacement bucket, releases
+    // `bucket_lock`, acquires the replacement via `EnsureActiveBucket`, and
+    // locks the replacement exclusively.
+    tl::expected<BucketPtr, ErrorCode> ApplyBatchPlacement(
+        BucketPtr bucket, std::unique_lock<std::shared_mutex>& bucket_lock,
         uint64_t object_size, std::chrono::steady_clock::time_point deadline,
         int64_t batch_timeout_ms);
 
@@ -644,38 +672,35 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     /**
      * Record what the extension reported, once per process.
-     *
-     * `reported_alignment` is the boundary the provider answered with, which
-     * may be a configured value it could not apply. `applied` says whether
-     * placement actually padded to it. An unusable boundary is reported as a
-     * warning that names the geometry, because in that case the provider keeps
-     * compact placement and the value never takes effect.
      */
-    void ReportBatchAlignmentLocked(uint64_t reported_alignment, bool applied);
+    void ReportBatchAlignment(uint64_t reported_alignment, bool applied);
 
-    void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
+    void TouchLru(int64_t bucket_id, int64_t now_ns,
+                  const BucketState* bucket = nullptr);
+    void TouchLruLocked(int64_t bucket_id, int64_t now_ns,
+                        const BucketState* bucket = nullptr);
+    void RemoveFromLru(int64_t bucket_id);
     void RemoveFromLruLocked(int64_t bucket_id);
-    bool IsLowUtilizationLocked(const BucketState& bucket,
-                                double threshold) const;
+    bool IsLowUtilization(const BucketState& bucket, double threshold) const;
+    void TrackLowUtilization(const BucketState& bucket, bool front = false);
     void TrackLowUtilizationLocked(const BucketState& bucket,
                                    bool front = false);
+    void RemoveFromLowUtilization(int64_t bucket_id);
     void RemoveFromLowUtilizationLocked(int64_t bucket_id);
 
-    // Applies one reservation to `bucket` and returns the descriptor.
+    // Applies one reservation to `bucket` under `unique_lock(bucket.mutex)`.
     tl::expected<DistributedFSDescriptor, ErrorCode> ReserveInBucketLocked(
         BucketState& bucket, const std::string& key, uint64_t size);
 
-    // Rolls a reservation back out of `bucket` (used when a later entry of the
-    // same batch fails). Only valid while the reservation is the most recent
-    // one, which BatchAllocate guarantees by unwinding in reverse order.
+    // Rolls a reservation back out of `bucket` under `unique_lock(bucket.mutex)`.
     void UnreserveInBucketLocked(BucketState& bucket, const std::string& key,
                                  const DistributedFSDescriptor& descriptor);
 
-    // Matches `descriptor` against the recorded entry for `key`.
-    // Returns nullptr when the descriptor is stale.
-    BucketEntry* FindMatchingEntryLocked(const std::string& key,
-                                         const DistributedFSDescriptor& desc,
-                                         BucketPtr* out_bucket);
+    // Matches `descriptor` against the entry for `key` inside `bucket` under
+    // `shared_lock(bucket.mutex)` (or `unique_lock`). Returns nullptr when stale.
+    BucketEntry* FindMatchingEntryInBucketLocked(
+        BucketState& bucket, const std::string& key,
+        const DistributedFSDescriptor& desc, bool verify_key_index = true);
 
     tl::expected<void, ErrorCode> RecoverFromDisk(bool recover_metadata);
 
@@ -692,21 +717,21 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // One-shot report for the batch boundary: the first non-zero boundary the
     // extension reports is logged, either as applied or as unusable. A busy
     // master does not repeat it.
-    bool batch_alignment_logged_ = false;
-    // Written under mutex_ and read lock-free by GetTotalCapacity().
+    std::atomic<bool> batch_alignment_logged_{false};
+    // Written under pool_mutex_ and read lock-free by GetTotalCapacity().
     std::atomic<int64_t> max_bucket_count_{0};
     size_t ready_bucket_target_ = 4;
     size_t bucket_create_concurrency_ = 2;
     size_t bucket_delete_concurrency_ = 8;
     // Snapshotted at the start of each BatchAllocate so an in-flight batch
-    // keeps one deadline; updates are applied under mutex_.
+    // keeps one deadline; updates are applied under pool_mutex_.
     std::atomic<int64_t> bucket_allocation_timeout_ms_{25000};
 
     bool eviction_enabled_ = true;
     double eviction_high_watermark_ = 0.9;
     double eviction_low_watermark_ = 0.7;
     double low_utilization_threshold_ = 0.0;
-    // The getter is lock-free; updates themselves are applied under mutex_.
+    // The getter is lock-free; updates themselves are applied under pool_mutex_.
     std::atomic<int64_t> eviction_check_interval_seconds_{5};
     // Number of bucket creation workers started at Init(). Zero means the
     // synchronous creation path is the only one available, so
@@ -714,20 +739,18 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::atomic<size_t> bucket_create_worker_count_{0};
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
-    mutable std::mutex mutex_;
-    // Serializes `.meta` writes and eviction deletion per bucket stripe while
-    // allowing retirement to take an exclusive root barrier. Flush and eviction
-    // both revalidate BucketState pointer identity after taking the stripe
-    // lock so a captured operation cannot recreate or overwrite metadata for a
-    // bucket that has since been removed.
+    // Level 1: Serializes `.meta` writes and eviction deletion per bucket stripe
+    // while allowing retirement to take an exclusive root barrier.
     static constexpr size_t kMetadataIoStripeCount = 64;
     std::shared_mutex metadata_io_root_mutex_;
     std::array<std::mutex, kMetadataIoStripeCount> metadata_io_stripes_;
+    // Level 2: Pool and lifecycle mutex.
+    mutable std::mutex pool_mutex_;
     std::deque<int64_t> ready_bucket_ids_;
     std::deque<EvictedBucket> delete_queue_;
     size_t bucket_creations_in_flight_ = 0;
     size_t async_deletes_in_flight_ = 0;
-    uint64_t async_delete_bytes_ = 0;
+    std::atomic<uint64_t> async_delete_bytes_{0};
     uint64_t async_delete_completion_seq_ = 0;
     size_t waiting_allocators_ = 0;
     bool synchronous_creation_in_flight_ = false;
@@ -745,100 +768,148 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // recovery is disabled. Joined by StopBucketWorkers().
     std::thread legacy_cleanup_worker_;
     std::function<void()> before_bucket_preallocate_hook_for_testing_;
-    // Sharded key index guarded by mutex_. Keeps TransparentStringHash without
-    // per-node hash caching (~800MB saved at 100M keys) because 1024 shards
-    // already cap single-shard rehashes to ~100k entries (ms-scale).
+    // Level 5: 1024-shard key index with per-shard shared_mutex. Keeps
+    // TransparentStringHash without per-node hash caching (~800MB saved at
+    // 100M keys) because 1024 shards cap single-shard rehashes to ms-scale.
     class ShardedKeyIndex {
        public:
         static constexpr size_t kShards = 1024;
         static_assert((kShards & (kShards - 1)) == 0,
                       "kShards must be a power of two");
 
-        void Clear() {
-            for (auto& shard : shards_) {
-                shard.clear();
-            }
-        }
-
-        std::optional<int64_t> FindBucket(std::string_view key) const {
-            const auto& shard = ShardOf(key);
-            auto it = shard.find(key);
-            if (it == shard.end()) return std::nullopt;
-            return it->second;
-        }
-
-        bool Contains(std::string_view key) const {
-            const auto& shard = ShardOf(key);
-            return shard.find(key) != shard.end();
-        }
-
-        void InsertOrAssign(std::string_view key, int64_t bucket_id) {
-            ShardOf(key).insert_or_assign(key, bucket_id);
-        }
-
-        bool EraseIfMatches(std::string_view key, int64_t bucket_id) {
-            auto& shard = ShardOf(key);
-            auto it = shard.find(key);
-            if (it == shard.end() || it->second != bucket_id) {
-                return false;
-            }
-            shard.erase(it);
-            ShrinkBucketsIfSparse(shard);
-            return true;
-        }
-
-       private:
         using ShardMap = std::unordered_map<std::string_view, int64_t,
                                             TransparentStringHash,
                                             std::equal_to<>>;
 
+        struct Shard {
+            mutable std::shared_mutex lock;
+            ShardMap map;
+        };
+
+        void Clear() {
+            for (auto& shard : shards_) {
+                std::unique_lock<std::shared_mutex> lock(shard.lock);
+                shard.map.clear();
+            }
+        }
+
+        void SwapOut(std::array<ShardMap, kShards>& out) {
+            for (size_t i = 0; i < kShards; ++i) {
+                std::unique_lock<std::shared_mutex> lock(shards_[i].lock);
+                out[i].swap(shards_[i].map);
+            }
+        }
+
+        std::optional<int64_t> FindBucket(std::string_view key) const {
+            const auto& shard = shards_[ShardIndex(key)];
+            std::shared_lock<std::shared_mutex> lock(shard.lock);
+            auto it = shard.map.find(key);
+            if (it == shard.map.end()) return std::nullopt;
+            return it->second;
+        }
+
+        bool Contains(std::string_view key) const {
+            const auto& shard = shards_[ShardIndex(key)];
+            std::shared_lock<std::shared_mutex> lock(shard.lock);
+            return shard.map.find(key) != shard.map.end();
+        }
+
+        void InsertOrAssign(std::string_view key, int64_t bucket_id) {
+            auto& shard = shards_[ShardIndex(key)];
+            std::unique_lock<std::shared_mutex> lock(shard.lock);
+            shard.map.insert_or_assign(key, bucket_id);
+        }
+
+        bool EraseIfMatches(std::string_view key, int64_t bucket_id) {
+            auto& shard = shards_[ShardIndex(key)];
+            std::unique_lock<std::shared_mutex> lock(shard.lock);
+            auto it = shard.map.find(key);
+            if (it == shard.map.end() || it->second != bucket_id) {
+                return false;
+            }
+            shard.map.erase(it);
+            ShrinkBucketsIfSparse(shard.map);
+            return true;
+        }
+
+        void BatchEraseIfMatches(
+            int64_t bucket_id,
+            const std::vector<EvictionCandidate>& candidates) {
+            if (candidates.empty()) return;
+            std::vector<std::pair<size_t, std::string_view>> grouped;
+            grouped.reserve(candidates.size());
+            for (const auto& candidate : candidates) {
+                grouped.emplace_back(ShardIndex(candidate.key),
+                                     std::string_view(candidate.key));
+            }
+            std::sort(grouped.begin(), grouped.end(),
+                      [](const auto& lhs, const auto& rhs) {
+                          return lhs.first < rhs.first;
+                      });
+            size_t pos = 0;
+            while (pos < grouped.size()) {
+                const size_t shard_idx = grouped[pos].first;
+                size_t end = pos + 1;
+                while (end < grouped.size() &&
+                       grouped[end].first == shard_idx) {
+                    ++end;
+                }
+                auto& shard = shards_[shard_idx];
+                std::unique_lock<std::shared_mutex> lock(shard.lock);
+                bool erased_any = false;
+                for (size_t i = pos; i < end; ++i) {
+                    auto it = shard.map.find(grouped[i].second);
+                    if (it != shard.map.end() && it->second == bucket_id) {
+                        shard.map.erase(it);
+                        erased_any = true;
+                    }
+                }
+                if (erased_any) ShrinkBucketsIfSparse(shard.map);
+                pos = end;
+            }
+        }
+
+       private:
         static size_t ShardIndex(std::string_view key) noexcept {
             return TransparentStringHash{}(key) & (kShards - 1);
         }
 
-        ShardMap& ShardOf(std::string_view key) noexcept {
-            return shards_[ShardIndex(key)];
-        }
-
-        const ShardMap& ShardOf(std::string_view key) const noexcept {
-            return shards_[ShardIndex(key)];
-        }
-
-        std::array<ShardMap, kShards> shards_;
+        std::array<Shard, kShards> shards_;
     };
 
     void SyncBucketCountLocked() noexcept {
         bucket_count_.store(buckets_.size(), std::memory_order_release);
     }
 
-    void AddUsedBytesLocked(uint64_t bytes) noexcept {
-        total_used_bytes_.store(
-            total_used_bytes_.load(std::memory_order_relaxed) + bytes,
-            std::memory_order_release);
+    void AddUsedBytes(uint64_t bytes) noexcept {
+        total_used_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
     }
 
-    void SubUsedBytesLocked(uint64_t bytes) noexcept {
-        total_used_bytes_.store(
-            total_used_bytes_.load(std::memory_order_relaxed) - bytes,
-            std::memory_order_release);
+    void SubUsedBytes(uint64_t bytes) noexcept {
+        total_used_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
     }
 
+    // Level 3: Guards `buckets_` map and snapshot publication.
+    mutable std::shared_mutex buckets_mutex_;
     std::unordered_map<int64_t, BucketPtr> buckets_;
     std::atomic<size_t> bucket_count_{0};
     // Non-owning views into BucketState::entries keys; must stay declared
     // after buckets_ so key_index_ is destroyed before the owning nodes.
     ShardedKeyIndex key_index_;
     int64_t next_bucket_id_ = 0;
-    int64_t active_bucket_id_ = -1;
-    uint64_t next_generation_ = 1;
+    // Written under pool_mutex_; read lock-free in UpdateAccess fast path.
+    std::atomic<int64_t> active_bucket_id_{-1};
+    std::atomic<uint64_t> next_generation_{1};
     std::atomic<uint64_t> total_used_bytes_{0};
-    size_t evicting_bucket_count_ = 0;
-    size_t failed_delete_bucket_count_ = 0;
+    std::atomic<size_t> evicting_bucket_count_{0};
+    std::atomic<size_t> failed_delete_bucket_count_{0};
     // Once the high watermark is crossed, keep evicting until usage falls
     // below the low watermark; protected buckets may make that span several
-    // prepare/resolve rounds.
+    // prepare/resolve rounds. Guarded by pool_mutex_.
     bool eviction_active_ = false;
 
+    // Level 6: Pure leaf lock guarding LRU and low-utilization lists/indices.
+    mutable std::mutex lru_mutex_;
     std::list<int64_t> lru_list_;
     std::unordered_map<int64_t, std::list<int64_t>::iterator> lru_index_;
     // Sealed, non-frozen, non-evicting buckets below low_utilization_threshold_.
