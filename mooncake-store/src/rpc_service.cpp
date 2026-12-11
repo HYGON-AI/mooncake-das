@@ -1026,18 +1026,8 @@ WrappedMasterService::BatchPutEndV2(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         object_metas.size(), [&](const TenantId& resolved_tenant_id) {
-            std::vector<tl::expected<void, ErrorCode>> batch_results;
-            batch_results.reserve(object_metas.size());
-            for (const auto& object_meta : object_metas) {
-                batch_results.emplace_back(
-                    master_service_.PutEndWithGeneration(
-                        client_id,
-                        ObjectMeta{object_meta.key,
-                                   object_meta.object_checksum},
-                        DfsGenerationFromV2(object_meta.dfs_generation),
-                        resolved_tenant_id, replica_type));
-            }
-            return batch_results;
+            return master_service_.BatchPutEndWithGeneration(
+                client_id, object_metas, resolved_tenant_id, replica_type);
         });
 
     size_t failure_count = 0;
@@ -1090,16 +1080,8 @@ WrappedMasterService::BatchPutRevokeV2(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         object_metas.size(), [&](const TenantId& resolved_tenant_id) {
-            std::vector<tl::expected<void, ErrorCode>> batch_results;
-            batch_results.reserve(object_metas.size());
-            for (const auto& object_meta : object_metas) {
-                batch_results.emplace_back(
-                    master_service_.PutRevokeWithGeneration(
-                        client_id, object_meta.key,
-                        DfsGenerationFromV2(object_meta.dfs_generation),
-                        resolved_tenant_id, replica_type));
-            }
-            return batch_results;
+            return master_service_.BatchPutRevokeWithGeneration(
+                client_id, object_metas, resolved_tenant_id, replica_type);
         });
 
     size_t failure_count = 0;

@@ -27,6 +27,8 @@
 #define ERR_SOCKET (-102)
 #define ERR_MALFORMED_JSON (-103)
 #define ERR_REJECT_HANDSHAKE (-104)
+// The reply belongs to QPs replaced while the handshake was in flight.
+#define ERR_HANDSHAKE_SUPERSEDED (-105)
 
 #define ERR_METADATA (-200)
 #define ERR_ENDPOINT (-201)

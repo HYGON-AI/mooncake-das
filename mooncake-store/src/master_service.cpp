@@ -5263,16 +5263,22 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     ReadFollowUps follow_ups;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    ImmutableBucketAllocator::BatchScope batch_scope(bucket_allocator_.get());
     for (size_t i = 0; i < keys.size(); ++i) {
         MasterMetricManager::instance().inc_total_get_nums();
-        MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
-        if (!accessor.Exists()) {
-            VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
-            continue;
+        {
+            MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
+            if (!accessor.Exists()) {
+                VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
+            } else {
+                results[i] =
+                    ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
+                                    follow_ups, policy);
+            }
         }
-        results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
-                                     follow_ups, policy);
+        batch_scope.Checkpoint();
     }
+    batch_scope.Flush();
     follow_ups.Run(*this);
     return results;
 }
@@ -12819,6 +12825,11 @@ void MasterService::DfsEvictionThreadFunc() {
         if (dfs_allocator_ &&
             (dfs_allocator_->IsEvictionEnabled() || bucket_allocator_ != nullptr)) {
             ProcessInvalidatedDfsBuckets();
+            if (auto* allocator = bucket_allocator_.get();
+                allocator && !dfs_root_recovery_in_progress_.load(
+                                 std::memory_order_acquire)) {
+                allocator->MaintainKeyIndex();
+            }
             const auto steady_now = std::chrono::steady_clock::now();
             const bool tuning_changed =
                 dfs_eviction_tuning_changed_.exchange(
