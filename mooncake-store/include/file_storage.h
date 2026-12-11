@@ -363,6 +363,9 @@ class FileStorage {
     void DfsHeartbeatThreadFunc();
     void SubmitDfsSnapshot(DfsBucketSnapshotResponse snapshot);
     void ProcessDfsSnapshot();
+    void UpdateDfsHeartbeatInterval(uint32_t seconds);
+    bool WaitForDfsHeartbeat(
+        std::chrono::steady_clock::time_point last_heartbeat);
 
     /**
      * @brief Re-registers all offloaded objects with the master.
@@ -472,6 +475,8 @@ class FileStorage {
     // again, rather than mistake an unchanged response for an empty list.
     std::mutex dfs_snapshot_mutex_;
     std::condition_variable dfs_snapshot_cv_;
+    // Guarded by dfs_snapshot_mutex_; terminal once Shutdown starts.
+    bool dfs_snapshot_stopping_{false};
     uint64_t dfs_snapshot_version_ = 0;
     UUID dfs_snapshot_epoch_{};
     std::optional<DfsBucketSnapshotResponse> pending_dfs_snapshot_;

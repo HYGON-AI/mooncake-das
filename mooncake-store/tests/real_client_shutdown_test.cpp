@@ -76,6 +76,35 @@ class FileStorageShutdownTestPeer {
     static void StopSnapshots(FileStorage& storage) {
         storage.dfs_snapshot_worker_.Stop();
     }
+    static void SetHeartbeatRunning(FileStorage& storage, bool running) {
+        {
+            std::lock_guard lock(storage.dfs_snapshot_mutex_);
+            storage.dfs_heartbeat_running_ = running;
+        }
+        storage.dfs_snapshot_cv_.notify_all();
+    }
+    static void SetHeartbeatInterval(FileStorage& storage, uint32_t seconds) {
+        storage.UpdateDfsHeartbeatInterval(seconds);
+    }
+    static uint32_t HeartbeatInterval(FileStorage& storage) {
+        return storage.dfs_heartbeat_interval_seconds_.load();
+    }
+    static bool WaitForHeartbeat(
+        FileStorage& storage,
+        std::chrono::steady_clock::time_point last_heartbeat) {
+        return storage.WaitForDfsHeartbeat(last_heartbeat);
+    }
+    static void BlockHeartbeatJoin(FileStorage& storage,
+                                   std::shared_future<void> release) {
+        storage.heartbeat_thread_ =
+            std::thread([release] { release.wait(); });
+    }
+    static bool WaitForSnapshotStop(FileStorage& storage) {
+        std::unique_lock lock(storage.dfs_snapshot_mutex_);
+        return storage.dfs_snapshot_cv_.wait_for(
+            lock, std::chrono::seconds(5),
+            [&] { return storage.dfs_snapshot_stopping_; });
+    }
 };
 class RealClientShutdownTestPeer {
    public:
@@ -222,6 +251,9 @@ TEST_F(RealClientShutdownTest, BlockedEpochConfirmationDoesNotBlockNewSnapshots)
     EXPECT_TRUE(FileStorageShutdownTestPeer::WaitForVersion(storage, 3));
     FileStorageShutdownTestPeer::StopSnapshots(storage);
     EXPECT_EQ(client->client_->GetDfsBatchTimeoutFixedMs(), 3u);
+    // Direct queue submissions bypass heartbeat configuration updates. Even
+    // completed older maintenance must not overwrite the producer's period.
+    EXPECT_EQ(FileStorageShutdownTestPeer::HeartbeatInterval(storage), 30u);
 }
 
 TEST_F(RealClientShutdownTest, FailedEpochConfirmationDoesNotAdvanceSnapshotCursor) {
@@ -275,6 +307,85 @@ TEST_F(RealClientShutdownTest, CloseWaitsForActiveSnapshotBeforeReleasingStorage
     EXPECT_EQ(closed.get(), 0);
     EXPECT_EQ(status, std::future_status::timeout);
     EXPECT_EQ(client->file_storage_, nullptr);
+}
+
+TEST_F(RealClientShutdownTest, ShorterHeartbeatPeriodWakesCurrentWait) {
+    auto& storage = *client->file_storage_;
+    FileStorageShutdownTestPeer::SetHeartbeatRunning(storage, true);
+    FileStorageShutdownTestPeer::SetHeartbeatInterval(storage, 30);
+    const auto last = std::chrono::steady_clock::now() - 2s;
+    auto waiting = std::async(std::launch::async, [&] {
+        return FileStorageShutdownTestPeer::WaitForHeartbeat(storage, last);
+    });
+    const auto before = waiting.wait_for(100ms);
+    FileStorageShutdownTestPeer::SetHeartbeatInterval(storage, 1);
+    const auto after = waiting.wait_for(1s);
+    // Ensure a failed wakeup assertion cannot leave the test waiting 30s.
+    FileStorageShutdownTestPeer::SetHeartbeatRunning(storage, false);
+    EXPECT_EQ(before, std::future_status::timeout);
+    EXPECT_EQ(after, std::future_status::ready);
+    EXPECT_FALSE(waiting.get());
+}
+
+TEST_F(RealClientShutdownTest, LongerHeartbeatPeriodExtendsCurrentWait) {
+    auto& storage = *client->file_storage_;
+    FileStorageShutdownTestPeer::SetHeartbeatRunning(storage, true);
+    FileStorageShutdownTestPeer::SetHeartbeatInterval(storage, 1);
+    const auto last = std::chrono::steady_clock::now();
+    auto waiting = std::async(std::launch::async, [&] {
+        return FileStorageShutdownTestPeer::WaitForHeartbeat(storage, last);
+    });
+    const auto before = waiting.wait_for(100ms);
+    FileStorageShutdownTestPeer::SetHeartbeatInterval(storage, 30);
+    const auto after = waiting.wait_for(1100ms);
+    FileStorageShutdownTestPeer::SetHeartbeatRunning(storage, false);
+    EXPECT_EQ(before, std::future_status::timeout);
+    EXPECT_EQ(after, std::future_status::timeout);
+    EXPECT_TRUE(waiting.get());
+}
+
+TEST_F(RealClientShutdownTest, CloseDropsQueuedSnapshotsBeforeOtherJoins) {
+    auto backend = MakeDfsBackend();
+    ASSERT_NE(backend, nullptr);
+    std::promise<void> entered;
+    std::promise<void> release_snapshot;
+    auto released = release_snapshot.get_future().share();
+    backend->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        entered.set_value();
+        released.wait();
+        return UUID{9, 1};
+    });
+    auto storage = client->file_storage_;
+    FileStorageShutdownTestPeer::StartSnapshots(*storage, backend);
+    FileStorageShutdownTestPeer::Submit(*storage, Snapshot(1));
+    if (entered.get_future().wait_for(5s) != std::future_status::ready) {
+        release_snapshot.set_value();
+        FileStorageShutdownTestPeer::StopSnapshots(*storage);
+        FAIL() << "Snapshot did not reach epoch confirmation";
+    }
+    FileStorageShutdownTestPeer::Submit(*storage, Snapshot(2));
+    // Hold Shutdown before worker.Stop(), reproducing the old window where
+    // an active callback could finish and pick up the queued snapshot.
+    std::promise<void> release_join;
+    FileStorageShutdownTestPeer::BlockHeartbeatJoin(
+        *storage, release_join.get_future().share());
+    auto closed = std::async(std::launch::async,
+                             [&] { return storage->Shutdown(); });
+    const bool stopped =
+        FileStorageShutdownTestPeer::WaitForSnapshotStop(*storage);
+    const auto queued = FileStorageShutdownTestPeer::PendingVersion(*storage);
+    FileStorageShutdownTestPeer::Submit(*storage, Snapshot(3));
+    const auto late = FileStorageShutdownTestPeer::PendingVersion(*storage);
+    release_snapshot.set_value();
+    const bool applied =
+        FileStorageShutdownTestPeer::WaitForVersion(*storage, 1);
+    release_join.set_value();
+    EXPECT_TRUE(closed.get());
+    EXPECT_TRUE(stopped);
+    EXPECT_EQ(queued, 0u);
+    EXPECT_EQ(late, 0u);
+    EXPECT_TRUE(applied);
+    EXPECT_EQ(FileStorageShutdownTestPeer::AppliedVersion(*storage), 1u);
 }
 
 #ifdef MOONCAKE_TEST_WRAP_UNREGISTER
