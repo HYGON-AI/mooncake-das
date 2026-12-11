@@ -2325,7 +2325,7 @@ bool ImmutableBucketAllocator::MarkCommitted(
     if (entry == nullptr) return false;
 
     int32_t expected = static_cast<int32_t>(BucketEntryState::PENDING);
-    while (!entry->state.compare_exchange_weak(
+    if (!entry->state.compare_exchange_strong(
         expected, static_cast<int32_t>(BucketEntryState::COMMITTED),
         std::memory_order_acq_rel, std::memory_order_acquire)) {
         if (expected == static_cast<int32_t>(BucketEntryState::COMMITTED)) {
