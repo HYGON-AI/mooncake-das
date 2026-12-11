@@ -4138,4 +4138,176 @@ TEST(ImmutableBucketAllocatorTest, HighConcurrencyOperationsWithRetirement) {
     EXPECT_TRUE(replacement->MarkCommitted("after_retire", *desc));
 }
 
+TEST(ImmutableBucketAllocatorTest,
+     ConcurrentSameKeyBatchAllocateAcrossRolloversMaintainsSingleOwner) {
+    TempDir tmp("bucket_concurrent_same_key_rollover");
+    auto config = MakeBucketConfig(tmp.path(), 2 * kAlignment, 6);
+    config.ready_bucket_target = 0;
+    config.bucket_create_concurrency = 2;
+    config.bucket_delete_concurrency = 0;
+    config.bucket_recovery_enabled = true;
+    config.eviction_enabled = true;
+    config.eviction_high_watermark = 0.5;
+    config.eviction_low_watermark = 0.1;
+    config.bucket_allocation_timeout_ms = 5;
+
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+
+    constexpr size_t kKeyCount = 10;
+    std::vector<std::string> keys;
+    keys.reserve(kKeyCount);
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        if (i % 2 == 0) {
+            keys.push_back("ck_" + std::to_string(i));
+        } else {
+            keys.push_back("concurrent_rollover_long_key_" +
+                           std::to_string(i));
+        }
+    }
+
+    struct Slot {
+        std::mutex mu;
+        DistributedFSDescriptor desc;
+        bool valid = false;
+    };
+    std::vector<Slot> slots(kKeyCount);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> round_seq{0};
+    std::atomic<size_t> alloc_successes{0};
+    std::atomic<size_t> evict_commits{0};
+
+    std::vector<std::thread> workers;
+    for (int w = 0; w < 4; ++w) {
+        workers.emplace_back([&, w] {
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint64_t round =
+                    round_seq.fetch_add(1, std::memory_order_relaxed);
+                // 3-key batches in 2-slot buckets force rollovers, partial
+                // OBJECT_ALREADY_EXISTS outcomes, and mid-batch rollbacks.
+                std::vector<BatchAllocateRequest> reqs;
+                std::vector<size_t> batch_key_indices;
+                reqs.reserve(3);
+                batch_key_indices.reserve(3);
+                const size_t base =
+                    static_cast<size_t>(round * 3 + static_cast<uint64_t>(w)) %
+                    kKeyCount;
+                for (size_t k = 0; k < 3; ++k) {
+                    const size_t key_idx = (base + k) % kKeyCount;
+                    batch_key_indices.push_back(key_idx);
+                    reqs.push_back({keys[key_idx], 128});
+                }
+
+                auto results = alloc.BatchAllocate(reqs);
+                for (size_t i = 0; i < results.size(); ++i) {
+                    const size_t key_idx = batch_key_indices[i];
+                    if (!results[i].success) {
+                        continue;
+                    }
+                    alloc_successes.fetch_add(1, std::memory_order_relaxed);
+                    if ((round + i) % 4 == 0) {
+                        // Exercise Free() of a PENDING entry.
+                        alloc.Free(keys[key_idx], results[i].descriptor);
+                        continue;
+                    }
+                    if (!alloc.MarkCommitted(keys[key_idx],
+                                             results[i].descriptor)) {
+                        alloc.Free(keys[key_idx], results[i].descriptor);
+                        continue;
+                    }
+                    std::optional<DistributedFSDescriptor> stale;
+                    {
+                        std::lock_guard<std::mutex> lk(slots[key_idx].mu);
+                        if (slots[key_idx].valid) {
+                            stale = slots[key_idx].desc;
+                        }
+                        slots[key_idx].desc = results[i].descriptor;
+                        slots[key_idx].valid = true;
+                    }
+                    if (stale) {
+                        alloc.Free(keys[key_idx], *stale);
+                    }
+                    if ((round + i) % 3 == 0) {
+                        std::optional<DistributedFSDescriptor> to_free;
+                        {
+                            std::lock_guard<std::mutex> lk(slots[key_idx].mu);
+                            if (slots[key_idx].valid &&
+                                slots[key_idx].desc.AllocationGeneration() ==
+                                    results[i]
+                                        .descriptor.AllocationGeneration()) {
+                                to_free = slots[key_idx].desc;
+                                slots[key_idx].valid = false;
+                            }
+                        }
+                        if (to_free) {
+                            alloc.Free(keys[key_idx], *to_free);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    workers.emplace_back([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)alloc.FlushDirtyMetadata();
+            auto pending = alloc.PrepareEviction();
+            if (!pending.Empty() && alloc.CommitEviction(std::move(pending))) {
+                evict_commits.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    stop.store(true, std::memory_order_release);
+    for (auto& w : workers) w.join();
+
+    EXPECT_GT(alloc_successes.load(), 0u);
+    EXPECT_GT(evict_commits.load(), 0u);
+
+    // Every contended key may be live in at most one bucket, and no bucket
+    // may be left with stuck PENDING entries from a lost cross-bucket race.
+    const auto audit =
+        ImmutableBucketAllocatorTestPeer::AuditLiveKeysAndPending(alloc);
+    EXPECT_TRUE(audit.non_zero_pending_buckets.empty());
+    for (const auto& [key, bucket_ids] : audit.live_buckets) {
+        EXPECT_EQ(bucket_ids.size(), 1u) << "key=" << key;
+        if (!bucket_ids.empty()) {
+            EXPECT_EQ(alloc.GetBucketIdForKey(key), bucket_ids.front())
+                << "key=" << key;
+        }
+    }
+
+    // Every sealed bucket must be selectable and evictable (pending_entries == 0).
+    size_t drained_sealed = 0;
+    for (size_t attempt = 0; attempt < 32; ++attempt) {
+        auto pending = alloc.PrepareEvictionForAllocationFailure();
+        if (pending.Empty()) break;
+        ASSERT_TRUE(alloc.CommitEviction(std::move(pending)));
+        ++drained_sealed;
+    }
+    EXPECT_GE(drained_sealed, audit.sealed_bucket_count);
+    EXPECT_LE(alloc.GetBucketCount(), 1u);
+
+    // Free any remaining live entries and confirm key_index_ is completely clean.
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        std::optional<DistributedFSDescriptor> rem;
+        {
+            std::lock_guard<std::mutex> lk(slots[i].mu);
+            if (slots[i].valid) {
+                rem = slots[i].desc;
+                slots[i].valid = false;
+            }
+        }
+        if (rem) {
+            alloc.Free(keys[i], *rem);
+        }
+        EXPECT_FALSE(alloc.GetBucketIdForKey(keys[i]).has_value())
+            << "key=" << keys[i];
+    }
+}
+
 }  // namespace mooncake::test
