@@ -2326,8 +2326,8 @@ bool ImmutableBucketAllocator::MarkCommitted(
 
     int32_t expected = static_cast<int32_t>(BucketEntryState::PENDING);
     if (!entry->state.compare_exchange_strong(
-        expected, static_cast<int32_t>(BucketEntryState::COMMITTED),
-        std::memory_order_acq_rel, std::memory_order_acquire)) {
+            expected, static_cast<int32_t>(BucketEntryState::COMMITTED),
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
         if (expected == static_cast<int32_t>(BucketEntryState::COMMITTED)) {
             // Idempotent: a duplicate PutEnd for the same generation succeeds.
             return true;
