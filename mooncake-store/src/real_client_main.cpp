@@ -125,10 +125,6 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
 int main(int argc, char *argv[]) {
     // Go c-shared libraries may have already started threads that did not
     // inherit a signal mask from main. This executable owns signal handling.
-    if (!InstallShutdownSignalHandlers(/*include_sighup=*/true)) {
-        PLOG(ERROR) << "Failed to install client shutdown signal handlers";
-        return 1;
-    }
     ResourceTracker::DisableSignalHandling();
 
     gflags::SetVersionString(mooncake::MOONCAKE_DISPLAY_VERSION);
@@ -164,6 +160,13 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
+    // Device SDK initialization can replace signal dispositions. Install once
+    // after setup; signals during setup retain the runtime's startup behavior.
+    if (!InstallShutdownSignalHandlers(/*include_sighup=*/true)) {
+        PLOG(ERROR) << "Failed to install client shutdown signal handlers";
+        return 1;
+    }
+
     if (client_inst->start_dummy_client_monitor()) {
         LOG(FATAL) << "Failed to start dummy client monitor thread";
         return -1;
@@ -184,11 +187,18 @@ int main(int argc, char *argv[]) {
     while (!ShutdownRequested() && !server_result.hasResult()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    if (ShutdownRequested()) {
-        LOG(INFO) << "Shutdown signal received, stopping client service";
-        // Drain the RPC server before the Client destructor unmounts segments.
+    // Preserve startup errors if a shutdown signal arrived during startup.
+    if (server_result.hasResult()) {
+        auto ec = std::move(server_result).get();
         server.stop();
-        return 0;
+        client_inst.reset();
+        return ec;
     }
-    return std::move(server_result).get();
+
+    LOG(INFO) << "Shutdown signal received, stopping client service";
+    // Finish RPCs before releasing their client, and keep the server object
+    // alive while RealClient drains its other services and unmounts segments.
+    server.stop();
+    client_inst.reset();
+    return 0;
 }

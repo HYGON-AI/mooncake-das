@@ -14,6 +14,7 @@ namespace mooncake {
 // which the Go c-shared HA backends in the master process require. Returns
 // false with errno set if a sigaction call fails. A handler installed before
 // the failure stays installed.
+// An ignored SIGHUP is left ignored, preserving nohup behavior.
 bool InstallShutdownSignalHandlers(bool include_sighup = false);
 
 // True once a shutdown signal was received. Safe from any thread.

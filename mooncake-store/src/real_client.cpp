@@ -153,6 +153,21 @@ void FillLoggingResponse(HttpLoggingResponse* response) {
     response->dfs_read_trace = config.dfs_read_trace;
 }
 
+async_simple::coro::Lazy<void> KeepRpcExecutorAlive() {
+    using RpcContext = coro_rpc::coro_connection::connection_lazy_ctx<
+        coro_rpc::protocol::coro_rpc_protocol>;
+    auto *context =
+        co_await async_simple::coro::CurrentLazyLocals<RpcContext>{};
+    if (!context) co_return;  // Direct C++ calls have no RPC response.
+
+    // coro_io::post runs on the global blocking pool without retaining work
+    // on the RPC executor. Keep that executor running through YLT's response
+    // callback, not just the handler body, so server.stop() drains both.
+    auto work = asio::make_work_guard(co_await coro_io::get_current_executor());
+    context->info_->set_complete_handler(
+        [work = std::move(work)](const std::error_code &, std::size_t) {});
+}
+
 size_t DivideRoundUp(size_t value, size_t divisor) {
     return value / divisor + (value % divisor != 0);
 }
@@ -1032,12 +1047,7 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
 }
 
 RealClient::~RealClient() {
-    if (offload_rpc_server_) {
-        offload_rpc_server_->stop();
-        offload_rpc_server_.reset();
-    }
-    // Ensure resources are cleaned even if not explicitly closed
-    stop_http_server();
+    // All close paths share the same ordered teardown owner.
     // A destructor cannot propagate errors, but a teardown failure (e.g.
     // unconfirmed NoF cleanup) must still leave a trace.
     if (!tearDownAll_internal()) {
@@ -1234,6 +1244,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     }
     // Reset the teardown latch so this instance can be torn down again.
     closed_.store(false, std::memory_order_release);
+    offload_rpc_drain_ = RpcDrainGuard{};
+    storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
     this->ipc_socket_path_ = ipc_socket_path;
@@ -2113,28 +2125,12 @@ int RealClient::initAll(const std::string &protocol_,
 }
 
 tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
-    // Ensure cleanup executes once across destructor/close/signal paths
-    bool expected = false;
-    if (!closed_.compare_exchange_strong(expected, true,
-                                         std::memory_order_acq_rel)) {
-        // A previous teardown's cleanup failure must not decay into success
-        // on repeat calls: retry the idempotent cleanups and keep reporting
-        // failure until they heal.
-        if (nof_buffer_cleanup_failed_.load(std::memory_order_acquire)) {
-            const ErrorCode rc = CleanupNofRegisteredBuffers();
-            if (rc != ErrorCode::OK) {
-                return tl::unexpected(rc);
-            }
-        }
-        ErrorCode shm_rc;
-        {
-            std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
-            shm_rc = RetryQuarantinedShmsLocked();
-        }
-        if (shm_rc != ErrorCode::OK) {
-            return tl::unexpected(shm_rc);
-        }
-        return {};
+    std::lock_guard teardown_lock(teardown_mutex_);
+    // Serialize complete cleanup, including retries after a failed unregister.
+    closed_.store(true, std::memory_order_release);
+    // Stop new offload work before draining any pool it can submit to.
+    while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
+        LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
     }
 
     // Drain the prefetch pool before any resource release below. Pool jobs
@@ -2160,16 +2156,20 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
     DetachDfsPrefetchBuffers(detached_prefetch_buffers);
-    ErrorCode cleanup_error = ErrorCode::OK;
+
+    if (offload_rpc_server_) {
+        offload_rpc_server_->stop();
+        offload_rpc_server_.reset();
+    }
+    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (file_storage_) {
+        auto result = file_storage_->Shutdown();
+        if (!result) storage_shutdown_error_ = result.error();
+    }
+
+    ErrorCode cleanup_error = storage_shutdown_error_;
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
-            // Callers must quiesce in-flight requests before close. FileStorage
-            // owns a Client reference and workers that access segments.
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            file_storage_.reset();
             for (auto it = egm_segment_ptrs_.rbegin();
                  it != egm_segment_ptrs_.rend(); ++it) {
                 auto &owner = *it;
@@ -2209,6 +2209,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         // transfers that timed out may still require deferred cleanup.
         client_.reset();
     }
+    // Free staging arenas only after the last storage-owned Client/TE owner.
+    file_storage_.reset();
     if (embedded_master_) {
         embedded_master_->Stop();
         embedded_master_.reset();
@@ -2265,7 +2267,6 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     local_hostname = "";
     device_name = "";
     protocol = "";
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto shm_it = shm_contexts_.begin();
     while (shm_it != shm_contexts_.end()) {
         auto &context = shm_it->second;
@@ -6574,6 +6575,7 @@ RealClient::batch_get_into_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, int32_t device_id,
     const UUID &client_id) {
+    co_await KeepRpcExecutorAlive();
     // Hold shared_lock for the entire operation to prevent SHM from being
     // unmapped while batch_get_into_internal is using the translated buffers.
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
@@ -9714,6 +9716,12 @@ tl::expected<QueryTaskResponse, ErrorCode> RealClient::query_task(
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
 RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                                      const std::vector<int64_t> &sizes) {
+    co_await KeepRpcExecutorAlive();
+    RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+    if (!inflight.ok()) {
+        co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+
     // Run SSD I/O on a dedicated thread pool so the coro_rpc IO thread is
     // free to handle ping and other RPCs. Same heap-owned state pattern as
     // batch_get_into_dummy_helper: the lambda captures only a raw pointer.
@@ -9746,6 +9754,12 @@ RealClient::batch_get_offload_object_ranges(
     const std::vector<std::string> &keys, const std::vector<int64_t> &offsets,
     const std::vector<int64_t> &sizes,
     const std::vector<int64_t> &object_sizes) {
+    co_await KeepRpcExecutorAlive();
+    RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+    if (!inflight.ok()) {
+        co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+
     struct CallState {
         std::vector<std::string> keys;
         std::vector<int64_t> offsets;
@@ -9777,6 +9791,11 @@ RealClient::batch_get_offload_object_ranges(
 }
 
 bool RealClient::release_offload_buffer(uint64_t batch_id) {
+    RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+    if (!inflight.ok()) {
+        return false;
+    }
+
     if (!file_storage_) {
         LOG(WARNING)
             << "release_offload_buffer called but file_storage_ is null";
@@ -9788,6 +9807,11 @@ bool RealClient::release_offload_buffer(uint64_t batch_id) {
 bool RealClient::prefetch_offload_object(const std::vector<std::string> &keys,
                                          const std::vector<int64_t> &sizes,
                                          const std::string &tenant_id) {
+    RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+    if (!inflight.ok()) {
+        return false;
+    }
+
     if (!enable_ssd_prefetch_ || !prefetcher_ || !file_storage_) {
         VLOG(1) << "prefetch_offload_object called but SSD prefetch is "
                    "disabled or SSD offload is not set up";
@@ -9811,6 +9835,12 @@ bool RealClient::prefetch_offload_object(const std::vector<std::string> &keys,
 
 async_simple::coro::Lazy<tl::expected<VerifyDiskReplicaResponse, ErrorCode>>
 RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
+    co_await KeepRpcExecutorAlive();
+    RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+    if (!inflight.ok()) {
+        co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+
     if (!file_storage_) {
         LOG(ERROR) << "verify_disk_replica called but file_storage_ is null";
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
