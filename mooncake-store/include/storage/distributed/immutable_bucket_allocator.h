@@ -153,7 +153,40 @@ enum class BucketEntryState : int32_t {
  * `BucketPtr` to a local variable and resetting it after unlocking.
  */
 class ImmutableBucketAllocator final : public DfsAllocatorInterface {
+    struct BucketState;
+    using BucketPtr = std::shared_ptr<BucketState>;
+
    public:
+    // Request-local reuse only: no allocator lock survives a key operation.
+    // Checkpoint/Flush must be called with no Master key accessor held.
+    class BatchScope {
+       public:
+        explicit BatchScope(ImmutableBucketAllocator* allocator);
+        ~BatchScope();
+        BatchScope(const BatchScope&) = delete;
+        BatchScope& operator=(const BatchScope&) = delete;
+        void Checkpoint();
+        void Flush();
+
+       private:
+        friend class ImmutableBucketAllocator;
+        friend class test::ImmutableBucketAllocatorTestPeer;
+        static constexpr size_t kMaxEntries = 128;
+        struct Access {
+            std::string key;
+            DistributedFSDescriptor descriptor;
+        };
+        ImmutableBucketAllocator* allocator_;
+        BatchScope* previous_;
+        std::unordered_map<int64_t, BucketPtr> buckets_;
+        std::unordered_map<int64_t, BucketPtr> sparse_;
+        std::vector<Access> accesses_;
+        size_t operations_ = 0;
+    };
+
+    // Bounded background work; never performs filesystem or network I/O.
+    void MaintainKeyIndex();
+
     ImmutableBucketAllocator() = default;
     ~ImmutableBucketAllocator() override;
 
@@ -465,6 +498,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         int64_t bucket_id = 0;
         uint64_t capacity = 0;
         mutable std::shared_mutex mutex;
+        // Irreversible membership gate for request-local cached references.
+        std::atomic<bool> detached{false};
         std::atomic<uint64_t> append_offset{0};
         // Bytes reserved by entries that are still live (PENDING or
         // COMMITTED). A failed PutStart must Free() its PENDING entry before
@@ -507,8 +542,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::unordered_map<std::string, BucketEntry> entries;
     };
 
-    using BucketPtr = std::shared_ptr<BucketState>;
-
     struct BucketCreationReservation {
         int64_t bucket_id = -1;
     };
@@ -521,6 +554,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Copies the `BucketPtr` for `bucket_id` under `shared_lock(buckets_mutex_)`
     // and releases `buckets_mutex_` immediately.
     BucketPtr FindBucket(int64_t bucket_id) const;
+    BucketPtr FindRequestBucket(int64_t bucket_id);
+    bool UpdateAccessImmediate(const std::string& key,
+                               const DistributedFSDescriptor& descriptor);
+    static thread_local BatchScope* batch_scope_;
 
     // Serializes `bucket` into a PersistedBucketMetadata snapshot. Taken under
     // `shared_lock(bucket.mutex)`; the file write happens outside it.
@@ -670,6 +707,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // TransparentStringHash without per-node hash caching (~800MB saved at
     // 100M keys) because 1024 shards cap single-shard rehashes to ms-scale.
     class ShardedKeyIndex {
+        friend class test::ImmutableBucketAllocatorTestPeer;
+
        public:
         static constexpr size_t kShards = 1024;
         static_assert((kShards & (kShards - 1)) == 0,
@@ -682,7 +721,40 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         struct Shard {
             mutable std::shared_mutex lock;
             ShardMap map;
+            std::atomic<bool> shrink_pending{false};
         };
+
+        template <typename Apply>
+        bool EraseIfMatchesAndApply(std::string_view key, int64_t bucket_id,
+                                    Apply&& apply) {
+            // The caller holds the bucket lock; apply must not acquire LRU or
+            // any earlier-level lock, and must not perform I/O.
+            auto& shard = shards_[ShardIndex(key)];
+            std::unique_lock<std::shared_mutex> lock(shard.lock);
+            auto it = shard.map.find(key);
+            if (it == shard.map.end() || it->second != bucket_id || !apply()) {
+                return false;
+            }
+            shard.map.erase(it);
+            RequestShrink(shard);
+            return true;
+        }
+
+        void ShrinkPending() {
+            size_t processed = 0;
+            for (size_t scanned = 0; scanned < kShards && processed < 8;
+                 ++scanned) {
+                auto& shard = shards_[shrink_cursor_.fetch_add(
+                                          1, std::memory_order_relaxed) %
+                                      kShards];
+                if (!shard.shrink_pending.exchange(false,
+                                                   std::memory_order_acq_rel))
+                    continue;
+                std::unique_lock<std::shared_mutex> lock(shard.lock);
+                ShrinkBucketsIfSparse(shard.map);
+                ++processed;
+            }
+        }
 
         void Clear() {
             for (auto& shard : shards_) {
@@ -774,17 +846,25 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                         erased_any = true;
                     }
                 }
-                if (erased_any) ShrinkBucketsIfSparse(shard.map);
+                if (erased_any) RequestShrink(shard);
                 pos = end;
             }
         }
 
        private:
+        static void RequestShrink(Shard& shard) {
+            if (shard.map.bucket_count() > kShrinkMinBucketCount &&
+                shard.map.size() < shard.map.bucket_count() / 4) {
+                shard.shrink_pending.store(true, std::memory_order_release);
+            }
+        }
+
         static size_t ShardIndex(std::string_view key) noexcept {
             return TransparentStringHash{}(key) & (kShards - 1);
         }
 
         std::array<Shard, kShards> shards_;
+        std::atomic<size_t> shrink_cursor_{0};
     };
 
     void SyncBucketCountLocked() noexcept {
@@ -822,6 +902,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     mutable std::mutex lru_mutex_;
     std::list<int64_t> lru_list_;
     std::unordered_map<int64_t, std::list<int64_t>::iterator> lru_index_;
+    std::optional<int64_t> lru_scan_next_;
+    std::optional<int64_t> low_utilization_scan_next_;
     // Sealed, non-frozen, non-evicting buckets below low_utilization_threshold_.
     // Scanned from the front; newly sparse and rejected (demoted) buckets join
     // the back so rejected candidates do not starve other sparse buckets.

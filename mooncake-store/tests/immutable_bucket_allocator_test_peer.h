@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -10,6 +11,29 @@
 namespace mooncake::test {
 class ImmutableBucketAllocatorTestPeer {
    public:
+    static auto Bucket(ImmutableBucketAllocator& allocator, int64_t id) {
+        return allocator.FindRequestBucket(id);
+    }
+
+    static bool IsSparse(ImmutableBucketAllocator& allocator, int64_t id) {
+        std::lock_guard<std::mutex> lock(allocator.lru_mutex_);
+        return allocator.low_utilization_index_.contains(id);
+    }
+
+    static auto BatchSizes(const ImmutableBucketAllocator::BatchScope& scope) {
+        return std::tuple{scope.buckets_.size(), scope.accesses_.size(),
+                          scope.sparse_.size()};
+    }
+
+    static size_t IndexCapacity(ImmutableBucketAllocator& allocator,
+                                const std::string& key, size_t reserve = 0) {
+        auto& index = allocator.key_index_;
+        auto& shard = index.shards_[index.ShardIndex(key)];
+        std::unique_lock<std::shared_mutex> lock(shard.lock);
+        if (reserve) shard.map.rehash(reserve);
+        return shard.map.bucket_count();
+    }
+
     static auto PoolWaitState(ImmutableBucketAllocator& allocator) {
         std::lock_guard<std::mutex> lock(allocator.pool_mutex_);
         return std::pair{allocator.waiting_allocators_,
