@@ -1662,6 +1662,8 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
             static_cast<int32_t>(BucketEntryState::PENDING) ||
         entry.value_size != descriptor.object_size ||
         entry.reserved_size != descriptor.aligned_size ||
+        entry.key_size != key.size() ||
+        entry.entry_offset != descriptor.offset ||
         (descriptor.AllocationGeneration() != 0 &&
          entry.generation != descriptor.AllocationGeneration())) {
         return;
@@ -1674,6 +1676,18 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
         SubUsedBytes(cur_offset - entry.entry_offset);
         bucket.append_offset.store(entry.entry_offset,
                                    std::memory_order_release);
+    } else {
+        // Another reservation now sits past `entry_end`, so leave the middle
+        // hole accounted in append_offset/total_used_bytes_ until eviction.
+        static DfsLogLimiter hole_log_limiter;
+        if (auto suppressed = hole_log_limiter.ShouldLog()) {
+            LOG(WARNING) << "DFS unreserve skipped append_offset rewind due "
+                            "to trailing reservation, bucket_id="
+                         << bucket.bucket_id << ", key=" << key
+                         << ", entry_end=" << entry_end
+                         << ", append_offset=" << cur_offset
+                         << ", suppressed=" << *suppressed;
+        }
     }
     SaturatingSubAtomic(bucket.live_bytes, entry.reserved_size);
     TrackLowUtilization(bucket);
@@ -2020,32 +2034,68 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
         touched_lru_in_current = true;
     }
 
-    release_current_bucket();
-
-    if (reserved.size() + already_exists_count != requests.size()) {
-        // Roll back in reverse reservation order, holding at most one bucket
-        // lock at a time: bucket->mutex -> key_shards_[s].lock -> lru_mutex_.
-        for (auto it = reserved.rbegin(); it != reserved.rend(); ++it) {
-            BucketPtr bucket = FindBucket(it->bucket_id);
-            if (bucket && bucket.get() == it->bucket_identity.get()) {
-                std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
-                UnreserveInBucketLocked(*bucket,
-                                        requests[it->request_index].key,
-                                        results[it->request_index].descriptor);
-            }
-            results[it->request_index].success = false;
-            results[it->request_index].descriptor = DistributedFSDescriptor{};
-            if (results[it->request_index].error == ErrorCode::OK) {
-                results[it->request_index].error =
-                    ErrorCode::NO_AVAILABLE_HANDLE;
-            }
-        }
+    if (reserved.size() + already_exists_count == requests.size()) {
+        release_current_bucket();
+        // Reservations live in memory only: no metadata I/O happens on this
+        // path, which is the whole point of deferring persistence to the moment
+        // a bucket is sealed.
         return results;
     }
 
-    // Reservations live in memory only: no metadata I/O happens on this path,
-    // which is the whole point of deferring persistence to the moment a bucket
-    // is sealed.
+    // Roll back in reverse reservation order, holding at most one bucket lock
+    // at a time: bucket->mutex -> key_shards_[s].lock / lru_mutex_.
+    const auto mark_rolled_back = [&](size_t request_index) {
+        results[request_index].success = false;
+        results[request_index].descriptor = DistributedFSDescriptor{};
+        if (results[request_index].error == ErrorCode::OK) {
+            results[request_index].error = ErrorCode::NO_AVAILABLE_HANDLE;
+        }
+    };
+
+    size_t end = reserved.size();
+    if (current_bucket_lock.owns_lock() && current_bucket) {
+        // Keep holding current_bucket_lock across trailing reservations in this
+        // bucket so append_offset can rewind without racing another writer.
+        while (end > 0 &&
+               reserved[end - 1].bucket_id == current_bucket->bucket_id &&
+               reserved[end - 1].bucket_identity.get() ==
+                   current_bucket.get()) {
+            const size_t req_idx = reserved[end - 1].request_index;
+            UnreserveInBucketLocked(*current_bucket, requests[req_idx].key,
+                                    results[req_idx].descriptor);
+            mark_rolled_back(req_idx);
+            --end;
+        }
+    }
+    release_current_bucket();
+
+    while (end > 0) {
+        const int64_t group_bucket_id = reserved[end - 1].bucket_id;
+        const BucketState* group_identity =
+            reserved[end - 1].bucket_identity.get();
+        size_t start = end - 1;
+        while (start > 0 && reserved[start - 1].bucket_id == group_bucket_id &&
+               reserved[start - 1].bucket_identity.get() == group_identity) {
+            --start;
+        }
+
+        BucketPtr bucket = FindBucket(group_bucket_id);
+        if (bucket && bucket.get() == group_identity) {
+            std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+            for (size_t i = end; i > start; --i) {
+                const size_t req_idx = reserved[i - 1].request_index;
+                UnreserveInBucketLocked(*bucket, requests[req_idx].key,
+                                        results[req_idx].descriptor);
+                mark_rolled_back(req_idx);
+            }
+        } else {
+            for (size_t i = end; i > start; --i) {
+                mark_rolled_back(reserved[i - 1].request_index);
+            }
+        }
+        end = start;
+    }
+
     return results;
 }
 
