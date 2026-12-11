@@ -1,5 +1,10 @@
 #pragma once
 
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 #include "storage/distributed/immutable_bucket_allocator.h"
 
 namespace mooncake::test {
@@ -84,6 +89,47 @@ class ImmutableBucketAllocatorTestPeer {
                     std::chrono::steady_clock::time_point{};
             }
         }
+    }
+
+    struct LiveKeyBucketAudit {
+        std::unordered_map<std::string, std::vector<int64_t>> live_buckets;
+        std::vector<std::pair<int64_t, uint64_t>> non_zero_pending_buckets;
+        size_t sealed_bucket_count = 0;
+    };
+
+    static LiveKeyBucketAudit AuditLiveKeysAndPending(
+        ImmutableBucketAllocator& allocator) {
+        LiveKeyBucketAudit audit;
+        std::vector<ImmutableBucketAllocator::BucketPtr> snapshot;
+        {
+            std::shared_lock<std::shared_mutex> buckets_lock(
+                allocator.buckets_mutex_);
+            snapshot.reserve(allocator.buckets_.size());
+            for (const auto& [id, bucket] : allocator.buckets_) {
+                (void)id;
+                snapshot.push_back(bucket);
+            }
+        }
+        for (const auto& bucket : snapshot) {
+            std::shared_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+            if (bucket->sealed.load(std::memory_order_acquire)) {
+                ++audit.sealed_bucket_count;
+            }
+            const uint64_t pending =
+                bucket->pending_entries.load(std::memory_order_acquire);
+            if (pending != 0) {
+                audit.non_zero_pending_buckets.emplace_back(bucket->bucket_id,
+                                                            pending);
+            }
+            for (const auto& [key, entry] : bucket->entries) {
+                const int32_t st = entry.state.load(std::memory_order_acquire);
+                if (st == static_cast<int32_t>(BucketEntryState::PENDING) ||
+                    st == static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+                    audit.live_buckets[key].push_back(bucket->bucket_id);
+                }
+            }
+        }
+        return audit;
     }
 };
 }  // namespace mooncake::test

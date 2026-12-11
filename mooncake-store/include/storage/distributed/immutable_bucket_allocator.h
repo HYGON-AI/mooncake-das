@@ -718,6 +718,18 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
             shard.map.insert_or_assign(key, bucket_id);
         }
 
+        // Atomically claims `key` for `bucket_id` only if absent from the
+        // index. Returns std::nullopt when claimed, or the existing owner's
+        // bucket_id without overwriting when already present.
+        std::optional<int64_t> TryClaim(std::string_view key,
+                                        int64_t bucket_id) {
+            auto& shard = shards_[ShardIndex(key)];
+            std::unique_lock<std::shared_mutex> lock(shard.lock);
+            auto [it, inserted] = shard.map.try_emplace(key, bucket_id);
+            if (inserted) return std::nullopt;
+            return it->second;
+        }
+
         bool EraseIfMatches(std::string_view key, int64_t bucket_id) {
             auto& shard = shards_[ShardIndex(key)];
             std::unique_lock<std::shared_mutex> lock(shard.lock);

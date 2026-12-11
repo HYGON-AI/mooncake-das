@@ -1600,18 +1600,23 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
         IsLiveInt(existing_it->second.state.load(std::memory_order_acquire))) {
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
-    if (auto existing_bucket = key_index_.FindBucket(key);
-        existing_bucket && *existing_bucket != bucket.bucket_id) {
-        return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
-    }
 
     const uint64_t gen =
         next_generation_.fetch_add(1, std::memory_order_relaxed);
     std::unordered_map<std::string, BucketEntry>::iterator entry_it;
-    if (existing_it != bucket.entries.end()) {
+    const bool reusing_tombstone = existing_it != bucket.entries.end();
+    if (reusing_tombstone) {
+        // Reused TOMBSTONE slots already own a stable node string in
+        // `bucket.entries`; atomically claim the index slot before mutating
+        // entry metadata, tombstones, offsets, or byte counters.
+        if (const auto claimed = key_index_.TryClaim(
+                std::string_view(existing_it->first), bucket.bucket_id);
+            claimed.has_value()) {
+            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+        entry_it = existing_it;
         // Reuse the existing TOMBSTONE slot in place so BucketEntry's atomic
         // state is never moved or copy-assigned.
-        entry_it = existing_it;
         entry_it->second.entry_offset = layout->offset;
         entry_it->second.key_size = key.size();
         entry_it->second.value_size = size;
@@ -1627,6 +1632,12 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
                                     layout->aligned_size, gen,
                                     BucketEntryState::PENDING)
                        .first;
+        if (const auto claimed = key_index_.TryClaim(
+                std::string_view(entry_it->first), bucket.bucket_id);
+            claimed.has_value()) {
+            bucket.entries.erase(entry_it);
+            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
     }
 
     AddUsedBytes(layout->end() - cur_offset);
@@ -1634,8 +1645,6 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
     bucket.live_bytes.fetch_add(layout->aligned_size,
                                 std::memory_order_relaxed);
     bucket.pending_entries.fetch_add(1, std::memory_order_acq_rel);
-    key_index_.InsertOrAssign(std::string_view(entry_it->first),
-                              bucket.bucket_id);
 
     MarkMetaDirty(bucket);
 
@@ -1649,8 +1658,12 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     auto entry_it = bucket.entries.find(key);
     if (entry_it == bucket.entries.end()) return;
     const auto& entry = entry_it->second;
-    if (entry.value_size != descriptor.object_size ||
-        entry.reserved_size != descriptor.aligned_size) {
+    if (entry.state.load(std::memory_order_acquire) !=
+            static_cast<int32_t>(BucketEntryState::PENDING) ||
+        entry.value_size != descriptor.object_size ||
+        entry.reserved_size != descriptor.aligned_size ||
+        (descriptor.AllocationGeneration() != 0 &&
+         entry.generation != descriptor.AllocationGeneration())) {
         return;
     }
 
@@ -1670,8 +1683,10 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     MarkMetaDirty(bucket);
 
     // Must remove from key_index_ before erasing from bucket.entries so the
-    // non-owning std::string_view key never dangles.
-    key_index_.EraseIfMatches(key, bucket.bucket_id);
+    // non-owning std::string_view key never dangles. `TryClaim` ensures
+    // key_index_ only points to this node when mapped to `bucket.bucket_id`.
+    key_index_.EraseIfMatches(std::string_view(entry_it->first),
+                              bucket.bucket_id);
     bucket.entries.erase(entry_it);
 }
 
