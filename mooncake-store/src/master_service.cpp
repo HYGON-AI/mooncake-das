@@ -5284,8 +5284,9 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
             if (!accessor.Exists()) {
                 VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
             } else {
-                results[i] = ReadReplicaList(normalized_tenant, keys[i],
-                                             accessor.Get(), follow_ups, policy);
+                results[i] =
+                    ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
+                                    follow_ups, policy);
             }
         }
         batch_scope.Checkpoint();

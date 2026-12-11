@@ -4161,8 +4161,7 @@ TEST(ImmutableBucketAllocatorTest,
         if (i % 2 == 0) {
             keys.push_back("ck_" + std::to_string(i));
         } else {
-            keys.push_back("concurrent_rollover_long_key_" +
-                           std::to_string(i));
+            keys.push_back("concurrent_rollover_long_key_" + std::to_string(i));
         }
     }
 
@@ -4282,9 +4281,10 @@ TEST(ImmutableBucketAllocatorTest,
         }
     }
 
-    // Every sealed bucket must be selectable and evictable (pending_entries == 0).
-    // Check `bucket_id() < 0` rather than `Empty()` because a bucket whose
-    // entries were all freed has 0 live candidates while still needing eviction.
+    // Every sealed bucket must be selectable and evictable (pending_entries ==
+    // 0). Check `bucket_id() < 0` rather than `Empty()` because a bucket whose
+    // entries were all freed has 0 live candidates while still needing
+    // eviction.
     size_t drained_sealed = 0;
     for (size_t attempt = 0; attempt < 32; ++attempt) {
         auto pending = alloc.PrepareEvictionForAllocationFailure();
@@ -4295,7 +4295,8 @@ TEST(ImmutableBucketAllocatorTest,
     EXPECT_GE(drained_sealed, audit.sealed_bucket_count);
     EXPECT_LE(alloc.GetBucketCount(), 1u);
 
-    // Free any remaining live entries and confirm key_index_ is completely clean.
+    // Free any remaining live entries and confirm key_index_ is completely
+    // clean.
     for (size_t i = 0; i < kKeyCount; ++i) {
         std::optional<DistributedFSDescriptor> rem;
         {
