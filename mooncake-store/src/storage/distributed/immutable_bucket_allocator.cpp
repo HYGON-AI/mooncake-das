@@ -3138,13 +3138,11 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
 
     BucketPtr victim;
     constexpr size_t kCandidateChunk = 64;
-    constexpr size_t kMaintenanceScanBudget = 256;
     size_t remaining;
     {
         std::lock_guard<std::mutex> lock(lru_mutex_);
         remaining = use_low_utilization_index ? low_utilization_buckets_.size()
                                               : lru_list_.size();
-        if (!force_one) remaining = std::min(remaining, kMaintenanceScanBudget);
     }
     while (!victim && remaining > 0) {
         std::vector<int64_t> candidate_ids;
