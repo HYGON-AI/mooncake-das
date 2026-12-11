@@ -341,6 +341,11 @@ FileStorage::~FileStorage() {
 tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     std::lock_guard lock(shutdown_mutex_);
     LOG(INFO) << "Shutdown FileStorage...";
+    {
+        std::lock_guard snapshot_lock(dfs_snapshot_mutex_);
+        dfs_heartbeat_running_ = false;
+    }
+    dfs_snapshot_cv_.notify_all();
     heartbeat_running_ = false;
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
@@ -349,9 +354,15 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     if (client_buffer_gc_thread_.joinable()) {
         client_buffer_gc_thread_.join();
     }
-    dfs_heartbeat_running_ = false;
     if (dfs_heartbeat_thread_.joinable()) {
         dfs_heartbeat_thread_.join();
+    }
+    // Stop accepting snapshots before stopping maintenance. Stop joins the
+    // active callback before any Client or backend resources are released.
+    dfs_snapshot_worker_.Stop();
+    {
+        std::lock_guard snapshot_lock(dfs_snapshot_mutex_);
+        pending_dfs_snapshot_.reset();
     }
     // A metadata rescan can still be reading through the storage backend.
     if (rescan_future_.valid()) rescan_future_.wait();
@@ -460,6 +471,7 @@ std::string FileStorage::UnifiedBufferDiagnostics() const {
 tl::expected<void, ErrorCode> FileStorage::InitDfs() {
     dfs_heartbeat_interval_seconds_.store(30, std::memory_order_release);
     LOG(INFO) << "DFS storage mode enabled; starting DFS heartbeat thread";
+    dfs_snapshot_worker_.Start();
     dfs_heartbeat_running_.store(true);
     dfs_heartbeat_thread_ =
         std::thread(&FileStorage::DfsHeartbeatThreadFunc, this);
@@ -1853,13 +1865,74 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
     return result;
 }
 
-void FileStorage::DfsHeartbeatThreadFunc() {
-    const auto initial_delay_seconds = generate_uuid().first % 6;
-    for (uint64_t elapsed = 0;
-         elapsed < initial_delay_seconds && dfs_heartbeat_running_.load();
-         ++elapsed) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+void FileStorage::SubmitDfsSnapshot(DfsBucketSnapshotResponse snapshot) {
+    {
+        std::lock_guard lock(dfs_snapshot_mutex_);
+        // One pending snapshot is enough: a full snapshot supersedes all
+        // earlier lists. The cursor only advances after processing succeeds,
+        // so unchanged replies cannot replace an unprocessed newer list.
+        pending_dfs_snapshot_ = std::move(snapshot);
     }
+    dfs_snapshot_worker_.Schedule();
+}
+
+void FileStorage::ProcessDfsSnapshot() {
+    std::optional<DfsBucketSnapshotResponse> snapshot;
+    {
+        std::lock_guard lock(dfs_snapshot_mutex_);
+        snapshot.swap(pending_dfs_snapshot_);
+    }
+    if (!snapshot || !distributed_backend_) return;
+
+    // Keep the epoch guard through cleanup: bucket IDs can be reused after
+    // a Master restart. Never apply an old list to a different generation.
+    auto epoch_guard =
+        distributed_backend_->AcquireBucketEpoch(snapshot->epoch);
+    if (!epoch_guard) {
+        LOG(WARNING) << "Ignoring DFS snapshot from an unavailable "
+                        "or superseded Master epoch: "
+                     << epoch_guard.error();
+        return;
+    }
+    client_->SetDfsBatchTimeoutFixedMs(snapshot->batch_timeout_fixed_ms);
+    const uint32_t heartbeat_interval =
+        std::max<uint32_t>(snapshot->heartbeat_interval_seconds, 1);
+    const uint32_t previous_interval = dfs_heartbeat_interval_seconds_.exchange(
+        heartbeat_interval, std::memory_order_acq_rel);
+    if (previous_interval != heartbeat_interval) {
+        LOG(INFO) << "Updated DFS heartbeat interval from "
+                  << previous_interval << "s to " << heartbeat_interval << "s";
+    }
+    if (!snapshot->unchanged) {
+        auto result =
+            distributed_backend_->CleanupStaleBucketFds(snapshot->bucket_ids);
+        if (!result) {
+            LOG(WARNING) << "DFS FD cleanup failed: " << result.error();
+            return;
+        }
+        if (*result > 0) {
+            LOG(INFO) << "DFS FD cleanup removed " << *result
+                      << " stale bucket handles";
+        }
+    }
+    {
+        std::lock_guard lock(dfs_snapshot_mutex_);
+        dfs_snapshot_epoch_ = snapshot->epoch;
+        dfs_snapshot_version_ = snapshot->version;
+    }
+    dfs_snapshot_cv_.notify_all();
+}
+
+void FileStorage::DfsHeartbeatThreadFunc() {
+    // All filesystem access and epoch confirmation runs on the maintenance
+    // worker. Never hold the snapshot mutex across an RPC or backend call.
+    auto wait_for_stop = [this](std::chrono::seconds delay) {
+        std::unique_lock lock(dfs_snapshot_mutex_);
+        return dfs_snapshot_cv_.wait_for(
+            lock, delay, [this] { return !dfs_heartbeat_running_.load(); });
+    };
+    const auto initial_delay_seconds = generate_uuid().first % 6;
+    if (wait_for_stop(std::chrono::seconds(initial_delay_seconds))) return;
 
     LOG(INFO) << "Starting DFS heartbeat thread with interval="
               << dfs_heartbeat_interval_seconds_.load(
@@ -1867,56 +1940,24 @@ void FileStorage::DfsHeartbeatThreadFunc() {
               << "s";
     while (dfs_heartbeat_running_.load()) {
         if (distributed_backend_) {
-            auto snapshot = client_->GetDfsBucketSnapshot(
-                dfs_snapshot_epoch_, dfs_snapshot_version_);
+            UUID epoch;
+            uint64_t version;
+            {
+                std::lock_guard lock(dfs_snapshot_mutex_);
+                epoch = dfs_snapshot_epoch_;
+                version = dfs_snapshot_version_;
+            }
+            auto snapshot = client_->GetDfsBucketSnapshot(epoch, version);
             if (!snapshot) {
                 LOG(WARNING) << "DFS bucket snapshot request failed: "
                              << snapshot.error();
-            } else {
-                auto epoch_guard =
-                    distributed_backend_->AcquireBucketEpoch(snapshot->epoch);
-                if (!epoch_guard) {
-                    LOG(WARNING) << "Ignoring DFS snapshot from an unavailable "
-                                    "or superseded Master epoch: "
-                                 << epoch_guard.error();
-                } else {
-                    client_->SetDfsBatchTimeoutFixedMs(
-                        snapshot->batch_timeout_fixed_ms);
-                    const uint32_t heartbeat_interval = std::max<uint32_t>(
-                        snapshot->heartbeat_interval_seconds, 1);
-                    const uint32_t previous_interval =
-                        dfs_heartbeat_interval_seconds_.exchange(
-                            heartbeat_interval, std::memory_order_acq_rel);
-                    if (previous_interval != heartbeat_interval) {
-                        LOG(INFO) << "Updated DFS heartbeat interval from "
-                                  << previous_interval << "s to "
-                                  << heartbeat_interval << "s";
-                    }
-                    if (!snapshot->unchanged) {
-                        dfs_snapshot_epoch_ = snapshot->epoch;
-                        dfs_snapshot_version_ = snapshot->version;
-                        auto result =
-                            distributed_backend_->CleanupStaleBucketFds(
-                                snapshot->bucket_ids);
-                        if (!result) {
-                            LOG(WARNING)
-                                << "DFS FD cleanup failed: " << result.error();
-                        } else if (*result > 0) {
-                            LOG(INFO) << "DFS FD cleanup removed " << *result
-                                      << " stale bucket handles";
-                        }
-                    }
-                }
+            } else if (dfs_heartbeat_running_.load()) {
+                SubmitDfsSnapshot(std::move(*snapshot));
             }
         }
-        const uint32_t heartbeat_interval = std::max<uint32_t>(
-            dfs_heartbeat_interval_seconds_.load(std::memory_order_acquire), 1);
-        for (uint32_t elapsed = 0;
-             elapsed < heartbeat_interval &&
-             dfs_heartbeat_running_.load();
-             ++elapsed) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        const auto interval = std::chrono::seconds(std::max<uint32_t>(
+            dfs_heartbeat_interval_seconds_.load(std::memory_order_acquire), 1));
+        if (wait_for_stop(interval)) return;
     }
 }
 

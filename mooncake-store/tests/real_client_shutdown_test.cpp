@@ -6,11 +6,14 @@
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 
 #include "file_storage.h"
 #include "real_client.h"
+#include "storage/distributed/dfs_root_identity.h"
+#include "storage/distributed/distributed_storage_backend.h"
 #include "test_server_helpers.h"
 
 namespace mooncake {
@@ -44,6 +47,34 @@ class FileStorageShutdownTestPeer {
     }
     static void SetRescan(FileStorage& storage, std::future<void> future) {
         storage.rescan_future_ = std::move(future);
+    }
+    static void StartSnapshots(
+        FileStorage& storage,
+        std::shared_ptr<DistributedStorageBackend> backend) {
+        storage.distributed_backend_ = std::move(backend);
+        storage.dfs_snapshot_worker_.Start();
+    }
+    static void Submit(FileStorage& storage, DfsBucketSnapshotResponse snapshot) {
+        storage.SubmitDfsSnapshot(std::move(snapshot));
+    }
+    static uint64_t AppliedVersion(FileStorage& storage) {
+        std::lock_guard lock(storage.dfs_snapshot_mutex_);
+        return storage.dfs_snapshot_version_;
+    }
+    static uint64_t PendingVersion(FileStorage& storage) {
+        std::lock_guard lock(storage.dfs_snapshot_mutex_);
+        return storage.pending_dfs_snapshot_
+                   ? storage.pending_dfs_snapshot_->version
+                   : 0;
+    }
+    static bool WaitForVersion(FileStorage& storage, uint64_t version) {
+        std::unique_lock lock(storage.dfs_snapshot_mutex_);
+        return storage.dfs_snapshot_cv_.wait_for(
+            lock, std::chrono::seconds(5),
+            [&] { return storage.dfs_snapshot_version_ == version; });
+    }
+    static void StopSnapshots(FileStorage& storage) {
+        storage.dfs_snapshot_worker_.Stop();
     }
 };
 class RealClientShutdownTestPeer {
@@ -90,6 +121,35 @@ class RealClientShutdownTest : public ::testing::Test {
         master.Stop();
         std::filesystem::remove_all(path);
     }
+    std::shared_ptr<DistributedStorageBackend> MakeDfsBackend() {
+        const auto identity =
+            SerializeDfsRootIdentity("snapshot_shutdown_test", UUID{1, 2});
+        std::ofstream(path / kDfsRootIdentityFileName) << identity;
+        DfsOptions options;
+        options.storage_backend_type = StorageBackendType::kDistributed;
+        options.distributed_storage_config.fsdir = path.string();
+        options.distributed_storage_config.fs_adapter_type = "posix";
+        options.distributed_storage_config.allocator_type =
+            DfsAllocatorType::BUCKET;
+        options.local_buffer_size = 1024 * 1024;
+        options.unified_buffer_size = 0;
+        auto created = CreateStorageBackend(options.BuildFileStorageConfig(),
+                                           identity);
+        if (!created) return nullptr;
+        auto backend =
+            std::dynamic_pointer_cast<DistributedStorageBackend>(*created);
+        if (!backend || !backend->Init()) return nullptr;
+        if (!backend->UpdateDfsRootBinding({identity, {9, 1}})) return nullptr;
+        return backend;
+    }
+    static DfsBucketSnapshotResponse Snapshot(uint64_t version) {
+        DfsBucketSnapshotResponse snapshot;
+        snapshot.epoch = {9, 1};
+        snapshot.version = version;
+        snapshot.heartbeat_interval_seconds = 1;
+        snapshot.batch_timeout_fixed_ms = version;
+        return snapshot;
+    }
     testing::InProcMaster master;
     std::shared_ptr<RealClient> client;
     std::filesystem::path path;
@@ -127,6 +187,94 @@ TEST_F(RealClientShutdownTest, ConcurrentCloseWaitsForStorageRescan) {
     EXPECT_EQ(second.get(), 0);
     EXPECT_EQ(first_status, std::future_status::timeout);
     EXPECT_EQ(second_status, std::future_status::timeout);
+}
+
+TEST_F(RealClientShutdownTest, BlockedEpochConfirmationDoesNotBlockNewSnapshots) {
+    auto backend = MakeDfsBackend();
+    ASSERT_NE(backend, nullptr);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    backend->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        entered.set_value();
+        released.wait();
+        return UUID{9, 1};
+    });
+    auto& storage = *client->file_storage_;
+    FileStorageShutdownTestPeer::StartSnapshots(storage, backend);
+    FileStorageShutdownTestPeer::Submit(storage, Snapshot(1));
+    const auto started = entered.get_future().wait_for(5s);
+    if (started != std::future_status::ready) {
+        release.set_value();
+        FileStorageShutdownTestPeer::StopSnapshots(storage);
+        FAIL() << "Snapshot did not reach epoch confirmation";
+    }
+    auto submit = std::async(std::launch::async, [&] {
+        FileStorageShutdownTestPeer::Submit(storage, Snapshot(2));
+        FileStorageShutdownTestPeer::Submit(storage, Snapshot(3));
+        return FileStorageShutdownTestPeer::PendingVersion(storage) == 3 &&
+               FileStorageShutdownTestPeer::AppliedVersion(storage) == 0;
+    });
+    const auto status = submit.wait_for(100ms);
+    release.set_value();  // Release even when submission unexpectedly blocks.
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(submit.get());
+    EXPECT_TRUE(FileStorageShutdownTestPeer::WaitForVersion(storage, 3));
+    FileStorageShutdownTestPeer::StopSnapshots(storage);
+    EXPECT_EQ(client->client_->GetDfsBatchTimeoutFixedMs(), 3u);
+}
+
+TEST_F(RealClientShutdownTest, FailedEpochConfirmationDoesNotAdvanceSnapshotCursor) {
+    auto backend = MakeDfsBackend();
+    ASSERT_NE(backend, nullptr);
+    std::promise<void> entered;
+    backend->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        entered.set_value();
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    });
+    auto& storage = *client->file_storage_;
+    FileStorageShutdownTestPeer::StartSnapshots(storage, backend);
+    FileStorageShutdownTestPeer::Submit(storage, Snapshot(1));
+    EXPECT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+    FileStorageShutdownTestPeer::StopSnapshots(storage);
+    EXPECT_EQ(FileStorageShutdownTestPeer::AppliedVersion(storage), 0u);
+
+    backend->SetMasterEpochProvider([]() -> tl::expected<UUID, ErrorCode> {
+        return UUID{9, 1};
+    });
+    // The previous transient failure is cached for one second by the backend.
+    std::this_thread::sleep_for(1100ms);
+    FileStorageShutdownTestPeer::StartSnapshots(storage, backend);
+    FileStorageShutdownTestPeer::Submit(storage, Snapshot(1));
+    EXPECT_TRUE(FileStorageShutdownTestPeer::WaitForVersion(storage, 1));
+    FileStorageShutdownTestPeer::StopSnapshots(storage);
+}
+
+TEST_F(RealClientShutdownTest, CloseWaitsForActiveSnapshotBeforeReleasingStorage) {
+    auto backend = MakeDfsBackend();
+    ASSERT_NE(backend, nullptr);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    backend->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        entered.set_value();
+        released.wait();
+        return UUID{9, 1};
+    });
+    FileStorageShutdownTestPeer::StartSnapshots(*client->file_storage_, backend);
+    FileStorageShutdownTestPeer::Submit(*client->file_storage_, Snapshot(1));
+    if (entered.get_future().wait_for(5s) != std::future_status::ready) {
+        release.set_value();
+        FileStorageShutdownTestPeer::StopSnapshots(*client->file_storage_);
+        FAIL() << "Snapshot did not reach epoch confirmation";
+    }
+    auto closed =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    const auto status = closed.wait_for(100ms);
+    release.set_value();
+    EXPECT_EQ(closed.get(), 0);
+    EXPECT_EQ(status, std::future_status::timeout);
+    EXPECT_EQ(client->file_storage_, nullptr);
 }
 
 #ifdef MOONCAKE_TEST_WRAP_UNREGISTER
