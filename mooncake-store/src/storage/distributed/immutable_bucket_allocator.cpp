@@ -116,6 +116,76 @@ std::optional<int64_t> ParseBucketFileName(const std::string& name,
 
 }  // namespace
 
+thread_local ImmutableBucketAllocator::BatchScope*
+    ImmutableBucketAllocator::batch_scope_ = nullptr;
+
+ImmutableBucketAllocator::BatchScope::BatchScope(
+    ImmutableBucketAllocator* allocator)
+    : allocator_(allocator), previous_(batch_scope_) {
+    batch_scope_ = this;
+}
+
+ImmutableBucketAllocator::BatchScope::~BatchScope() {
+    try {
+        Flush();
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "DFS batch maintenance failed: " << error.what();
+    }
+    batch_scope_ = previous_;
+}
+
+void ImmutableBucketAllocator::BatchScope::Checkpoint() {
+    if (++operations_ >= kMaxEntries || accesses_.size() >= kMaxEntries ||
+        buckets_.size() >= kMaxEntries || sparse_.size() >= kMaxEntries) {
+        Flush();
+    }
+}
+
+void ImmutableBucketAllocator::BatchScope::Flush() {
+    if (allocator_ && allocator_->IsInitialized()) {
+        // Keep the observed request order between buckets. Failed stale
+        // representatives do not suppress later valid accesses to that bucket.
+        std::unordered_set<int64_t> touched;
+        touched.reserve(accesses_.size());
+        for (const auto& access : accesses_) {
+            const auto id = access.descriptor.shard_idx;
+            if (!touched.contains(id) && allocator_->UpdateAccessImmediate(
+                                             access.key, access.descriptor)) {
+                touched.insert(id);
+            }
+        }
+        for (const auto& [id, bucket] : sparse_) {
+            (void)id;
+            if (!bucket->detached.load(std::memory_order_acquire))
+                allocator_->TrackLowUtilization(*bucket);
+        }
+    }
+    accesses_.clear();
+    sparse_.clear();
+    buckets_.clear();
+    operations_ = 0;
+}
+
+void ImmutableBucketAllocator::MaintainKeyIndex() {
+    if (IsInitialized()) key_index_.ShrinkPending();
+}
+
+ImmutableBucketAllocator::BucketPtr ImmutableBucketAllocator::FindRequestBucket(
+    int64_t bucket_id) {
+    auto* scope = batch_scope_;
+    if (!scope || scope->allocator_ != this) return FindBucket(bucket_id);
+    const auto cached = scope->buckets_.find(bucket_id);
+    if (cached != scope->buckets_.end()) {
+        if (!cached->second->detached.load(std::memory_order_acquire))
+            return cached->second;
+        scope->buckets_.erase(cached);
+    }
+    auto bucket = FindBucket(bucket_id);
+    if (bucket && scope->buckets_.size() < BatchScope::kMaxEntries)
+        scope->buckets_.emplace(bucket_id, bucket);
+    return bucket;
+}
+
 ImmutableBucketAllocator::PendingEviction::~PendingEviction() {
     // An unresolved transaction must not leave the bucket frozen forever.
     // Note: `owner_` must still be set when AbortEviction is entered, because
@@ -509,6 +579,10 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         ready_bucket_ids_.clear();
         retired_delete_queue.swap(delete_queue_);
         key_index_.SwapOut(retired_key_shards);
+        for (const auto& [id, bucket] : buckets_) {
+            (void)id;
+            bucket->detached.store(true, std::memory_order_release);
+        }
         retired_buckets.swap(buckets_);
         SyncBucketCountLocked();
         PublishBucketIdSnapshotLocked();
@@ -808,6 +882,7 @@ void ImmutableBucketAllocator::RollbackBucketPublicationLocked(
         std::unique_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
         auto it = buckets_.find(bucket_id);
         if (it != buckets_.end() && it->second == bucket) {
+            it->second->detached.store(true, std::memory_order_release);
             erased = std::move(it->second);
             buckets_.erase(it);
             SyncBucketCountLocked();
@@ -823,6 +898,7 @@ void ImmutableBucketAllocator::RollbackBucketPublicationLocked(
 bool ImmutableBucketAllocator::BucketHasSpaceLocked(
     const BucketState& bucket, uint64_t required,
     uint64_t allocation_alignment) const {
+    if (bucket.detached.load(std::memory_order_acquire)) return false;
     const uint64_t alignment =
         allocation_alignment == 0 ? alignment_ : allocation_alignment;
     auto entry_start = CheckedAlignUp(
@@ -905,6 +981,7 @@ std::vector<int64_t> ImmutableBucketAllocator::DetachReadyBucketsLocked() {
             bucket_ids.push_back(bucket_id);
             SubUsedBytes(
                 it->second->append_offset.load(std::memory_order_relaxed));
+            it->second->detached.store(true, std::memory_order_release);
             erased_buckets.push_back(std::move(it->second));
             buckets_.erase(it);
         }
@@ -1628,7 +1705,8 @@ void ImmutableBucketAllocator::TouchLru(int64_t bucket_id, int64_t now_ns,
 void ImmutableBucketAllocator::TouchLruLocked(int64_t bucket_id, int64_t now_ns,
                                               const BucketState* bucket) {
     if (bucket != nullptr &&
-        (bucket->frozen.load(std::memory_order_acquire) ||
+        (bucket->detached.load(std::memory_order_acquire) ||
+         bucket->frozen.load(std::memory_order_acquire) ||
          bucket->evicting.load(std::memory_order_acquire))) {
         return;
     }
@@ -1676,6 +1754,7 @@ void ImmutableBucketAllocator::TrackLowUtilization(const BucketState& bucket,
     if (low_utilization_threshold_ <= 0.0 ||
         low_utilization_threshold_ >= 1.0 ||
         !bucket.sealed.load(std::memory_order_acquire) ||
+        bucket.detached.load(std::memory_order_acquire) ||
         bucket.evicting.load(std::memory_order_acquire) ||
         bucket.frozen.load(std::memory_order_acquire) ||
         !IsLowUtilization(bucket, low_utilization_threshold_)) {
@@ -1688,6 +1767,7 @@ void ImmutableBucketAllocator::TrackLowUtilization(const BucketState& bucket,
 void ImmutableBucketAllocator::TrackLowUtilizationLocked(
     const BucketState& bucket, bool front) {
     if (!bucket.sealed.load(std::memory_order_acquire) ||
+        bucket.detached.load(std::memory_order_acquire) ||
         bucket.evicting.load(std::memory_order_acquire) ||
         bucket.frozen.load(std::memory_order_acquire) ||
         !IsLowUtilization(bucket, low_utilization_threshold_)) {
@@ -2225,7 +2305,7 @@ bool ImmutableBucketAllocator::MarkCommitted(
     }
 
     const int64_t bucket_id = static_cast<int64_t>(descriptor.shard_idx);
-    BucketPtr bucket = FindBucket(bucket_id);
+    BucketPtr bucket = FindRequestBucket(bucket_id);
     if (!bucket) {
         LOG(ERROR) << "DFS entry match failed: reason=bucket_not_found"
                    << ", key=" << key << ", bucket_id=" << descriptor.shard_idx
@@ -2234,7 +2314,8 @@ bool ImmutableBucketAllocator::MarkCommitted(
     }
 
     std::shared_lock<std::shared_mutex> bucket_lock(bucket->mutex);
-    if (bucket->evicting.load(std::memory_order_acquire)) {
+    if (bucket->detached.load(std::memory_order_acquire) ||
+        bucket->evicting.load(std::memory_order_acquire)) {
         LOG(ERROR) << "DFS commit rejected: reason=bucket_evicting"
                    << ", key=" << key << ", bucket_id=" << descriptor.shard_idx;
         return false;
@@ -2276,38 +2357,53 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     }
 
     const int64_t bucket_id = static_cast<int64_t>(descriptor.shard_idx);
-    BucketPtr bucket = FindBucket(bucket_id);
+    BucketPtr bucket = FindRequestBucket(bucket_id);
     if (!bucket) return;
 
     std::shared_lock<std::shared_mutex> bucket_lock(bucket->mutex);
-    if (bucket->evicting.load(std::memory_order_acquire)) return;
+    if (bucket->detached.load(std::memory_order_acquire) ||
+        bucket->evicting.load(std::memory_order_acquire))
+        return;
 
     auto* entry = FindMatchingEntryInBucketLocked(*bucket, key, descriptor,
-                                                  /*verify_key_index=*/true);
+                                                  /*verify_key_index=*/false);
     if (entry == nullptr) {
         // Stale Free from a superseded generation: ignore it so it cannot
         // drop the allocation that replaced it.
         return;
     }
 
-    int32_t cur_state = entry->state.load(std::memory_order_acquire);
-    while (IsLiveInt(cur_state)) {
-        if (entry->state.compare_exchange_weak(
-                cur_state, static_cast<int32_t>(BucketEntryState::TOMBSTONE),
-                std::memory_order_acq_rel, std::memory_order_acquire)) {
-            // Buckets are append-only, so freeing leaves a tombstone rather
-            // than reclaiming the middle of the file. Space comes back only
-            // when the whole bucket is evicted.
-            if (cur_state == static_cast<int32_t>(BucketEntryState::PENDING)) {
-                SaturatingSubAtomic(bucket->pending_entries, uint64_t{1});
+    const bool freed = key_index_.EraseIfMatchesAndApply(key, bucket_id, [&] {
+        int32_t cur_state = entry->state.load(std::memory_order_acquire);
+        while (IsLiveInt(cur_state)) {
+            if (entry->state.compare_exchange_weak(
+                    cur_state,
+                    static_cast<int32_t>(BucketEntryState::TOMBSTONE),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                if (cur_state ==
+                    static_cast<int32_t>(BucketEntryState::PENDING)) {
+                    SaturatingSubAtomic(bucket->pending_entries, uint64_t{1});
+                }
+                bucket->tombstones.fetch_add(1, std::memory_order_relaxed);
+                SaturatingSubAtomic(bucket->live_bytes, entry->reserved_size);
+                MarkMetaDirty(*bucket);
+                return true;
             }
-            bucket->tombstones.fetch_add(1, std::memory_order_relaxed);
-            SaturatingSubAtomic(bucket->live_bytes, entry->reserved_size);
-            TrackLowUtilization(*bucket);
-            key_index_.EraseIfMatches(key, bucket->bucket_id);
-            MarkMetaDirty(*bucket);
-            return;
         }
+        return false;
+    });
+    if (!freed) return;
+    auto* scope = batch_scope_;
+    if (scope && scope->allocator_ == this &&
+        scope->sparse_.size() < BatchScope::kMaxEntries) {
+        // Active/high-utilization buckets never needed LRU maintenance. Keep
+        // that fast path free of request-context allocations as well.
+        if (bucket->sealed.load(std::memory_order_acquire) &&
+            IsLowUtilization(*bucket, low_utilization_threshold_)) {
+            scope->sparse_.try_emplace(bucket_id, bucket);
+        }
+    } else {
+        TrackLowUtilization(*bucket);
     }
 }
 
@@ -2453,47 +2549,50 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
 
 void ImmutableBucketAllocator::UpdateAccess(
     const std::string& key, const DistributedFSDescriptor& descriptor) {
-    if (!initialized_.load(std::memory_order_acquire)) return;
-    if (descriptor.shard_idx < 0) return;
-
-    const int64_t bucket_id = static_cast<int64_t>(descriptor.shard_idx);
-    // Hot path: active bucket is never evicted and stays warm.
-    if (bucket_id == active_bucket_id_.load(std::memory_order_relaxed)) return;
-
-    BucketPtr bucket = FindBucket(bucket_id);
-    if (!bucket) return;
-    if (bucket->frozen.load(std::memory_order_acquire) ||
-        bucket->evicting.load(std::memory_order_acquire)) {
+    if (!IsInitialized() || descriptor.shard_idx < 0 ||
+        descriptor.shard_idx ==
+            active_bucket_id_.load(std::memory_order_relaxed))
+        return;
+    auto* scope = batch_scope_;
+    if (scope && scope->allocator_ == this &&
+        scope->accesses_.size() < BatchScope::kMaxEntries) {
+        scope->accesses_.push_back({key, descriptor});
         return;
     }
+    UpdateAccessImmediate(key, descriptor);
+}
 
+bool ImmutableBucketAllocator::UpdateAccessImmediate(
+    const std::string& key, const DistributedFSDescriptor& descriptor) {
+    if (!IsInitialized() || descriptor.shard_idx < 0) return true;
+    const int64_t bucket_id = descriptor.shard_idx;
+    if (bucket_id == active_bucket_id_.load(std::memory_order_relaxed))
+        return true;
+    auto bucket = FindRequestBucket(bucket_id);
+    if (!bucket) return false;
     const int64_t now_ns = CurrentTimeNs();
     constexpr int64_t kLruTouchIntervalNs = 1'000'000'000LL;
     int64_t prev_touch =
         bucket->last_lru_touch_ns.load(std::memory_order_relaxed);
-    if (prev_touch != 0 && now_ns - prev_touch < kLruTouchIntervalNs) {
-        return;
-    }
-    if (!bucket->last_lru_touch_ns.compare_exchange_strong(
-            prev_touch, now_ns, std::memory_order_acq_rel,
-            std::memory_order_relaxed)) {
-        return;
-    }
-
+    if (prev_touch != 0 && now_ns - prev_touch < kLruTouchIntervalNs)
+        return true;
     {
-        std::shared_lock<std::shared_mutex> bucket_lock(bucket->mutex);
-        if (bucket->frozen.load(std::memory_order_acquire) ||
-            bucket->evicting.load(std::memory_order_acquire)) {
-            return;
-        }
-        auto* entry = FindMatchingEntryInBucketLocked(
-            *bucket, key, descriptor, /*verify_key_index=*/false);
-        if (entry == nullptr ||
-            !IsLiveInt(entry->state.load(std::memory_order_acquire))) {
-            return;
-        }
+        std::shared_lock<std::shared_mutex> lock(bucket->mutex);
+        if (bucket->detached.load(std::memory_order_acquire) ||
+            bucket->frozen.load(std::memory_order_acquire) ||
+            bucket->evicting.load(std::memory_order_acquire))
+            return true;
+        auto* entry =
+            FindMatchingEntryInBucketLocked(*bucket, key, descriptor, false);
+        if (!entry || !IsLiveInt(entry->state.load(std::memory_order_acquire)))
+            return false;
+        if (!bucket->last_lru_touch_ns.compare_exchange_strong(
+                prev_touch, now_ns, std::memory_order_acq_rel,
+                std::memory_order_relaxed))
+            return true;
     }
     TouchLru(bucket_id, now_ns, bucket.get());
+    return true;
 }
 
 uint64_t ImmutableBucketAllocator::GetTotalCapacity() const {
@@ -2551,6 +2650,7 @@ ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
                 }
                 SubUsedBytes(
                     it->second->append_offset.load(std::memory_order_relaxed));
+                it->second->detached.store(true, std::memory_order_release);
                 erased_buckets.push_back(std::move(it->second));
                 buckets_.erase(it);
                 SyncBucketCountLocked();
@@ -2770,6 +2870,7 @@ bool ImmutableBucketAllocator::DiscardMissingBucketIfEmpty(int64_t bucket_id) {
                     bucket->frozen.load(std::memory_order_acquire)) {
                     return false;
                 }
+                bucket->detached.store(true, std::memory_order_release);
             }
 
             auto ready_it = std::find(ready_bucket_ids_.begin(),
@@ -3037,36 +3138,48 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
 
     BucketPtr victim;
     constexpr size_t kCandidateChunk = 64;
-    size_t skip = 0;
-    while (!victim) {
+    constexpr size_t kMaintenanceScanBudget = 256;
+    size_t remaining;
+    {
+        std::lock_guard<std::mutex> lock(lru_mutex_);
+        remaining = use_low_utilization_index ? low_utilization_buckets_.size()
+                                              : lru_list_.size();
+        if (!force_one) remaining = std::min(remaining, kMaintenanceScanBudget);
+    }
+    while (!victim && remaining > 0) {
         std::vector<int64_t> candidate_ids;
         candidate_ids.reserve(kCandidateChunk);
         {
             std::lock_guard<std::mutex> lru_lock(lru_mutex_);
-            const int64_t cur_active =
+            auto& list = use_low_utilization_index ? low_utilization_buckets_
+                                                   : lru_list_;
+            auto& index =
+                use_low_utilization_index ? low_utilization_index_ : lru_index_;
+            auto& next = use_low_utilization_index ? low_utilization_scan_next_
+                                                   : lru_scan_next_;
+            if (list.empty()) break;
+            auto it = use_low_utilization_index ? list.begin()
+                                                : std::prev(list.end());
+            if (next) {
+                const auto saved = index.find(*next);
+                if (saved != index.end()) it = saved->second;
+            }
+            const size_t visits =
+                std::min({remaining, kCandidateChunk, list.size()});
+            const int64_t active =
                 active_bucket_id_.load(std::memory_order_relaxed);
-            if (use_low_utilization_index) {
-                size_t seen = 0;
-                for (const int64_t bucket_id : low_utilization_buckets_) {
-                    if (bucket_id == cur_active) continue;
-                    if (seen++ < skip) continue;
-                    candidate_ids.push_back(bucket_id);
-                    if (candidate_ids.size() >= kCandidateChunk) break;
-                }
-            } else {
-                size_t seen = 0;
-                for (auto it = lru_list_.rbegin(); it != lru_list_.rend();
-                     ++it) {
-                    const int64_t bucket_id = *it;
-                    if (bucket_id == cur_active) continue;
-                    if (seen++ < skip) continue;
-                    candidate_ids.push_back(bucket_id);
-                    if (candidate_ids.size() >= kCandidateChunk) break;
+            for (size_t visited = 0; visited < visits; ++visited) {
+                if (*it != active) candidate_ids.push_back(*it);
+                if (use_low_utilization_index) {
+                    if (++it == list.end()) it = list.begin();
+                } else {
+                    if (it == list.begin()) it = list.end();
+                    --it;
                 }
             }
+            next = *it;  // Store an ID, never an iterator across unlocks.
+            remaining -= visits;
         }
-        if (candidate_ids.empty()) break;
-        skip += candidate_ids.size();
 
         for (const int64_t candidate_id : candidate_ids) {
             if (candidate_id ==
@@ -3121,7 +3234,6 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             victim = std::move(candidate);
             break;
         }
-        if (candidate_ids.size() < kCandidateChunk) break;
     }
     if (!victim) return pending;
 
@@ -3162,6 +3274,10 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
 
     {
         std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+        // Successful selection starts the next round at the cold end again.
+        (use_low_utilization_index ? low_utilization_scan_next_
+                                   : lru_scan_next_)
+            .reset();
         RemoveFromLruLocked(victim->bucket_id);
         RemoveFromLowUtilizationLocked(victim->bucket_id);
     }
@@ -3297,6 +3413,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::DeleteEvictedBucket(
             auto it = buckets_.find(bucket_id);
             if (it != buckets_.end() &&
                 it->second.get() == bucket.identity_.get()) {
+                it->second->detached.store(true, std::memory_order_release);
                 erased = std::move(it->second);
                 buckets_.erase(it);
                 SyncBucketCountLocked();

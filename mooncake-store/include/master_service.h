@@ -581,6 +581,15 @@ class MasterService {
                               ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;
 
+    std::vector<tl::expected<void, ErrorCode>> BatchPutEndWithGeneration(
+        const UUID& client_id, const std::vector<ObjectMetaV2>& object_metas,
+        const TenantId& tenant_id, ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutRevokeWithGeneration(
+        const UUID& client_id,
+        const std::vector<RevokeObjectMetaV2>& object_metas,
+        const TenantId& tenant_id, ReplicaType replica_type);
+
     auto PutEnd(const UUID& client_id, const std::string& key,
                 const TenantId& tenant_id, ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;

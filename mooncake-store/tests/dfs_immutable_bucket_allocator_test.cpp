@@ -4310,4 +4310,243 @@ TEST(ImmutableBucketAllocatorTest,
     }
 }
 
+TEST(ImmutableBucketAllocatorTest,
+     BatchScopeKeepsFreeImmediateAndAggregatesSparseTracking) {
+    TempDir tmp("bucket_batch_maintenance");
+    auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+    config.bucket_recovery_enabled = false;
+    config.low_utilization_threshold = 0.5;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    std::vector<BatchAllocateRequest> requests;
+    for (int i = 0; i < 8; ++i)
+        requests.push_back({"batch_" + std::to_string(i), 128});
+    auto entries = alloc.BatchAllocate(requests);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        ASSERT_TRUE(entries[i].success);
+        ASSERT_TRUE(
+            alloc.MarkCommitted(requests[i].key, entries[i].descriptor));
+    }
+    auto next = alloc.Allocate("next", 128);
+    ASSERT_TRUE(next);
+    const auto id = entries.front().descriptor.shard_idx;
+    ASSERT_FALSE(ImmutableBucketAllocatorTestPeer::IsSparse(alloc, id));
+    {
+        ImmutableBucketAllocator::BatchScope scope(&alloc);
+        for (size_t i = 0; i < 6; ++i) {
+            alloc.Free(requests[i].key, entries[i].descriptor);
+            EXPECT_FALSE(alloc.GetBucketIdForKey(requests[i].key));
+        }
+        EXPECT_EQ(ImmutableBucketAllocatorTestPeer::BatchSizes(scope),
+                  (std::tuple<size_t, size_t, size_t>{1, 0, 1}));
+        EXPECT_FALSE(ImmutableBucketAllocatorTestPeer::IsSparse(alloc, id));
+        scope.Flush();
+        EXPECT_TRUE(ImmutableBucketAllocatorTestPeer::IsSparse(alloc, id));
+        EXPECT_TRUE(
+            alloc.MarkCommitted(requests[7].key, entries[7].descriptor));
+    }
+    auto bucket = ImmutableBucketAllocatorTestPeer::Bucket(alloc, id);
+    ASSERT_NE(bucket, nullptr);
+    EXPECT_EQ(bucket->pending_entries.load(), 0u);
+    EXPECT_EQ(bucket->live_bytes.load(), 2 * kAlignment);
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     BatchAccessFallsBackFromStaleRepresentativeAndOwnsKeys) {
+    TempDir tmp("bucket_batch_access");
+    auto config = MakeBucketConfig(tmp.path(), kAlignment, 8);
+    config.bucket_recovery_enabled = false;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    auto entry = alloc.Allocate("long_owned_access_key", 128);
+    ASSERT_TRUE(entry);
+    ASSERT_TRUE(alloc.MarkCommitted("long_owned_access_key", *entry));
+    ASSERT_TRUE(alloc.Allocate("next", 128));
+    auto bucket =
+        ImmutableBucketAllocatorTestPeer::Bucket(alloc, entry->shard_idx);
+    ASSERT_NE(bucket, nullptr);
+    bucket->last_access_ns.store(0);
+    bucket->last_lru_touch_ns.store(0);
+    auto stale = *entry;
+    stale.offset += kAlignment;
+    {
+        ImmutableBucketAllocator::BatchScope scope(&alloc);
+        alloc.UpdateAccess("missing", stale);
+        alloc.UpdateAccess(std::string("long_owned_access_key"), *entry);
+        EXPECT_EQ(bucket->last_access_ns.load(), 0);
+        scope.Flush();
+        EXPECT_GT(bucket->last_access_ns.load(), 0);
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     BatchScopeRejectsDetachedAndRetiredCachedBuckets) {
+    TempDir tmp("bucket_batch_detached");
+    auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+    config.bucket_recovery_enabled = false;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    auto old = alloc.Allocate("old", 128);
+    ASSERT_TRUE(old);
+    {
+        ImmutableBucketAllocator::BatchScope scope(&alloc);
+        ASSERT_TRUE(alloc.MarkCommitted("old", *old));
+        auto pinned =
+            ImmutableBucketAllocatorTestPeer::Bucket(alloc, old->shard_idx);
+        alloc.Free("old", *old);
+        std::filesystem::remove(BucketDataFile(tmp, old->shard_idx));
+        ASSERT_TRUE(alloc.DiscardMissingBucketIfEmpty(old->shard_idx));
+        ASSERT_TRUE(pinned->detached.load());
+        EXPECT_FALSE(alloc.MarkCommitted("old", *old));
+        auto fresh = alloc.Allocate("old", 128);
+        ASSERT_TRUE(fresh);
+        EXPECT_NE(fresh->shard_idx, old->shard_idx);
+        EXPECT_TRUE(alloc.MarkCommitted("old", *fresh));
+        alloc.Free("old", *old);
+        EXPECT_EQ(alloc.GetBucketIdForKey("old"), fresh->shard_idx);
+        auto retired = alloc.RetireAndCreateReplacementAllocator();
+        EXPECT_FALSE(alloc.MarkCommitted("old", *fresh));
+        scope.Flush();
+        EXPECT_EQ(alloc.GetBucketCount(), 0u);
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest, FreeDefersIndexRehashUntilMaintenance) {
+    TempDir tmp("bucket_deferred_shrink");
+    auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+    config.bucket_recovery_enabled = false;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    auto entry = alloc.Allocate("shrink", 128);
+    ASSERT_TRUE(entry);
+    const auto capacity =
+        ImmutableBucketAllocatorTestPeer::IndexCapacity(alloc, "shrink", 8192);
+    alloc.Free("shrink", *entry);
+    EXPECT_FALSE(alloc.GetBucketIdForKey("shrink"));
+    EXPECT_EQ(ImmutableBucketAllocatorTestPeer::IndexCapacity(alloc, "shrink"),
+              capacity);
+    alloc.MaintainKeyIndex();
+    EXPECT_LT(ImmutableBucketAllocatorTestPeer::IndexCapacity(alloc, "shrink"),
+              capacity);
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     EvictionBudgetMakesProgressAndForcedScanFindsVictim) {
+    TempDir tmp("bucket_eviction_budget");
+    auto config = MakeBucketConfig(tmp.path(), kAlignment, 320);
+    config.bucket_recovery_enabled = false;
+    config.eviction_enabled = true;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    for (int i = 0; i < 300; ++i)
+        ASSERT_TRUE(alloc.Allocate("pending_" + std::to_string(i), 128));
+    auto victim = alloc.Allocate("victim", 128);
+    ASSERT_TRUE(victim);
+    ASSERT_TRUE(alloc.MarkCommitted("victim", *victim));
+    ASSERT_TRUE(alloc.Allocate("active", 128));
+    EXPECT_TRUE(alloc.PrepareEviction().Empty());
+    auto pending = alloc.PrepareEviction();
+    ASSERT_FALSE(pending.Empty());
+    EXPECT_EQ(pending.bucket_id(), victim->shard_idx);
+    alloc.AbortEviction(std::move(pending));
+    auto forced = alloc.PrepareEvictionForAllocationFailure();
+    ASSERT_FALSE(forced.Empty());
+    EXPECT_EQ(forced.bucket_id(), victim->shard_idx);
+    alloc.AbortEviction(std::move(forced));
+}
+
+TEST(ImmutableBucketAllocatorTest, BatchCheckpointBoundsRequestState) {
+    TempDir tmp("bucket_batch_bounded");
+    auto config = MakeBucketConfig(tmp.path(), kAlignment, 160);
+    config.bucket_recovery_enabled = false;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    ImmutableBucketAllocator::BatchScope scope(&alloc);
+    for (int i = 0; i < 140; ++i) {
+        auto key = "bounded_" + std::to_string(i);
+        auto entry = alloc.Allocate(key, 128);
+        ASSERT_TRUE(entry);
+        ASSERT_TRUE(alloc.MarkCommitted(key, *entry));
+        scope.Checkpoint();
+        EXPECT_LT(
+            std::get<0>(ImmutableBucketAllocatorTestPeer::BatchSizes(scope)),
+            128u);
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     NestedBatchScopesKeepAllocatorIdentitiesSeparate) {
+    TempDir first_dir("bucket_scope_first");
+    TempDir second_dir("bucket_scope_second");
+    auto first_config = MakeBucketConfig(first_dir.path(), 8 * kAlignment, 8);
+    auto second_config = MakeBucketConfig(second_dir.path(), 8 * kAlignment, 8);
+    first_config.bucket_recovery_enabled = false;
+    second_config.bucket_recovery_enabled = false;
+    first_config.low_utilization_threshold = 0.5;
+    second_config.low_utilization_threshold = 0.5;
+    ImmutableBucketAllocator first, second;
+    ASSERT_TRUE(first.Init(first_config));
+    ASSERT_TRUE(second.Init(second_config));
+    auto a = first.Allocate("same_key", 128);
+    auto b = second.Allocate("same_key", 128);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(b);
+    ASSERT_EQ(a->shard_idx, b->shard_idx);
+    ASSERT_TRUE(first.Allocate("seal", 8 * kAlignment));
+    ASSERT_TRUE(second.Allocate("seal", 8 * kAlignment));
+    ImmutableBucketAllocator::BatchScope outer(&first);
+    ASSERT_TRUE(first.MarkCommitted("same_key", *a));
+    {
+        ImmutableBucketAllocator::BatchScope inner(&second);
+        ASSERT_TRUE(second.MarkCommitted("same_key", *b));
+        second.Free("same_key", *b);
+        EXPECT_FALSE(second.GetBucketIdForKey("same_key"));
+        EXPECT_TRUE(first.GetBucketIdForKey("same_key"));
+    }
+    first.Free("same_key", *a);
+    EXPECT_EQ(std::get<2>(ImmutableBucketAllocatorTestPeer::BatchSizes(outer)),
+              1u);
+    EXPECT_FALSE(first.GetBucketIdForKey("same_key"));
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     ConcurrentBatchScopesKeepCommitAndFreeConsistent) {
+    TempDir tmp("bucket_concurrent_scopes");
+    auto config = MakeBucketConfig(tmp.path(), 32 * kAlignment, 32);
+    config.bucket_recovery_enabled = false;
+    config.low_utilization_threshold = 0.5;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    for (int worker = 0; worker < 4; ++worker) {
+        workers.emplace_back([&, worker] {
+            ImmutableBucketAllocator::BatchScope scope(&alloc);
+            for (int i = 0; i < 128; ++i) {
+                const auto key =
+                    "scope_" + std::to_string(worker) + "_" + std::to_string(i);
+                auto entry = alloc.Allocate(key, 128);
+                if (!entry) {
+                    ++failures;
+                    continue;
+                }
+                if (!alloc.MarkCommitted(key, *entry)) ++failures;
+                alloc.UpdateAccess(key, *entry);
+                alloc.Free(key, *entry);
+                alloc.Free(key, *entry);
+                if (alloc.GetBucketIdForKey(key)) ++failures;
+                scope.Checkpoint();
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    EXPECT_EQ(failures.load(), 0);
+    for (const auto id : alloc.GetBucketIdSnapshot()->bucket_ids) {
+        auto bucket = ImmutableBucketAllocatorTestPeer::Bucket(alloc, id);
+        ASSERT_NE(bucket, nullptr);
+        EXPECT_EQ(bucket->pending_entries.load(), 0u);
+        EXPECT_EQ(bucket->live_bytes.load(), 0u);
+    }
+}
+
 }  // namespace mooncake::test
