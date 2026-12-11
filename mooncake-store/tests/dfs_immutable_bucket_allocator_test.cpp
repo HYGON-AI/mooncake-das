@@ -3331,4 +3331,310 @@ TEST(ImmutableBucketAllocatorTest,
     EXPECT_EQ(alloc.GetBucketCount(), 1u);
 }
 
+
+TEST(ImmutableBucketAllocatorTest,
+     ConcurrentFlushDirtyMetadataNeverLosesMarkCommittedOrFree) {
+    TempDir tmp("bucket_concurrent_flush_dirty");
+    auto config = MakeBucketConfig(tmp.path(), 64 * kAlignment, 16);
+    config.bucket_recovery_enabled = true;
+    config.ready_bucket_target = 0;
+
+    constexpr int kKeys = 400;
+    std::vector<std::pair<std::string, DistributedFSDescriptor>> entries;
+    std::unordered_set<std::string> expected_committed;
+    {
+        ImmutableBucketAllocator alloc;
+        ASSERT_TRUE(alloc.Init(config));
+
+        entries.reserve(kKeys);
+        for (int i = 0; i < kKeys; ++i) {
+            std::string key = (i % 2 == 0)
+                                  ? ("cf_" + std::to_string(i))
+                                  : ("concurrent_flush_long_key_" +
+                                     std::to_string(i));
+            auto desc = alloc.Allocate(key, 128);
+            ASSERT_TRUE(desc.has_value()) << i;
+            entries.emplace_back(std::move(key), *desc);
+        }
+        // Seal bucket 0 while entries are still PENDING.
+        ASSERT_TRUE(
+            RollOverActiveBucket(alloc, "seal_trigger_filler", 64 * kAlignment)
+                .has_value());
+
+        std::atomic<bool> stop_flush{false};
+        std::vector<std::thread> flushers;
+        for (int t = 0; t < 2; ++t) {
+            flushers.emplace_back([&] {
+                while (!stop_flush.load(std::memory_order_acquire)) {
+                    (void)alloc.FlushDirtyMetadata();
+                    std::this_thread::yield();
+                }
+            });
+        }
+
+        // Concurrently transition half to COMMITTED and half to TOMBSTONE
+        // while FlushDirtyMetadata runs in parallel.
+        std::vector<std::thread> mutators;
+        for (int t = 0; t < 4; ++t) {
+            mutators.emplace_back([&, t] {
+                for (int i = t; i < kKeys; i += 4) {
+                    if (i % 3 == 0) {
+                        alloc.Free(entries[i].first, entries[i].second);
+                    } else {
+                        EXPECT_TRUE(alloc.MarkCommitted(entries[i].first,
+                                                        entries[i].second));
+                    }
+                }
+            });
+        }
+        for (auto& m : mutators) m.join();
+        stop_flush.store(true, std::memory_order_release);
+        for (auto& f : flushers) f.join();
+
+        (void)alloc.FlushDirtyMetadata();
+
+        for (int i = 0; i < kKeys; ++i) {
+            if (i % 3 != 0) expected_committed.insert(entries[i].first);
+        }
+    }
+
+    // Recovery must observe every COMMITTED entry and zero freed ones.
+    ImmutableBucketAllocator recovered;
+    ASSERT_TRUE(recovered.Init(config));
+    auto replicas = recovered.TakeRecoveredReplicas();
+    std::unordered_set<std::string> recovered_keys;
+    for (const auto& r : replicas) {
+        recovered_keys.insert(r.key);
+    }
+    EXPECT_EQ(recovered_keys, expected_committed);
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     HighConcurrencyReadWriteRolloverFlushAndEviction) {
+    TempDir tmp("bucket_high_concurrency_stress");
+    auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 12);
+    config.ready_bucket_target = 2;
+    config.bucket_create_concurrency = 2;
+    config.bucket_delete_concurrency = 2;
+    config.bucket_recovery_enabled = true;
+    config.eviction_enabled = true;
+    config.eviction_high_watermark = 0.5;
+    config.eviction_low_watermark = 0.25;
+    config.low_utilization_threshold = 0.5;
+    config.bucket_allocation_timeout_ms = 2000;
+
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+
+    constexpr size_t kSlots = 64;
+    struct Slot {
+        std::mutex mu;
+        std::string key;
+        DistributedFSDescriptor desc;
+        bool valid = false;
+    };
+    std::vector<Slot> slots(kSlots);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> seq{0};
+    std::atomic<size_t> alloc_successes{0};
+    std::atomic<size_t> evict_commits{0};
+
+    std::vector<std::thread> workers;
+    // Writers: batch allocate (mix of short SSO & long heap keys, plus
+    // occasional duplicate-key / rollback-inducing batches), MarkCommitted, Free.
+    for (int w = 0; w < 4; ++w) {
+        workers.emplace_back([&, w] {
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint64_t batch_id = seq.fetch_add(1, std::memory_order_relaxed);
+                std::vector<BatchAllocateRequest> reqs;
+                reqs.reserve(3);
+                for (int k = 0; k < 3; ++k) {
+                    const uint64_t id = batch_id * 3 + static_cast<uint64_t>(k);
+                    std::string key =
+                        ((id & 1u) == 0)
+                            ? ("s" + std::to_string(id))
+                            : ("stress_long_heap_key_" + std::to_string(w) +
+                               "_" + std::to_string(id));
+                    reqs.push_back({std::move(key), 100 + (id % 512)});
+                }
+                auto results = alloc.BatchAllocate(reqs);
+                for (size_t i = 0; i < results.size(); ++i) {
+                    if (!results[i].success) continue;
+                    alloc_successes.fetch_add(1, std::memory_order_relaxed);
+                    const size_t slot_idx =
+                        (batch_id * 3 + i + static_cast<uint64_t>(w) * 17) %
+                        kSlots;
+                    // Commit most entries; leave a few to be freed while PENDING.
+                    if ((batch_id + i) % 7 != 0) {
+                        (void)alloc.MarkCommitted(results[i].key,
+                                                  results[i].descriptor);
+                    }
+                    std::optional<std::pair<std::string, DistributedFSDescriptor>>
+                        replaced;
+                    {
+                        std::lock_guard<std::mutex> lk(slots[slot_idx].mu);
+                        if (slots[slot_idx].valid) {
+                            replaced = std::make_pair(slots[slot_idx].key,
+                                                      slots[slot_idx].desc);
+                        }
+                        slots[slot_idx].key = results[i].key;
+                        slots[slot_idx].desc = results[i].descriptor;
+                        slots[slot_idx].valid = true;
+                    }
+                    if (replaced) {
+                        alloc.Free(replaced->first, replaced->second);
+                    }
+                }
+            }
+        });
+    }
+
+    // Readers: hot UpdateAccess, GetBucketIdForKey, GetUsedBytes, GetBucketCount.
+    for (int r = 0; r < 4; ++r) {
+        workers.emplace_back([&, r] {
+            size_t idx = static_cast<size_t>(r) * 7;
+            while (!stop.load(std::memory_order_acquire)) {
+                idx = (idx + 1) % kSlots;
+                std::string key;
+                DistributedFSDescriptor desc;
+                bool valid = false;
+                {
+                    std::lock_guard<std::mutex> lk(slots[idx].mu);
+                    if (slots[idx].valid) {
+                        key = slots[idx].key;
+                        desc = slots[idx].desc;
+                        valid = true;
+                    }
+                }
+                if (valid) {
+                    alloc.UpdateAccess(key, desc);
+                    (void)alloc.GetBucketIdForKey(key);
+                    (void)alloc.HasBucket(desc.shard_idx);
+                    (void)alloc.IsBucketEvicting(desc.shard_idx);
+                }
+                (void)alloc.GetUsedBytes();
+                (void)alloc.GetBucketCount();
+                (void)alloc.GetBucketIdSnapshot();
+            }
+        });
+    }
+
+    // Maintenance: FlushDirtyMetadata + Eviction (prepare, abort, commit, async delete).
+    workers.emplace_back([&] {
+        uint64_t round = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)alloc.FlushDirtyMetadata();
+            auto pending =
+                (++round % 5 == 0)
+                    ? alloc.PrepareEvictionForLowUtilization(0.5)
+                    : alloc.PrepareEviction();
+            if (!pending.Empty()) {
+                if (round % 4 == 0) {
+                    alloc.AbortEviction(std::move(pending));
+                } else {
+                    auto logical =
+                        alloc.CommitEvictionLogical(std::move(pending));
+                    if (logical) {
+                        evict_commits.fetch_add(1, std::memory_order_relaxed);
+                        (void)alloc.EnqueueDeleteEvictedBucket(
+                            std::move(*logical));
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    stop.store(true, std::memory_order_release);
+    for (auto& w : workers) w.join();
+
+    ImmutableBucketAllocatorTestPeer::WaitForAsyncDeletes(alloc);
+    (void)alloc.FlushDirtyMetadata();
+
+    EXPECT_GT(alloc_successes.load(), 0u);
+    EXPECT_GT(evict_commits.load(), 0u);
+
+    // Free any remaining tracked slots cleanly and verify no stale index keys.
+    for (auto& slot : slots) {
+        std::lock_guard<std::mutex> lk(slot.mu);
+        if (slot.valid) {
+            alloc.Free(slot.key, slot.desc);
+            EXPECT_FALSE(alloc.GetBucketIdForKey(slot.key).has_value());
+            slot.valid = false;
+        }
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest, HighConcurrencyOperationsWithRetirement) {
+    TempDir tmp("bucket_high_concurrency_retire");
+    auto config = MakeBucketConfig(tmp.path(), 4 * kAlignment, 10);
+    config.ready_bucket_target = 2;
+    config.bucket_create_concurrency = 2;
+    config.bucket_delete_concurrency = 2;
+    config.bucket_recovery_enabled = true;
+    config.eviction_enabled = true;
+    config.eviction_high_watermark = 0.5;
+    config.eviction_low_watermark = 0.25;
+    config.bucket_allocation_timeout_ms = 500;
+
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> seq{0};
+    std::vector<std::thread> workers;
+
+    for (int w = 0; w < 4; ++w) {
+        workers.emplace_back([&, w] {
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+                std::string k = "retire_stress_" + std::to_string(w) + "_" +
+                                std::to_string(id);
+                auto res = alloc.BatchAllocate({{k, 256}});
+                if (!res.empty() && res[0].success) {
+                    (void)alloc.MarkCommitted(k, res[0].descriptor);
+                    alloc.UpdateAccess(k, res[0].descriptor);
+                    if (id % 2 == 0) {
+                        alloc.Free(k, res[0].descriptor);
+                    }
+                }
+            }
+        });
+    }
+
+    workers.emplace_back([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)alloc.FlushDirtyMetadata();
+            auto pending = alloc.PrepareEviction();
+            if (!pending.Empty()) {
+                auto logical = alloc.CommitEvictionLogical(std::move(pending));
+                if (logical) {
+                    (void)alloc.EnqueueDeleteEvictedBucket(
+                        std::move(*logical));
+                }
+            }
+        }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto replacement = alloc.RetireAndCreateReplacementAllocator();
+    stop.store(true, std::memory_order_release);
+    for (auto& w : workers) w.join();
+
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_FALSE(alloc.IsInitialized());
+    EXPECT_EQ(alloc.GetUsedBytes(), 0u);
+    EXPECT_EQ(alloc.GetBucketCount(), 0u);
+
+    TempDir tmp2("bucket_high_concurrency_retire_replacement");
+    auto config2 = config;
+    config2.fsdir = tmp2.path();
+    ASSERT_TRUE(replacement->Init(config2));
+    auto desc = replacement->Allocate("after_retire", 256);
+    ASSERT_TRUE(desc.has_value()) << toString(desc.error());
+    EXPECT_TRUE(replacement->MarkCommitted("after_retire", *desc));
+}
+
 }  // namespace mooncake::test

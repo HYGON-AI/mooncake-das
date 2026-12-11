@@ -6,13 +6,13 @@ namespace mooncake::test {
 class ImmutableBucketAllocatorTestPeer {
    public:
     static auto PoolWaitState(ImmutableBucketAllocator& allocator) {
-        std::lock_guard<std::mutex> lock(allocator.mutex_);
+        std::lock_guard<std::mutex> lock(allocator.pool_mutex_);
         return std::pair{allocator.waiting_allocators_,
                          allocator.bucket_creations_in_flight_};
     }
 
     static bool WaitForReadyBucket(ImmutableBucketAllocator& allocator) {
-        std::unique_lock<std::mutex> lock(allocator.mutex_);
+        std::unique_lock<std::mutex> lock(allocator.pool_mutex_);
         return allocator.bucket_pool_cv_.wait_for(
             lock, std::chrono::seconds(2),
             [&] { return !allocator.ready_bucket_ids_.empty(); });
@@ -32,20 +32,32 @@ class ImmutableBucketAllocatorTestPeer {
     }
 
     static auto RetryState(ImmutableBucketAllocator& allocator, int64_t id) {
-        std::lock_guard<std::mutex> lock(allocator.mutex_);
-        const auto& state = *allocator.buckets_.at(id);
-        return std::pair{state.delete_failures, state.delete_retry_after};
+        ImmutableBucketAllocator::BucketPtr bucket;
+        {
+            std::shared_lock<std::shared_mutex> buckets_lock(
+                allocator.buckets_mutex_);
+            bucket = allocator.buckets_.at(id);
+        }
+        std::shared_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+        return std::pair{bucket->delete_failures, bucket->delete_retry_after};
     }
 
     static void PostponeRetry(ImmutableBucketAllocator& allocator, int64_t id) {
-        std::lock_guard<std::mutex> lock(allocator.mutex_);
-        allocator.buckets_.at(id)->delete_retry_after =
+        ImmutableBucketAllocator::BucketPtr bucket;
+        {
+            std::shared_lock<std::shared_mutex> buckets_lock(
+                allocator.buckets_mutex_);
+            bucket = allocator.buckets_.at(id);
+        }
+        std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+        bucket->delete_retry_after =
             std::chrono::steady_clock::now() + std::chrono::hours(1);
     }
 
     static ImmutableBucketAllocator::EvictedBucket DeletionToken(
         ImmutableBucketAllocator& allocator, int64_t id) {
-        std::lock_guard<std::mutex> lock(allocator.mutex_);
+        std::shared_lock<std::shared_mutex> buckets_lock(
+            allocator.buckets_mutex_);
         ImmutableBucketAllocator::EvictedBucket token;
         token.bucket_id_ = id;
         token.identity_ = allocator.buckets_.at(id);
@@ -53,9 +65,20 @@ class ImmutableBucketAllocatorTestPeer {
     }
 
     static void ExpireDeletions(ImmutableBucketAllocator& allocator) {
-        std::lock_guard<std::mutex> lock(allocator.mutex_);
-        for (auto& [id, bucket] : allocator.buckets_) {
-            if (bucket->evicting && bucket->delete_after) {
+        std::vector<ImmutableBucketAllocator::BucketPtr> snapshot;
+        {
+            std::shared_lock<std::shared_mutex> buckets_lock(
+                allocator.buckets_mutex_);
+            snapshot.reserve(allocator.buckets_.size());
+            for (const auto& [id, bucket] : allocator.buckets_) {
+                (void)id;
+                snapshot.push_back(bucket);
+            }
+        }
+        for (const auto& bucket : snapshot) {
+            if (!bucket->evicting.load(std::memory_order_acquire)) continue;
+            std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+            if (bucket->delete_after) {
                 bucket->delete_after = std::chrono::system_clock::time_point{};
                 bucket->delete_retry_after =
                     std::chrono::steady_clock::time_point{};
