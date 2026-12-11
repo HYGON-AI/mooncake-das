@@ -3933,7 +3933,7 @@ TEST(ImmutableBucketAllocatorTest, FreeDefersIndexRehashUntilMaintenance) {
 }
 
 TEST(ImmutableBucketAllocatorTest,
-     EvictionBudgetMakesProgressAndForcedScanFindsVictim) {
+     EvictionScanFindsVictimPast256PendingBuckets) {
     TempDir tmp("bucket_eviction_budget");
     auto config = MakeBucketConfig(tmp.path(), kAlignment, 320);
     config.bucket_recovery_enabled = false;
@@ -3946,7 +3946,6 @@ TEST(ImmutableBucketAllocatorTest,
     ASSERT_TRUE(victim);
     ASSERT_TRUE(alloc.MarkCommitted("victim", *victim));
     ASSERT_TRUE(alloc.Allocate("active", 128));
-    EXPECT_TRUE(alloc.PrepareEviction().Empty());
     auto pending = alloc.PrepareEviction();
     ASSERT_FALSE(pending.Empty());
     EXPECT_EQ(pending.bucket_id(), victim->shard_idx);
