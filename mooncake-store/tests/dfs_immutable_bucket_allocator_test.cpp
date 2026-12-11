@@ -4253,7 +4253,8 @@ TEST(ImmutableBucketAllocatorTest,
         while (!stop.load(std::memory_order_acquire)) {
             (void)alloc.FlushDirtyMetadata();
             auto pending = alloc.PrepareEviction();
-            if (!pending.Empty() && alloc.CommitEviction(std::move(pending))) {
+            if (pending.bucket_id() >= 0 &&
+                alloc.CommitEviction(std::move(pending))) {
                 evict_commits.fetch_add(1, std::memory_order_relaxed);
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -4282,10 +4283,12 @@ TEST(ImmutableBucketAllocatorTest,
     }
 
     // Every sealed bucket must be selectable and evictable (pending_entries == 0).
+    // Check `bucket_id() < 0` rather than `Empty()` because a bucket whose
+    // entries were all freed has 0 live candidates while still needing eviction.
     size_t drained_sealed = 0;
     for (size_t attempt = 0; attempt < 32; ++attempt) {
         auto pending = alloc.PrepareEvictionForAllocationFailure();
-        if (pending.Empty()) break;
+        if (pending.bucket_id() < 0) break;
         ASSERT_TRUE(alloc.CommitEviction(std::move(pending)));
         ++drained_sealed;
     }
