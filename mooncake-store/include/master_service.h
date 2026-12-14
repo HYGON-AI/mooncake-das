@@ -1887,13 +1887,8 @@ class MasterService {
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
-    std::mutex dfs_runtime_tuning_mutex_;
     static thread_local std::string dfs_last_tuning_error_;
     std::optional<DfsBucketTuning> dfs_runtime_tuning_;
-    // Set by the admin max_bucket_count endpoint. Replayed onto a rebuilt
-    // allocator so a root replacement does not silently restore the startup
-    // value. Guarded by dfs_runtime_tuning_mutex_.
-    std::optional<int64_t> dfs_runtime_max_bucket_count_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
@@ -2308,8 +2303,6 @@ class MasterService {
 
     // cluster id for persistent sub directory
     const std::string cluster_id_;
-    // Persisted identity token for the configured DFS root.
-    std::string dfs_root_identity_;
     // root filesystem directory for persistent storage
     const std::string root_fs_dir_;
     // storage backend eviction configuration
@@ -2354,10 +2347,6 @@ class MasterService {
     std::unique_ptr<l4::MasterL4Extension> l4_ext_;
     std::atomic<bool> enable_dfs_{false};
     bool enable_dfs_bucket_recovery_{false};
-    double dfs_bucket_low_utilization_threshold_{0.05};
-    int dfs_bucket_low_utilization_evictions_per_tick_{1};
-    int dfs_bucket_low_utilization_attempts_per_tick_{8};
-    int dfs_eviction_concurrency_{8};
     // Chosen by configuration at startup: ShardAllocator (SHARD, the
     // default) or ImmutableBucketAllocator (BUCKET). The master only ever talks
     // to it through DfsAllocatorInterface.
@@ -2373,18 +2362,10 @@ class MasterService {
     // the bucket-specific lifecycle calls (MarkCommitted, two-phase eviction,
     // recovery, deferred metadata flush) that are not part of the common
     // interface.
-    mutable std::mutex dfs_epoch_mutex_;
-    UUID dfs_snapshot_epoch_{};
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
     std::mutex dfs_root_guard_mutex_;
-    std::string dfs_root_guard_path_;
-    std::string dfs_root_guard_identity_;
     uint64_t dfs_root_guard_device_{0};
-    uint64_t dfs_root_guard_inode_{0};
-    bool dfs_root_guard_ready_{false};
     bool dfs_root_recovery_needed_{false};
-    bool dfs_root_identity_repair_pending_{false};
-    bool dfs_root_replacement_lost_data_{false};
     // Test-only synchronization point after slow recovery preparation and
     // before the short snapshot commit barrier.
     std::function<void()> dfs_root_recovery_before_commit_hook_;
@@ -2403,22 +2384,18 @@ class MasterService {
         std::unordered_map<std::string, std::chrono::system_clock::time_point>
             deadlines;
     };
-    std::atomic<uint32_t> dfs_eviction_active_scope_count_{0};
-    std::mutex dfs_eviction_lease_mutex_;
     std::vector<DfsEvictionLeaseScope*> dfs_eviction_active_scopes_;
     // Test-only fault injection for the root stat call. A non-zero value is
     // treated as the errno from a failed stat; zero uses the real filesystem.
     std::atomic<int> dfs_root_stat_error_for_testing_{0};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
-    std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
     bool dfs_kvcs_eviction_enabled_{false};
     double dfs_kvcs_eviction_high_watermark_{0.9};
     double dfs_kvcs_eviction_low_watermark_{0.7};
     mutable std::mutex dfs_kvcs_usage_mutex_;
     DfsUsageSnapshot dfs_kvcs_usage_;
     ShardAllocator* shard_allocator_{nullptr};
-    std::mutex dfs_bucket_recovery_mutex_;
 
     // Segment management
     SegmentManager segment_manager_;

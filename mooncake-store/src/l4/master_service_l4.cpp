@@ -528,8 +528,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
     // the missing marker proves that the old bucket generation is gone.
     bool root_lost_data = identity_status == DfsRootFileStatus::kMissing ||
                           marker_status == DfsRootFileStatus::kMissing;
-    if (!root_lost_data && bucket_allocator_ != nullptr) {
-        const auto snapshot = bucket_allocator_->GetBucketIdSnapshot();
+    if (!root_lost_data && l4_ext_->HasBucketAllocator()) {
+        const auto snapshot = l4_ext_->GetBucketAllocator()->GetBucketIdSnapshot();
         if (!snapshot) {
             LOG(ERROR) << "Failed to inspect bucket generation while "
                           "recovering replacement DFS root, root="
@@ -537,9 +537,9 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             return false;
         }
         for (const int64_t bucket_id : snapshot->bucket_ids) {
-            if (bucket_allocator_->IsBucketEvicting(bucket_id)) continue;
+            if (l4_ext_->GetBucketAllocator()->IsBucketEvicting(bucket_id)) continue;
             const auto present =
-                bucket_allocator_->IsBucketDataFilePresent(bucket_id);
+                l4_ext_->GetBucketAllocator()->IsBucketDataFilePresent(bucket_id);
             if (!present) {
                 LOG(ERROR) << "Failed to verify bucket " << bucket_id
                            << " while recovering replacement DFS root, root="
@@ -551,7 +551,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                 // the allocator lock because SetMaxBucketCount may have
                 // removed one after this snapshot, or an in-flight allocation
                 // may have promoted it and made the missing file significant.
-                if (bucket_allocator_->DiscardMissingBucketIfEmpty(bucket_id)) {
+                if (l4_ext_->GetBucketAllocator()->DiscardMissingBucketIfEmpty(bucket_id)) {
                     LOG(WARNING)
                         << "Replacement DFS root is missing empty bucket "
                         << bucket_id
@@ -561,7 +561,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                     continue;
                 }
                 // Logical eviction may have committed after the snapshot/check.
-                if (bucket_allocator_->IsBucketEvicting(bucket_id)) continue;
+                if (l4_ext_->GetBucketAllocator()->IsBucketEvicting(bucket_id)) continue;
                 root_lost_data = true;
                 LOG(WARNING) << "Replacement DFS root is missing bucket "
                              << bucket_id
@@ -587,7 +587,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
 
     std::unique_ptr<ImmutableBucketAllocator> replacement_allocator;
     if (root_lost_data) {
-        if (bucket_allocator_ == nullptr) {
+        if (!l4_ext_->HasBucketAllocator()) {
             LOG(ERROR) << "Automatic DFS root replacement recovery currently "
                           "requires the bucket allocator, root="
                        << root;
@@ -604,7 +604,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             return false;
         }
         replacement_allocator =
-            bucket_allocator_->RetireAndCreateReplacementAllocator();
+            l4_ext_->GetBucketAllocator()->RetireAndCreateReplacementAllocator();
 
         // Retire marks the old allocator uninitialized. A PUT arriving after
         // this point therefore returns 409; a PUT completed before Retire is
@@ -612,9 +612,9 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         std::optional<DfsBucketTuning> runtime_tuning;
         std::optional<int64_t> runtime_max_bucket_count;
         {
-            std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
+            std::lock_guard<std::mutex> lock(l4_ext_->DfsRuntimeTuningMutexRef());
             runtime_tuning = dfs_runtime_tuning_;
-            runtime_max_bucket_count = dfs_runtime_max_bucket_count_;
+            runtime_max_bucket_count = l4_ext_->DfsRuntimeMaxBucketCountRef();
         }
         if (runtime_max_bucket_count && *runtime_max_bucket_count > 0) {
             config.max_bucket_count = *runtime_max_bucket_count;
@@ -637,7 +637,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             return false;
         }
         (void)replacement_allocator->TakeRecoveredReplicas();
-        retired_dfs_allocators_.reserve(retired_dfs_allocators_.size() + 1);
+        auto& retired = l4_ext_->RetiredDfsAllocatorsRef();
+        retired.reserve(retired.size() + 1);
     }
 
     if (!InitializeDfsRootGuard(root, identity)) {
@@ -662,10 +663,10 @@ bool MasterService::RecoverDfsRootAfterReplacement(
 
             auto old_allocator = std::move(dfs_allocator_owner_);
             auto* replacement_ptr = replacement_allocator.get();
-            dfs_allocator_owner_ = std::move(replacement_allocator);
-            bucket_allocator_.store(replacement_ptr);
-            dfs_allocator_.store(replacement_ptr);
-            retired_dfs_allocators_.push_back(std::move(old_allocator));
+            l4_ext_->SetDfsAllocatorOwner(std::move(replacement_allocator));
+            l4_ext_->SetBucketAllocator(replacement_ptr);
+            l4_ext_->SetDfsAllocator(replacement_ptr);
+            l4_ext_->RetiredDfsAllocatorsRef().push_back(std::move(old_allocator));
         }
         std::lock_guard<std::mutex> epoch_lock(l4_ext_->DfsEpochMutexRef());
         l4_ext_->SetDfsSnapshotEpoch(new_epoch);
@@ -746,7 +747,7 @@ void MasterService::ReconcileDfsRootFiles() {
     }
     const uint64_t actual_device = static_cast<uint64_t>(st.st_dev);
     const uint64_t actual_inode = static_cast<uint64_t>(st.st_ino);
-    if (actual_device != expected_device && bucket_allocator_ == nullptr) {
+    if (actual_device != expected_device && !l4_ext_->HasBucketAllocator()) {
         enable_dfs_.store(false, std::memory_order_release);
         {
             std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
@@ -867,9 +868,9 @@ void MasterService::ReconcileDfsRootFiles() {
 void MasterService::RefreshDfsMetrics() const {
     uint64_t capacity = 0;
     uint64_t used = 0;
-    if (dfs_allocator_ && dfs_allocator_->IsInitialized()) {
-        capacity = dfs_allocator_->GetTotalCapacity();
-        used = dfs_allocator_->GetUsedBytes();
+    if (l4_ext_->HasDfsAllocator() && l4_ext_->GetDfsAllocator()->IsInitialized()) {
+        capacity = l4_ext_->GetDfsAllocator()->GetTotalCapacity();
+        used = l4_ext_->GetDfsAllocator()->GetUsedBytes();
     }
     // The new DFS allocators are always finite: SHARD uses the configured
     // shard_count * shard_capacity and BUCKET uses max_bucket_count *
@@ -885,19 +886,19 @@ void MasterService::ProcessInvalidatedDfsBucketsForTesting() {
 tl::expected<int64_t, ErrorCode> MasterService::SetDfsMaxBucketCount(
     int64_t new_max_bucket_count) {
     std::unique_lock<std::mutex> runtime_tuning_lock(
-        dfs_runtime_tuning_mutex_);
-    if (!bucket_allocator_) {
+        l4_ext_->DfsRuntimeTuningMutexRef());
+    if (!l4_ext_->HasBucketAllocator()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    if (!bucket_allocator_->IsInitialized()) {
+    if (!l4_ext_->GetBucketAllocator()->IsInitialized()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    auto* allocator = bucket_allocator_.get();
+    auto* allocator = l4_ext_->GetBucketAllocator();
     const auto result = allocator->SetMaxBucketCount(new_max_bucket_count);
     if (!result) {
         return tl::make_unexpected(result.error());
     }
-    dfs_runtime_max_bucket_count_ = new_max_bucket_count;
+    l4_ext_->DfsRuntimeMaxBucketCountRef() = new_max_bucket_count;
     runtime_tuning_lock.unlock();
     LOG(INFO) << "Updated DFS max bucket count from " << result->previous
               << " to " << new_max_bucket_count
@@ -945,13 +946,13 @@ tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
 
 tl::expected<MasterService::DfsBucketTuning, ErrorCode>
 MasterService::GetDfsBucketTuning() const {
-    if (!bucket_allocator_) {
+    if (!l4_ext_->HasBucketAllocator()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    if (!bucket_allocator_->IsInitialized()) {
+    if (!l4_ext_->GetBucketAllocator()->IsInitialized()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    const auto current = bucket_allocator_->GetRuntimeTuning();
+    const auto current = l4_ext_->GetBucketAllocator()->GetRuntimeTuning();
     DfsBucketTuning tuning;
     tuning.ready_bucket_count = current.ready_bucket_target;
     tuning.bucket_allocation_timeout_ms = current.bucket_allocation_timeout_ms;
@@ -966,12 +967,12 @@ tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
 MasterService::SetDfsBucketTuning(
     const DfsBucketTuningUpdate& update) {
     std::lock_guard<std::mutex> runtime_tuning_lock(
-        dfs_runtime_tuning_mutex_);
-    if (!bucket_allocator_) {
+        l4_ext_->DfsRuntimeTuningMutexRef());
+    if (!l4_ext_->HasBucketAllocator()) {
         dfs_last_tuning_error_ = "DFS bucket allocator is not configured";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    if (!bucket_allocator_->IsInitialized()) {
+    if (!l4_ext_->GetBucketAllocator()->IsInitialized()) {
         dfs_last_tuning_error_ = "DFS bucket allocator is not initialized";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -985,7 +986,7 @@ MasterService::SetDfsBucketTuning(
         update.eviction_check_interval_seconds;
 
     std::string error_message;
-    auto result = bucket_allocator_->ApplyRuntimeTuning(
+    auto result = l4_ext_->GetBucketAllocator()->ApplyRuntimeTuning(
         allocator_update, &error_message);
     if (!result) {
         dfs_last_tuning_error_ = std::move(error_message);
@@ -1033,7 +1034,7 @@ std::string MasterService::GetLastDfsBucketTuningError() const {
 }
 
 bool MasterService::UsesDfsBucketCreateWorkers() const {
-    return bucket_allocator_ && bucket_allocator_->HasBucketCreateWorkers();
+    return l4_ext_->HasBucketAllocator() && l4_ext_->GetBucketAllocator()->HasBucketCreateWorkers();
 }
 
 bool MasterService::IsReplicaReadableForGet(const Replica& replica) const {
@@ -1051,7 +1052,7 @@ MasterService::ReserveDfsSpaceForBatch(
     const std::vector<bool>& needs_dfs,
     std::unordered_map<std::string, ErrorCode>& errors_out) {
     std::unordered_map<std::string, DfsBatchReservation> reservations;
-    auto* source_allocator = bucket_allocator_.get();
+    auto* source_allocator = l4_ext_->GetBucketAllocator();
     if (source_allocator == nullptr || !source_allocator->IsInitialized()) {
         return reservations;
     }
@@ -1100,10 +1101,10 @@ MasterService::ReserveDfsSpaceForBatch(
 
 tl::expected<bool, ErrorCode> MasterService::IsDfsBucketDataFilePresent(
     int64_t bucket_id) const {
-    if (bucket_allocator_ == nullptr) {
+    if (!l4_ext_->HasBucketAllocator()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return bucket_allocator_->IsBucketDataFilePresent(bucket_id);
+    return l4_ext_->GetBucketAllocator()->IsBucketDataFilePresent(bucket_id);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -1114,7 +1115,7 @@ MasterService::BatchInvalidateDfsBuckets(
     assert(tenant_id.IsValid());
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(reports.size());
-    if (bucket_allocator_ == nullptr || !tenant_id.IsDefault()) {
+    if (!l4_ext_->HasBucketAllocator() || !tenant_id.IsDefault()) {
         results.assign(reports.size(),
                        tl::make_unexpected(ErrorCode::INVALID_PARAMS));
         return results;
@@ -1123,11 +1124,11 @@ MasterService::BatchInvalidateDfsBuckets(
     std::unordered_set<int64_t> bucket_ids;
     for (const auto& report : reports) {
         if (report.bucket_id < 0 ||
-            !bucket_allocator_->HasBucket(report.bucket_id)) {
+            !l4_ext_->GetBucketAllocator()->HasBucket(report.bucket_id)) {
             results.emplace_back(tl::make_unexpected(ErrorCode::INVALID_PARAMS));
             continue;
         }
-        if (bucket_allocator_->IsBucketEvicting(report.bucket_id)) {
+        if (l4_ext_->GetBucketAllocator()->IsBucketEvicting(report.bucket_id)) {
             results.emplace_back();
             continue;
         }
@@ -1145,7 +1146,7 @@ MasterService::BatchInvalidateDfsBuckets(
             results.emplace_back();
             continue;
         }
-        if (!bucket_allocator_->IsBucketEvicting(report.bucket_id)) {
+        if (!l4_ext_->GetBucketAllocator()->IsBucketEvicting(report.bucket_id)) {
             bucket_ids.insert(report.bucket_id);
         }
         results.emplace_back();
@@ -1165,15 +1166,15 @@ void MasterService::ProcessInvalidatedDfsBuckets() {
         pending.swap(invalidated_dfs_buckets_);
     }
     for (const int64_t bucket_id : pending) {
-        if (bucket_allocator_ != nullptr &&
-            bucket_allocator_->IsBucketEvicting(bucket_id))
+        if (l4_ext_->HasBucketAllocator() &&
+            l4_ext_->GetBucketAllocator()->IsBucketEvicting(bucket_id))
             continue;
         const auto file_present = IsDfsBucketDataFilePresent(bucket_id);
         if (!file_present) {
             LOG(WARNING) << "Deferring DFS bucket invalidation for bucket "
                          << bucket_id << ": " << file_present.error();
-            if (bucket_allocator_ != nullptr &&
-                bucket_allocator_->IsBucketEvicting(bucket_id))
+            if (l4_ext_->HasBucketAllocator() &&
+                l4_ext_->GetBucketAllocator()->IsBucketEvicting(bucket_id))
                 continue;
             std::lock_guard<std::mutex> lock(invalidated_dfs_buckets_mutex_);
             invalidated_dfs_buckets_.insert(bucket_id);
@@ -1185,9 +1186,9 @@ void MasterService::ProcessInvalidatedDfsBuckets() {
             continue;
         }
         if (!RunBucketDfsEvictionInternal(/*force_one=*/false, bucket_id)) {
-            if (bucket_allocator_ != nullptr &&
-                bucket_allocator_->HasBucket(bucket_id) &&
-                !bucket_allocator_->IsBucketEvicting(bucket_id)) {
+            if (l4_ext_->HasBucketAllocator() &&
+                l4_ext_->GetBucketAllocator()->HasBucket(bucket_id) &&
+                !l4_ext_->GetBucketAllocator()->IsBucketEvicting(bucket_id)) {
                 std::lock_guard<std::mutex> lock(
                     invalidated_dfs_buckets_mutex_);
                 invalidated_dfs_buckets_.insert(bucket_id);
@@ -1197,7 +1198,7 @@ void MasterService::ProcessInvalidatedDfsBuckets() {
 }
 
 void MasterService::RestoreRecoveredDfsReplicas(bool rebuild_metadata) {
-    auto* allocator = bucket_allocator_.get();
+    auto* allocator = l4_ext_->GetBucketAllocator();
     if (!allocator) return;
     auto recovered = allocator->TakeRecoveredReplicas();
     std::vector<ImmutableBucketAllocator::RecoveredReplica> stale;
@@ -1239,7 +1240,7 @@ void MasterService::RestoreRecoveredDfsReplicas(bool rebuild_metadata) {
 
 UUID MasterService::GetDfsMasterEpoch() const {
     if (!enable_dfs_.load(std::memory_order_acquire) ||
-        bucket_allocator_ == nullptr) {
+        !l4_ext_->HasBucketAllocator()) {
         return {};
     }
     std::lock_guard<std::mutex> lock(l4_ext_->DfsEpochMutexRef());
@@ -1252,10 +1253,10 @@ auto MasterService::GetDfsBucketSnapshot(
     (void)client_id;
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     const UUID current_epoch = GetDfsMasterEpoch();
-    if (current_epoch == UUID{} || bucket_allocator_ == nullptr) {
+    if (current_epoch == UUID{} || !l4_ext_->HasBucketAllocator()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    auto snapshot = bucket_allocator_->GetBucketIdSnapshot();
+    auto snapshot = l4_ext_->GetBucketAllocator()->GetBucketIdSnapshot();
     if (!snapshot) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
@@ -1319,14 +1320,14 @@ bool MasterService::PrepareDfsRootForInitialization(
 
 void MasterService::RunLowUtilizationDfsEviction() {
     const bool low_utilization_enabled =
-        dfs_bucket_low_utilization_threshold_ > 0.0 &&
-        dfs_bucket_low_utilization_evictions_per_tick_ > 0;
+        l4_ext_->GetDfsBucketLowUtilizationThreshold() > 0.0 &&
+        l4_ext_->GetDfsBucketLowUtilizationEvictionsPerTick() > 0;
     if (low_utilization_enabled) {
         (void)RunBucketDfsEvictionInternal(
             /*force_one=*/false, std::nullopt,
-            dfs_bucket_low_utilization_threshold_,
-            dfs_bucket_low_utilization_evictions_per_tick_,
-            dfs_bucket_low_utilization_attempts_per_tick_);
+            l4_ext_->GetDfsBucketLowUtilizationThreshold(),
+            l4_ext_->GetDfsBucketLowUtilizationEvictionsPerTick(),
+            l4_ext_->GetDfsBucketLowUtilizationAttemptsPerTick());
     }
 }
 

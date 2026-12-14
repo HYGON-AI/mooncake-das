@@ -13,6 +13,10 @@
 #include <string>
 #include <thread>
 
+#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
+#include "storage/distributed/dfs_allocator_interface.h"
+#include "storage/distributed/immutable_bucket_allocator.h"
+
 #include "glog/logging.h"
 #include "master_service.h"
 #include "random.h"
@@ -140,11 +144,11 @@ uint64_t MasterL4Extension::ExchangeDfsBatchTimeoutFixedMs(
 }
 
 bool MasterL4Extension::IsDfsRootGuardReady() const {
-    return master_->dfs_root_guard_ready_;
+    return dfs_root_guard_ready_;
 }
 
 void MasterL4Extension::SetDfsRootGuardReady(bool value) {
-    master_->dfs_root_guard_ready_ = value;
+    dfs_root_guard_ready_ = value;
 }
 
 bool MasterL4Extension::IsDfsRootRecoveryNeeded() const {
@@ -156,43 +160,43 @@ void MasterL4Extension::SetDfsRootRecoveryNeeded(bool value) {
 }
 
 bool MasterL4Extension::IsDfsRootIdentityRepairPending() const {
-    return master_->dfs_root_identity_repair_pending_;
+    return dfs_root_identity_repair_pending_;
 }
 
 void MasterL4Extension::SetDfsRootIdentityRepairPending(bool value) {
-    master_->dfs_root_identity_repair_pending_ = value;
+    dfs_root_identity_repair_pending_ = value;
 }
 
 const std::string& MasterL4Extension::GetDfsRootGuardPath() const {
-    return master_->dfs_root_guard_path_;
+    return dfs_root_guard_path_;
 }
 
 void MasterL4Extension::SetDfsRootGuardPath(std::string value) {
-    master_->dfs_root_guard_path_ = std::move(value);
+    dfs_root_guard_path_ = std::move(value);
 }
 
 const std::string& MasterL4Extension::GetDfsRootGuardIdentity() const {
-    return master_->dfs_root_guard_identity_;
+    return dfs_root_guard_identity_;
 }
 
 void MasterL4Extension::SetDfsRootGuardIdentity(std::string value) {
-    master_->dfs_root_guard_identity_ = std::move(value);
+    dfs_root_guard_identity_ = std::move(value);
 }
 
 uint64_t MasterL4Extension::GetDfsRootGuardInode() const {
-    return master_->dfs_root_guard_inode_;
+    return dfs_root_guard_inode_;
 }
 
 void MasterL4Extension::SetDfsRootGuardInode(uint64_t value) {
-    master_->dfs_root_guard_inode_ = value;
+    dfs_root_guard_inode_ = value;
 }
 
 bool MasterL4Extension::IsDfsRootReplacementLostData() const {
-    return master_->dfs_root_replacement_lost_data_;
+    return dfs_root_replacement_lost_data_;
 }
 
 void MasterL4Extension::SetDfsRootReplacementLostData(bool value) {
-    master_->dfs_root_replacement_lost_data_ = value;
+    dfs_root_replacement_lost_data_ = value;
 }
 
 std::mutex& MasterL4Extension::DfsRootGuardMutexRef() {
@@ -208,23 +212,174 @@ void MasterL4Extension::SetDfsRootGuardDevice(uint64_t value) {
 }
 
 std::mutex& MasterL4Extension::DfsEpochMutexRef() {
-    return master_->dfs_epoch_mutex_;
+    return dfs_epoch_mutex_;
 }
 
 const UUID& MasterL4Extension::GetDfsSnapshotEpoch() const {
-    return master_->dfs_snapshot_epoch_;
+    return dfs_snapshot_epoch_;
 }
 
 void MasterL4Extension::SetDfsSnapshotEpoch(UUID value) {
-    master_->dfs_snapshot_epoch_ = std::move(value);
+    dfs_snapshot_epoch_ = std::move(value);
 }
 
 const std::string& MasterL4Extension::GetDfsRootIdentity() const {
-    return master_->dfs_root_identity_;
+    return dfs_root_identity_;
 }
 
 std::string& MasterL4Extension::DfsRootIdentityRef() {
-    return master_->dfs_root_identity_;
+    return dfs_root_identity_;
+}
+
+double MasterL4Extension::GetDfsBucketLowUtilizationThreshold() const {
+    return dfs_bucket_low_utilization_threshold_;
+}
+
+void MasterL4Extension::SetDfsBucketLowUtilizationThreshold(double value) {
+    dfs_bucket_low_utilization_threshold_ = value;
+}
+
+int MasterL4Extension::GetDfsBucketLowUtilizationEvictionsPerTick() const {
+    return dfs_bucket_low_utilization_evictions_per_tick_;
+}
+
+void MasterL4Extension::SetDfsBucketLowUtilizationEvictionsPerTick(int value) {
+    dfs_bucket_low_utilization_evictions_per_tick_ = value;
+}
+
+int MasterL4Extension::GetDfsBucketLowUtilizationAttemptsPerTick() const {
+    return dfs_bucket_low_utilization_attempts_per_tick_;
+}
+
+void MasterL4Extension::SetDfsBucketLowUtilizationAttemptsPerTick(int value) {
+    dfs_bucket_low_utilization_attempts_per_tick_ = value;
+}
+
+int MasterL4Extension::GetDfsEvictionConcurrency() const {
+    return dfs_eviction_concurrency_;
+}
+
+void MasterL4Extension::SetDfsEvictionConcurrency(int value) {
+    dfs_eviction_concurrency_ = value;
+}
+
+bool MasterL4Extension::IsDfsKvcsEvictionEnabled() const {
+    return master_->dfs_kvcs_eviction_enabled_;
+}
+
+void MasterL4Extension::SetDfsKvcsEvictionEnabled(bool value) {
+    master_->dfs_kvcs_eviction_enabled_ = value;
+}
+
+double MasterL4Extension::GetDfsKvcsEvictionHighWatermark() const {
+    return master_->dfs_kvcs_eviction_high_watermark_;
+}
+
+void MasterL4Extension::SetDfsKvcsEvictionHighWatermark(double value) {
+    master_->dfs_kvcs_eviction_high_watermark_ = value;
+}
+
+double MasterL4Extension::GetDfsKvcsEvictionLowWatermark() const {
+    return master_->dfs_kvcs_eviction_low_watermark_;
+}
+
+void MasterL4Extension::SetDfsKvcsEvictionLowWatermark(double value) {
+    master_->dfs_kvcs_eviction_low_watermark_ = value;
+}
+
+KvcsCapacityProvider* MasterL4Extension::GetDfsKvcsCapacityProvider() const {
+    return master_->dfs_kvcs_capacity_provider_.get();
+}
+
+bool MasterL4Extension::HasDfsKvcsCapacityProvider() const {
+    return master_->dfs_kvcs_capacity_provider_ != nullptr;
+}
+
+void MasterL4Extension::SetDfsKvcsCapacityProvider(
+    std::unique_ptr<KvcsCapacityProvider> value) {
+    master_->dfs_kvcs_capacity_provider_ = std::move(value);
+}
+
+std::mutex& MasterL4Extension::DfsKvcsUsageMutexRef() {
+    return master_->dfs_kvcs_usage_mutex_;
+}
+
+const DfsUsageSnapshot& MasterL4Extension::GetDfsKvcsUsage() const {
+    return master_->dfs_kvcs_usage_;
+}
+
+void MasterL4Extension::SetDfsKvcsUsage(const DfsUsageSnapshot& value) {
+    master_->dfs_kvcs_usage_ = value;
+}
+
+DfsAllocatorInterface* MasterL4Extension::GetDfsAllocator() const {
+    return master_->dfs_allocator_.get();
+}
+
+bool MasterL4Extension::HasDfsAllocator() const {
+    return master_->dfs_allocator_.get() != nullptr;
+}
+
+void MasterL4Extension::SetDfsAllocator(DfsAllocatorInterface* ptr) {
+    master_->dfs_allocator_.store(ptr);
+}
+
+void MasterL4Extension::SetDfsAllocatorOwner(
+    std::unique_ptr<DfsAllocatorInterface> value) {
+    master_->dfs_allocator_owner_ = std::move(value);
+}
+
+std::vector<std::unique_ptr<DfsAllocatorInterface>>&
+MasterL4Extension::RetiredDfsAllocatorsRef() {
+    return master_->retired_dfs_allocators_;
+}
+
+ImmutableBucketAllocator* MasterL4Extension::GetBucketAllocator() const {
+    return master_->bucket_allocator_.get();
+}
+
+bool MasterL4Extension::HasBucketAllocator() const {
+    return master_->bucket_allocator_.get() != nullptr;
+}
+
+void MasterL4Extension::SetBucketAllocator(ImmutableBucketAllocator* ptr) {
+    master_->bucket_allocator_.store(ptr);
+}
+
+std::mutex& MasterL4Extension::DfsEvictionLeaseMutexRef() {
+    return dfs_eviction_lease_mutex_;
+}
+
+std::mutex& MasterL4Extension::DfsBucketRecoveryMutexRef() {
+    return dfs_bucket_recovery_mutex_;
+}
+
+std::mutex& MasterL4Extension::DfsRuntimeTuningMutexRef() {
+    return dfs_runtime_tuning_mutex_;
+}
+
+std::optional<int64_t>& MasterL4Extension::DfsRuntimeMaxBucketCountRef() {
+    return dfs_runtime_max_bucket_count_;
+}
+
+std::chrono::seconds MasterL4Extension::GetDfsKvcsCapacityCheckInterval() const {
+    return dfs_kvcs_capacity_check_interval_;
+}
+
+void MasterL4Extension::SetDfsKvcsCapacityCheckInterval(std::chrono::seconds value) {
+    dfs_kvcs_capacity_check_interval_ = value;
+}
+
+uint32_t MasterL4Extension::GetDfsEvictionActiveScopeCount() const {
+    return dfs_eviction_active_scope_count_.load(std::memory_order_acquire);
+}
+
+void MasterL4Extension::AddDfsEvictionActiveScopeCount(uint32_t delta) {
+    dfs_eviction_active_scope_count_.fetch_add(delta, std::memory_order_release);
+}
+
+void MasterL4Extension::SubDfsEvictionActiveScopeCount(uint32_t delta) {
+    dfs_eviction_active_scope_count_.fetch_sub(delta, std::memory_order_release);
 }
 
 uint8_t MasterL4Extension::GetDfsFilterMode() const {
