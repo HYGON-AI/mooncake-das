@@ -59,18 +59,16 @@ std::optional<DfsRootBinding> MasterL4Extension::MaybeBuildDfsRootBinding() {
     // Ping hot path: non-blocking probe over the root guard. Never waits on
     // DFS I/O. Byte-identical to the inline block previously at
     // master_service.cpp ~8997-9005.
-    std::unique_lock root_lock(master_->dfs_root_guard_mutex_,
-                               std::try_to_lock);
-    if (!root_lock.owns_lock() || !master_->dfs_root_guard_ready_ ||
-        master_->dfs_root_recovery_needed_ ||
-        master_->dfs_root_identity_repair_pending_) {
+    std::unique_lock root_lock(DfsRootGuardMutexRef(), std::try_to_lock);
+    if (!root_lock.owns_lock() || !IsDfsRootGuardReady() ||
+        IsDfsRootRecoveryNeeded() || IsDfsRootIdentityRepairPending()) {
         return std::nullopt;
     }
     const UUID epoch = master_->GetDfsMasterEpoch();
-    if (epoch == UUID{} || master_->dfs_root_guard_identity_.empty()) {
+    if (epoch == UUID{} || GetDfsRootGuardIdentity().empty()) {
         return std::nullopt;
     }
-    return DfsRootBinding{master_->dfs_root_guard_identity_, epoch};
+    return DfsRootBinding{GetDfsRootGuardIdentity(), epoch};
 }
 
 bool MasterL4Extension::IsDfsRootRecoveryInProgress() const {
@@ -139,6 +137,94 @@ uint64_t MasterL4Extension::ExchangeDfsBatchTimeoutFixedMs(
     uint64_t new_timeout_ms) {
     return dfs_batch_timeout_fixed_ms_.exchange(new_timeout_ms,
                                                 std::memory_order_acq_rel);
+}
+
+bool MasterL4Extension::IsDfsRootGuardReady() const {
+    return master_->dfs_root_guard_ready_;
+}
+
+void MasterL4Extension::SetDfsRootGuardReady(bool value) {
+    master_->dfs_root_guard_ready_ = value;
+}
+
+bool MasterL4Extension::IsDfsRootRecoveryNeeded() const {
+    return master_->dfs_root_recovery_needed_;
+}
+
+void MasterL4Extension::SetDfsRootRecoveryNeeded(bool value) {
+    master_->dfs_root_recovery_needed_ = value;
+}
+
+bool MasterL4Extension::IsDfsRootIdentityRepairPending() const {
+    return master_->dfs_root_identity_repair_pending_;
+}
+
+void MasterL4Extension::SetDfsRootIdentityRepairPending(bool value) {
+    master_->dfs_root_identity_repair_pending_ = value;
+}
+
+const std::string& MasterL4Extension::GetDfsRootGuardPath() const {
+    return master_->dfs_root_guard_path_;
+}
+
+void MasterL4Extension::SetDfsRootGuardPath(std::string value) {
+    master_->dfs_root_guard_path_ = std::move(value);
+}
+
+const std::string& MasterL4Extension::GetDfsRootGuardIdentity() const {
+    return master_->dfs_root_guard_identity_;
+}
+
+void MasterL4Extension::SetDfsRootGuardIdentity(std::string value) {
+    master_->dfs_root_guard_identity_ = std::move(value);
+}
+
+uint64_t MasterL4Extension::GetDfsRootGuardInode() const {
+    return master_->dfs_root_guard_inode_;
+}
+
+void MasterL4Extension::SetDfsRootGuardInode(uint64_t value) {
+    master_->dfs_root_guard_inode_ = value;
+}
+
+bool MasterL4Extension::IsDfsRootReplacementLostData() const {
+    return master_->dfs_root_replacement_lost_data_;
+}
+
+void MasterL4Extension::SetDfsRootReplacementLostData(bool value) {
+    master_->dfs_root_replacement_lost_data_ = value;
+}
+
+std::mutex& MasterL4Extension::DfsRootGuardMutexRef() {
+    return master_->dfs_root_guard_mutex_;
+}
+
+uint64_t MasterL4Extension::GetDfsRootGuardDevice() const {
+    return master_->dfs_root_guard_device_;
+}
+
+void MasterL4Extension::SetDfsRootGuardDevice(uint64_t value) {
+    master_->dfs_root_guard_device_ = value;
+}
+
+std::mutex& MasterL4Extension::DfsEpochMutexRef() {
+    return master_->dfs_epoch_mutex_;
+}
+
+const UUID& MasterL4Extension::GetDfsSnapshotEpoch() const {
+    return master_->dfs_snapshot_epoch_;
+}
+
+void MasterL4Extension::SetDfsSnapshotEpoch(UUID value) {
+    master_->dfs_snapshot_epoch_ = std::move(value);
+}
+
+const std::string& MasterL4Extension::GetDfsRootIdentity() const {
+    return master_->dfs_root_identity_;
+}
+
+std::string& MasterL4Extension::DfsRootIdentityRef() {
+    return master_->dfs_root_identity_;
 }
 
 uint8_t MasterL4Extension::GetDfsFilterMode() const {

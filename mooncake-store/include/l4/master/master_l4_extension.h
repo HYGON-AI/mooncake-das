@@ -26,6 +26,7 @@
 
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_root_identity.h"
+#include "types.h"
 
 namespace mooncake {
 
@@ -234,6 +235,164 @@ class MasterL4Extension {
      * MasterService::SetDfsBatchTimeoutFixedMs.
      */
     uint64_t ExchangeDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
+
+    /**
+     * @brief Whether the DFS root guard has been successfully initialized.
+     *
+     * Read-only accessor over MasterService's dfs_root_guard_ready_. Used by
+     * MaybeBuildDfsRootBinding (Ping hot path) and ReconcileDfsRootFiles.
+     * State still lives in MasterService in this phase (Route A); test peer
+     * (master_service_test_peer.h) reads it directly, so the member cannot
+     * physically move until that test is updated.
+     */
+    bool IsDfsRootGuardReady() const;
+
+    /** @brief Set the DFS root guard ready flag. */
+    void SetDfsRootGuardReady(bool value);
+
+    /**
+     * @brief Whether DFS root recovery is currently needed.
+     *
+     * Read-only accessor over MasterService's dfs_root_recovery_needed_.
+     * Used by MaybeBuildDfsRootBinding, ReconcileDfsRootFiles, and the test
+     * peer (master_service_test_peer.h reads it directly). State still lives
+     * in MasterService in this phase (Route A).
+     */
+    bool IsDfsRootRecoveryNeeded() const;
+
+    /** @brief Set the DFS root recovery needed flag. */
+    void SetDfsRootRecoveryNeeded(bool value);
+
+    /**
+     * @brief Whether DFS root identity repair is pending.
+     *
+     * Read-only accessor over MasterService's dfs_root_identity_repair_pending_.
+     * Used by MaybeBuildDfsRootBinding and ReconcileDfsRootFiles. State still
+     * lives in MasterService in this phase (Route A).
+     */
+    bool IsDfsRootIdentityRepairPending() const;
+
+    /** @brief Set the DFS root identity repair pending flag. */
+    void SetDfsRootIdentityRepairPending(bool value);
+
+    /**
+     * @brief Current DFS root guard filesystem path.
+     *
+     * Read-only accessor over MasterService's dfs_root_guard_path_. Used by
+     * ReconcileDfsRootFiles to snapshot the root path under the guard mutex.
+     * State still lives in MasterService in this phase (Route A).
+     */
+    const std::string& GetDfsRootGuardPath() const;
+
+    /** @brief Set the DFS root guard filesystem path. */
+    void SetDfsRootGuardPath(std::string value);
+
+    /**
+     * @brief Current DFS root guard identity string.
+     *
+     * Read-only accessor over MasterService's dfs_root_guard_identity_. Used
+     * by MaybeBuildDfsRootBinding (Ping hot path) and ReconcileDfsRootFiles.
+     * State still lives in MasterService in this phase (Route A).
+     */
+    const std::string& GetDfsRootGuardIdentity() const;
+
+    /** @brief Set the DFS root guard identity string. */
+    void SetDfsRootGuardIdentity(std::string value);
+
+    /**
+     * @brief Current DFS root guard inode number.
+     *
+     * Read-only accessor over MasterService's dfs_root_guard_inode_. Used by
+     * ReconcileDfsRootFiles to snapshot the expected inode under the guard
+     * mutex. State still lives in MasterService in this phase (Route A).
+     */
+    uint64_t GetDfsRootGuardInode() const;
+
+    /** @brief Set the DFS root guard inode number. */
+    void SetDfsRootGuardInode(uint64_t value);
+
+    /**
+     * @brief Whether the DFS root replacement lost data.
+     *
+     * Read-only accessor over MasterService's dfs_root_replacement_lost_data_.
+     * Used by RecoverDfsRootAfterReplacement to fold the lost-data flag into
+     * the current state and update it. State still lives in MasterService in
+     * this phase (Route A).
+     */
+    bool IsDfsRootReplacementLostData() const;
+
+    /** @brief Set the DFS root replacement lost data flag. */
+    void SetDfsRootReplacementLostData(bool value);
+
+    /**
+     * @brief Mutable reference to the DFS root guard mutex.
+     *
+     * Reference accessor over MasterService's dfs_root_guard_mutex_. Needed
+     * because callers construct std::lock_guard / std::unique_lock directly
+     * on the mutex; returning by value would copy-construct the lock guard
+     * on a temporary (deleted for std::mutex). The member itself still lives
+     * in MasterService in this phase (Route A): the test peer locks
+     * service.dfs_root_guard_mutex_ directly, so it cannot physically move
+     * until that test is updated.
+     */
+    std::mutex& DfsRootGuardMutexRef();
+
+    /**
+     * @brief Current DFS root guard device number.
+     *
+     * Read-only accessor over MasterService's dfs_root_guard_device_. Used by
+     * InitializeDfsRootGuard to seed the expected device and by
+     * ReconcileDfsRootFiles to snapshot it under the guard mutex. State still
+     * lives in MasterService in this phase (Route A): the test peer increments
+     * service.dfs_root_guard_device_ directly, so it cannot physically move
+     * until that test is updated.
+     */
+    uint64_t GetDfsRootGuardDevice() const;
+
+    /** @brief Set the DFS root guard device number. */
+    void SetDfsRootGuardDevice(uint64_t value);
+
+    /**
+     * @brief Mutable reference to the DFS snapshot epoch mutex.
+     *
+     * Reference accessor over MasterService's dfs_epoch_mutex_. Needed because
+     * callers construct std::lock_guard<std::mutex> directly on the mutex.
+     * State still lives in MasterService in this phase (Route A).
+     */
+    std::mutex& DfsEpochMutexRef();
+
+    /**
+     * @brief Current DFS snapshot epoch.
+     *
+     * Read-only accessor over MasterService's dfs_snapshot_epoch_. Used by
+     * master_service_l4.cpp to publish and read the epoch. State still lives in
+     * MasterService in this phase (Route A).
+     */
+    const UUID& GetDfsSnapshotEpoch() const;
+
+    /** @brief Set the DFS snapshot epoch. */
+    void SetDfsSnapshotEpoch(UUID value);
+
+    /**
+     * @brief Current DFS root identity.
+     *
+     * Read-only accessor over MasterService's dfs_root_identity_. Used by
+     * InitializeDfsRootGuard validation, the dfs_config snapshot, and
+     * ReadExpectedDfsRootFile match check. State still lives in MasterService
+     * in this phase (Route A).
+     */
+    const std::string& GetDfsRootIdentity() const;
+
+    /**
+     * @brief Mutable reference to the DFS root identity.
+     *
+     * EnsureDfsRootIdentity writes the freshly-generated identity through a
+     * non-const std::string& out-parameter (see master_service_l4.cpp ~1291).
+     * Returning a mutable reference preserves that by-reference write-back
+     * semantics byte-for-byte, including exception path ordering. State still
+     * lives in MasterService in this phase (Route A).
+     */
+    std::string& DfsRootIdentityRef();
 
     /**
      * @brief Mutable reference to the "first legacy-root scan pending" flag.

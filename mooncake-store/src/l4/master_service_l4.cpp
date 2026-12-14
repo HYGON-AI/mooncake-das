@@ -434,15 +434,15 @@ bool MasterService::InitializeDfsRootGuard(const std::string& root,
         }
     }
 
-    std::lock_guard lock(dfs_root_guard_mutex_);
-    dfs_root_guard_path_ = root;
-    dfs_root_guard_identity_ = identity;
-    dfs_root_guard_device_ = static_cast<uint64_t>(st.st_dev);
-    dfs_root_guard_inode_ = static_cast<uint64_t>(st.st_ino);
-    dfs_root_guard_ready_ = true;
-    dfs_root_recovery_needed_ = false;
-    dfs_root_identity_repair_pending_ = false;
-    dfs_root_replacement_lost_data_ = false;
+    std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
+    l4_ext_->SetDfsRootGuardPath(root);
+    l4_ext_->SetDfsRootGuardIdentity(identity);
+    l4_ext_->SetDfsRootGuardDevice(static_cast<uint64_t>(st.st_dev));
+    l4_ext_->SetDfsRootGuardInode(static_cast<uint64_t>(st.st_ino));
+    l4_ext_->SetDfsRootGuardReady(true);
+    l4_ext_->SetDfsRootRecoveryNeeded(false);
+    l4_ext_->SetDfsRootIdentityRepairPending(false);
+    l4_ext_->SetDfsRootReplacementLostData(false);
     return true;
 }
 
@@ -573,10 +573,10 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         }
     }
     {
-        std::lock_guard lock(dfs_root_guard_mutex_);
+        std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
         root_lost_data =
-            root_lost_data || dfs_root_replacement_lost_data_;
-        dfs_root_replacement_lost_data_ = root_lost_data;
+            root_lost_data || l4_ext_->IsDfsRootReplacementLostData();
+        l4_ext_->SetDfsRootReplacementLostData(root_lost_data);
     }
     if (identity_status == DfsRootFileStatus::kMissing &&
         !PublishDfsRootIdentity(root, identity)) {
@@ -667,8 +667,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             dfs_allocator_.store(replacement_ptr);
             retired_dfs_allocators_.push_back(std::move(old_allocator));
         }
-        std::lock_guard<std::mutex> epoch_lock(dfs_epoch_mutex_);
-        dfs_snapshot_epoch_ = new_epoch;
+        std::lock_guard<std::mutex> epoch_lock(l4_ext_->DfsEpochMutexRef());
+        l4_ext_->SetDfsSnapshotEpoch(new_epoch);
         enable_dfs_.store(true, std::memory_order_release);
     }
     RefreshDfsMetrics();
@@ -687,19 +687,19 @@ void MasterService::ReconcileDfsRootFiles() {
     bool recovery_needed = false;
     bool identity_repair_pending = false;
     {
-        std::lock_guard lock(dfs_root_guard_mutex_);
-        if (!dfs_root_guard_ready_ ||
+        std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
+        if (!l4_ext_->IsDfsRootGuardReady() ||
             (!enable_dfs_.load(std::memory_order_acquire) &&
-             !dfs_root_recovery_needed_ &&
-             !dfs_root_identity_repair_pending_)) {
+             !l4_ext_->IsDfsRootRecoveryNeeded() &&
+             !l4_ext_->IsDfsRootIdentityRepairPending())) {
             return;
         }
-        root = dfs_root_guard_path_;
-        identity = dfs_root_guard_identity_;
-        expected_device = dfs_root_guard_device_;
-        expected_inode = dfs_root_guard_inode_;
-        recovery_needed = dfs_root_recovery_needed_;
-        identity_repair_pending = dfs_root_identity_repair_pending_;
+        root = l4_ext_->GetDfsRootGuardPath();
+        identity = l4_ext_->GetDfsRootGuardIdentity();
+        expected_device = l4_ext_->GetDfsRootGuardDevice();
+        expected_inode = l4_ext_->GetDfsRootGuardInode();
+        recovery_needed = l4_ext_->IsDfsRootRecoveryNeeded();
+        identity_repair_pending = l4_ext_->IsDfsRootIdentityRepairPending();
     }
 
     struct stat st {};
@@ -732,8 +732,8 @@ void MasterService::ReconcileDfsRootFiles() {
     if (stat_result != 0 || !S_ISDIR(st.st_mode)) {
         enable_dfs_.store(false, std::memory_order_release);
         {
-            std::lock_guard lock(dfs_root_guard_mutex_);
-            dfs_root_recovery_needed_ = true;
+            std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
+            l4_ext_->SetDfsRootRecoveryNeeded(true);
         }
         static DfsLogLimiter mount_log_limiter;
         if (auto suppressed = mount_log_limiter.ShouldLog()) {
@@ -749,8 +749,8 @@ void MasterService::ReconcileDfsRootFiles() {
     if (actual_device != expected_device && bucket_allocator_ == nullptr) {
         enable_dfs_.store(false, std::memory_order_release);
         {
-            std::lock_guard lock(dfs_root_guard_mutex_);
-            dfs_root_recovery_needed_ = true;
+            std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
+            l4_ext_->SetDfsRootRecoveryNeeded(true);
         }
         static DfsLogLimiter mount_log_limiter;
         if (auto suppressed = mount_log_limiter.ShouldLog()) {
@@ -766,8 +766,8 @@ void MasterService::ReconcileDfsRootFiles() {
         actual_inode != expected_inode) {
         enable_dfs_.store(false, std::memory_order_release);
         {
-            std::lock_guard lock(dfs_root_guard_mutex_);
-            dfs_root_recovery_needed_ = true;
+            std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
+            l4_ext_->SetDfsRootRecoveryNeeded(true);
         }
         (void)RecoverDfsRootAfterReplacement(root, identity);
         return;
@@ -810,11 +810,11 @@ void MasterService::ReconcileDfsRootFiles() {
          (!ValidateDfsRootFilesystem(root) ||
           ReadExpectedDfsRootFile(root + "/" + kDfsRootIdentityFileName,
                                   identity) != DfsRootFileStatus::kMatch))) {
-        std::lock_guard lock(dfs_root_guard_mutex_);
+        std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
         enable_dfs_.store(false, std::memory_order_release);
         // A failed identity write does not prove that the bucket generation
         // was lost. Retry in place instead of entering replacement recovery.
-        dfs_root_identity_repair_pending_ = true;
+        l4_ext_->SetDfsRootIdentityRepairPending(true);
         return;
     }
     reconcile(root, kDfsRootMarkerFileName,
@@ -838,8 +838,8 @@ void MasterService::ReconcileDfsRootFiles() {
                   BuildDfsReadProbeContents(identity, probe_index));
     }
     if (identity_repair_pending) {
-        std::lock_guard lock(dfs_root_guard_mutex_);
-        dfs_root_identity_repair_pending_ = false;
+        std::lock_guard lock(l4_ext_->DfsRootGuardMutexRef());
+        l4_ext_->SetDfsRootIdentityRepairPending(false);
         enable_dfs_.store(true, std::memory_order_release);
     }
 
@@ -1242,8 +1242,8 @@ UUID MasterService::GetDfsMasterEpoch() const {
         bucket_allocator_ == nullptr) {
         return {};
     }
-    std::lock_guard<std::mutex> lock(dfs_epoch_mutex_);
-    return dfs_snapshot_epoch_;
+    std::lock_guard<std::mutex> lock(l4_ext_->DfsEpochMutexRef());
+    return l4_ext_->GetDfsSnapshotEpoch();
 }
 
 auto MasterService::GetDfsBucketSnapshot(
@@ -1288,12 +1288,13 @@ bool MasterService::PrepareDfsRootForInitialization(
         if (!root_allowed ||
             !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
             !EnsureDfsRootIdentity(dfs_config.fsdir, cluster_id_,
-                                   dfs_root_identity_, root_fd.get()) ||
+                                   l4_ext_->DfsRootIdentityRef(),
+                                   root_fd.get()) ||
             !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
             !ValidateDfsRootFilesystem(dfs_config.fsdir) ||
             ReadExpectedDfsRootFile(
                 dfs_config.fsdir + "/" + kDfsRootIdentityFileName,
-                dfs_root_identity_) != DfsRootFileStatus::kMatch) {
+                l4_ext_->GetDfsRootIdentity()) != DfsRootFileStatus::kMatch) {
             enable_dfs_ = false;
             l4_ext_->NotifyDfsRetryNeeded(true);
             return false;

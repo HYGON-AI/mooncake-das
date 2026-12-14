@@ -590,7 +590,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // L4 companion object: created unconditionally (D2: no feature switch).
     // Behavior-neutral in P2; state migrates into it in P3-P6.
     l4_ext_ = std::make_unique<l4::MasterL4Extension>(this);
-    dfs_snapshot_epoch_ = generate_uuid();
+    l4_ext_->SetDfsSnapshotEpoch(generate_uuid());
     l4_ext_->SetDfsHeartbeatIntervalSeconds(std::max<uint32_t>(
         Environ::ReadOr(
             FileStorageEnvironmentVariables::
@@ -1079,7 +1079,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
                          : DfsInitResult::kRetryableFailure;
     }
 
-    if (!InitializeDfsRootGuard(dfs_config.fsdir, dfs_root_identity_)) {
+    if (!InitializeDfsRootGuard(dfs_config.fsdir,
+                                l4_ext_->GetDfsRootIdentity())) {
         static DfsLogLimiter guard_log_limiter;
         if (auto suppressed = guard_log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to initialize DFS root file guard for "
@@ -9013,7 +9014,7 @@ MasterService::GetStorageConfig() const {
     const std::string dfs_fsdir =
         dfs_configured ? dfs_config.fsdir : std::string();
     const std::string dfs_root_identity =
-        dfs_configured ? dfs_root_identity_ : std::string();
+        dfs_configured ? l4_ext_->GetDfsRootIdentity() : std::string();
     const DfsConfig dfs_config_snapshot{
         .enabled = DfsEnablementConfig::FromEnvironment().enabled ||
                    dfs_config.UsesKvcs(),
