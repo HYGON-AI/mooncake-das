@@ -4068,6 +4068,65 @@ TEST(ImmutableBucketAllocatorTest,
     }
 }
 
+TEST(ImmutableBucketAllocatorTest, RetirementDrainsInFlightReservation) {
+    using Peer = ImmutableBucketAllocatorTestPeer;
+    TempDir tmp("bucket_retire_reservation");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 8 * kAlignment, 8)));
+    auto seed = alloc.Allocate("seed", 128);
+    ASSERT_TRUE(seed);
+    auto bucket = Peer::Bucket(alloc, seed->shard_idx);
+    ASSERT_NE(bucket, nullptr);
+
+    // Pause at BatchAllocate's last space check, before TryClaim.
+    std::unique_lock lock(bucket->mutex);
+    ASSERT_TRUE(Peer::HasSpaceLocked(alloc, bucket, kAlignment));
+    auto retirement = std::async(std::launch::async, [&] {
+        return alloc.RetireAndCreateReplacementAllocator();
+    });
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(5);
+    while (alloc.IsInitialized() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    // Avoid fatal assertions while the future is waiting on our lock.
+    EXPECT_FALSE(alloc.IsInitialized());
+    EXPECT_EQ(retirement.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    EXPECT_TRUE(alloc.GetBucketIdForKey("seed").has_value());
+    auto late = Peer::ReserveLocked(alloc, bucket, "late", 128);
+    lock.unlock();
+
+    auto replacement = retirement.get();
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_TRUE(late);
+    EXPECT_GT(Peer::NextGeneration(*replacement), late->AllocationGeneration());
+    EXPECT_FALSE(alloc.GetBucketIdForKey("late").has_value());
+    EXPECT_EQ(alloc.GetUsedBytes(), 0u);
+    EXPECT_EQ(alloc.GetBucketCount(), 0u);
+    lock.lock();
+    EXPECT_FALSE(Peer::HasSpaceLocked(alloc, bucket, kAlignment));
+}
+
+TEST(ImmutableBucketAllocatorTest, RetirementRejectsLateRollback) {
+    using Peer = ImmutableBucketAllocatorTestPeer;
+    TempDir tmp("bucket_retire_rollback");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 8 * kAlignment, 8)));
+    auto entry = alloc.Allocate("pending", 128);
+    ASSERT_TRUE(entry);
+    // Rollback found the bucket but has not acquired its lock yet.
+    auto bucket = Peer::Bucket(alloc, entry->shard_idx);
+    ASSERT_NE(bucket, nullptr);
+    auto replacement = alloc.RetireAndCreateReplacementAllocator();
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_EQ(alloc.GetUsedBytes(), 0u);
+    std::unique_lock lock(bucket->mutex);
+    Peer::RollbackLocked(alloc, bucket, "pending", *entry);
+    EXPECT_EQ(alloc.GetUsedBytes(), 0u);
+    EXPECT_FALSE(alloc.GetBucketIdForKey("pending").has_value());
+}
+
 TEST(ImmutableBucketAllocatorTest, HighConcurrencyOperationsWithRetirement) {
     TempDir tmp("bucket_high_concurrency_retire");
     auto config = MakeBucketConfig(tmp.path(), 4 * kAlignment, 10);
