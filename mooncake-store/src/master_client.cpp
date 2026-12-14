@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <csignal>
 #include <string>
+#include <system_error>
 #include <vector>
 #include <ylt/coro_rpc/impl/coro_rpc_client.hpp>
 #include <ylt/util/tl/expected.hpp>
@@ -1426,29 +1427,39 @@ MasterClient::OffloadObjectHeartbeat(const UUID& client_id,
 std::function<tl::expected<UUID, ErrorCode>()>
 MasterClient::MakeDfsMasterEpochProvider() {
     return [accessor = client_accessor_]() -> tl::expected<UUID, ErrorCode> {
-        const auto pool = accessor->GetDedicatedClientPool();
-        if (!pool) return tl::make_unexpected(ErrorCode::RPC_FAIL);
-        return async_simple::coro::syncAwait(
+        auto query =
             [&]() -> async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>> {
+            // A same-address restart can leave idle connections in the
+            // dedicated pool. Retry this read once on transport failure.
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const auto pool = accessor->GetDedicatedClientPool();
+                if (!pool) co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
                 auto response = co_await pool->send_request(
-                    [&](coro_io::client_reuse_hint,
-                        coro_rpc::coro_rpc_client& client) {
+                    [](coro_io::client_reuse_hint,
+                       coro_rpc::coro_rpc_client& client) {
                         return client.send_request<
                             &WrappedMasterService::GetDfsMasterEpoch>(
                             coro_rpc::request_config_t{std::chrono::seconds(2)});
                     });
                 if (!response) {
-                    co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                    if (response.error() == std::errc::connection_refused)
+                        continue;
+                    break;
                 }
                 auto result = co_await std::move(*response);
-                if (!result) {
-                    co_return tl::make_unexpected(
-                        result.error().code == coro_rpc::errc::timed_out
-                            ? ErrorCode::RPC_TIMEOUT
-                            : ErrorCode::RPC_FAIL);
+                if (result) co_return result->result();
+                const auto code = result.error().code;
+                if (code == coro_rpc::errc::timed_out) {
+                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
                 }
-                co_return result->result();
-            }());
+                if (code != coro_rpc::errc::io_error &&
+                    code != coro_rpc::errc::not_connected) {
+                    break;
+                }
+            }
+            co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        };
+        return async_simple::coro::syncAwait(query());
     };
 }
 

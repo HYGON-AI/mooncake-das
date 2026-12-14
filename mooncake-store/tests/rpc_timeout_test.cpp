@@ -59,13 +59,32 @@ namespace {
 
 struct CandidateMaster {
     std::string version = GetMooncakeStoreVersion();
-    coro_rpc::coro_rpc_server server{1, 0, "127.0.0.1"};
+    explicit CandidateMaster(uint16_t port = 0)
+        : server(1, port, "127.0.0.1") {}
+
+    UUID epoch = generate_uuid();
+    std::atomic<int> epoch_calls{0};
+    ErrorCode epoch_error = ErrorCode::OK;
+    std::chrono::milliseconds epoch_delay{0};
+    coro_rpc::coro_rpc_server server;
+
+    tl::expected<UUID, ErrorCode> Epoch() {
+        ++epoch_calls;
+        std::this_thread::sleep_for(epoch_delay);
+        if (epoch_error != ErrorCode::OK) {
+            return tl::make_unexpected(epoch_error);
+        }
+        return epoch;
+    }
 
     tl::expected<std::string, ErrorCode> Ready() { return version; }
 
     bool Start() {
         server.register_handler<&CandidateMaster::Ready>(
             this, coro_rpc::func_id<&WrappedMasterService::ServiceReady>());
+        server.register_handler<&CandidateMaster::Epoch>(
+            this,
+            coro_rpc::func_id<&WrappedMasterService::GetDfsMasterEpoch>());
         return !server.async_start().hasResult();
     }
 
@@ -216,6 +235,48 @@ TEST_F(RpcTimeoutEnvTest, UnpublishedPoolsFailSingleBatchAndPing) {
     check_unpublished();
     client.EnableHaConnectionPolicy();
     check_unpublished();
+}
+
+TEST_F(RpcTimeoutEnvTest, FirstEpochQueryAfterSameAddressRestart) {
+    MasterClient client(generate_uuid());
+    const auto query = client.MakeDfsMasterEpochProvider();
+    uint16_t port;
+    {
+        CandidateMaster first;
+        ASSERT_TRUE(first.Start());
+        port = first.server.port();
+        ASSERT_EQ(client.Connect(first.address()), ErrorCode::OK);
+        const auto before = query();
+        ASSERT_TRUE(before);
+        ASSERT_EQ(*before, first.epoch);
+    }
+
+    // Keep the original route and its idle epoch connection across restart.
+    CandidateMaster restarted(port);
+    ASSERT_TRUE(restarted.Start());
+    const auto after = query();
+    ASSERT_TRUE(after);
+    EXPECT_EQ(*after, restarted.epoch);
+}
+
+TEST_F(RpcTimeoutEnvTest, EpochDoesNotRetryApplicationFailureOrTimeout) {
+    for (bool timeout : {false, true}) {
+        SCOPED_TRACE(timeout);
+        CandidateMaster master;
+        if (timeout) {
+            master.epoch_delay = std::chrono::milliseconds(2200);
+        } else {
+            master.epoch_error = ErrorCode::RPC_FAIL;
+        }
+        ASSERT_TRUE(master.Start());
+        MasterClient client(generate_uuid());
+        ASSERT_EQ(client.Connect(master.address()), ErrorCode::OK);
+        const auto result = client.MakeDfsMasterEpochProvider()();
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(),
+                  timeout ? ErrorCode::RPC_TIMEOUT : ErrorCode::RPC_FAIL);
+        EXPECT_EQ(master.epoch_calls.load(), 1);
+    }
 }
 
 TEST_F(RpcTimeoutEnvTest, OnlyReadyCandidatesReplaceBothPools) {
