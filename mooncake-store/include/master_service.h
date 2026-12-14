@@ -1763,10 +1763,10 @@ class MasterService {
     // public entry point delegates through l4_ext_->dfs_eviction_runner_.
     bool RunBucketDfsEvictionImpl(
         bool force_one,
-        std::optional<int64_t> invalidated_bucket_id = std::nullopt,
-        double low_utilization_threshold = -1.0,
-        int low_utilization_eviction_limit = -1,
-        int low_utilization_attempt_limit = -1,
+        std::optional<int64_t> invalidated_bucket_id,
+        double low_utilization_threshold,
+        int low_utilization_eviction_limit,
+        int low_utilization_attempt_limit,
         l4::DfsEvictionInitResult init);
     bool TryRecoverDfsSpaceAfterAllocationFailure();
     tl::expected<bool, ErrorCode> IsDfsBucketDataFilePresent(
