@@ -31,6 +31,12 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     storage/distributed/kvcs/kvcs_capi_driver.cpp
     nof/nof_runtime.cpp)
 
+# L4 decoupling tree: concentrated source list (cmake/l4_sources.cmake).
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/l4_sources.cmake)
+list(APPEND MOONCAKE_STORE_SHARED_SOURCES ${MOONCAKE_L4_SHARED_SOURCES})
+list(APPEND MOONCAKE_STORE_MASTER_SOURCES ${MOONCAKE_L4_MASTER_SOURCES})
+list(APPEND MOONCAKE_STORE_CLIENT_SOURCES ${MOONCAKE_L4_CLIENT_SOURCES})
+
 set(MOONCAKE_STORE_MASTER_SOURCES
     allocation_strategy.cpp
     allocator.cpp

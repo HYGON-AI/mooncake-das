@@ -1,0 +1,14 @@
+# Concentrated source list for the L4 decoupling tree (mooncake-store).
+#
+# Populated incrementally across P0-P6. Mainline src/CMakeLists.txt consumes
+# these three variables via the ≤5-line hook required by the L4 decoupling
+# spec. No option switch: the L4 sources are always part of the build.
+#
+# Naming convention: paths are relative to mooncake-store/src/.
+
+set(MOONCAKE_L4_SHARED_SOURCES
+    l4/config/l4_runtime_config.cpp)
+
+set(MOONCAKE_L4_MASTER_SOURCES)
+
+set(MOONCAKE_L4_CLIENT_SOURCES)
