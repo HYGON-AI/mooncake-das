@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -214,6 +215,15 @@ class WorkerPoolTestPeer {
 
 class RdmaEndPointTestPeer {
    public:
+    static RdmaEndPoint::Status status(const RdmaEndPoint &endpoint) {
+        return endpoint.status();
+    }
+    static void advanceGeneration(RdmaEndPoint &endpoint,
+                                  RdmaEndPoint::Status status) {
+        RWSpinlock::WriteGuard guard(endpoint.lock_);
+        ++endpoint.qp_generation_;
+        endpoint.status_.store(status, std::memory_order_relaxed);
+    }
     static void setStatus(RdmaEndPoint &endpoint, RdmaEndPoint::Status status) {
         endpoint.status_.store(status, std::memory_order_relaxed);
     }
@@ -244,6 +254,10 @@ class InProcessRdmaTransport : public RdmaTransport {
                       const HandShakeDesc &local_desc,
                       HandShakeDesc &peer_desc) override {
         (void)peer_server_name;
+        if (local_desc.ready_ack && before_ready_ack_) {
+            int ret = before_ready_ack_();
+            if (ret) return ret;
+        }
         if (!local_desc.ready_ack) {
             auto lifecycle_lock = RdmaContextTestPeer::tryLockEndpointLifecycle(
                 *local_context_, local_desc.peer_nic_path);
@@ -266,7 +280,10 @@ class InProcessRdmaTransport : public RdmaTransport {
             if (fail_after_barrier_) return ERR_ENDPOINT;
         }
 
-        return peer_->onSetupRdmaConnections(local_desc, peer_desc);
+        int ret = peer_->onSetupRdmaConnections(local_desc, peer_desc);
+        if (!ret && local_desc.ready_ack && after_ready_ack_)
+            return after_ready_ack_();
+        return ret;
     }
 
     bool lifecycleGateWasFree() const {
@@ -285,6 +302,8 @@ class InProcessRdmaTransport : public RdmaTransport {
     InProcessRdmaTransport *peer_ = nullptr;
     std::shared_ptr<Barrier> barrier_;
     bool fail_after_barrier_ = false;
+    std::function<int()> before_ready_ack_;
+    std::function<int()> after_ready_ack_;
 
    private:
     std::atomic<bool> lifecycle_gate_was_free_{true};
@@ -761,6 +780,155 @@ TEST(RdmaEndpointLifecycleGateTest, ActiveHandshakeWaitDrainsOwnerCq) {
     active.get();
 
     WorkerPoolTestPeer::clearQueuedSlices(*peer.worker_pool);
+}
+
+class RdmaActiveHandshakeRecoveryTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        saved_num_qp_ = globalConfig().num_qp_per_ep;
+        saved_pause_ms_ = globalConfig().conn_pause_ttl_ms;
+        // Exercise real store insertion and handshake state transitions without
+        // allocating verbs resources. Reconnect cooldown is tested separately.
+        globalConfig().num_qp_per_ep = 0;
+        globalConfig().conn_pause_ttl_ms = 0;
+        auto barrier = std::make_shared<InProcessRdmaTransport::Barrier>();
+        barrier->released = true;
+        ASSERT_NO_FATAL_FAILURE(initFakePeer(sender_, "rdma-recovery-a:10000",
+                                             "mlx5_recovery_a", barrier));
+        ASSERT_NO_FATAL_FAILURE(initFakePeer(receiver_, "rdma-recovery-b:10000",
+                                             "mlx5_recovery_b", barrier));
+        sender_.transport->peer_ = receiver_.transport.get();
+        receiver_.transport->peer_ = sender_.transport.get();
+        path_ = MakeNicPath(receiver_.server_name, receiver_.device_name);
+    }
+
+    void TearDown() override {
+        if (sender_.worker_pool)
+            WorkerPoolTestPeer::clearQueuedSlices(*sender_.worker_pool);
+        if (receiver_.worker_pool)
+            WorkerPoolTestPeer::clearQueuedSlices(*receiver_.worker_pool);
+        globalConfig().num_qp_per_ep = saved_num_qp_;
+        globalConfig().conn_pause_ttl_ms = saved_pause_ms_;
+    }
+
+    void runHandshakeRound() {
+        queueHandshakeSlice(sender_, path_, slice_, task_);
+        // Exhaust this request, then verify a subsequent request can recover.
+        slice_.rdma.max_retry_cnt = 1;
+        WorkerPoolTestPeer::performPostSend(*sender_.worker_pool, 0);
+    }
+
+    FakeRdmaPeer sender_;
+    FakeRdmaPeer receiver_;
+    std::string path_;
+    Transport::Slice slice_{};
+    Transport::TransferTask task_;
+    decltype(globalConfig().num_qp_per_ep) saved_num_qp_;
+    int saved_pause_ms_;
+};
+
+TEST_F(RdmaActiveHandshakeRecoveryTest,
+       FailedReadyAckRemovesEndpointAndNextRequestReconnects) {
+    auto old = sender_.context->endpoint(path_);
+    ASSERT_NE(old, nullptr);
+    sender_.transport->before_ready_ack_ = [] { return ERR_SOCKET; };
+
+    runHandshakeRound();
+
+    EXPECT_TRUE(old->retired());
+    ASSERT_EQ(sender_.context->findEndpoint(path_), nullptr);
+    EXPECT_EQ(sender_.context->waitingListSize(), 1u);
+    sender_.transport->before_ready_ack_ = nullptr;
+
+    runHandshakeRound();
+
+    auto fresh = sender_.context->findEndpoint(path_);
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_NE(fresh.get(), old.get());
+    EXPECT_TRUE(fresh->readyToSend());
+    EXPECT_TRUE(fresh->active());
+    EXPECT_EQ(sender_.context->waitingListSize(), 0u);
+}
+
+TEST_F(RdmaActiveHandshakeRecoveryTest, AlreadyRetiredEndpointIsRemoved) {
+    auto old = sender_.context->endpoint(path_);
+    ASSERT_NE(old, nullptr);
+    old->beginDestroy();
+
+    runHandshakeRound();
+
+    EXPECT_EQ(sender_.context->findEndpoint(path_), nullptr);
+    EXPECT_EQ(sender_.context->waitingListSize(), 1u);
+}
+
+TEST_F(RdmaActiveHandshakeRecoveryTest,
+       LateReadyAckFailureDoesNotDeleteReplacementEndpoint) {
+    auto old = sender_.context->endpoint(path_);
+    ASSERT_NE(old, nullptr);
+    std::shared_ptr<RdmaEndPoint> replacement;
+    sender_.transport->before_ready_ack_ = [&] {
+        auto gate = sender_.context->lockEndpointLifecycle(path_);
+        sender_.context->deleteEndpointByPtr(old.get());
+        replacement = sender_.context->endpoint(path_);
+        if (!replacement) return ERR_ENDPOINT;
+        RdmaEndPointTestPeer::setStatus(*replacement, RdmaEndPoint::CONNECTED);
+        return ERR_SOCKET;
+    };
+
+    runHandshakeRound();
+
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_NE(replacement.get(), old.get());
+    EXPECT_EQ(sender_.context->findEndpoint(path_), replacement);
+    EXPECT_TRUE(replacement->readyToSend());
+    EXPECT_TRUE(replacement->active());
+    sender_.transport->before_ready_ack_ = nullptr;
+}
+
+TEST_F(RdmaActiveHandshakeRecoveryTest, LateAckFailurePreservesNewGeneration) {
+    auto endpoint = sender_.context->endpoint(path_);
+    ASSERT_NE(endpoint, nullptr);
+    sender_.transport->before_ready_ack_ = [&] {
+        RdmaEndPointTestPeer::advanceGeneration(*endpoint,
+                                                RdmaEndPoint::CONNECTED);
+        return ERR_SOCKET;
+    };
+    EXPECT_EQ(endpoint->setupConnectionsByActive(), 0);
+    EXPECT_TRUE(endpoint->active());
+    EXPECT_TRUE(endpoint->readyToSend());
+    sender_.transport->before_ready_ack_ = nullptr;
+}
+
+TEST_F(RdmaActiveHandshakeRecoveryTest,
+       LateAckSuccessDoesNotPromoteNewGeneration) {
+    auto endpoint = sender_.context->endpoint(path_);
+    ASSERT_NE(endpoint, nullptr);
+    sender_.transport->after_ready_ack_ = [&] {
+        RdmaEndPointTestPeer::advanceGeneration(
+            *endpoint, RdmaEndPoint::CONNECTED_WAIT_READY_ACK);
+        return 0;
+    };
+    EXPECT_EQ(endpoint->setupConnectionsByActive(), 0);
+    EXPECT_TRUE(endpoint->active());
+    EXPECT_FALSE(endpoint->readyToSend());
+    sender_.transport->after_ready_ack_ = nullptr;
+}
+
+TEST_F(RdmaActiveHandshakeRecoveryTest,
+       LateAckFailureDoesNotRemoveNewConnectingGeneration) {
+    auto endpoint = sender_.context->endpoint(path_);
+    ASSERT_NE(endpoint, nullptr);
+    sender_.transport->before_ready_ack_ = [&] {
+        RdmaEndPointTestPeer::advanceGeneration(*endpoint,
+                                                RdmaEndPoint::CONNECTING);
+        return ERR_SOCKET;
+    };
+    runHandshakeRound();
+    EXPECT_EQ(sender_.context->findEndpoint(path_), endpoint);
+    EXPECT_TRUE(endpoint->active());
+    EXPECT_EQ(RdmaEndPointTestPeer::status(*endpoint),
+              RdmaEndPoint::CONNECTING);
+    sender_.transport->before_ready_ack_ = nullptr;
 }
 
 TEST_F(RdmaEndPointStateTest, ActiveAdvisoryAdvancesOnceAndBindsSelectedGid) {

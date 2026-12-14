@@ -67,7 +67,12 @@ bool InstallShutdownSignalHandlersWith(SigactionFn install,
             return false;
         }
     }
-    return !include_sighup || install(SIGHUP, &action, nullptr) == 0;
+    if (!include_sighup) return true;
+    struct sigaction previous{};
+    if (install(SIGHUP, nullptr, &previous) != 0) return false;
+    // Preserve an inherited nohup disposition.
+    return previous.sa_handler == SIG_IGN ||
+           install(SIGHUP, &action, nullptr) == 0;
 }
 
 }  // namespace detail

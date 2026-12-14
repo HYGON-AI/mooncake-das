@@ -237,6 +237,8 @@ class UringFile : public StorageFile {
     // the registration on their first I/O call via ensure_buf_registered().
     static bool register_global_buffer(void *buffer, size_t length);
     static void unregister_global_buffer();
+    // Clear a staging arena without retiring a newer owner's buffer.
+    static void unregister_global_buffer(void *buffer);
 
     bool register_buffer(void *buffer, size_t length);
     void unregister_buffer();

@@ -79,6 +79,12 @@ struct GlobalConfig {
     int retry_cnt = 9;
     int auto_gid_max_retries = 2;
     int handshake_listen_backlog = 128;
+    // Threads that serve accepted handshake connections. Each passive
+    // handshake occupies a thread while it reads the request, runs the
+    // callback (QP setup for RDMA) and waits for the peer to close, so a
+    // single thread serializes connection bursts. Override via
+    // MC_HANDSHAKE_WORKER_THREADS (1 to 256; 1 serves connections serially).
+    int handshake_worker_threads = 8;
     // Connect timeout (seconds) for outbound handshake-port RPCs (QP
     // handshake, probe, notify, metadata exchange). A plain blocking
     // connect() has no deadline: to an unroutable address (e.g. a
@@ -188,6 +194,14 @@ struct GlobalConfig {
     HipKfdPinFix hip_kfd_pin_fix = HipKfdPinFix::PROBE;
     size_t eic_max_block_size = 64UL * 1024 * 1024;
     EndpointStoreType endpoint_store_type = EndpointStoreType::SIEVE;
+    // MC_ENDPOINT_IDLE_TIMEOUT (seconds, default 0 = off). When > 0, an RDMA
+    // endpoint with no WR posted for this long gets a zero-length RDMA WRITE
+    // keepalive from its owning posting thread, once per timeout while it
+    // stays idle. If the peer's QP no longer answers, the keepalive fails with
+    // a retry-exceeded CQE and the endpoint is retired, so QPs to peers that
+    // went away (e.g. a restarted process that returns under a new peer NIC
+    // path) do not accumulate until max_ep_per_ctx.
+    uint64_t endpoint_idle_timeout_s = 0;
     int ib_traffic_class = -1;
     // InfiniBand Service Level (SL), 0-15. -1 = use default (0).
     // Maps to a Virtual Lane on the switch for QoS isolation, e.g. to
