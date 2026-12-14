@@ -399,6 +399,25 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_src_offsets,
         std::vector<int> &results, SessionRangeReadContext &context);
 
+    GetSessionStartResult batch_get_session_start_with_policy_internal(
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy source_policy);
+
+    bool all_get_sessions_memory_internal(
+        const std::vector<std::string> &keys) const;
+
+    int batch_get_session_end_internal(
+        const std::vector<std::string> &keys);
+
+    std::vector<int> batch_get_session_refresh_internal(
+        const std::vector<std::string> &keys, ReadSourcePolicy policy);
+
+    std::vector<int> batch_get_into_multi_buffer_ranges_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets);
+
     SessionRangeReadPlan classify_session_range_read_requests(
         std::vector<SessionRangeReadRequest> requests,
         std::vector<int> &results) const;

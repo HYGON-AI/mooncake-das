@@ -2041,6 +2041,15 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
+    if (l4_ext_ && l4_ext_->ShouldHandleGet()) {
+        return l4_ext_->Get(object_key, query_result, slices);
+    }
+    return GetInternal(object_key, query_result, slices);
+}
+
+tl::expected<void, ErrorCode> Client::GetInternal(
+    const std::string& object_key, const QueryResult& query_result,
+    std::vector<Slice>& slices) {
     auto result = GetImpl(object_key, query_result, slices);
     if (result || result.error() != ErrorCode::DFS_STALE_HANDLE) return result;
     auto refreshed = Query(object_key);
@@ -2387,6 +2396,22 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
+    const std::vector<std::string>& object_keys,
+    const std::vector<QueryResult>& query_results,
+    std::vector<std::vector<Slice>>& batched_slices,
+    bool prefer_alloc_in_same_node,
+    const std::vector<std::shared_ptr<void>>* dfs_buffer_owners, bool group_by_target) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGet()) {
+        return l4_ext_->BatchGet(object_keys, query_results, batched_slices,
+                                 prefer_alloc_in_same_node, dfs_buffer_owners,
+                                 group_by_target);
+    }
+    return BatchGetInternal(object_keys, query_results, batched_slices,
+                            prefer_alloc_in_same_node, dfs_buffer_owners,
+                            group_by_target);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchGetInternal(
     const std::vector<std::string>& object_keys,
     const std::vector<QueryResult>& query_results,
     std::vector<std::vector<Slice>>& batched_slices,

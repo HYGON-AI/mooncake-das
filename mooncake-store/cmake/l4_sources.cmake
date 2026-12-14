@@ -7,7 +7,9 @@
 # Naming convention: paths are relative to mooncake-store/src/.
 
 set(MOONCAKE_L4_SHARED_SOURCES
-    l4/config/l4_runtime_config.cpp)
+    l4/config/l4_runtime_config.cpp
+    l4/storage/dfs_backend_l4_extension.cpp
+    l4/storage/dfs_backend_l4_read.cpp)
 
 set(MOONCAKE_L4_MASTER_SOURCES
     l4/master/master_l4_extension.cpp

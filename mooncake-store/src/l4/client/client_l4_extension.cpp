@@ -50,5 +50,31 @@ std::vector<tl::expected<void, ErrorCode>> ClientL4Extension::BatchUpsert(
     return client_->BatchUpsertInternal(keys, batched_slices, config, stager, group_by_target);
 }
 
+bool ClientL4Extension::ShouldHandleBatchGet() const {
+    return false;
+}
+
+bool ClientL4Extension::ShouldHandleGet() const {
+    return false;
+}
+
+tl::expected<void, ErrorCode> ClientL4Extension::Get(
+    const std::string& object_key, const QueryResult& query_result,
+    std::vector<Slice>& slices) {
+    return client_->GetInternal(object_key, query_result, slices);
+}
+
+std::vector<tl::expected<void, ErrorCode>> ClientL4Extension::BatchGet(
+    const std::vector<std::string>& object_keys,
+    const std::vector<QueryResult>& query_results,
+    std::vector<std::vector<Slice>>& batched_slices,
+    bool prefer_alloc_in_same_node,
+    const std::vector<std::shared_ptr<void>>* dfs_buffer_owners,
+    bool group_by_target) {
+    return client_->BatchGetInternal(object_keys, query_results, batched_slices,
+                                     prefer_alloc_in_same_node,
+                                     dfs_buffer_owners, group_by_target);
+}
+
 }  // namespace l4
 }  // namespace mooncake

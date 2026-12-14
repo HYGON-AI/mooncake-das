@@ -1237,7 +1237,17 @@ class Client {
     tl::expected<void, ErrorCode> GetImpl(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices);
+    tl::expected<void, ErrorCode> GetInternal(
+        const std::string& object_key, const QueryResult& query_result,
+        std::vector<Slice>& slices);
     std::vector<tl::expected<void, ErrorCode>> BatchGetImpl(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::vector<std::vector<Slice>>& batched_slices,
+        bool prefer_same_node,
+        const std::vector<std::shared_ptr<void>>* dfs_buffer_owners,
+        bool group_by_target);
+    std::vector<tl::expected<void, ErrorCode>> BatchGetInternal(
         const std::vector<std::string>& object_keys,
         const std::vector<QueryResult>& query_results,
         std::vector<std::vector<Slice>>& batched_slices,
