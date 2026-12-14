@@ -2217,12 +2217,10 @@ int DummyClient::get_dfs_enabled() {
     return result ? result.value() : toInt(result.error());
 }
 
-std::tuple<int, std::string, std::string> DummyClient::get_dfs_info() {
-    auto result = invoke_rpc<&RealClient::get_dfs_info,
-                             std::tuple<int, std::string, std::string>>();
+DfsInfo DummyClient::get_dfs_info() {
+    auto result = invoke_rpc<&RealClient::get_dfs_info, DfsInfo>();
     return result ? std::move(result.value())
-                  : std::make_tuple(toInt(result.error()), std::string{},
-                                    std::string{});
+                  : DfsInfo{toInt(result.error()), false, {}, {}};
 }
 
 int DummyClient::probe_dfs_read() {

@@ -3136,20 +3136,19 @@ PYBIND11_MODULE(_store, m) {
         .def("get_dfs_info", [](MooncakeStorePyWrapper &self) {
             auto store = self.store_;
             if (!store) throw std::runtime_error("Mooncake client is not initialized");
-            std::tuple<int, std::string, std::string> info;
+            DfsInfo info;
             {
                 py::gil_scoped_release release;
                 info = store->get_dfs_info();
             }
-            const auto &[enabled, root, adapter] = info;
-            if (enabled != 0 && enabled != 1)
+            if (info.error_code != 0)
                 throw std::runtime_error("Cannot obtain DFS information: " +
-                                         std::to_string(enabled));
+                                         std::to_string(info.error_code));
             py::dict result;
-            result["enabled"] = py::bool_(enabled == 1);
-            if (enabled) {
-                result["root"] = root;
-                result["fs_adapter"] = adapter;
+            result["enabled"] = py::bool_(info.enabled);
+            if (info.enabled) {
+                result["root"] = info.root;
+                result["fs_adapter"] = info.fs_adapter;
             } else {
                 result["root"] = py::none();
                 result["fs_adapter"] = py::none();

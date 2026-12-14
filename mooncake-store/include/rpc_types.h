@@ -187,6 +187,15 @@ struct CachedQueryResultResponse {
 };
 YLT_REFL(CachedQueryResultResponse, success, value, error);
 
+// Effective DFS configuration of a single initialized Client.
+struct DfsInfo {
+    int error_code = toInt(ErrorCode::NOT_SUPPORTED);
+    bool enabled = false;
+    std::string root;
+    std::string fs_adapter;
+};
+YLT_REFL(DfsInfo, error_code, enabled, root, fs_adapter);
+
 // DFS identity and layout returned by GetStorageConfig().
 // Client-local execution settings are configured separately.
 struct DfsConfig {
