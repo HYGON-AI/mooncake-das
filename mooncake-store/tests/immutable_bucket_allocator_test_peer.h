@@ -15,6 +15,29 @@ class ImmutableBucketAllocatorTestPeer {
         return allocator.FindRequestBucket(id);
     }
 
+    static bool HasSpaceLocked(ImmutableBucketAllocator& allocator,
+                               const ImmutableBucketAllocator::BucketPtr& bucket,
+                               uint64_t required) {
+        return allocator.BucketHasSpaceLocked(*bucket, required);
+    }
+
+    static auto ReserveLocked(ImmutableBucketAllocator& allocator,
+                              const ImmutableBucketAllocator::BucketPtr& bucket,
+                              const std::string& key, uint64_t size) {
+        return allocator.ReserveInBucketLocked(*bucket, key, size);
+    }
+
+    static void RollbackLocked(ImmutableBucketAllocator& allocator,
+                               const ImmutableBucketAllocator::BucketPtr& bucket,
+                               const std::string& key,
+                               const DistributedFSDescriptor& descriptor) {
+        allocator.UnreserveInBucketLocked(*bucket, key, descriptor);
+    }
+
+    static uint64_t NextGeneration(const ImmutableBucketAllocator& allocator) {
+        return allocator.next_generation_.load();
+    }
+
     static bool IsSparse(ImmutableBucketAllocator& allocator, int64_t id) {
         std::lock_guard<std::mutex> lock(allocator.lru_mutex_);
         return allocator.low_utilization_index_.contains(id);
