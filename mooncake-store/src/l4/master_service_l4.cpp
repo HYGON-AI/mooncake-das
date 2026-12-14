@@ -5,7 +5,6 @@
 #include "ext/dfe_loader.h"
 #include "environ.h"
 #include "config/distributed_storage_config.h"
-#include "random.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_mount_health.h"

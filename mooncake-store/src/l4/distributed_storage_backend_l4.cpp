@@ -261,7 +261,6 @@ ErrorCode MapExtWriteFailure(int32_t status, int32_t error_code) {
 // Runs `count` independent items across up to `max_threads` workers. Both the
 // baseline batch reader and the extension fallback used to be strictly serial,
 // which turned a large batch into a per-object latency pile-up.
-constexpr size_t kBaselineReadThreads = 128;
 constexpr size_t kFallbackThreads = 32;
 
 template <typename F>

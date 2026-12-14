@@ -5846,11 +5846,6 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
 auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     const TenantId& tenant_id, uint64_t slice_length, const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    // L4 Guard: route to L4 extension if DFS bucket write start.
-    // Currently ShouldHandleWriteStart() returns false; future units flip.
-    if (l4_ext_ && l4_ext_->ShouldHandleWriteStart(config)) {
-        // TODO(P5): return l4_ext_->PutStart(client_id, key, tenant_id, slice_length, config);
-    }
     return PutStartInternal(client_id, key, tenant_id, slice_length, config, std::nullopt);
 }
 
@@ -8298,7 +8293,7 @@ bool MasterService::RunBucketDfsEvictionImpl(
     int low_utilization_attempt_limit, l4::DfsEvictionInitResult init) {
     // Entry guard (allocator + recovery) now lives in MasterDfsEvictionRunner
     // (unit52). Retry + force-one fast path moved to Runner in unit53.
-    auto* allocator = l4_ext_->GetBucketAllocator();
+    auto* allocator = init.allocator;
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
     const bool low_utilization_eviction = low_utilization_threshold >= 0.0;
     const int max_low_utilization_evictions =

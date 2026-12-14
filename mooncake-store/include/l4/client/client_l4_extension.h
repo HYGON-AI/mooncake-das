@@ -57,7 +57,7 @@ class ClientL4Extension {
     /**
      * @brief Returns true if L4 owns this BatchPut call (DFS bucket mode).
      *
-     * Currently returns false; P5 gradually moves DFS bucket write logic here.
+     * Uses the effective DFS configuration attached to the client.
      */
     bool ShouldHandleBatchPut(const ReplicateConfig& config) const;
 

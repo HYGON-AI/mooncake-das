@@ -9,6 +9,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "glog/logging.h"
 
@@ -144,21 +145,29 @@ inline bool PublishExpectedDfsRootFile(const std::string& root,
         ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
     const int publish_errno = errno;
     (void)::unlinkat(root_fd, temp_path.c_str(), 0);
-    if (publish_result == 0 || publish_errno == EEXIST) {
-        const DfsRootFileStatus status =
-            ReadExpectedDfsRootFile(path, contents, root_fd);
-        if (status == DfsRootFileStatus::kMatch &&
-            SyncDfsRootDirectory(root, root_fd)) {
-            return true;
+    if (publish_result != 0 && publish_errno != EEXIST) {
+        static DfsLogLimiter log_limiter;
+        if (auto suppressed = log_limiter.ShouldLog()) {
+            LOG(ERROR) << "Failed to publish DFS root file " << path << ": "
+                       << std::strerror(publish_errno)
+                       << ", suppressed=" << *suppressed;
         }
+        return false;
     }
 
-    static DfsLogLimiter log_limiter;
-    if (auto suppressed = log_limiter.ShouldLog()) {
-        LOG(ERROR) << "Failed to publish or validate DFS root file " << path
-                   << ", suppressed=" << *suppressed;
+    if (ReadExpectedDfsRootFile(path, contents, root_fd) !=
+        DfsRootFileStatus::kMatch) {
+        return false;
     }
-    return false;
+    if (!SyncDfsRootDirectory(root, root_fd)) {
+        static DfsLogLimiter log_limiter;
+        if (auto suppressed = log_limiter.ShouldLog()) {
+            LOG(ERROR) << "Failed to sync DFS root directory " << root
+                       << ", suppressed=" << *suppressed;
+        }
+        return false;
+    }
+    return true;
 }
 
 // Syncs the root directory's metadata to disk. Tolerates filesystems that
@@ -265,6 +274,9 @@ inline bool EnsureDfsRootIdentity(const std::string& root,
         return false;
     }
 
+    // A concurrent initializer may win publication; the losing initializer
+    // adopts the winner after validating the published identity. Cached
+    // identities must match exactly so recovery never changes root identity.
     const bool restoring_cached_identity = !identity.empty();
     std::string candidate = identity;
     if (restoring_cached_identity) {
@@ -298,8 +310,8 @@ inline bool EnsureDfsRootIdentity(const std::string& root,
         return false;
     }
 
-    identity = candidate;
-    return SyncDfsRootDirectory(root, root_fd);
+    identity = std::move(candidate);
+    return true;
 }
 
 // Exercises a small write/fsync/unlink round-trip on the DFS root to verify

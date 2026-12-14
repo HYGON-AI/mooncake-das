@@ -41,8 +41,9 @@ bool MasterDfsRootGuardRunner::PublishIdentity(const std::string& root,
     if (root_fd.get() < 0 || !ValidateFilesystem(root, root_fd.get())) {
         return false;
     }
-    // Call the hook through public accessor (avoids friend dependency).
-    master_->InvokeDfsRootIdentityBeforePublishHook();
+    if (master_->dfs_root_identity_before_publish_hook_) {
+        master_->dfs_root_identity_before_publish_hook_();
+    }
     if (!DfsRootMountMatches(root, root_fd.get())) return false;
     // Pin only this identity operation; allocator I/O keeps its existing paths.
     return PublishExpectedDfsRootFile(root, kDfsRootIdentityFileName, identity,
@@ -110,12 +111,14 @@ bool MasterDfsRootGuardRunner::PrepareRootForInitialization(
             root_fd.get() >= 0 &&
             ValidateFilesystem(dfs_config.fsdir, root_fd.get());
         if (root_allowed) {
-            master_->InvokeDfsRootIdentityBeforePublishHook();
+            if (master_->dfs_root_identity_before_publish_hook_) {
+                master_->dfs_root_identity_before_publish_hook_();
+            }
         }
         auto* ext = master_->l4_ext_.get();
         if (!root_allowed ||
             !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
-            !EnsureDfsRootIdentity(dfs_config.fsdir, master_->GetClusterId(),
+            !EnsureDfsRootIdentity(dfs_config.fsdir, master_->cluster_id_,
                                    ext->DfsRootIdentityRef(),
                                    root_fd.get()) ||
             !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
@@ -123,7 +126,7 @@ bool MasterDfsRootGuardRunner::PrepareRootForInitialization(
             ReadExpectedDfsRootFile(
                 dfs_config.fsdir + "/" + kDfsRootIdentityFileName,
                 ext->GetDfsRootIdentity()) != DfsRootFileStatus::kMatch) {
-            master_->SetDfsEnabled(false);
+            master_->enable_dfs_.store(false, std::memory_order_release);
             ext->NotifyDfsRetryNeeded(true);
             return false;
         }
@@ -139,7 +142,7 @@ bool MasterDfsRootGuardRunner::PrepareRootForInitialization(
                        << dfs_config.fsdir << ", error=" << probe_error
                        << ", suppressed=" << *suppressed;
         }
-        master_->SetDfsEnabled(false);
+        master_->enable_dfs_.store(false, std::memory_order_release);
         ext->NotifyDfsRetryNeeded(true);
         return false;
     }

@@ -23,6 +23,7 @@ bool MasterDfsEvictionRunner::Run(
     // Moved from MasterService::RunBucketDfsEvictionImpl (unit53).
     DfsEvictionInitResult init;
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
+    init.allocator = allocator;
     init.retried = allocator->RetryFailedEvictions();
     init.evicted = !invalidating_missing_bucket && init.retried > 0;
     if (force_one && init.evicted) {

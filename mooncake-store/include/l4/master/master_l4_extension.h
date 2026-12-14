@@ -598,15 +598,6 @@ class MasterL4Extension {
     bool ShouldHandleWriteStart(const ReplicateConfig& config) const;
 
     /**
-     * @brief Mutex guarding eviction lease bookkeeping.
-     *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit43). Used by std::lock_guard across lease scope enter/exit and
-     * eviction critical sections.
-     */
-    std::mutex& DfsEvictionLeaseMutexRef();
-
-    /**
      * @brief Mutex guarding bucket recovery critical sections.
      *
      * Physical member of MasterL4Extension (migrated from MasterService in
@@ -638,16 +629,6 @@ class MasterL4Extension {
      */
     std::chrono::seconds GetDfsKvcsCapacityCheckInterval() const;
     void SetDfsKvcsCapacityCheckInterval(std::chrono::seconds value);
-
-    /**
-     * @brief Active eviction lease scope count.
-     *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit34). atomic<uint32_t> with acquire load / release add-sub.
-     */
-    uint32_t GetDfsEvictionActiveScopeCount() const;
-    void AddDfsEvictionActiveScopeCount(uint32_t delta);
-    void SubDfsEvictionActiveScopeCount(uint32_t delta);
 
     /**
      * @brief Mutable reference to the "first legacy-root scan pending" flag.
@@ -774,9 +755,6 @@ class MasterL4Extension {
         kDefaultDfsBatchTimeoutFixedMs};
 
     // Active eviction lease scope count. Migrated from MasterService in P3
-    // unit34. Read via GetDfsEvictionActiveScopeCount; bumped via
-    // Add/SubDfsEvictionActiveScopeCount in LeaseScopeGuard enter/exit.
-    std::atomic<uint32_t> dfs_eviction_active_scope_count_{0};
 
     // Low-utilization eviction knobs. Migrated from MasterService in P3
     // unit35. Defaults match the former inline initializers in
@@ -820,7 +798,6 @@ class MasterL4Extension {
 
     // Eviction lease / bucket recovery / runtime tuning mutexes. Migrated from
     // MasterService in P3 unit43. std::mutex, no inline initializer.
-    std::mutex dfs_eviction_lease_mutex_;
     std::mutex dfs_bucket_recovery_mutex_;
     std::mutex dfs_runtime_tuning_mutex_;
 

@@ -618,32 +618,31 @@ void DistributedStorageBackend::ExecuteReadTasks(
     });
 }
 
-std::vector<tl::expected<void, ErrorCode>>
-DistributedStorageBackend::BatchReadBucket(
+void DistributedStorageBackend::BatchReadBucket(
     const std::vector<DfsReadRequest>& requests,
     std::vector<tl::expected<void, ErrorCode>>& results,
     std::chrono::steady_clock::time_point timing_start) {
-    if (requests.empty()) return results;
+    if (requests.empty()) return;
     const auto epoch = requests.front().descriptor.MasterEpoch();
     if (std::any_of(requests.begin(), requests.end(), [&](const auto& request) {
             return request.descriptor.MasterEpoch() != epoch;
         })) {
         std::fill(results.begin(), results.end(),
                   tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE));
-        return results;
+        return;
     }
     auto guard = AcquireBucketEpoch(epoch);
     if (!guard) {
         std::fill(results.begin(), results.end(),
                   tl::make_unexpected(guard.error()));
-        return results;
+        return;
     }
 
     auto validated = ValidateRootIdentity(epoch);
     if (!validated) {
         std::fill(results.begin(), results.end(),
                   tl::make_unexpected(validated.error()));
-        return results;
+        return;
     }
 
     auto tasks = PrepareReadTasks(requests, results);
@@ -673,7 +672,6 @@ DistributedStorageBackend::BatchReadBucket(
                   << " read_us=" << read_us
                   << " bandwidth_GBps=" << gbps;
     }
-    return results;
 }
 
 std::vector<tl::expected<void, ErrorCode>>

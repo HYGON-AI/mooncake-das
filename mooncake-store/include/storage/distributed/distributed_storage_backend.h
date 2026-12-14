@@ -322,7 +322,7 @@ class DistributedStorageBackend
     std::vector<tl::expected<void, ErrorCode>> BatchReadBlocking(
         const std::vector<DfsReadRequest>& requests);
 
-    std::vector<tl::expected<void, ErrorCode>> BatchReadBucket(
+    void BatchReadBucket(
         const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results,
         std::chrono::steady_clock::time_point timing_start);

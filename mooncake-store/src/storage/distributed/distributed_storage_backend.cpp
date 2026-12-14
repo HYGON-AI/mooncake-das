@@ -977,7 +977,8 @@ DistributedStorageBackend::BatchReadBlocking(
         return BatchReadShard(requests);
     }
 
-    return BatchReadBucket(requests, results, timing_start);
+    BatchReadBucket(requests, results, timing_start);
+    return results;
 }
 
 std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(

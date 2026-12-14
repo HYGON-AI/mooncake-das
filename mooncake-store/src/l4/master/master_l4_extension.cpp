@@ -392,10 +392,6 @@ bool MasterL4Extension::ShouldHandleWriteStart(const ReplicateConfig& config) co
     return false;
 }
 
-std::mutex& MasterL4Extension::DfsEvictionLeaseMutexRef() {
-    return dfs_eviction_lease_mutex_;
-}
-
 std::mutex& MasterL4Extension::DfsBucketRecoveryMutexRef() {
     return dfs_bucket_recovery_mutex_;
 }
@@ -414,18 +410,6 @@ std::chrono::seconds MasterL4Extension::GetDfsKvcsCapacityCheckInterval() const 
 
 void MasterL4Extension::SetDfsKvcsCapacityCheckInterval(std::chrono::seconds value) {
     dfs_kvcs_capacity_check_interval_ = value;
-}
-
-uint32_t MasterL4Extension::GetDfsEvictionActiveScopeCount() const {
-    return dfs_eviction_active_scope_count_.load(std::memory_order_acquire);
-}
-
-void MasterL4Extension::AddDfsEvictionActiveScopeCount(uint32_t delta) {
-    dfs_eviction_active_scope_count_.fetch_add(delta, std::memory_order_release);
-}
-
-void MasterL4Extension::SubDfsEvictionActiveScopeCount(uint32_t delta) {
-    dfs_eviction_active_scope_count_.fetch_sub(delta, std::memory_order_release);
 }
 
 uint8_t MasterL4Extension::GetDfsFilterMode() const {

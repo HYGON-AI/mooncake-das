@@ -8,31 +8,22 @@
 #include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"
 #include "types.h"
 
 namespace mooncake {
+
+class ImmutableBucketAllocator;
+
 namespace l4 {
 
-// Lease scope bookkeeping for one DFS eviction pass. The eviction runner
-// creates a scope on the stack; validated replicas record their deadline so
-// that a force-remove or same-key replacement can restore the lease after
-// metadata removal.
-//
-// Promoted from MasterService::DfsEvictionLeaseScope (P3 unit51).
-struct DfsEvictionLeaseScope {
-    TenantId tenant_id;
-    std::unordered_map<std::string, std::chrono::system_clock::time_point>
-        deadlines;
-};
-
 // Pre-loop context computed by MasterDfsEvictionRunner before delegating to
-// MasterService::RunBucketDfsEvictionImpl. Carries the retry outcome so the
-// side-effecting RetryFailedEvictions() call runs exactly once.
+// MasterService::RunBucketDfsEvictionImpl. Carries the retry outcome and the
+// allocator snapshot so the side-effecting operations run exactly once.
 struct DfsEvictionInitResult {
+    ImmutableBucketAllocator* allocator = nullptr;
     size_t retried = 0;
     bool evicted = false;
 };
