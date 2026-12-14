@@ -597,6 +597,17 @@ int RealClient::get_dfs_enabled() {
     return client_->IsDfsEnabled() ? 1 : 0;
 }
 
+std::tuple<int, std::string, std::string> RealClient::get_dfs_info() {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (!dfs_info_ready_.load(std::memory_order_acquire) ||
+        closed_.load(std::memory_order_acquire) || !client_)
+        return {toInt(ErrorCode::INVALID_PARAMS), {}, {}};
+    const auto &config = client_->GetEffectiveDfsConfig();
+    if (!config) return {0, {}, {}};
+    const auto &storage = config->distributed_storage_config;
+    return {1, storage.fsdir, storage.fs_adapter_type};
+}
+
 int RealClient::probe_dfs_read() {
     if (!file_storage_) return toInt(ErrorCode::NOT_SUPPORTED);
     const auto result = file_storage_->ProbeDfsRead();
