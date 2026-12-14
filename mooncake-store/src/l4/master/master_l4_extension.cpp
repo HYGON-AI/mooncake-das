@@ -368,10 +368,21 @@ bool MasterL4Extension::ValidateDfsRootFilesystem(const std::string& root,
 
 bool MasterL4Extension::PublishDfsRootIdentity(const std::string& root,
                                                  const std::string& identity) {
-    // Delegated back to MasterService in unit58; anonymous-namespace helpers
-    // (DfsRootMountMatches / PublishExpectedDfsRootFile / ReadExpectedDfsRootFile)
-    // are not yet promoted into l4/ tree.
-    return master_->MasterService::PublishDfsRootIdentity(root, identity);
+    // Forwarded to Runner (unit59 migrated function body; helpers promoted to
+    // dfs_root_guard_types.h).
+    return dfs_root_guard_runner_->PublishIdentity(root, identity);
+}
+
+bool MasterL4Extension::InitializeDfsRootGuard(const std::string& root,
+                                                const std::string& identity) {
+    // Forwarded to Runner (unit60 migrated function body).
+    return dfs_root_guard_runner_->InitializeGuard(root, identity);
+}
+
+bool MasterL4Extension::PrepareDfsRootForInitialization(
+    const DistributedStorageConfig& dfs_config) {
+    // Forwarded to Runner (unit62 migrated function body).
+    return dfs_root_guard_runner_->PrepareRootForInitialization(dfs_config);
 }
 
 std::mutex& MasterL4Extension::DfsEvictionLeaseMutexRef() {

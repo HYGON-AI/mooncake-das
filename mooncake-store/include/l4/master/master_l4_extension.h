@@ -36,6 +36,7 @@ class MasterService;
 class KvcsCapacityProvider;
 class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
+struct DistributedStorageConfig;
 
 namespace l4 {
 
@@ -566,10 +567,26 @@ class MasterL4Extension {
     /**
      * @brief Publish the DFS root identity file.
      *
-     * Delegates to MasterService::PublishDfsRootIdentity (anonymous-namespace
-     * helpers not yet promoted; unit58 establishes the forwarding chain).
+     * Delegates to MasterDfsRootGuardRunner::PublishIdentity (unit59 migrated
+     * function body to Runner; helpers promoted to dfs_root_guard_types.h).
      */
     bool PublishDfsRootIdentity(const std::string& root, const std::string& identity);
+
+    /**
+     * @brief Initialize the DFS root guard state.
+     *
+     * Delegates to MasterDfsRootGuardRunner::InitializeGuard (unit60 migrated
+     * function body to Runner).
+     */
+    bool InitializeDfsRootGuard(const std::string& root, const std::string& identity);
+
+    /**
+     * @brief Prepare the DFS root for initialization.
+     *
+     * Delegates to MasterDfsRootGuardRunner::PrepareRootForInitialization
+     * (unit62 migrated function body to Runner).
+     */
+    bool PrepareDfsRootForInitialization(const DistributedStorageConfig& dfs_config);
 
     /**
      * @brief Mutex guarding eviction lease bookkeeping.

@@ -154,6 +154,17 @@ class MasterService {
     DeleteTenantQuotaPolicy(const TenantId& tenant_id);
     uint64_t GetTenantQuotaAllocatableCapacityBytes();
     void RefreshDfsMetrics() const;
+    // Test-only boundary: invokes dfs_root_identity_before_publish_hook_ if set.
+    // Public so l4 MasterDfsRootGuardRunner can call it without friend access.
+    void InvokeDfsRootIdentityBeforePublishHook() {
+        if (dfs_root_identity_before_publish_hook_) {
+            dfs_root_identity_before_publish_hook_();
+        }
+    }
+    // Public accessors for l4 MasterDfsRootGuardRunner (unit62).
+    bool IsDfsEnabled() const { return enable_dfs_.load(std::memory_order_acquire); }
+    void SetDfsEnabled(bool value) { enable_dfs_.store(value, std::memory_order_release); }
+    const std::string& GetClusterId() const { return cluster_id_; }
     // Whether requests name their tenant, which multi-tenancy turns on.
     bool IsTenantQuotaEnabled() const {
         return tenant_quota_policy_ != nullptr;
