@@ -4,6 +4,7 @@
 
 #include "l4/master/master_l4_extension.h"
 #include "l4/master/master_dfs_eviction_runner.h"
+#include "l4/master/master_dfs_root_guard_runner.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,7 +29,8 @@ namespace l4 {
 
 MasterL4Extension::MasterL4Extension(MasterService* master)
     : master_(master),
-      dfs_eviction_runner_(std::make_unique<MasterDfsEvictionRunner>(master)) {}
+      dfs_eviction_runner_(std::make_unique<MasterDfsEvictionRunner>(master)),
+      dfs_root_guard_runner_(std::make_unique<MasterDfsRootGuardRunner>(master)) {}
 
 MasterL4Extension::~MasterL4Extension() = default;
 
@@ -356,6 +358,20 @@ bool MasterL4Extension::RunDfsEviction(
     return dfs_eviction_runner_->Run(
         force_one, invalidated_bucket_id, low_utilization_threshold,
         low_utilization_eviction_limit, low_utilization_attempt_limit);
+}
+
+bool MasterL4Extension::ValidateDfsRootFilesystem(const std::string& root,
+                                                    int root_fd) const {
+    // Delegated to MasterDfsRootGuardRunner in unit56.
+    return dfs_root_guard_runner_->ValidateFilesystem(root, root_fd);
+}
+
+bool MasterL4Extension::PublishDfsRootIdentity(const std::string& root,
+                                                 const std::string& identity) {
+    // Delegated back to MasterService in unit58; anonymous-namespace helpers
+    // (DfsRootMountMatches / PublishExpectedDfsRootFile / ReadExpectedDfsRootFile)
+    // are not yet promoted into l4/ tree.
+    return master_->MasterService::PublishDfsRootIdentity(root, identity);
 }
 
 std::mutex& MasterL4Extension::DfsEvictionLeaseMutexRef() {

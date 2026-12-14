@@ -94,6 +94,7 @@ class OrderedOpLogWriter;
 namespace l4 {
 class MasterL4Extension;
 class MasterDfsEvictionRunner;
+class MasterDfsRootGuardRunner;
 }
 
 namespace test {
@@ -128,6 +129,7 @@ class MasterService {
     friend class ClientOffboardingWorker;
     friend class l4::MasterL4Extension;
     friend class l4::MasterDfsEvictionRunner;
+    friend class l4::MasterDfsRootGuardRunner;
 
    public:
     using NoFProbeFn =

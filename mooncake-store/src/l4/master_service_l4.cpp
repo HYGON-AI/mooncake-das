@@ -360,24 +360,8 @@ bool ProbeDfsRootWritable(const std::string& root, std::string& error) {
 
 bool MasterService::ValidateDfsRootFilesystem(const std::string& root,
                                               int root_fd) const {
-    if (DistributedStorageConfig::FromEnvironment().allocator_type !=
-        DfsAllocatorType::BUCKET) {
-        return true;
-    }
-    if (root_fd < 0) {
-        const DfsIdentityRootFd opened(root);
-        return opened.get() >= 0 &&
-               ValidateDfsRootFilesystem(root, opened.get());
-    }
-    const auto result = CheckDfsMount(root, root_fd);
-    if (result.status == DfsMountStatus::kPresent) return true;
-    static DfsLogLimiter log_limiter;
-    if (auto suppressed = log_limiter.ShouldLog()) {
-        LOG(ERROR) << "DFS mount validation failed, root=" << root
-                   << ", reason=" << result.reason
-                   << ", suppressed=" << *suppressed;
-    }
-    return false;
+    // Delegated to MasterDfsRootGuardRunner in unit56.
+    return l4_ext_->ValidateDfsRootFilesystem(root, root_fd);
 }
 
 bool MasterService::PublishDfsRootIdentity(const std::string& root,

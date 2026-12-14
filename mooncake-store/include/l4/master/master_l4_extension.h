@@ -557,6 +557,21 @@ class MasterL4Extension {
         int low_utilization_attempt_limit = -1);
 
     /**
+     * @brief Validate the DFS root filesystem mount.
+     *
+     * Forwards to MasterDfsRootGuardRunner::ValidateFilesystem (unit56).
+     */
+    bool ValidateDfsRootFilesystem(const std::string& root, int root_fd = -1) const;
+
+    /**
+     * @brief Publish the DFS root identity file.
+     *
+     * Delegates to MasterService::PublishDfsRootIdentity (anonymous-namespace
+     * helpers not yet promoted; unit58 establishes the forwarding chain).
+     */
+    bool PublishDfsRootIdentity(const std::string& root, const std::string& identity);
+
+    /**
      * @brief Mutex guarding eviction lease bookkeeping.
      *
      * Physical member of MasterL4Extension (migrated from MasterService in
@@ -790,6 +805,10 @@ class MasterL4Extension {
     // DFS bucket eviction runner. Created in unit50; the 458-line function body
     // migrates here incrementally.
     std::unique_ptr<class MasterDfsEvictionRunner> dfs_eviction_runner_;
+
+    // DFS root guard runner. Created in unit56; ValidateDfsRootFilesystem
+    // migrated first.
+    std::unique_ptr<class MasterDfsRootGuardRunner> dfs_root_guard_runner_;
 };
 
 }  // namespace l4
