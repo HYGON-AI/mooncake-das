@@ -445,7 +445,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
     Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
-    if (!inflight.ok()) {
+    if (!inflight.ok() || !client_pool) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
     // Increment RPC counter
@@ -509,6 +509,10 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
             input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
     auto pool = client_accessor_->GetClientPool();
+    if (!pool) {
+        return std::vector<tl::expected<ResultType, ErrorCode>>(
+            input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
 
     // Increment RPC counter
     if (metrics_) {
@@ -619,11 +623,13 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     const bool use_ha_control_pool =
         ha_connection_policy_enabled_.load(std::memory_order_acquire);
     // Check readiness before moving either traffic class to the candidate.
-    auto probe = use_ha_control_pool
-                     ? ha_probe_client_accessor_.GetOrCreateClientPool(master_addr)
-                     : client_accessor_->PoolForAddress(master_addr);
-    auto result = invoke_rpc_with_client_pool<&WrappedMasterService::ServiceReady,
-                                              std::string>(probe);
+    auto probe =
+        use_ha_control_pool
+            ? ha_probe_client_accessor_.GetOrCreateClientPool(master_addr)
+            : client_accessor_->PoolForAddress(master_addr);
+    auto result =
+        invoke_rpc_with_client_pool<&WrappedMasterService::ServiceReady,
+                                    std::string>(probe);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
         return result.error();
