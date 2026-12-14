@@ -1031,6 +1031,11 @@ std::vector<int> RealClient::PrefetchSessionKeys(
     return results;
 }
 
+template std::vector<int> RealClient::PrefetchSessionKeys<false>(
+    const std::vector<std::string>&, const std::vector<size_t>*);
+template std::vector<int> RealClient::PrefetchSessionKeys<true>(
+    const std::vector<std::string>&, const std::vector<size_t>*);
+
 void RealClient::record_prefetched_tokens(uint64_t tokens) {
     if (client_ != nullptr) {
         client_->ObservePrefetchedTokens(tokens);

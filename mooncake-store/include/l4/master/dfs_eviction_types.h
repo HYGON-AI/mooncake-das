@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "glog/logging.h"
 #include "types.h"
 
 namespace mooncake {
@@ -72,10 +73,10 @@ class DfsEvictionWorkerPool {
                 std::lock_guard<std::mutex> lock(mutex_);
                 stop_ = false;
             }
-            // LOG(ERROR) << "Failed to start DFS eviction worker pool "
-            //               "(requested="
-            //            << worker_count << ", created=" << created.size()
-            //            << "); falling back to inline eviction";
+            LOG(ERROR) << "Failed to start DFS eviction worker pool "
+                       << "(requested=" << worker_count
+                       << ", created=" << created.size()
+                       << "); falling back to inline eviction";
             return;
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -159,12 +160,11 @@ class DfsEvictionWorkerPool {
                 try {
                     fn(ctx, worker_id);
                 } catch (const std::exception& e) {
-                    (void)e;
-                    // LOG(ERROR) << "DFS eviction worker " << worker_id
-                    //            << " caught exception: " << e.what();
+                    LOG(ERROR) << "DFS eviction worker " << worker_id
+                               << " caught exception: " << e.what();
                 } catch (...) {
-                    // LOG(ERROR) << "DFS eviction worker " << worker_id
-                    //            << " caught unknown exception";
+                    LOG(ERROR) << "DFS eviction worker " << worker_id
+                               << " caught unknown exception";
                 }
             }
             if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) ==

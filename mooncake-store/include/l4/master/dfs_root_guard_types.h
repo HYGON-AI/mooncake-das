@@ -57,6 +57,9 @@ enum class DfsRootFileStatus {
     kIoError,
 };
 
+inline bool SyncDfsRootDirectory(const std::string& root,
+                                 int root_fd = AT_FDCWD);
+
 inline DfsRootFileStatus ReadExpectedDfsRootFile(const std::string& path,
                                                   std::string_view expected,
                                                   int root_fd = AT_FDCWD) {
@@ -140,19 +143,28 @@ inline bool PublishExpectedDfsRootFile(const std::string& root,
     const int publish_result =
         ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
     const int publish_errno = errno;
-    if (publish_result == 0 || publish_errno == EEXIST) {
-        (void)::unlinkat(root_fd, temp_path.c_str(), 0);
-        return true;
-    }
     (void)::unlinkat(root_fd, temp_path.c_str(), 0);
+    if (publish_result == 0 || publish_errno == EEXIST) {
+        const DfsRootFileStatus status =
+            ReadExpectedDfsRootFile(path, contents, root_fd);
+        if (status == DfsRootFileStatus::kMatch &&
+            SyncDfsRootDirectory(root, root_fd)) {
+            return true;
+        }
+    }
+
+    static DfsLogLimiter log_limiter;
+    if (auto suppressed = log_limiter.ShouldLog()) {
+        LOG(ERROR) << "Failed to publish or validate DFS root file " << path
+                   << ", suppressed=" << *suppressed;
+    }
     return false;
 }
 
 // Syncs the root directory's metadata to disk. Tolerates filesystems that
 // don't support fsync on directories.
 // Promoted from master_service_l4.cpp anonymous namespace (unit60).
-inline bool SyncDfsRootDirectory(const std::string& root,
-                                 int root_fd = AT_FDCWD) {
+inline bool SyncDfsRootDirectory(const std::string& root, int root_fd) {
     if (root_fd != AT_FDCWD) {
         return ::fsync(root_fd) == 0 || errno == EINVAL || errno == EOPNOTSUPP;
     }
