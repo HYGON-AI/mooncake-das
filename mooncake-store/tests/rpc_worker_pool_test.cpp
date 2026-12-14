@@ -114,11 +114,13 @@ TEST_F(RpcWorkerPoolTest, ZeroThreadCountStillRunsHandlers) {
 TEST_F(RpcWorkerPoolTest, BlockedPooledHandlerLeavesIoThreadFree) {
     TestService service;
     RpcWorkerPool pool(1);
+    RpcWorkerPool epoch_pool(1);
     coro_rpc::coro_rpc_server server(/*thread_num=*/1, port_, "127.0.0.1",
                                      std::chrono::seconds(0),
                                      /*tcp_no_delay=*/true);
     server.register_handler<&TestService::Ping>(&service);
     pool.Register<&TestService::Block>(server, service);
+    epoch_pool.Register<&TestService::Answer>(server, service);
     ASSERT_NO_FATAL_FAILURE(Start(server));
 
     coro_rpc::coro_rpc_client slow_client;
@@ -140,6 +142,12 @@ TEST_F(RpcWorkerPoolTest, BlockedPooledHandlerLeavesIoThreadFree) {
     auto ping = syncAwait(
         ping_client.call_for<&TestService::Ping>(std::chrono::seconds(2)));
     EXPECT_TRUE(ping.has_value()) << ping.error().msg;
+
+    // A dedicated handler also makes progress with the business pool full.
+    auto answer = syncAwait(
+        ping_client.call_for<&TestService::Answer>(std::chrono::seconds(2)));
+    EXPECT_TRUE(answer.has_value()) << answer.error().msg;
+    if (answer) EXPECT_EQ(answer.value(), 42);
 
     service.Release();
     slow_caller.join();

@@ -108,6 +108,23 @@ TEST(RpcClientIoContextPoolTest, RegistrySharesPoolOnlyForIdenticalConfig) {
     RpcClientPool same(GetFirstTestRpcClientIoContextPool());
     EXPECT_EQ(first_pool.get(), same.GetOrCreateClientPool(address).get());
 
+    // Dedicated traffic must not share foreground connections, even with
+    // identical timeouts. Same-class holders still reuse the registry.
+    RpcClientPool epoch(GetFirstTestRpcClientIoContextPool(), {}, "dfs_epoch");
+    RpcClientPool other(GetFirstTestRpcClientIoContextPool(), {}, "dfs_epoch");
+    EXPECT_EQ(epoch.GetOrCreateClientPool(address), first_pool);
+    EXPECT_EQ(other.GetOrCreateClientPool(address), first_pool);
+    auto epoch_pool = epoch.GetDedicatedClientPool();
+    ASSERT_NE(epoch_pool, nullptr);
+    EXPECT_NE(first_pool, epoch_pool);
+    EXPECT_EQ(epoch_pool, other.GetDedicatedClientPool());
+    auto candidate = epoch.PoolForAddress("127.0.0.1:59997");
+    EXPECT_EQ(first_pool, epoch.GetClientPool());
+    EXPECT_EQ(epoch_pool, epoch.GetDedicatedClientPool());
+    EXPECT_EQ(candidate, epoch.GetOrCreateClientPool("127.0.0.1:59997"));
+    EXPECT_NE(epoch_pool, epoch.GetDedicatedClientPool());
+    EXPECT_NE(candidate, epoch.GetDedicatedClientPool());
+
     // A different policy on the same address gets its own pool: the
     // foreground master pool is resilient while an HA probe on that address
     // must fast-fail, and collapsing the two hands the probe the foreground

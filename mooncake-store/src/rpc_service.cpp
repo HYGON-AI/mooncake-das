@@ -2576,7 +2576,9 @@ void RegisterPooledHandlers(coro_rpc::coro_rpc_server& server,
 
 void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                         WrappedMasterService& wrapped_master_service,
-                        RpcWorkerPool* worker_pool) {
+                        RpcWorkerPool* worker_pool, RpcWorkerPool* epoch_pool) {
+    RegisterPooledHandlers<&WrappedMasterService::GetDfsMasterEpoch>(
+        server, wrapped_master_service, epoch_pool ? epoch_pool : worker_pool);
     server.register_handler<&WrappedMasterService::Ping,
                             &WrappedMasterService::ServiceReady>(
         &wrapped_master_service);
@@ -2584,7 +2586,6 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::BatchExistKeyByReplicaType,
         &WrappedMasterService::BatchInvalidateDfsBuckets,
         &WrappedMasterService::GetDfsBucketSnapshot,
-        &WrappedMasterService::GetDfsMasterEpoch,
         &WrappedMasterService::ReportServiceMetrics,
         &WrappedMasterService::ExistKey, &WrappedMasterService::ProbeKey,
         &WrappedMasterService::BatchQueryIp,

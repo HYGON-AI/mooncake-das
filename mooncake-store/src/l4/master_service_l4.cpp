@@ -685,7 +685,10 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                    << root;
         return false;
     }
-    UUID new_epoch = generate_uuid();
+    // Allocate before entering the commit barrier. Splice preserves the
+    // snapshot address and cannot fail after the allocator has changed.
+    std::list<UUID> pending_epoch{generate_uuid()};
+    const UUID* new_epoch = &pending_epoch.front();
     if (dfs_root_recovery_before_commit_hook_) {
         dfs_root_recovery_before_commit_hook_();
     }
@@ -706,15 +709,15 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             dfs_allocator_.store(replacement_ptr);
             retired_dfs_allocators_.push_back(std::move(old_allocator));
         }
-        std::lock_guard<std::mutex> epoch_lock(dfs_epoch_mutex_);
-        dfs_snapshot_epoch_ = new_epoch;
+        dfs_epoch_history_.splice(dfs_epoch_history_.end(), pending_epoch);
+        dfs_snapshot_epoch_.store(new_epoch, std::memory_order_release);
         enable_dfs_.store(true, std::memory_order_release);
     }
     RefreshDfsMetrics();
     LOG(WARNING) << "Recovered replacement DFS root, root=" << root
                  << ", data_generation_lost=" << root_lost_data
                  << ", removed_dfs_replicas=" << removed_replicas
-                 << ", new_epoch=" << new_epoch;
+                 << ", new_epoch=" << *new_epoch;
     return true;
 }
 
@@ -1316,8 +1319,11 @@ UUID MasterService::GetDfsMasterEpoch() const {
         bucket_allocator_ == nullptr) {
         return {};
     }
-    std::lock_guard<std::mutex> lock(dfs_epoch_mutex_);
-    return dfs_snapshot_epoch_;
+    const auto* epoch = dfs_snapshot_epoch_.load(std::memory_order_acquire);
+    // The first enable check may belong to the previous generation. If we
+    // observed a new snapshot, its release store also makes the preceding
+    // disable visible. Do not expose it until recovery enables DFS again.
+    return enable_dfs_.load(std::memory_order_acquire) ? *epoch : UUID{};
 }
 
 auto MasterService::GetDfsBucketSnapshot(

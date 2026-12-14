@@ -9,6 +9,7 @@
 #include "master_admin_service.h"
 #include "master_config.h"
 #include "rpc_service.h"
+#include "rpc_worker_pool.h"
 
 namespace mooncake {
 
@@ -49,6 +50,7 @@ class EmbeddedMaster {
    private:
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
     std::shared_ptr<WrappedMasterService> wrapped_;
+    std::unique_ptr<RpcWorkerPool> epoch_pool_;
     std::unique_ptr<MasterAdminServer> admin_server_;
     std::unique_ptr<HttpMetadataServer> meta_server_;
     int rpc_port_ = 0;

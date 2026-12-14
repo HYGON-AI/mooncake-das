@@ -618,19 +618,12 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     MutexLocker lock(&connect_mutex_);
     const bool use_ha_control_pool =
         ha_connection_policy_enabled_.load(std::memory_order_acquire);
-    if (use_ha_control_pool) {
-        ha_probe_client_accessor_.GetOrCreateClientPool(master_addr);
-    } else {
-        client_accessor_->GetOrCreateClientPool(master_addr);
-    }
-    // The client pool does not have native connection check method, so we need
-    // to use custom ServiceReady API.
-    auto result =
-        use_ha_control_pool
-            ? invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
-                                   std::string>(ha_probe_client_accessor_)
-            : invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
-                                   std::string>(*client_accessor_);
+    // Check readiness before moving either traffic class to the candidate.
+    auto probe = use_ha_control_pool
+                     ? ha_probe_client_accessor_.GetOrCreateClientPool(master_addr)
+                     : client_accessor_->PoolForAddress(master_addr);
+    auto result = invoke_rpc_with_client_pool<&WrappedMasterService::ServiceReady,
+                                              std::string>(probe);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
         return result.error();
@@ -644,10 +637,8 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
         timer.LogResponse("error_code=", ErrorCode::INVALID_VERSION);
         return ErrorCode::INVALID_VERSION;
     }
+    client_accessor_->GetOrCreateClientPool(master_addr);
     if (use_ha_control_pool) {
-        // Only move foreground traffic after the fast control-plane probe has
-        // established that the new leader is ready and version-compatible.
-        client_accessor_->GetOrCreateClientPool(master_addr);
         ha_control_client_accessor_.GetOrCreateClientPool(master_addr);
     }
     client_addr_param_ = master_addr;
@@ -1429,7 +1420,7 @@ MasterClient::OffloadObjectHeartbeat(const UUID& client_id,
 std::function<tl::expected<UUID, ErrorCode>()>
 MasterClient::MakeDfsMasterEpochProvider() {
     return [accessor = client_accessor_]() -> tl::expected<UUID, ErrorCode> {
-        const auto pool = accessor->GetClientPool();
+        const auto pool = accessor->GetDedicatedClientPool();
         if (!pool) return tl::make_unexpected(ErrorCode::RPC_FAIL);
         return async_simple::coro::syncAwait(
             [&]() -> async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>> {

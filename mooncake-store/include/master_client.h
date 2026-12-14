@@ -121,7 +121,7 @@ class MasterClient {
                  std::string tenant_id = "default")
         : client_accessor_(std::make_shared<RpcClientPool>(
               GetStoreRpcClientIoContextPool(),
-              detail::MakeMasterRpcClientPoolConfig())),
+              detail::MakeMasterRpcClientPoolConfig(), "dfs_epoch")),
           ha_control_client_accessor_(
               GetStoreRpcClientIoContextPool(),
               detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true)),
