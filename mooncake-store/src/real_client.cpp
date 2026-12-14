@@ -1029,9 +1029,15 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // setup installs the caller's resolved stream count. No DFS env is read
     // while merely creating the wrapper.
     dfs_h2d_stream_pool_ = std::make_unique<DfsH2dStreamPool>(4);
+    // L4 companion object created unconditionally (D2: no feature flag).
+    l4_ext_ = std::make_unique<l4::RealClientL4Extension>(this);
 }
 
 RealClient::~RealClient() {
+    // L4 shutdown hook: stop L4-owned background threads before teardown.
+    if (l4_ext_) {
+        l4_ext_->OnRealClientStop();
+    }
     if (offload_rpc_server_) {
         offload_rpc_server_->stop();
         offload_rpc_server_.reset();

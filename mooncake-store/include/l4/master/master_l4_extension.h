@@ -37,6 +37,7 @@ class KvcsCapacityProvider;
 class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
 struct DistributedStorageConfig;
+struct ReplicateConfig;
 
 namespace l4 {
 
@@ -587,6 +588,14 @@ class MasterL4Extension {
      * (unit62 migrated function body to Runner).
      */
     bool PrepareDfsRootForInitialization(const DistributedStorageConfig& dfs_config);
+
+    /**
+     * @brief Returns true if L4 owns this PutStart call (DFS bucket mode).
+     *
+     * P5 unit70: routing skeleton. Currently returns false; future units
+     * evaluate dfs_replica_num > 0 && bucket allocator conditions here.
+     */
+    bool ShouldHandleWriteStart(const ReplicateConfig& config) const;
 
     /**
      * @brief Mutex guarding eviction lease bookkeeping.

@@ -80,6 +80,10 @@ struct SessionRangeReadContext {
 
 class RealClient;
 
+namespace l4 {
+class RealClientL4Extension;
+}  // namespace l4
+
 namespace test {
 class PrefetchTeardownTest;
 }  // namespace test
@@ -131,6 +135,8 @@ class ResourceTracker {
 };
 
 class RealClient : public PyClient {
+    friend class l4::RealClientL4Extension;
+
    public:
    public:
     RealClient();
@@ -1666,6 +1672,11 @@ class RealClient : public PyClient {
     // must hold dummy_client_mutex_. Failures stay quarantined; returns OK
     // only when nothing remains quarantined.
     ErrorCode RetryQuarantinedShmsLocked();
+
+    // L4 decoupling companion object (pattern A). Created unconditionally at
+    // construction; currently holds no state. P5 moves batch put / batch upsert
+    // state here incrementally.
+    std::unique_ptr<l4::RealClientL4Extension> l4_ext_;
 };
 
 }  // namespace mooncake

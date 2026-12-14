@@ -38,6 +38,10 @@ namespace test {
 class DfsBucketClientTest;
 }
 
+namespace l4 {
+class ClientL4Extension;
+}
+
 class PutOperation;
 class DistributedStorageBackend;
 
@@ -137,6 +141,7 @@ struct EffectiveDfsConfig {
  */
 class Client {
     friend class MasterClientTestPeer;
+    friend class l4::ClientL4Extension;
 
    public:
     virtual ~Client();
@@ -1240,6 +1245,21 @@ class Client {
         const std::vector<std::shared_ptr<void>>* dfs_buffer_owners,
         bool group_by_target);
 
+    // P5 unit66: original BatchPut body, extracted so the public BatchPut can
+    // route through l4_ext_->BatchPut() when ShouldHandleBatchPut() is true.
+    std::vector<tl::expected<void, ErrorCode>> BatchPutInternal(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
+
+    // P5 unit67: original BatchUpsert body, extracted for symmetric routing.
+    std::vector<tl::expected<void, ErrorCode>> BatchUpsertInternal(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
+
     friend class test::DfsBucketClientTest;
 
     /**
@@ -1703,6 +1723,11 @@ class Client {
     // Frequency admission: only cache keys whose CMS count >= threshold
     std::unique_ptr<CountMinSketch> admission_sketch_;
     uint8_t admission_threshold_ = 2;
+
+    // L4 decoupling companion object (pattern A). Created unconditionally at
+    // construction; currently holds no state. P5 moves bucket put / BatchPut
+    // / async DFS write state here incrementally.
+    std::unique_ptr<l4::ClientL4Extension> l4_ext_;
 };
 
 }  // namespace mooncake

@@ -385,6 +385,13 @@ bool MasterL4Extension::PrepareDfsRootForInitialization(
     return dfs_root_guard_runner_->PrepareRootForInitialization(dfs_config);
 }
 
+bool MasterL4Extension::ShouldHandleWriteStart(const ReplicateConfig& config) const {
+    // P5 unit70: routing skeleton. Currently returns false so PutStart
+    // continues on the MasterService path. Future units flip to real DFS
+    // bucket conditions (dfs_replica_num > 0 && HasBucketAllocator()).
+    return false;
+}
+
 std::mutex& MasterL4Extension::DfsEvictionLeaseMutexRef() {
     return dfs_eviction_lease_mutex_;
 }

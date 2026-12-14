@@ -5853,6 +5853,11 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
 auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     const TenantId& tenant_id, uint64_t slice_length, const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    // L4 Guard: route to L4 extension if DFS bucket write start.
+    // Currently ShouldHandleWriteStart() returns false; future units flip.
+    if (l4_ext_ && l4_ext_->ShouldHandleWriteStart(config)) {
+        // TODO(P5): return l4_ext_->PutStart(client_id, key, tenant_id, slice_length, config);
+    }
     return PutStartInternal(client_id, key, tenant_id, slice_length, config, std::nullopt);
 }
 
