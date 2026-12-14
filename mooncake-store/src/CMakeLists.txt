@@ -32,10 +32,10 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     nof/nof_runtime.cpp)
 
 # L4 decoupling tree: concentrated source list (cmake/l4_sources.cmake).
+# The append of MASTER/CLIENT sources is deferred until after their set() calls
+# below, so this include only loads the list definitions here.
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/l4_sources.cmake)
 list(APPEND MOONCAKE_STORE_SHARED_SOURCES ${MOONCAKE_L4_SHARED_SOURCES})
-list(APPEND MOONCAKE_STORE_MASTER_SOURCES ${MOONCAKE_L4_MASTER_SOURCES})
-list(APPEND MOONCAKE_STORE_CLIENT_SOURCES ${MOONCAKE_L4_CLIENT_SOURCES})
 
 set(MOONCAKE_STORE_MASTER_SOURCES
     allocation_strategy.cpp
@@ -119,6 +119,9 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     standby_state_machine.cpp
     ha_metric_manager.cpp)
 
+# L4 master sources appended after the full MASTER list is defined above.
+list(APPEND MOONCAKE_STORE_MASTER_SOURCES ${MOONCAKE_L4_MASTER_SOURCES})
+
 set(MOONCAKE_STORE_CLIENT_SOURCES
     common/client_buffer_allocation.cpp
     mmap_arena.cpp
@@ -191,6 +194,9 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     store_c.cpp
     memory_alloc.cpp
     ssd_register_client.cpp)
+
+# L4 client sources appended after the full CLIENT list is defined above.
+list(APPEND MOONCAKE_STORE_CLIENT_SOURCES ${MOONCAKE_L4_CLIENT_SOURCES})
 
 if(BUILD_UNIT_TESTS)
   list(APPEND MOONCAKE_STORE_CLIENT_SOURCES nvme_kv/executor_stub.cpp)

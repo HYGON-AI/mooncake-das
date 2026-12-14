@@ -1,5 +1,6 @@
 #include "master_service.h"
 #include "config/replica_selection_config.h"
+#include "l4/master/master_l4_extension.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_probe_gc.h"
@@ -586,6 +587,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
           }) {
+    // L4 companion object: created unconditionally (D2: no feature switch).
+    // Behavior-neutral in P2; state migrates into it in P3-P6.
+    l4_ext_ = std::make_unique<l4::MasterL4Extension>(this);
     dfs_snapshot_epoch_ = generate_uuid();
     dfs_heartbeat_interval_seconds_.store(
         std::max<uint32_t>(
@@ -1123,6 +1127,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
 }
 
 MasterService::~MasterService() {
+    // Give the L4 companion a chance to stop L4-owned threads first.
+    if (l4_ext_) l4_ext_->OnMasterStop();
     dfs_retry_running_.store(false, std::memory_order_release);
     dfs_retry_cv_.notify_all();
     if (dfs_retry_thread_.joinable()) dfs_retry_thread_.join();

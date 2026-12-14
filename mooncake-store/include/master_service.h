@@ -90,6 +90,10 @@ class HttpMetadataServer;
 class OpLogBatchStorage;
 class OrderedOpLogWriter;
 
+namespace l4 {
+class MasterL4Extension;
+}
+
 namespace test {
 class MasterServiceTestPeer;
 class PrefetchTaskMasterTest;
@@ -120,6 +124,7 @@ class MasterService {
     friend class test::MasterServiceTestPeer;
     friend class test::PrefetchTaskMasterTest;
     friend class ClientOffboardingWorker;
+    friend class l4::MasterL4Extension;
 
    public:
     using NoFProbeFn =
@@ -2343,6 +2348,10 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
+    // L4 companion object (created unconditionally at construction; D2: no
+    // feature switch). Currently behavior-neutral; state migrates into it in
+    // P3-P6, one code block at a time.
+    std::unique_ptr<l4::MasterL4Extension> l4_ext_;
     std::atomic<bool> enable_dfs_{false};
     std::atomic<uint8_t> dfs_filter_mode_{0};
     bool enable_dfs_bucket_recovery_{false};
