@@ -58,6 +58,13 @@ class RdmaTransportTestPeer {
 
 class RdmaContextTestPeer {
    public:
+    static void bindCompletionQueue(RdmaContext &context, ibv_cq *cq) {
+        context.cq_list_.resize(1);
+        context.cq_list_[0].native = cq;
+        context.endpoint_lifecycle_locks_.push_back(
+            std::make_unique<std::mutex>());
+    }
+
     static void setTransferWorkerCount(RdmaContext &context, int count) {
         context.transfer_worker_count_ = count;
     }

@@ -1181,9 +1181,18 @@ DistributedStorageBackend::GetOrOpenBucketDirect(int64_t bucket_id,
 
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWriteBucket(
-    const std::vector<DfsWriteRequest>& requests) {
+    const std::vector<DfsWriteRequest>& requests,
+    DfsWriteStageTimings* timings) {
     std::vector<tl::expected<void, ErrorCode>> results(
         requests.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    const auto stage_start = timings ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+    const auto stage_us = [&stage_start]() -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - stage_start)
+                .count());
+    };
 
     struct Prepared {
         size_t index;
@@ -1248,6 +1257,14 @@ DistributedStorageBackend::BatchWriteBucket(
         }
         prepared.push_back(std::move(item));
     }
+    // Everything above adapted and validated the caller's descriptors and built
+    // the aligned payload copy. Everything below is physical I/O.
+    const uint64_t prepare_us = timings ? stage_us() : 0;
+    if (timings != nullptr) {
+        timings->prepare_us = prepare_us;
+        timings->io_request_count = prepared.size();
+        timings->aborted_before_io = prepared.empty();
+    }
 
     // Baseline write for one prepared object. Shared by the all-baseline path
     // and by the fallback that only redoes objects the provider rejected.
@@ -1311,11 +1328,15 @@ DistributedStorageBackend::BatchWriteBucket(
             request.executor_context = fs_adapter_.get();
         }
         std::vector<mooncake_ext_io_result> io_results(prepared.size());
+        const auto record_io = [&]() {
+            if (timings != nullptr) timings->io_us = stage_us() - prepare_us;
+        };
         if (!mooncake::ext::DfeProvider::Instance().IoBatch(
                 io_requests.data(), io_results.data(), io_requests.size())) {
             LogDfeBaselineFallback("write", prepared.size());
             RunParallel(prepared.size(), kFallbackThreads,
                         [&](size_t k) { write_one(k); });
+            record_io();
             return results;
         }
         std::vector<size_t> fallback;
@@ -1354,12 +1375,14 @@ DistributedStorageBackend::BatchWriteBucket(
             RunParallel(fallback.size(), kFallbackThreads,
                         [&](size_t k) { write_one(fallback[k]); });
         }
+        record_io();
         return results;
     }
 
     // Baseline write path: one positional write per object. Run merging and
     // parallel dispatch belong to the private extension above.
     for (size_t i = 0; i < prepared.size(); ++i) write_one(i);
+    if (timings != nullptr) timings->io_us = stage_us() - prepare_us;
     return results;
 }
 

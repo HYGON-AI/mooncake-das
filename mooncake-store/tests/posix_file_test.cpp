@@ -291,6 +291,30 @@ TEST_F(PosixFileTest, FileLocking) {
 }
 
 #ifdef USE_URING
+TEST_F(PosixFileTest, RetiringAnOldFixedBufferKeepsTheCurrentOneRegistered) {
+    constexpr size_t kPageSize = 4096;
+    void* allocation = nullptr;
+    ASSERT_EQ(posix_memalign(&allocation, kPageSize, 2 * kPageSize), 0);
+    std::unique_ptr<void, decltype(&std::free)> buffer(allocation, &std::free);
+    auto* first = static_cast<char*>(buffer.get());
+    auto* second = first + kPageSize;
+    const int uring_fd = dup(test_fd);
+    ASSERT_GE(uring_fd, 0);
+    UringFile file(test_filename, uring_fd, 32, false);
+    if (!UringFile::register_global_buffer(first, kPageSize)) {
+        UringFile::unregister_global_buffer(first);
+        GTEST_SKIP() << "io_uring fixed buffer registration is unavailable";
+    }
+    const bool registered =
+        UringFile::register_global_buffer(second, kPageSize);
+    UringFile::unregister_global_buffer(first);
+    const bool still_registered = file.is_buffer_registered();
+    UringFile::unregister_global_buffer(second);
+    EXPECT_TRUE(registered);
+    EXPECT_TRUE(still_registered);
+    EXPECT_FALSE(file.is_buffer_registered());
+}
+
 TEST_F(PosixFileTest, UringBatchReadReportsPerRequestResultsAcrossQueueDepth) {
     constexpr size_t kBlockSize = 128;
     constexpr int kRequestCount = 40;

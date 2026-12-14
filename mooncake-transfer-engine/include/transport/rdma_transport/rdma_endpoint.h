@@ -201,6 +201,25 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     size_t collectPostedCompletions(Transport::Slice *completed,
                                     std::vector<Transport::Slice *> &out);
 
+    // Opt-in Classic RDMA idle probes; see endpoint_keepalive.h.
+    uint64_t lastUsedNs() const {
+        return last_used_ns_.load(std::memory_order_relaxed);
+    }
+    // Returns a verbs error on post failure; otherwise posts at most one probe
+    // only when all data QPs are idle and ready ACK has completed. *posted is
+    // true only when a probe was actually queued.
+    int postKeepalive(bool *posted = nullptr);
+    bool isKeepaliveSlice(const Transport::Slice *slice) const {
+        return keepalive_slice_ && slice == keepalive_slice_.get();
+    }
+    bool claimKeepaliveRegistration() {
+        return !keepalive_registered_.exchange(true, std::memory_order_acq_rel);
+    }
+    // Called under the peer lifecycle lock, with a strong endpoint reference.
+    // A later business post requires the normal reconnect pause even when its
+    // completion is FLUSH rather than RETRY_EXC.
+    bool retireAfterKeepaliveFailure(bool &pause_connect);
+
     // Get the number of QPs in this endpoint
     size_t getQPNumber() const;
 
@@ -308,6 +327,12 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     ibv_cq *cq_;
     std::atomic<int> *cq_outstanding_;
     std::atomic<uint64_t> inactive_time_;
+    std::atomic<uint64_t> last_used_ns_;
+    // Allocated lazily only when probing is enabled. Protected by lock_.
+    std::unique_ptr<Transport::Slice> keepalive_slice_;
+    uint64_t business_post_generation_ = 0;
+    uint64_t keepalive_business_generation_ = 0;
+    std::atomic<bool> keepalive_registered_{false};
     bool finish_destroy_timeout_logged_ = false;
     int finish_destroy_retries_ = 0;
 };

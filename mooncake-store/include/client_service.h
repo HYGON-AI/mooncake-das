@@ -1393,10 +1393,11 @@ class Client {
     void SubmitDfsWriteChunk(std::vector<PutOperation>& ops,
                              const std::vector<size_t>& op_indices,
                              bool is_upsert, bool allow_async,
-                             std::chrono::steady_clock::time_point deadline =
-                                 std::chrono::steady_clock::time_point::max(),
-                             bool* staging_timed_out = nullptr,
-                             bool* staging_exceeds_limit = nullptr);
+                             std::chrono::steady_clock::time_point deadline,
+                             bool* staging_timed_out,
+                             bool* staging_exceeds_limit,
+                             std::chrono::steady_clock::time_point dfs_started,
+                             uint64_t timeout_ms);
     void FinalizeBatchPut(std::vector<PutOperation>& ops,
                           bool allow_memory_only_fallback);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
@@ -1449,6 +1450,14 @@ class Client {
         bool is_upsert = false;
         std::chrono::steady_clock::time_point deadline =
             std::chrono::steady_clock::time_point::max();
+
+        // Written before enqueue and read only by the owning worker.
+        std::chrono::steady_clock::time_point submission_started;
+        std::chrono::steady_clock::time_point enqueued_at;
+        uint64_t timeout_ms = 0;  // 0 means unlimited.
+        uint64_t buffer_wait_us = 0;
+        // Whole-chunk staging: D2H, host copies and slice traversal.
+        uint64_t staging_us = 0;
 
         void ReleaseStagingBuffer();
         ~AsyncDfsWriteContext();

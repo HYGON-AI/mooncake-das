@@ -4275,6 +4275,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
 
 void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
                              bool allow_async) {
+    const auto dfs_started = std::chrono::steady_clock::now();
     auto backend = dfs_storage_backend_;
     uint64_t total_dfs_payload_bytes = 0;
     for (const auto& op : ops) {
@@ -4301,7 +4302,7 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
         std::vector<size_t> all_indices(ops.size());
         std::iota(all_indices.begin(), all_indices.end(), 0);
         SubmitDfsWriteChunk(ops, all_indices, is_upsert, allow_async, deadline,
-                            nullptr);
+                            nullptr, nullptr, dfs_started, timeout_ms);
         return;
     }
 
@@ -4374,7 +4375,7 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
         bool staging_exceeds_limit = false;
         SubmitDfsWriteChunk(ops, chunks[chunk_index], is_upsert, allow_async,
                             deadline, &staging_timed_out,
-                            &staging_exceeds_limit);
+                            &staging_exceeds_limit, dfs_started, timeout_ms);
         if (staging_exceeds_limit) {
             LOG(WARNING) << "DFS staging request exceeds the unified buffer "
                             "limit; refusing chunk "
@@ -7572,8 +7573,9 @@ ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
 void Client::SubmitDfsWriteChunk(
     std::vector<PutOperation>& ops, const std::vector<size_t>& chunk_indices,
     bool is_upsert, bool allow_async,
-    std::chrono::steady_clock::time_point deadline,
-    bool* staging_timed_out_out, bool* staging_exceeds_limit_out) {
+    std::chrono::steady_clock::time_point deadline, bool* staging_timed_out_out,
+    bool* staging_exceeds_limit_out,
+    std::chrono::steady_clock::time_point dfs_started, uint64_t timeout_ms) {
     if (staging_timed_out_out) *staging_timed_out_out = false;
     if (staging_exceeds_limit_out) *staging_exceeds_limit_out = false;
     std::vector<std::string> keys;
@@ -7698,6 +7700,9 @@ void Client::SubmitDfsWriteChunk(
     try {
         context = std::make_shared<AsyncDfsWriteContext>();
         context->deadline = deadline;
+        // All chunks share the DFS entry time and the same deadline budget.
+        context->submission_started = dfs_started;
+        context->timeout_ms = timeout_ms;
         context->keys = keys;
         context->descriptors = descriptors;
         context->backend = std::move(backend);
@@ -7734,12 +7739,42 @@ void Client::SubmitDfsWriteChunk(
                             std::chrono::duration_cast<std::chrono::milliseconds>(
                                 deadline - std::chrono::steady_clock::now()));
         if (deadline_expired) staging_allocation_timed_out = true;
+        const auto alloc_started = std::chrono::steady_clock::now();
         context->staging_buffer =
             context->unified_buffer_allocator->allocate_aligned_wait(
                 payload_size, dfs_write_alignment_, DfsBufferUsageKind::kWrite,
                 staging_wait, &staging_allocation_timed_out,
                 &staging_request_exceeds_limit);
+        context->buffer_wait_us = elapsed_us_since(alloc_started);
         if (!context->staging_buffer) {
+            static DfsLogLimiter allocation_timing_limiter;
+            const bool trace = dfs_read_trace_enabled();
+            const auto suppressed = trace
+                                        ? std::optional<uint64_t>{0}
+                                        : allocation_timing_limiter.ShouldLog();
+            if (suppressed) {
+                const auto remaining_ms =
+                    deadline == std::chrono::steady_clock::time_point::max()
+                        ? int64_t{-1}
+                        : std::max<int64_t>(
+                              0,
+                              std::chrono::duration_cast<
+                                  std::chrono::milliseconds>(
+                                  deadline - std::chrono::steady_clock::now())
+                                  .count());
+                LOG(WARNING)
+                    << "DFS write timing: phase=buffer_allocation_failed"
+                    << ", keys=" << keys.size()
+                    << ", buffer_wait_us=" << context->buffer_wait_us
+                    << ", deadline_ms=" << timeout_ms
+                    << ", remaining_ms=" << remaining_ms
+                    << ", arena_wait_limit_ms=" << dfs_write_arena_wait_.count()
+                    << ", effective_wait_ms=" << staging_wait.count()
+                    << ", allocation_timed_out=" << staging_allocation_timed_out
+                    << ", request_exceeds_limit="
+                    << staging_request_exceeds_limit
+                    << ", suppressed=" << *suppressed;
+            }
             LOG(ERROR) << "DFS_UNIFIED_BUFFER_ALLOCATION_FAILED kind=write "
                           "mode=asynchronous size="
                        << payload_size
@@ -7769,7 +7804,8 @@ void Client::SubmitDfsWriteChunk(
         }
         const auto staging_start = std::chrono::steady_clock::now();
         staged = StageDfsWriteData(*context, slice_lists);
-        if (dfs_metric) dfs_metric->ObserveWriteStaging(elapsed_us_since(staging_start));
+        context->staging_us = elapsed_us_since(staging_start);
+        if (dfs_metric) dfs_metric->ObserveWriteStaging(context->staging_us);
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to stage async DFS write: " << e.what();
     }
@@ -7851,6 +7887,7 @@ void Client::SubmitDfsWriteChunk(
 #ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
         TestFailPoint::Wait("dfs_write_before_enqueue");
 #endif
+        context->enqueued_at = std::chrono::steady_clock::now();
         write_thread_pool_.enqueue([this, context, release_inflight]() {
             try {
                 RunAsyncDfsWrite(context);

@@ -40,6 +40,26 @@ struct DfsWriteRequest {
     std::vector<Slice> slices;
 };
 
+// Per-stage timings collected when a caller supplies a timing receiver,
+// including trace-disabled async writes; consumers log them next to the write
+// outcome so a publication timeout can be attributed to a specific phase
+// (epoch/root validation, per-object validation+payload build, physical I/O).
+struct DfsWriteStageTimings {
+    // AcquireBucketEpoch + ValidateRootIdentity: identity/epoch fencing.
+    uint64_t epoch_validate_us = 0;
+    // ResolveTarget includes cold file open and synchronous epoch confirmation
+    // RPC, as well as validation, allocation, zero padding and payload copy.
+    uint64_t prepare_us = 0;
+    // Storage execution wall time: provider planning, dispatch, I/O and
+    // fallback.
+    uint64_t io_us = 0;
+    // Number of requests that reached the I/O stage.
+    size_t io_request_count = 0;
+    // True when the call aborted before touching the storage (validation,
+    // epoch or initialization failure).
+    bool aborted_before_io = false;
+};
+
 struct DfsReadRequest {
     std::string key;
     DistributedFSDescriptor descriptor;
@@ -142,6 +162,14 @@ class DistributedStorageBackend
 
     std::vector<tl::expected<void, ErrorCode>> BatchWrite(
         const std::vector<DfsWriteRequest>& requests);
+
+    // Same as BatchWrite, but fills *timings with per-stage durations. Used by
+    // the async DFS write path so a publication timeout can be attributed to
+    // epoch validation, per-object preparation or physical I/O. timings may be
+    // null, in which case no timing is collected.
+    std::vector<tl::expected<void, ErrorCode>> BatchWrite(
+        const std::vector<DfsWriteRequest>& requests,
+        DfsWriteStageTimings* timings);
 
     std::vector<tl::expected<void, ErrorCode>> BatchRead(
         const std::vector<DfsReadRequest>& requests);
@@ -286,10 +314,12 @@ class DistributedStorageBackend
         const std::vector<DfsReadRequest>& requests);
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
-        const std::vector<DfsWriteRequest>& requests);
+        const std::vector<DfsWriteRequest>& requests,
+        DfsWriteStageTimings* timings);
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBlocking(
-        const std::vector<DfsWriteRequest>& requests);
+        const std::vector<DfsWriteRequest>& requests,
+        DfsWriteStageTimings* timings);
 
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
         int64_t bucket_id, const UUID& epoch);

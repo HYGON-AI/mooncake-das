@@ -19,12 +19,40 @@
 #include <cstddef>
 #include <cstdlib>
 #include <thread>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "config.h"
 #include "transport/batch_registration.h"
 
 namespace mooncake {
 namespace {
+
+TEST(HandshakeWorkerConfigTest, ValidAndInvalidOverrides) {
+    const char* old = std::getenv("MC_HANDSHAKE_WORKER_THREADS");
+    const bool had_old = old != nullptr;
+    const std::string saved = old ? old : "";
+    for (const auto& item :
+         std::vector<std::pair<std::string, int>>{{"1", 1},
+                                                  {"8", 8},
+                                                  {"256", 256},
+                                                  {"0", 8},
+                                                  {"257", 8},
+                                                  {"-1", 8},
+                                                  {"8workers", 8},
+                                                  {"2x", 8},
+                                                  {"", 8}}) {
+        ::setenv("MC_HANDSHAKE_WORKER_THREADS", item.first.c_str(), 1);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.handshake_worker_threads, item.second) << item.first;
+    }
+    if (had_old)
+        ::setenv("MC_HANDSHAKE_WORKER_THREADS", saved.c_str(), 1);
+    else
+        ::unsetenv("MC_HANDSHAKE_WORKER_THREADS");
+}
 
 // --- MC_PKEY_INDEX (stoi with try-catch, range 0-65535) ---
 

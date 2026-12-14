@@ -1071,6 +1071,45 @@ bool MasterService::UsesDfsBucketCreateWorkers() const {
     return bucket_allocator_ && bucket_allocator_->HasBucketCreateWorkers();
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchPutEndWithGeneration(
+    const UUID& client_id, const std::vector<ObjectMetaV2>& object_metas,
+    const TenantId& tenant_id, ReplicaType replica_type) {
+    ImmutableBucketAllocator::BatchScope scope(bucket_allocator_.get());
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(object_metas.size());
+    for (const auto& item : object_metas) {
+        results.push_back(PutEndWithGeneration(
+            client_id, ObjectMeta{item.key, item.object_checksum},
+            item.dfs_generation == 0
+                ? std::nullopt
+                : std::optional<uint64_t>(item.dfs_generation),
+            tenant_id, replica_type));
+        scope.Checkpoint();  // The single-key method has released its accessor.
+    }
+    scope.Flush();
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchPutRevokeWithGeneration(
+    const UUID& client_id, const std::vector<RevokeObjectMetaV2>& object_metas,
+    const TenantId& tenant_id, ReplicaType replica_type) {
+    ImmutableBucketAllocator::BatchScope scope(bucket_allocator_.get());
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(object_metas.size());
+    for (const auto& item : object_metas) {
+        results.push_back(PutRevokeWithGeneration(
+            client_id, item.key,
+            item.dfs_generation == 0
+                ? std::nullopt
+                : std::optional<uint64_t>(item.dfs_generation),
+            tenant_id, replica_type));
+        scope.Checkpoint();
+    }
+    scope.Flush();
+    return results;
+}
 bool MasterService::IsReplicaReadableForGet(const Replica& replica) const {
     if (!replica.is_completed() || !replica.is_available() ||
         IsAwaitingRemount(replica)) return false;

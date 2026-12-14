@@ -525,15 +525,35 @@ void DistributedStorageBackend::SubmitBatchIo(
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWrite(
     const std::vector<DfsWriteRequest>& requests) {
-    return BatchWriteBlocking(requests);
+    return BatchWriteBlocking(requests, nullptr);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+DistributedStorageBackend::BatchWrite(
+    const std::vector<DfsWriteRequest>& requests,
+    DfsWriteStageTimings* timings) {
+    return BatchWriteBlocking(requests, timings);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWriteBlocking(
-    const std::vector<DfsWriteRequest>& requests) {
+    const std::vector<DfsWriteRequest>& requests,
+    DfsWriteStageTimings* timings) {
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
+    if (timings != nullptr) {
+        *timings = DfsWriteStageTimings{};
+    }
+    const auto stage_start = timings ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+    const auto stage_us = [&stage_start]() -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - stage_start)
+                .count());
+    };
 
     if (!initialized_.load(std::memory_order_acquire)) {
+        if (timings) timings->aborted_before_io = true;
         return std::vector<tl::expected<void, ErrorCode>>(
             requests.size(), tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
     }
@@ -580,6 +600,7 @@ DistributedStorageBackend::BatchWriteBlocking(
     }
 
     if (!initialized_.load(std::memory_order_acquire)) {
+        if (timings) timings->aborted_before_io = true;
         results.assign(requests.size(),
                        tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
         return results;
@@ -597,25 +618,47 @@ DistributedStorageBackend::BatchWriteBlocking(
                         })) {
             results.assign(requests.size(),
                            tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+            if (timings != nullptr) {
+                timings->aborted_before_io = true;
+                timings->epoch_validate_us = stage_us();
+            }
             return results;
         }
         auto guard = AcquireBucketEpoch(epoch);
         if (!guard) {
             results.assign(requests.size(), tl::make_unexpected(guard.error()));
+            if (timings != nullptr) {
+                timings->aborted_before_io = true;
+                timings->epoch_validate_us = stage_us();
+            }
             return results;
         }
         auto validated = ValidateRootIdentity(epoch);
         if (!validated) {
             results.assign(requests.size(),
                            tl::make_unexpected(validated.error()));
+            if (timings != nullptr) {
+                timings->aborted_before_io = true;
+                timings->epoch_validate_us = stage_us();
+            }
             return results;
         }
-        return BatchWriteBucket(requests);
+        if (timings != nullptr) {
+            timings->epoch_validate_us = stage_us();
+        }
+        return BatchWriteBucket(requests, timings);
     }
     auto validated = ValidateRootIdentity();
     if (!validated) {
         results.assign(requests.size(), tl::make_unexpected(validated.error()));
+        if (timings != nullptr) {
+            timings->aborted_before_io = true;
+            timings->epoch_validate_us = stage_us();
+        }
         return results;
+    }
+    if (timings != nullptr) {
+        timings->epoch_validate_us = stage_us();
     }
     return BatchWriteShard(requests);
 }
