@@ -3,6 +3,7 @@
 // P2 scope: behavior-neutral skeleton. See master_l4_extension.h.
 
 #include "l4/master/master_l4_extension.h"
+#include "l4/master/master_dfs_eviction_runner.h"
 
 #include <algorithm>
 #include <atomic>
@@ -25,7 +26,9 @@
 namespace mooncake {
 namespace l4 {
 
-MasterL4Extension::MasterL4Extension(MasterService* master) : master_(master) {}
+MasterL4Extension::MasterL4Extension(MasterService* master)
+    : master_(master),
+      dfs_eviction_runner_(std::make_unique<MasterDfsEvictionRunner>(master)) {}
 
 MasterL4Extension::~MasterL4Extension() = default;
 
@@ -344,6 +347,15 @@ bool MasterL4Extension::HasBucketAllocator() const {
 
 void MasterL4Extension::SetBucketAllocator(ImmutableBucketAllocator* ptr) {
     master_->bucket_allocator_.store(ptr);
+}
+
+bool MasterL4Extension::RunDfsEviction(
+    bool force_one, std::optional<int64_t> invalidated_bucket_id,
+    double low_utilization_threshold, int low_utilization_eviction_limit,
+    int low_utilization_attempt_limit) {
+    return dfs_eviction_runner_->Run(
+        force_one, invalidated_bucket_id, low_utilization_threshold,
+        low_utilization_eviction_limit, low_utilization_attempt_limit);
 }
 
 std::mutex& MasterL4Extension::DfsEvictionLeaseMutexRef() {

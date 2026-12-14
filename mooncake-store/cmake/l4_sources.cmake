@@ -10,6 +10,7 @@ set(MOONCAKE_L4_SHARED_SOURCES
     l4/config/l4_runtime_config.cpp)
 
 set(MOONCAKE_L4_MASTER_SOURCES
-    l4/master/master_l4_extension.cpp)
+    l4/master/master_l4_extension.cpp
+    l4/master/master_dfs_eviction_runner.cpp)
 
 set(MOONCAKE_L4_CLIENT_SOURCES)

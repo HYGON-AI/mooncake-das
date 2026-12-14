@@ -8289,8 +8289,18 @@ bool MasterService::RunBucketDfsEvictionInternal(
     bool force_one, std::optional<int64_t> invalidated_bucket_id,
     double low_utilization_threshold, int low_utilization_eviction_limit,
     int low_utilization_attempt_limit) {
+    return l4_ext_->RunDfsEviction(
+        force_one, invalidated_bucket_id, low_utilization_threshold,
+        low_utilization_eviction_limit, low_utilization_attempt_limit);
+}
+
+bool MasterService::RunBucketDfsEvictionImpl(
+    bool force_one, std::optional<int64_t> invalidated_bucket_id,
+    double low_utilization_threshold, int low_utilization_eviction_limit,
+    int low_utilization_attempt_limit, l4::DfsEvictionInitResult init) {
+    // Entry guard (allocator + recovery) now lives in MasterDfsEvictionRunner
+    // (unit52). Retry + force-one fast path moved to Runner in unit53.
     auto* allocator = l4_ext_->GetBucketAllocator();
-    if (!allocator || l4_ext_->IsDfsRootRecoveryInProgress()) return false;
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
     const bool low_utilization_eviction = low_utilization_threshold >= 0.0;
     const int max_low_utilization_evictions =
@@ -8302,9 +8312,8 @@ bool MasterService::RunBucketDfsEvictionInternal(
     // Buckets already inspected in this cycle. Bounds the scan when every
     // remaining bucket keeps getting rejected.
     std::set<int64_t> attempted;
-    const size_t retried = allocator->RetryFailedEvictions();
-    bool evicted = !invalidating_missing_bucket && retried > 0;
-    if (force_one && evicted) return true;
+    // Retry + force-one fast path moved to Runner in unit53.
+    bool evicted = init.evicted;
     int low_utilization_evictions = 0;
     int low_utilization_attempts = 0;
     int low_utilization_rejections = 0;

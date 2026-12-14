@@ -543,6 +543,20 @@ class MasterL4Extension {
     void SetBucketAllocator(ImmutableBucketAllocator* ptr);
 
     /**
+     * @brief Run one DFS bucket eviction cycle.
+     *
+     * Delegates to the owned MasterDfsEvictionRunner. The function body still
+     * lives in MasterService::RunBucketDfsEvictionImpl; it migrates here
+     * incrementally.
+     */
+    bool RunDfsEviction(
+        bool force_one,
+        std::optional<int64_t> invalidated_bucket_id = std::nullopt,
+        double low_utilization_threshold = -1.0,
+        int low_utilization_eviction_limit = -1,
+        int low_utilization_attempt_limit = -1);
+
+    /**
      * @brief Mutex guarding eviction lease bookkeeping.
      *
      * Physical member of MasterL4Extension (migrated from MasterService in
@@ -772,6 +786,10 @@ class MasterL4Extension {
     // Non-owning back-pointer. The extension never outlives the master, so a
     // raw pointer is safe and avoids a reference cycle.
     MasterService* master_;
+
+    // DFS bucket eviction runner. Created in unit50; the 458-line function body
+    // migrates here incrementally.
+    std::unique_ptr<class MasterDfsEvictionRunner> dfs_eviction_runner_;
 };
 
 }  // namespace l4
