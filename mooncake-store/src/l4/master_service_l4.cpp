@@ -1,5 +1,6 @@
 #include "master_service.h"
 #include "master_metric_manager.h"
+#include "l4/master/master_l4_extension.h"
 #include "ext/dfe_loader.h"
 #include "environ.h"
 #include "config/distributed_storage_config.h"
@@ -398,46 +399,6 @@ bool MasterService::PublishDfsRootIdentity(const std::string& root,
            ReadExpectedDfsRootFile(path, identity) == DfsRootFileStatus::kMatch;
 }
 
-void MasterService::DfsAllocatorRetryThreadFunc() {
-    constexpr auto kInitialRetryInterval = std::chrono::seconds(5);
-    constexpr auto kMaxRetryInterval = std::chrono::seconds(60);
-    auto retry_interval = kInitialRetryInterval;
-    while (dfs_retry_running_.load(std::memory_order_acquire)) {
-        const int jitter_percent = randomUniform<int>(-10, 10);
-        const auto wait_interval = std::chrono::milliseconds(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                retry_interval)
-                .count() *
-            (100 + jitter_percent) / 100);
-        std::unique_lock lock(dfs_retry_mutex_);
-        if (dfs_retry_cv_.wait_for(lock, wait_interval, [this] {
-                return !dfs_retry_running_.load(std::memory_order_acquire);
-            })) {
-            break;
-        }
-        lock.unlock();
-
-        if (!dfs_retry_needed_.load(std::memory_order_acquire)) break;
-        try {
-            MasterServiceConfig retry_config;
-            // The runtime snapshot policy is fixed at construction. Retry the
-            // same configured allocator against the current DFS environment.
-            retry_config.enable_ha = !dfs_restore_from_bucket_metadata_;
-            const DfsInitResult result =
-                InitDfsAllocatorFromEnvironment(retry_config);
-            if (result != DfsInitResult::kRetryableFailure) break;
-        } catch (const std::exception& e) {
-            static DfsLogLimiter retry_log_limiter;
-            if (auto suppressed = retry_log_limiter.ShouldLog()) {
-                LOG(WARNING) << "DFS allocator retry threw an exception, error="
-                             << e.what() << ", suppressed=" << *suppressed;
-            }
-        }
-        if (!dfs_retry_needed_.load(std::memory_order_acquire)) break;
-        retry_interval = std::min(retry_interval * 2, kMaxRetryInterval);
-    }
-}
-
 bool MasterService::InitializeDfsRootGuard(const std::string& root,
                                            const std::string& identity) {
     struct stat st {};
@@ -513,16 +474,16 @@ size_t MasterService::DropDfsReplicasAfterRootReplacement() {
 
 bool MasterService::RecoverDfsRootAfterReplacement(
     const std::string& root, const std::string& identity) {
-    bool expected = false;
-    if (!dfs_root_recovery_in_progress_.compare_exchange_strong(
-            expected, true, std::memory_order_acq_rel)) {
+    if (!l4_ext_->TryBeginDfsRootRecovery()) {
         return false;
     }
     enable_dfs_.store(false, std::memory_order_release);
+    // RAII reset: release the flag on any return path (byte-identical to the
+    // former inline atomic store in RecoveryFlagReset's destructor).
     struct RecoveryFlagReset {
-        std::atomic<bool>& flag;
-        ~RecoveryFlagReset() { flag.store(false, std::memory_order_release); }
-    } recovery_flag_reset{dfs_root_recovery_in_progress_};
+        l4::MasterL4Extension* ext;
+        ~RecoveryFlagReset() { ext->ResetDfsRootRecovery(); }
+    } recovery_flag_reset{l4_ext_.get()};
 
     if (!ValidateDfsRootFilesystem(root)) return false;
 
@@ -886,10 +847,10 @@ void MasterService::ReconcileDfsRootFiles() {
     // (currently DfsEvictionThreadFunc); do not dispatch to a separate worker.
     // A failed scan must not take down that worker or change DFS health.
     const auto cleanup_now = std::chrono::steady_clock::now();
-    if (cleanup_now >= next_dfs_health_probe_cleanup_) {
+    if (cleanup_now >= l4_ext_->NextDfsHealthProbeCleanupRef()) {
         try {
-            dfs_probe_gc::CleanupRound(root, dfs_health_probe_ttl_,
-                                      dfs_health_probe_initial_scan_pending_);
+            dfs_probe_gc::CleanupRound(root, l4_ext_->GetDfsHealthProbeTtl(),
+                                      l4_ext_->DfsHealthProbeInitialScanPendingRef());
         } catch (const std::exception& e) {
             LOG(WARNING) << "DFS write-probe cleanup threw, root=" << root
                          << ", error=" << e.what();
@@ -897,8 +858,9 @@ void MasterService::ReconcileDfsRootFiles() {
             LOG(WARNING) << "DFS write-probe cleanup threw, root=" << root
                          << ", error=unknown exception";
         }
-        next_dfs_health_probe_cleanup_ = std::chrono::steady_clock::now() +
-                                         dfs_health_probe_cleanup_interval_;
+        l4_ext_->NextDfsHealthProbeCleanupRef() =
+            std::chrono::steady_clock::now() +
+            l4_ext_->GetDfsHealthProbeCleanupInterval();
     }
 }
 
@@ -952,16 +914,19 @@ tl::expected<uint32_t, ErrorCode> MasterService::SetDfsHeartbeatInterval(
     if (new_interval_seconds == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return dfs_heartbeat_interval_seconds_.exchange(
-        new_interval_seconds, std::memory_order_acq_rel);
+    return l4_ext_->ExchangeDfsHeartbeatIntervalSeconds(new_interval_seconds);
 }
 
 uint64_t MasterService::SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms) {
-    const uint64_t old_timeout_ms = dfs_batch_timeout_fixed_ms_.exchange(
-        new_timeout_ms, std::memory_order_acq_rel);
+    const uint64_t old_timeout_ms =
+        l4_ext_->ExchangeDfsBatchTimeoutFixedMs(new_timeout_ms);
     LOG(INFO) << "Updated DFS batch timeout fixed budget from "
               << old_timeout_ms << "ms to " << new_timeout_ms << "ms";
     return old_timeout_ms;
+}
+
+uint8_t MasterService::GetDfsFilterMode() const {
+    return l4_ext_->GetDfsFilterMode();
 }
 
 tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
@@ -970,7 +935,7 @@ tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const uint8_t old_value =
-        dfs_filter_mode_.exchange(new_filter_mode, std::memory_order_acq_rel);
+        l4_ext_->ExchangeDfsFilterMode(new_filter_mode);
     LOG(INFO) << "action=set_dfs_filter_mode, old_value="
               << static_cast<unsigned int>(old_value)
               << ", new_value="
@@ -1076,7 +1041,7 @@ bool MasterService::IsReplicaReadableForGet(const Replica& replica) const {
         IsAwaitingRemount(replica)) return false;
     return !replica.is_dfs_replica() ||
            (enable_dfs_.load(std::memory_order_acquire) &&
-            !dfs_root_recovery_in_progress_.load(std::memory_order_acquire));
+            !l4_ext_->IsDfsRootRecoveryInProgress());
 }
 
 std::unordered_map<std::string, MasterService::DfsBatchReservation>
@@ -1298,9 +1263,9 @@ auto MasterService::GetDfsBucketSnapshot(
     response.epoch = current_epoch;
     response.version = snapshot->version;
     response.heartbeat_interval_seconds =
-        dfs_heartbeat_interval_seconds_.load(std::memory_order_acquire);
+        l4_ext_->GetDfsHeartbeatIntervalSeconds();
     response.batch_timeout_fixed_ms =
-        dfs_batch_timeout_fixed_ms_.load(std::memory_order_acquire);
+        l4_ext_->GetDfsBatchTimeoutFixedMs();
     response.unchanged = last_epoch == current_epoch &&
                          last_version == snapshot->version;
     if (!response.unchanged) response.bucket_ids = snapshot->bucket_ids;
@@ -1330,7 +1295,7 @@ bool MasterService::PrepareDfsRootForInitialization(
                 dfs_config.fsdir + "/" + kDfsRootIdentityFileName,
                 dfs_root_identity_) != DfsRootFileStatus::kMatch) {
             enable_dfs_ = false;
-            dfs_retry_needed_.store(true, std::memory_order_release);
+            l4_ext_->NotifyDfsRetryNeeded(true);
             return false;
         }
     }
@@ -1345,7 +1310,7 @@ bool MasterService::PrepareDfsRootForInitialization(
                        << ", suppressed=" << *suppressed;
         }
         enable_dfs_ = false;
-        dfs_retry_needed_.store(true, std::memory_order_release);
+        l4_ext_->NotifyDfsRetryNeeded(true);
         return false;
     }
     return true;

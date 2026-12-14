@@ -180,9 +180,10 @@ class MasterService {
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
 
     // 1 filters DFS allocation and existence checks; Get may still read DFS.
-    uint8_t GetDfsFilterMode() const {
-        return dfs_filter_mode_.load(std::memory_order_acquire);
-    }
+    // Delegated to the L4 companion (state moved there in P3 unit8). Defined
+    // in master_service_l4.cpp because it needs the full MasterL4Extension
+    // type (master_service.h only forward-declares it).
+    uint8_t GetDfsFilterMode() const;
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
 
     /** Runtime update; an unset field keeps its current value. */
@@ -1768,7 +1769,6 @@ class MasterService {
                                 const std::string& identity);
     DfsInitResult InitDfsAllocatorFromEnvironment(
         const MasterServiceConfig& config);
-    void DfsAllocatorRetryThreadFunc();
     bool InitializeDfsRootGuard(const std::string& root,
                                 const std::string& identity);
     bool RecoverDfsRootAfterReplacement(const std::string& root,
@@ -2353,9 +2353,7 @@ class MasterService {
     // P3-P6, one code block at a time.
     std::unique_ptr<l4::MasterL4Extension> l4_ext_;
     std::atomic<bool> enable_dfs_{false};
-    std::atomic<uint8_t> dfs_filter_mode_{0};
     bool enable_dfs_bucket_recovery_{false};
-    bool dfs_restore_from_bucket_metadata_{true};
     double dfs_bucket_low_utilization_threshold_{0.05};
     int dfs_bucket_low_utilization_evictions_per_tick_{1};
     int dfs_bucket_low_utilization_attempts_per_tick_{8};
@@ -2375,17 +2373,9 @@ class MasterService {
     // the bucket-specific lifecycle calls (MarkCommitted, two-phase eviction,
     // recovery, deferred metadata flush) that are not part of the common
     // interface.
-    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
-    std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
-        kDefaultDfsBatchTimeoutFixedMs};
     mutable std::mutex dfs_epoch_mutex_;
     UUID dfs_snapshot_epoch_{};
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
-    std::atomic<bool> dfs_retry_running_{false};
-    std::atomic<bool> dfs_retry_needed_{false};
-    std::thread dfs_retry_thread_;
-    std::mutex dfs_retry_mutex_;
-    std::condition_variable dfs_retry_cv_;
     std::mutex dfs_root_guard_mutex_;
     std::string dfs_root_guard_path_;
     std::string dfs_root_guard_identity_;
@@ -2395,7 +2385,6 @@ class MasterService {
     bool dfs_root_recovery_needed_{false};
     bool dfs_root_identity_repair_pending_{false};
     bool dfs_root_replacement_lost_data_{false};
-    std::atomic<bool> dfs_root_recovery_in_progress_{false};
     // Test-only synchronization point after slow recovery preparation and
     // before the short snapshot commit barrier.
     std::function<void()> dfs_root_recovery_before_commit_hook_;
@@ -2420,13 +2409,6 @@ class MasterService {
     // Test-only fault injection for the root stat call. A non-zero value is
     // treated as the errno from a failed stat; zero uses the real filesystem.
     std::atomic<int> dfs_root_stat_error_for_testing_{0};
-    std::chrono::seconds dfs_root_guard_interval_{5};
-    std::chrono::seconds dfs_health_probe_ttl_{3600};
-    std::chrono::seconds dfs_health_probe_cleanup_interval_{7200};
-    std::chrono::steady_clock::time_point next_dfs_health_probe_cleanup_{};
-    // Legacy probes in the DFS root are scanned only once per master lifetime,
-    // after the first full cleanup interval has elapsed.
-    bool dfs_health_probe_initial_scan_pending_{true};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
