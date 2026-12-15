@@ -745,6 +745,14 @@ class PyClient {
     }
     // Master DFS state after Client connection; no filesystem probe.
     virtual int get_dfs_enabled() { return toInt(ErrorCode::NOT_SUPPORTED); }
+    // Returns the effective DFS configuration of this Client. error_code is
+    // zero on success and negative on failure; enabled is valid on success.
+    // root and fs_adapter are empty when disabled or an error occurs.
+    // This only reads configuration; it does not probe DFS health. For a
+    // proxy client, root belongs to the RealClient mount namespace.
+    virtual DfsInfo get_dfs_info() {
+        return {toInt(ErrorCode::NOT_SUPPORTED), false, {}, {}};
+    }
     virtual int set_dfs_access_policy(bool /*allow_read*/,
                                       bool /*allow_write*/) {
         return toInt(ErrorCode::NOT_SUPPORTED);

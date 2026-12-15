@@ -530,6 +530,7 @@ class RealClient : public PyClient {
     async_simple::coro::Lazy<int> probe_dfs_write_rpc();
     std::vector<int> probe_dfs_health() override;
     int get_dfs_enabled() override;
+    DfsInfo get_dfs_info() override;
     int set_dfs_access_policy(bool allow_read, bool allow_write) override;
     int set_service_endpoint(const std::string& endpoint) override;
 
@@ -1505,6 +1506,8 @@ class RealClient : public PyClient {
     // Reject new work once teardown begins; cleanup calls serialize to
     // completion
     std::atomic<bool> closed_{false};
+    // Published only after setup succeeds; teardown clears it before cleanup.
+    std::atomic<bool> dfs_info_ready_{false};
 
     // Latched when teardown's NoF buffer cleanup failed: repeat teardown
     // calls retry the cleanup and keep reporting the failure until it heals.

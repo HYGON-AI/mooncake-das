@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -72,6 +73,25 @@ class DfsConfigTest : public ::testing::Test {
     std::unordered_map<std::string, std::optional<std::string>> original_;
 };
 
+TEST(DfsInfoTest, RpcSerializationPreservesAllFields) {
+    const DfsInfo original{0, true, "/local/dfs", "posix"};
+    const auto encoded = struct_pack::serialize(original);
+    auto decoded = struct_pack::deserialize<DfsInfo>(encoded);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->error_code, 0);
+    EXPECT_TRUE(decoded->enabled);
+    EXPECT_EQ(decoded->root, "/local/dfs");
+    EXPECT_EQ(decoded->fs_adapter, "posix");
+    const DfsInfo failure{toInt(ErrorCode::INVALID_PARAMS), false, {}, {}};
+    decoded =
+        struct_pack::deserialize<DfsInfo>(struct_pack::serialize(failure));
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->error_code, toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_FALSE(decoded->enabled);
+    EXPECT_TRUE(decoded->root.empty());
+    EXPECT_TRUE(decoded->fs_adapter.empty());
+}
+
 TEST_F(DfsConfigTest, L3OnlyIgnoresDistributedLocalSelection) {
     SetEnv("MOONCAKE_ENABLE_DFS", "0");
     EmbeddedMaster master;
@@ -96,10 +116,16 @@ TEST_F(DfsConfigTest, DisabledDfsWithOffloadFlagKeepsL3Only) {
     options.local_buffer_size = 16 * 1024 * 1024;
     options.unified_buffer_size = 0;
     auto client = RealClient::create();
+    EXPECT_LT(client->get_dfs_info().error_code, 0);
     ASSERT_TRUE(client->setup_internal(
         "127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
         "", master.master_address(), nullptr, "", 0, true, true,
         root_ + "/offload", "default", false, 0, false, false, "", options));
+    const auto info = client->get_dfs_info();
+    EXPECT_EQ(info.error_code, 0);
+    EXPECT_FALSE(info.enabled);
+    EXPECT_TRUE(info.root.empty());
+    EXPECT_TRUE(info.fs_adapter.empty());
     const std::string value(4096, 'M');
     ASSERT_EQ(client->put("l3-with-disabled-dfs", value), 0);
     std::string output(value.size(), '\0');
@@ -111,6 +137,54 @@ TEST_F(DfsConfigTest, DisabledDfsWithOffloadFlagKeepsL3Only) {
     EXPECT_EQ(client->unregister_buffer(output.data()), 0);
     EXPECT_FALSE(std::filesystem::exists(root_ + "/unrelated"));
     EXPECT_FALSE(std::filesystem::exists(root_ + "/offload"));
+}
+
+TEST_F(DfsConfigTest, DfsInfoRejectsPartiallyFailedSetup) {
+    SetEnv("MOONCAKE_ENABLE_DFS", "0");
+    EmbeddedMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    DfsOptions options;
+    options.local_buffer_size = 16 * 1024 * 1024;
+    options.unified_buffer_size = 0;
+    auto client = RealClient::create();
+    // HTTP validation is reached after the underlying Client is created.
+    EXPECT_FALSE(client->setup_internal(
+        "127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
+        "", master.master_address(), nullptr, "", 0, false, true, "", "default",
+        true, 65536, false, false, "", options));
+    EXPECT_LT(client->get_dfs_info().error_code, 0);
+}
+
+TEST_F(DfsConfigTest, DfsInfoAndCloseCanRunConcurrently) {
+    SetEnv("MOONCAKE_ENABLE_DFS", "0");
+    EmbeddedMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    DfsOptions options;
+    options.local_buffer_size = 16 * 1024 * 1024;
+    options.unified_buffer_size = 0;
+    auto client = RealClient::create();
+    ASSERT_TRUE(client->setup_internal(
+        "127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
+        "", master.master_address(), nullptr, "", 0, false, true, "", "default",
+        false, 0, false, false, "", options));
+    std::atomic<bool> stop{false};
+    std::atomic<bool> started{false};
+    std::atomic<bool> valid{true};
+    std::thread reader([&] {
+        while (!stop.load()) {
+            const auto info = client->get_dfs_info();
+            if (info.error_code > 0 || info.enabled || !info.root.empty() ||
+                !info.fs_adapter.empty())
+                valid = false;
+            started = true;
+        }
+    });
+    while (!started.load()) std::this_thread::yield();
+    client->tearDownAll();
+    stop = true;
+    reader.join();
+    EXPECT_TRUE(valid.load());
+    EXPECT_LT(client->get_dfs_info().error_code, 0);
 }
 
 TEST_F(DfsConfigTest, TwoMastersBindIsolatedSnapshotsDespiteLocalConflict) {
@@ -240,6 +314,11 @@ TEST_F(DfsConfigTest,
         "", master.master_address(), nullptr, "", 0, false, false, "",
         "default", false, 0, false, false, "", local);
     ASSERT_TRUE(result.has_value());
+    const auto info = client->get_dfs_info();
+    EXPECT_EQ(info.error_code, 0);
+    EXPECT_TRUE(info.enabled);
+    EXPECT_EQ(info.root, mount);
+    EXPECT_EQ(info.fs_adapter, "posix");
     EXPECT_NE(client->probe_dfs_write(), 0);
     std::ifstream in(guard, std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), wrong);

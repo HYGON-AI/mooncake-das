@@ -216,6 +216,7 @@ class DummyClient : public PyClient {
     int probe_dfs_write() override;
     std::vector<int> probe_dfs_health() override;
     int get_dfs_enabled() override;
+    DfsInfo get_dfs_info() override;
     int set_dfs_access_policy(bool allow_read, bool allow_write) override;
     int set_service_endpoint(const std::string& endpoint) override;
 

@@ -3133,6 +3133,29 @@ PYBIND11_MODULE(_store, m) {
         .def("get_dfs_enabled", &MooncakeStorePyWrapper::get_dfs_enabled,
              "Return 1 when Master enabled DFS, 0 when disabled, or a "
              "negative error code. Does not access DFS storage.")
+        .def("get_dfs_info", [](MooncakeStorePyWrapper &self) {
+            auto store = self.store_;
+            if (!store) throw std::runtime_error("Mooncake client is not initialized");
+            DfsInfo info;
+            {
+                py::gil_scoped_release release;
+                info = store->get_dfs_info();
+            }
+            if (info.error_code != 0)
+                throw std::runtime_error("Cannot obtain DFS information: " +
+                                         std::to_string(info.error_code));
+            py::dict result;
+            result["enabled"] = py::bool_(info.enabled);
+            if (info.enabled) {
+                result["root"] = info.root;
+                result["fs_adapter"] = info.fs_adapter;
+            } else {
+                result["root"] = py::none();
+                result["fs_adapter"] = py::none();
+            }
+            return result;
+        }, "Return the Client's effective DFS settings without filesystem I/O. "
+           "For a proxy Client, root is in the RealClient mount namespace.")
         .def("probe_dfs_read", &MooncakeStorePyWrapper::probe_dfs_read,
              "Probe DFS read capability and return an error code.")
         .def("probe_dfs_write", &MooncakeStorePyWrapper::probe_dfs_write,

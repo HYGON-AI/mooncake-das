@@ -2217,6 +2217,12 @@ int DummyClient::get_dfs_enabled() {
     return result ? result.value() : toInt(result.error());
 }
 
+DfsInfo DummyClient::get_dfs_info() {
+    auto result = invoke_rpc<&RealClient::get_dfs_info, DfsInfo>();
+    return result ? std::move(result.value())
+                  : DfsInfo{toInt(result.error()), false, {}, {}};
+}
+
 int DummyClient::probe_dfs_read() {
     auto result = invoke_rpc<&RealClient::probe_dfs_read_rpc, int>();
     return result ? result.value() : toInt(result.error());

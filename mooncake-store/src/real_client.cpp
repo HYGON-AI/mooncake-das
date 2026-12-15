@@ -1879,6 +1879,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
 
+    dfs_info_ready_.store(true, std::memory_order_release);
     return {};
 }
 
@@ -2128,6 +2129,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
+    dfs_info_ready_.store(false, std::memory_order_release);
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";

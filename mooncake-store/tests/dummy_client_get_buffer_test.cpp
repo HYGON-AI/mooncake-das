@@ -36,6 +36,7 @@ namespace testing {
 static void RegisterRpcHandlers(coro_rpc::coro_rpc_server &server,
                                 RealClient &rc) {
     server.register_handler<&RealClient::service_ready_internal>(&rc);
+    server.register_handler<&RealClient::get_dfs_info>(&rc);
     server.register_handler<&RealClient::ping>(&rc);
     server.register_handler<&RealClient::map_shm_internal>(&rc);
     server.register_handler<&RealClient::unmap_shm_internal>(&rc);
@@ -366,6 +367,17 @@ TEST_F(DummyClientGetBufferTest,
             }
         }
     }
+}
+
+TEST_F(DummyClientGetBufferTest, DfsInfoMatchesRealClientOverRpc) {
+    ASSERT_TRUE(SetupStack()) << "Failed to bring up real+dummy stack";
+    const auto expected = real_client_->get_dfs_info();
+    ASSERT_EQ(expected.error_code, 0);
+    const auto actual = dummy_client_->get_dfs_info();
+    EXPECT_EQ(actual.error_code, expected.error_code);
+    EXPECT_EQ(actual.enabled, expected.enabled);
+    EXPECT_EQ(actual.root, expected.root);
+    EXPECT_EQ(actual.fs_adapter, expected.fs_adapter);
 }
 
 // ---- Test: get_buffer via allocator fallback (no hot cache hit) ----
