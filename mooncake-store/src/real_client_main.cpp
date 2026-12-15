@@ -1,5 +1,6 @@
 #include <gflags/gflags.h>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 #include <utility>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -156,8 +157,8 @@ int main(int argc, char *argv[]) {
         FLAGS_enable_offload, FLAGS_start_offload_rpc_server, "",
         FLAGS_tenant_id, FLAGS_enable_http_server, FLAGS_http_port);
     if (!res) {
-        LOG(FATAL) << "Failed to setup client: " << toString(res.error());
-        return -1;
+        LOG(ERROR) << "Failed to setup client: " << toString(res.error());
+        return EXIT_FAILURE;
     }
 
     // Device SDK initialization can replace signal dispositions. Install once

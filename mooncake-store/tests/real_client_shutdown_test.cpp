@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <filesystem>
@@ -15,6 +18,7 @@
 #include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "test_server_helpers.h"
+#include "uds_transport.h"
 
 namespace mooncake {
 #ifdef MOONCAKE_TEST_WRAP_UNREGISTER
@@ -195,6 +199,43 @@ TEST_F(RealClientShutdownTest, ExplicitCloseReleasesStorageAndClientOwners) {
     EXPECT_TRUE(backend.expired());
     EXPECT_EQ(client->tearDownAll(), 0);
 }
+
+#ifdef __linux__
+TEST_F(RealClientShutdownTest, IpcAddressConflictExitsWithoutAborting) {
+    const auto port = std::to_string(getFreeTcpPort());
+    const auto socket_name = "@mooncake_client_" + port + ".sock";
+    UdsAcceptor owner(socket_name);
+    owner.registerHandler([](UdsConnection&) {});
+    ASSERT_TRUE(owner.start());
+    const auto master_address = master.master_address();
+    const auto segments_before = testing::GetAllSegments(master);
+    ASSERT_TRUE(segments_before);
+    const rlimit core_limit{0, 0};
+
+    ASSERT_EXIT(
+        {
+            // Keep the regression safe when run against the old FATAL path.
+            if (setrlimit(RLIMIT_CORE, &core_limit) != 0) _exit(126);
+            alarm(30);
+            execl(MOONCAKE_CLIENT_PATH, MOONCAKE_CLIENT_PATH,
+                  "--host=127.0.0.1", "--protocol=tcp",
+                  "--metadata_server=P2PHANDSHAKE",
+                  "--global_segment_size=16MB", "--local_buffer_size=0",
+                  "--enable_offload=false", "--master_server_address",
+                  master_address.c_str(), "--port", port.c_str(),
+                  static_cast<char*>(nullptr));
+            _exit(127);
+        },
+        ::testing::ExitedWithCode(EXIT_FAILURE),
+        "Failed to setup client: INTERNAL_ERROR");
+
+    auto connection = UdsConnector(socket_name).connect();
+    EXPECT_TRUE(connection);
+    const auto segments_after = testing::GetAllSegments(master);
+    ASSERT_TRUE(segments_after);
+    EXPECT_EQ(*segments_after, *segments_before);
+}
+#endif
 
 TEST_F(RealClientShutdownTest, ConcurrentCloseWaitsForStorageRescan) {
     std::promise<void> release;
