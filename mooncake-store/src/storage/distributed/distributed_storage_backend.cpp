@@ -260,7 +260,7 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::InitLocked() {
 tl::expected<DistributedStorageBackend::ResolvedTarget, ErrorCode>
 DistributedStorageBackend::ResolveTarget(
     const DistributedFSDescriptor& descriptor, const std::string& key,
-    bool for_read, bool prefer_direct) {
+    BucketOpenBatch& batch, bool for_read, bool prefer_direct) {
     // BUCKET mode: validate the bucket id and offset/size layout directly and
     // resolve the handle through the bucket fd cache.
     if (descriptor.shard_idx < 0) {
@@ -282,12 +282,11 @@ DistributedStorageBackend::ResolveTarget(
     // are always their own fd. Buffered reads share the write handle unless the
     // POSIX write context is on, because that mode stamps the write fd with an
     // ioctl whose per-fd effects must not leak into reads.
-    const UUID epoch = descriptor.MasterEpoch();
     bool direct_read = false;
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> handle =
         tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     if (for_read && prefer_direct) {
-        handle = GetOrOpenBucketDirect(descriptor.shard_idx, epoch);
+        handle = GetOrOpenBucketDirect(descriptor.shard_idx, batch);
         if (handle) {
             direct_read = true;
         } else if (handle.error() != ErrorCode::NOT_SUPPORTED) {
@@ -301,8 +300,8 @@ DistributedStorageBackend::ResolveTarget(
         const bool separate_read =
             for_read && distributed_config_.fs_adapter_type == "posix";
         handle = separate_read
-                     ? GetOrOpenBucketForRead(descriptor.shard_idx, epoch)
-                     : GetOrOpenBucket(descriptor.shard_idx, epoch);
+                     ? GetOrOpenBucketForRead(descriptor.shard_idx, batch)
+                     : GetOrOpenBucket(descriptor.shard_idx, batch);
     }
     if (!handle) return tl::make_unexpected(handle.error());
     auto& shared = handle.value();
