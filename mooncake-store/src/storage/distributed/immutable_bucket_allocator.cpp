@@ -571,6 +571,15 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         std::lock_guard<std::mutex> pool_lock(pool_mutex_);
         std::unique_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
 
+        // Drain writers before snapshotting generations or swapping out the
+        // non-owning index. Later holders of a pinned bucket see detached
+        // under the same lock. Hold only one bucket lock at a time.
+        for (const auto& [id, bucket] : buckets_) {
+            (void)id;
+            std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+            bucket->detached.store(true, std::memory_order_release);
+        }
+
         replacement->next_bucket_id_ = next_bucket_id_;
         replacement->next_generation_.store(
             next_generation_.load(std::memory_order_acquire),
@@ -579,10 +588,6 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         ready_bucket_ids_.clear();
         retired_delete_queue.swap(delete_queue_);
         key_index_.SwapOut(retired_key_shards);
-        for (const auto& [id, bucket] : buckets_) {
-            (void)id;
-            bucket->detached.store(true, std::memory_order_release);
-        }
         retired_buckets.swap(buckets_);
         SyncBucketCountLocked();
         PublishBucketIdSnapshotLocked();
@@ -1884,6 +1889,9 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
 void ImmutableBucketAllocator::UnreserveInBucketLocked(
     BucketState& bucket, const std::string& key,
     const DistributedFSDescriptor& descriptor) {
+    // Retirement may have reset accounting between FindBucket and locking.
+    if (bucket.detached.load(std::memory_order_acquire)) return;
+
     auto entry_it = bucket.entries.find(key);
     if (entry_it == bucket.entries.end()) return;
     const auto& entry = entry_it->second;

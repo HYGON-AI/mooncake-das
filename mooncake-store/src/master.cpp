@@ -1768,8 +1768,9 @@ int main(int argc, char* argv[]) {
         // is destroyed.
         mooncake::RpcWorkerPool worker_pool(
             master_config.handler_worker_thread_num);
+        mooncake::RpcWorkerPool epoch_pool(mooncake::kDfsEpochWorkerThreads);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     &worker_pool);
+                                     &worker_pool, &epoch_pool);
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {

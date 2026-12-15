@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <csignal>
 #include <string>
+#include <system_error>
 #include <vector>
 #include <ylt/coro_rpc/impl/coro_rpc_client.hpp>
 #include <ylt/util/tl/expected.hpp>
@@ -445,7 +446,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
     Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
-    if (!inflight.ok()) {
+    if (!inflight.ok() || !client_pool) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
     // Increment RPC counter
@@ -509,6 +510,10 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
             input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
     auto pool = client_accessor_->GetClientPool();
+    if (!pool) {
+        return std::vector<tl::expected<ResultType, ErrorCode>>(
+            input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
 
     // Increment RPC counter
     if (metrics_) {
@@ -618,19 +623,14 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     MutexLocker lock(&connect_mutex_);
     const bool use_ha_control_pool =
         ha_connection_policy_enabled_.load(std::memory_order_acquire);
-    if (use_ha_control_pool) {
-        ha_probe_client_accessor_.GetOrCreateClientPool(master_addr);
-    } else {
-        client_accessor_->GetOrCreateClientPool(master_addr);
-    }
-    // The client pool does not have native connection check method, so we need
-    // to use custom ServiceReady API.
-    auto result =
+    // Check readiness before moving either traffic class to the candidate.
+    auto probe =
         use_ha_control_pool
-            ? invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
-                                   std::string>(ha_probe_client_accessor_)
-            : invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
-                                   std::string>(*client_accessor_);
+            ? ha_probe_client_accessor_.GetOrCreateClientPool(master_addr)
+            : client_accessor_->PoolForAddress(master_addr);
+    auto result =
+        invoke_rpc_with_client_pool<&WrappedMasterService::ServiceReady,
+                                    std::string>(probe);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
         return result.error();
@@ -644,10 +644,8 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
         timer.LogResponse("error_code=", ErrorCode::INVALID_VERSION);
         return ErrorCode::INVALID_VERSION;
     }
+    client_accessor_->GetOrCreateClientPool(master_addr);
     if (use_ha_control_pool) {
-        // Only move foreground traffic after the fast control-plane probe has
-        // established that the new leader is ready and version-compatible.
-        client_accessor_->GetOrCreateClientPool(master_addr);
         ha_control_client_accessor_.GetOrCreateClientPool(master_addr);
     }
     client_addr_param_ = master_addr;
@@ -1429,29 +1427,39 @@ MasterClient::OffloadObjectHeartbeat(const UUID& client_id,
 std::function<tl::expected<UUID, ErrorCode>()>
 MasterClient::MakeDfsMasterEpochProvider() {
     return [accessor = client_accessor_]() -> tl::expected<UUID, ErrorCode> {
-        const auto pool = accessor->GetClientPool();
-        if (!pool) return tl::make_unexpected(ErrorCode::RPC_FAIL);
-        return async_simple::coro::syncAwait(
+        auto query =
             [&]() -> async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>> {
+            // A same-address restart can leave idle connections in the
+            // dedicated pool. Retry this read once on transport failure.
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const auto pool = accessor->GetDedicatedClientPool();
+                if (!pool) co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
                 auto response = co_await pool->send_request(
-                    [&](coro_io::client_reuse_hint,
-                        coro_rpc::coro_rpc_client& client) {
+                    [](coro_io::client_reuse_hint,
+                       coro_rpc::coro_rpc_client& client) {
                         return client.send_request<
                             &WrappedMasterService::GetDfsMasterEpoch>(
                             coro_rpc::request_config_t{std::chrono::seconds(2)});
                     });
                 if (!response) {
-                    co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                    if (response.error() == std::errc::connection_refused)
+                        continue;
+                    break;
                 }
                 auto result = co_await std::move(*response);
-                if (!result) {
-                    co_return tl::make_unexpected(
-                        result.error().code == coro_rpc::errc::timed_out
-                            ? ErrorCode::RPC_TIMEOUT
-                            : ErrorCode::RPC_FAIL);
+                if (result) co_return result->result();
+                const auto code = result.error().code;
+                if (code == coro_rpc::errc::timed_out) {
+                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
                 }
-                co_return result->result();
-            }());
+                if (code != coro_rpc::errc::io_error &&
+                    code != coro_rpc::errc::not_connected) {
+                    break;
+                }
+            }
+            co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        };
+        return async_simple::coro::syncAwait(query());
     };
 }
 

@@ -38,9 +38,60 @@
 #include "pyclient.h"
 #include "test_server_helpers.h"
 #include "types.h"
+#include "version.h"
 
 namespace mooncake {
+
+class MasterClientTestPeer {
+   public:
+    static void InstallRoute(MasterClient& client, const std::string& address) {
+        client.client_accessor_->GetOrCreateClientPool(address);
+    }
+
+    static auto Pools(const MasterClient& client) {
+        return std::make_pair(
+            client.client_accessor_->GetClientPool(),
+            client.client_accessor_->GetDedicatedClientPool());
+    }
+};
+
 namespace {
+
+struct CandidateMaster {
+    std::string version = GetMooncakeStoreVersion();
+    explicit CandidateMaster(uint16_t port = 0)
+        : server(1, port, "127.0.0.1") {}
+
+    UUID epoch = generate_uuid();
+    std::atomic<int> epoch_calls{0};
+    ErrorCode epoch_error = ErrorCode::OK;
+    std::chrono::milliseconds epoch_delay{0};
+    coro_rpc::coro_rpc_server server;
+
+    tl::expected<UUID, ErrorCode> Epoch() {
+        ++epoch_calls;
+        std::this_thread::sleep_for(epoch_delay);
+        if (epoch_error != ErrorCode::OK) {
+            return tl::make_unexpected(epoch_error);
+        }
+        return epoch;
+    }
+
+    tl::expected<std::string, ErrorCode> Ready() { return version; }
+
+    bool Start() {
+        server.register_handler<&CandidateMaster::Ready>(
+            this, coro_rpc::func_id<&WrappedMasterService::ServiceReady>());
+        server.register_handler<&CandidateMaster::Epoch>(
+            this,
+            coro_rpc::func_id<&WrappedMasterService::GetDfsMasterEpoch>());
+        return !server.async_start().hasResult();
+    }
+
+    std::string address() {
+        return "127.0.0.1:" + std::to_string(server.port());
+    }
+};
 
 class RpcTimeoutEnvTest : public ::testing::Test {
    protected:
@@ -158,6 +209,114 @@ TEST_F(RpcTimeoutEnvTest, RpcTimesOutAgainstUnresponsiveMaster) {
                                 "timeout still active?)";
 }
 
+TEST_F(RpcTimeoutEnvTest, UnpublishedPoolsFailSingleBatchAndPing) {
+    ASSERT_EQ(setenv("MC_RPC_TIMEOUT_MS", "300", 1), 0);
+    BlackHoleServer server;
+    MasterClient client(generate_uuid());
+    auto check_unpublished = [&] {
+        const auto [primary, epoch] = MasterClientTestPeer::Pools(client);
+        EXPECT_FALSE(primary);
+        EXPECT_FALSE(epoch);
+        const auto single = client.ExistKey("key");
+        ASSERT_FALSE(single);
+        EXPECT_EQ(single.error(), ErrorCode::RPC_FAIL);
+        const auto batch = client.BatchExistKey({"a", "b"});
+        ASSERT_EQ(batch.size(), 2u);
+        for (const auto& item : batch) {
+            ASSERT_FALSE(item);
+            EXPECT_EQ(item.error(), ErrorCode::RPC_FAIL);
+        }
+        const auto ping = client.Ping();
+        ASSERT_FALSE(ping);
+        EXPECT_EQ(ping.error(), ErrorCode::RPC_FAIL);
+    };
+    check_unpublished();
+    ASSERT_EQ(client.Connect(server.address()), ErrorCode::RPC_TIMEOUT);
+    check_unpublished();
+    client.EnableHaConnectionPolicy();
+    check_unpublished();
+}
+
+TEST_F(RpcTimeoutEnvTest, FirstEpochQueryAfterSameAddressRestart) {
+    MasterClient client(generate_uuid());
+    const auto query = client.MakeDfsMasterEpochProvider();
+    uint16_t port;
+    {
+        CandidateMaster first;
+        ASSERT_TRUE(first.Start());
+        port = first.server.port();
+        ASSERT_EQ(client.Connect(first.address()), ErrorCode::OK);
+        const auto before = query();
+        ASSERT_TRUE(before);
+        ASSERT_EQ(*before, first.epoch);
+    }
+
+    // Keep the original route and its idle epoch connection across restart.
+    CandidateMaster restarted(port);
+    ASSERT_TRUE(restarted.Start());
+    const auto after = query();
+    ASSERT_TRUE(after);
+    EXPECT_EQ(*after, restarted.epoch);
+}
+
+TEST_F(RpcTimeoutEnvTest, EpochDoesNotRetryApplicationFailureOrTimeout) {
+    for (bool timeout : {false, true}) {
+        SCOPED_TRACE(timeout);
+        CandidateMaster master;
+        if (timeout) {
+            master.epoch_delay = std::chrono::milliseconds(2200);
+        } else {
+            master.epoch_error = ErrorCode::RPC_FAIL;
+        }
+        ASSERT_TRUE(master.Start());
+        MasterClient client(generate_uuid());
+        ASSERT_EQ(client.Connect(master.address()), ErrorCode::OK);
+        const auto result = client.MakeDfsMasterEpochProvider()();
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(),
+                  timeout ? ErrorCode::RPC_TIMEOUT : ErrorCode::RPC_FAIL);
+        EXPECT_EQ(master.epoch_calls.load(), 1);
+    }
+}
+
+TEST_F(RpcTimeoutEnvTest, OnlyReadyCandidatesReplaceBothPools) {
+    ASSERT_EQ(setenv("MC_RPC_TIMEOUT_MS", "500", 1), 0);
+    CandidateMaster first, second, incompatible;
+    incompatible.version = "incompatible";
+    ASSERT_TRUE(first.Start());
+    ASSERT_TRUE(second.Start());
+    ASSERT_TRUE(incompatible.Start());
+    BlackHoleServer slow;
+    const auto ports = getFreeTcpPorts(1);
+    ASSERT_EQ(ports.size(), 1u);
+    const auto refused = "127.0.0.1:" + std::to_string(ports.front());
+
+    for (bool ha : {false, true}) {
+        SCOPED_TRACE(ha);
+        MasterClient client(generate_uuid());
+        if (ha) client.EnableHaConnectionPolicy();
+        ASSERT_EQ(client.Connect(first.address()), ErrorCode::OK);
+        const auto original = MasterClientTestPeer::Pools(client);
+        ASSERT_TRUE(original.first);
+        ASSERT_TRUE(original.second);
+        EXPECT_NE(original.first, original.second);
+        EXPECT_EQ(client.Connect(refused), ErrorCode::RPC_FAIL);
+        EXPECT_EQ(MasterClientTestPeer::Pools(client), original);
+        EXPECT_EQ(client.Connect(slow.address()), ErrorCode::RPC_TIMEOUT);
+        EXPECT_EQ(MasterClientTestPeer::Pools(client), original);
+        EXPECT_EQ(client.Connect(incompatible.address()),
+                  ErrorCode::INVALID_VERSION);
+        EXPECT_EQ(MasterClientTestPeer::Pools(client), original);
+        ASSERT_EQ(client.Connect(second.address()), ErrorCode::OK);
+        const auto next = MasterClientTestPeer::Pools(client);
+        ASSERT_TRUE(next.first);
+        ASSERT_TRUE(next.second);
+        EXPECT_NE(next.first, original.first);
+        EXPECT_NE(next.second, original.second);
+        EXPECT_NE(next.first, next.second);
+    }
+}
+
 // #3909: tearing a client down while timeout-backed requests are in flight
 // used to release the pool under suspended coroutines (intermittent segfault).
 // The destructor now drains first; this loop used to crash within a few rounds
@@ -171,9 +330,9 @@ TEST_F(RpcTimeoutEnvTest, TeardownDrainsInFlightTimeoutRequests) {
 
     for (int round = 0; round < 10; ++round) {
         auto client = std::make_unique<MasterClient>(generate_uuid());
-        // ServiceReady inside Connect times out against the black hole; the
-        // pool exists by then either way.
-        (void)client->Connect(server.address());
+        // A failed readiness probe does not publish a pool. Install the
+        // black hole explicitly so the calls really enter the transport.
+        MasterClientTestPeer::InstallRoute(*client, server.address());
 
         // Each worker issues exactly one ExistKey and never touches the
         // client again, which is the owner's actual shape: a torn-down client
@@ -234,6 +393,10 @@ TEST_F(RpcTimeoutEnvTest, AllMasterPoolsUseBoundedConnectionPolicy) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - initial_start)
             .count();
+
+    // Keep exercising a real foreground connection after failed probes.
+    MasterClientTestPeer::InstallRoute(client,
+                                       "127.0.0.1:" + std::to_string(port));
 
     // HA runtime uses a separate fast-fail pool for leader readiness probes.
     client.EnableHaConnectionPolicy();

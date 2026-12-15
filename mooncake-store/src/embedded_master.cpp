@@ -148,7 +148,8 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         wrapped_->MarkReadyForServing();
         wrapped_->ActivateServing();
 
-        RegisterRpcService(*server_, *wrapped_);
+        epoch_pool_ = std::make_unique<RpcWorkerPool>(kDfsEpochWorkerThreads);
+        RegisterRpcService(*server_, *wrapped_, nullptr, epoch_pool_.get());
 
         auto ec = server_->async_start();
         if (ec.hasResult()) {
@@ -179,10 +180,9 @@ void EmbeddedMaster::Stop() {
         admin_server_->Stop();
         admin_server_.reset();
     }
-    if (server_) {
-        server_->stop();
-        server_.reset();
-    }
+    if (server_) server_->stop();
+    epoch_pool_.reset();
+    server_.reset();
     wrapped_.reset();
     if (meta_server_) {
         meta_server_->stop();

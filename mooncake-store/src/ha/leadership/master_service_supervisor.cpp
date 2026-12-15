@@ -755,13 +755,18 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
+        std::unique_ptr<RpcWorkerPool> epoch_pool;
+        auto drain_workers = [&]() {
+            epoch_pool.reset();
+            worker_pool.reset();
+        };
         // Stops the term's resources that exist, in the serving-exit order,
         // and keeps the service, the index and the gate alive through the
         // exit. Each step is a no-op on a resource not yet created or
         // already stopped.
         auto stop_term_resources =
             [&](std::unique_ptr<LeadershipMonitorHandle>& monitor) {
-                worker_pool.reset();
+                drain_workers();
                 StopLeadershipMonitor(monitor);
                 wrapped_master_service->StopBatchOpLogWriter();
                 DeactivateServingState(admin_server, label_reconciler);
@@ -779,7 +784,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 shutdown_exit("service_release",
                               term_lease);  // Does not return.
             }
-            worker_pool.reset();
+            drain_workers();
             wrapped_master_service.reset();
         };
         wrapped_master_service->SetBatchOpLogTerminalCallback(
@@ -881,8 +886,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             config.handler_worker_thread_num != 0
                 ? config.handler_worker_thread_num
                 : config.rpc_thread_num);
+        epoch_pool = std::make_unique<RpcWorkerPool>(kDfsEpochWorkerThreads);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     worker_pool.get());
+                                     worker_pool.get(), epoch_pool.get());
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session, [&server, &admin_server, &serving_state,
@@ -1025,7 +1031,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         shutdown_trigger.Stop();
         // Finish the calls the workers still hold before the term's OpLog
         // writer and leadership go, as inline handlers would have.
-        worker_pool.reset();
+        drain_workers();
         LOG(ERROR) << "Master service stopped: " << server_err;
 
         StopLeadershipMonitor(leadership_monitor_handle);

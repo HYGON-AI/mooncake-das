@@ -997,6 +997,85 @@ TEST_F(DfsBucketBackendTest, OldEpochCannotFirstOpenRecreatedBucket) {
     EXPECT_EQ(ReadObject(key, new_desc), new_value);
 }
 
+TEST_F(DfsBucketBackendTest, ColdOpenRpcErrorsAreLocalToEachBatch) {
+    std::string full(kBucketCapacity, 'W');
+    std::string value(4096, 'C');
+    auto warm = WriteObject("warm", full);
+    auto cold = WriteObject("cold", value);
+    auto next = WriteObject("next", value);
+    ASSERT_NE(warm.shard_idx, cold.shard_idx);
+    ASSERT_EQ(cold.shard_idx, next.shard_idx);
+    const UUID epoch{6, 1};
+    warm.master_epoch = cold.master_epoch = next.master_epoch = epoch;
+    size_t calls = 0;
+    ErrorCode failure = ErrorCode::OK;
+    backend_->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        ++calls;
+        if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
+        return epoch;
+    });
+
+    // Warm both handle types after the epoch change invalidates old fds.
+    const std::vector<Slice> large{{full.data(), full.size()}};
+    const std::vector<Slice> small{{value.data(), value.size()}};
+    ASSERT_TRUE(backend_->BatchWrite({{"warm", warm, large}})[0]);
+    ASSERT_EQ(ReadObject("warm", warm), full);
+
+    calls = 0;
+    failure = ErrorCode::RPC_FAIL;
+    auto writes = backend_->BatchWrite(
+        {{"cold", cold, small}, {"warm", warm, large}, {"next", next, small}});
+    ASSERT_EQ(writes.size(), 3u);
+    ASSERT_FALSE(writes[0]);
+    EXPECT_EQ(writes[0].error(), failure);
+    EXPECT_TRUE(writes[1]);
+    ASSERT_FALSE(writes[2]);
+    EXPECT_EQ(writes[2].error(), failure);
+    EXPECT_EQ(calls, 1u);
+
+    calls = 0;
+    failure = ErrorCode::RPC_TIMEOUT;
+    std::string out(full.size(), '?');
+    std::string other(value.size(), '?');
+    auto reads =
+        backend_->BatchRead({{"cold", cold, small},
+                             {"warm", warm, {{out.data(), out.size()}}},
+                             {"next", next, {{other.data(), other.size()}}}});
+    ASSERT_EQ(reads.size(), 3u);
+    ASSERT_FALSE(reads[0]);
+    EXPECT_EQ(reads[0].error(), failure);
+    ASSERT_TRUE(reads[1]);
+    EXPECT_EQ(out, full);
+    ASSERT_FALSE(reads[2]);
+    EXPECT_EQ(reads[2].error(), failure);
+    EXPECT_EQ(calls, 1u);
+
+    failure = ErrorCode::OK;
+    EXPECT_EQ(ReadObject("cold", cold), value);
+    EXPECT_EQ(calls, 2u);
+}
+
+TEST_F(DfsBucketBackendTest, ColdOpenDoesNotShareEpochMismatch) {
+    std::string value(4096, 'X');
+    auto first = WriteObject("first", value);
+    auto second = WriteObject("second", value);
+    const UUID epoch{7, 1};
+    first.master_epoch = second.master_epoch = epoch;
+    size_t calls = 0;
+    backend_->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        // Confirm the batch, reject the first open, then accept the second.
+        return ++calls == 2 ? UUID{7, 2} : epoch;
+    });
+    const std::vector<Slice> slices{{value.data(), value.size()}};
+    auto writes = backend_->BatchWrite(
+        {{"first", first, slices}, {"second", second, slices}});
+    ASSERT_EQ(writes.size(), 2u);
+    ASSERT_FALSE(writes[0]);
+    EXPECT_EQ(writes[0].error(), ErrorCode::DFS_STALE_HANDLE);
+    EXPECT_TRUE(writes[1]);
+    EXPECT_EQ(calls, 3u);
+}
+
 TEST_F(DfsBucketBackendTest, FailedEpochConfirmationPreservesCachedHandles) {
     const std::string key = "epoch_confirmation_failure";
     const std::string value(4096, 'V');
@@ -1775,6 +1854,35 @@ class DfsBucketDirectWriteTest : public ::testing::Test {
     std::shared_ptr<DistributedStorageBackend> backend_;
     DirectWriteTrackingAdapter* adapter_ = nullptr;
 };
+
+TEST_F(DfsBucketDirectWriteTest, ColdOpenRpcFailureExpiresAfterBatch) {
+    std::string value(4096, 'D');
+    auto first = allocator_->Allocate("first", value.size());
+    auto next = allocator_->Allocate("next", value.size());
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(next);
+    const UUID epoch{8, 1};
+    first->master_epoch = next->master_epoch = epoch;
+    size_t calls = 0;
+    backend_->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        // Confirm the epoch, then fail the first direct write open.
+        if (++calls == 2) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        return epoch;
+    });
+    const std::vector<Slice> slices{{value.data(), value.size()}};
+    auto results = backend_->BatchWrite(
+        {{"first", *first, slices}, {"next", *next, slices}});
+    ASSERT_EQ(results.size(), 2u);
+    for (const auto& result : results) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
+    }
+    EXPECT_EQ(calls, 2u);
+    EXPECT_EQ(adapter_->DirectWriteCalls(), 0);
+    ASSERT_TRUE(backend_->BatchWrite({{"first", *first, slices}})[0]);
+    EXPECT_EQ(calls, 3u);
+    EXPECT_GT(adapter_->DirectWriteCalls(), 0);
+}
 
 TEST_F(DfsBucketDirectWriteTest, WritesThroughDirectHandleAndReadsBack) {
     const std::string key = "direct_write_roundtrip";

@@ -586,7 +586,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
           }) {
-    dfs_snapshot_epoch_ = generate_uuid();
+    dfs_epoch_history_.push_back(generate_uuid());
+    dfs_snapshot_epoch_.store(&dfs_epoch_history_.back(),
+                              std::memory_order_release);
     dfs_heartbeat_interval_seconds_.store(
         std::max<uint32_t>(
             Environ::ReadOr(

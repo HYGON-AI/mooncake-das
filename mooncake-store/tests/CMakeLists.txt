@@ -93,6 +93,10 @@ add_store_test(replica_allocator_test replica_allocator_test.cpp)
 add_store_test(segment_pool_test segment_pool_test.cpp)
 add_store_test(runtime_accelerator_test runtime_accelerator_test.cpp)
 add_store_test(real_client_shutdown_test real_client_shutdown_test.cpp)
+add_dependencies(real_client_shutdown_test mooncake_client)
+target_compile_definitions(
+  real_client_shutdown_test
+  PRIVATE MOONCAKE_CLIENT_PATH="$<TARGET_FILE:mooncake_client>")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
   target_compile_definitions(real_client_shutdown_test
                              PRIVATE MOONCAKE_TEST_WRAP_UNREGISTER)
