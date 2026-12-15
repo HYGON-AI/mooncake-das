@@ -598,7 +598,7 @@ int RealClient::get_dfs_enabled() {
 }
 
 DfsInfo RealClient::get_dfs_info() {
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    std::shared_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
     if (!dfs_info_ready_.load(std::memory_order_acquire) ||
         closed_.load(std::memory_order_acquire) || !client_)
         return {toInt(ErrorCode::INVALID_PARAMS), false, {}, {}};
