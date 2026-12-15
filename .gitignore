@@ -10,7 +10,7 @@ go.sum
 *.so
 bin
 mod
-private
+/private/
 
 # python
 # Byte-compiled / optimized / DLL files

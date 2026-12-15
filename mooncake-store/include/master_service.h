@@ -185,7 +185,7 @@ class MasterService {
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
 
     // 1 filters DFS allocation and existence checks; Get may still read DFS.
-    // Delegated to the L4 companion (state moved there in P3 unit8). Defined
+    // Delegated to the L4 companion (state moved there). Defined
     // in master_service_l4.cpp because it needs the full MasterL4Extension
     // type (master_service.h only forward-declares it).
     uint8_t GetDfsFilterMode() const;
@@ -1758,9 +1758,8 @@ class MasterService {
         double low_utilization_threshold = -1.0,
         int low_utilization_eviction_limit = -1,
         int low_utilization_attempt_limit = -1);
-    // Implementation backing RunBucketDfsEvictionInternal. The function body
-    // migrates into MasterDfsEvictionRunner incrementally; until then, the
-    // public entry point delegates through l4_ext_->dfs_eviction_runner_.
+    // Implementation backing RunBucketDfsEvictionInternal. The public entry
+    // point delegates through l4_ext_->dfs_eviction_runner_.
     bool RunBucketDfsEvictionImpl(
         bool force_one,
         std::optional<int64_t> invalidated_bucket_id,
@@ -2365,9 +2364,8 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
-    // L4 companion object (created unconditionally at construction; D2: no
-    // feature switch). Currently behavior-neutral; state migrates into it in
-    // P3-P6, one code block at a time.
+    // L4 companion object, created unconditionally at construction without a
+    // feature switch.
     std::unique_ptr<l4::MasterL4Extension> l4_ext_;
     std::atomic<bool> enable_dfs_{false};
     bool enable_dfs_bucket_recovery_{false};
@@ -2757,8 +2755,7 @@ class MasterService {
 
     // Persistent worker pool for parallel per-key DFS bucket eviction
     // validation and metadata erasure, sharded by ObjectRoute::StripeIndex.
-    // Promoted to l4::DfsEvictionWorkerPool in unit51; kept as alias for
-    // backward compatibility during incremental migration.
+    // Kept as an alias for backward compatibility during migration.
     using DfsEvictionWorkerPool = l4::DfsEvictionWorkerPool;
 
     DfsEvictionWorkerPool dfs_eviction_worker_pool_;

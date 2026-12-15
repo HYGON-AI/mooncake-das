@@ -5050,9 +5050,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
     if (l4_ext_ && l4_ext_->ShouldHandleBatchPut(config)) {
-        return l4_ext_->BatchPut(keys, batched_slices, config, stager, group_by_target);
+        return l4_ext_->BatchPut(keys, batched_slices, config, stager,
+                                  group_by_target);
     }
-    return BatchPutInternal(keys, batched_slices, config, stager, group_by_target);
+    return BatchPutInternal(keys, batched_slices, config, stager,
+                             group_by_target);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutInternal(
@@ -5220,9 +5222,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
     if (l4_ext_ && l4_ext_->ShouldHandleBatchPut(config)) {
-        return l4_ext_->BatchUpsert(keys, batched_slices, config, stager, group_by_target);
+        return l4_ext_->BatchUpsert(keys, batched_slices, config, stager,
+                                    group_by_target);
     }
-    return BatchUpsertInternal(keys, batched_slices, config, stager, group_by_target);
+    return BatchUpsertInternal(keys, batched_slices, config, stager,
+                               group_by_target);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsertInternal(

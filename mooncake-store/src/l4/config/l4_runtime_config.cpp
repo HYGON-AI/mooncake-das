@@ -1,5 +1,5 @@
 // Central L4 tuning-parameter read-back. See l4_runtime_config.h for the
-// contract. P1 scope: behavior-equivalent mirror of the bucket-tuning reads
+// contract.
 // in distributed_storage_config.cpp. The current branch still reads these from
 // DistributedStorageConfig; this file gives the future-moved code a single,
 // documented target whose defaults, clamps and warning text are byte-identical.

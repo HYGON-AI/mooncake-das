@@ -10,8 +10,8 @@ RealClientL4Extension::RealClientL4Extension(RealClient* client) : client_(clien
 RealClientL4Extension::~RealClientL4Extension() = default;
 
 void RealClientL4Extension::OnRealClientStop() {
-    // No-op in skeleton phase. Future P5 phases will stop background write
-    // threads / drain async DFS write queues here.
+    // Background write threads and asynchronous DFS queues are stopped by the
+    // client lifecycle.
 }
 
 bool RealClientL4Extension::ShouldHandleBatchGetInto() const {
@@ -87,22 +87,7 @@ bool RealClientL4Extension::ShouldHandleBatchGetSessionPrefetchBatch() const {
 std::vector<std::vector<int>>
 RealClientL4Extension::BatchGetSessionPrefetchBatch(
     const std::vector<std::vector<std::string>>& requests) {
-    std::vector<std::string> keys;
-    std::vector<size_t> request_ids;
-    for (size_t i = 0; i < requests.size(); ++i) {
-        keys.insert(keys.end(), requests[i].begin(), requests[i].end());
-        request_ids.insert(request_ids.end(), requests[i].size(), i);
-    }
-    const auto flat_results = client_->PrefetchSessionKeys<true>(
-        keys, &request_ids);
-    std::vector<std::vector<int>> results;
-    size_t offset = 0;
-    for (const auto& request : requests) {
-        results.emplace_back(flat_results.begin() + offset,
-                             flat_results.begin() + offset + request.size());
-        offset += request.size();
-    }
-    return results;
+    return client_->BatchGetSessionPrefetchBatchInternal(requests);
 }
 
 bool RealClientL4Extension::ShouldHandleAllGetSessionsMemory() const {

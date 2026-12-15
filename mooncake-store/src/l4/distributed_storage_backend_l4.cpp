@@ -106,7 +106,6 @@ using l4::DfeDataPlaneAvailable;
 using l4::ExtStatusNeedsBaselineFallback;
 using l4::ExecuteDfeAdapterIo;
 using l4::kFallbackThreads;
-using l4::kMaxIovPerSyscall;
 using l4::LogDfeBaselineFallback;
 using l4::RunParallel;
 

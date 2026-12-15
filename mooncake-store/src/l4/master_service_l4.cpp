@@ -30,20 +30,20 @@ thread_local std::string MasterService::dfs_last_tuning_error_;
 
 bool MasterService::ValidateDfsRootFilesystem(const std::string& root,
                                               int root_fd) const {
-    // Delegated to MasterDfsRootGuardRunner in unit56.
+    // Delegated to MasterDfsRootGuardRunner.
     return l4_ext_->ValidateDfsRootFilesystem(root, root_fd);
 }
 
 bool MasterService::PublishDfsRootIdentity(const std::string& root,
                                            const std::string& identity) {
-    // Delegated to MasterDfsRootGuardRunner in unit59 (function body migrated;
+    // Delegated to MasterDfsRootGuardRunner (function body migrated;
     // helpers promoted to l4/master/dfs_root_guard_types.h).
     return l4_ext_->PublishDfsRootIdentity(root, identity);
 }
 
 bool MasterService::InitializeDfsRootGuard(const std::string& root,
                                            const std::string& identity) {
-    // Delegated to MasterDfsRootGuardRunner in unit60 (function body migrated;
+    // Delegated to MasterDfsRootGuardRunner (function body migrated;
     // helpers SyncDfsRootDirectory/EnsureDfsProbeDirectory promoted to
     // dfs_root_guard_types.h).
     return l4_ext_->InitializeDfsRootGuard(root, identity);
@@ -264,12 +264,13 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         if (root_lost_data) {
             removed_replicas = DropDfsReplicasAfterRootReplacement();
 
-            auto old_allocator = std::move(dfs_allocator_owner_);
+            auto old_allocator = l4_ext_->TakeDfsAllocatorOwner();
             auto* replacement_ptr = replacement_allocator.get();
             l4_ext_->SetDfsAllocatorOwner(std::move(replacement_allocator));
             l4_ext_->SetBucketAllocator(replacement_ptr);
             l4_ext_->SetDfsAllocator(replacement_ptr);
-            l4_ext_->RetiredDfsAllocatorsRef().push_back(std::move(old_allocator));
+            l4_ext_->RetiredDfsAllocatorsRef().push_back(
+                std::move(old_allocator));
         }
         std::lock_guard<std::mutex> epoch_lock(l4_ext_->DfsEpochMutexRef());
         l4_ext_->SetDfsSnapshotEpoch(new_epoch);
@@ -920,7 +921,7 @@ auto MasterService::GetDfsBucketSnapshot(
 
 bool MasterService::PrepareDfsRootForInitialization(
     const DistributedStorageConfig& dfs_config) {
-    // Delegated to MasterDfsRootGuardRunner in unit62 (function body migrated;
+    // Delegated to MasterDfsRootGuardRunner (function body migrated;
     // ProbeDfsRootWritable promoted to dfs_root_guard_types.h).
     return l4_ext_->PrepareDfsRootForInitialization(dfs_config);
 }

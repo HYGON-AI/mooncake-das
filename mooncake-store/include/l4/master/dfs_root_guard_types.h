@@ -24,7 +24,7 @@ namespace mooncake {
 namespace l4 {
 
 // RAII wrapper around ::open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC).
-// Duplicated from master_service_l4.cpp anonymous namespace (unit59).
+// Duplicated from master_service_l4.cpp anonymous namespace.
 class DfsIdentityRootFd {
    public:
     explicit DfsIdentityRootFd(const std::string& root)
@@ -42,7 +42,7 @@ class DfsIdentityRootFd {
 
 // Identity publication must still target the mount that was validated by fd.
 // This also detects bind mounts whose device numbers and filesystem types match.
-// Duplicated from master_service_l4.cpp anonymous namespace (unit59).
+// Duplicated from master_service_l4.cpp anonymous namespace.
 inline bool DfsRootMountMatches(const std::string& root, int root_fd) {
     const auto pinned = ReadDfsMountInfo(root_fd);
     const DfsIdentityRootFd current(root);
@@ -172,7 +172,7 @@ inline bool PublishExpectedDfsRootFile(const std::string& root,
 
 // Syncs the root directory's metadata to disk. Tolerates filesystems that
 // don't support fsync on directories.
-// Promoted from master_service_l4.cpp anonymous namespace (unit60).
+// Promoted from master_service_l4.cpp anonymous namespace.
 inline bool SyncDfsRootDirectory(const std::string& root, int root_fd) {
     if (root_fd != AT_FDCWD) {
         return ::fsync(root_fd) == 0 || errno == EINVAL || errno == EOPNOTSUPP;
@@ -189,7 +189,7 @@ inline bool SyncDfsRootDirectory(const std::string& root, int root_fd) {
 }
 
 // Creates a probe directory under root if missing, then syncs the parent.
-// Promoted from master_service_l4.cpp anonymous namespace (unit60).
+// Promoted from master_service_l4.cpp anonymous namespace.
 inline bool EnsureDfsProbeDirectory(const std::string& root,
                                     std::string_view directory_name) {
     const std::string path = root + "/" + std::string(directory_name);
@@ -207,7 +207,7 @@ inline bool EnsureDfsProbeDirectory(const std::string& root,
 }
 
 // Reads and parses the DFS root identity file.
-// Promoted from master_service_l4.cpp anonymous namespace (unit61).
+// Promoted from master_service_l4.cpp anonymous namespace.
 inline bool ReadDfsRootIdentity(const std::string& marker_path,
                                  const std::string& cluster_id,
                                  std::string& identity, bool& missing,
@@ -249,7 +249,7 @@ inline bool ReadDfsRootIdentity(const std::string& marker_path,
 }
 
 // Ensures the DFS root identity file exists with valid contents.
-// Promoted from master_service_l4.cpp anonymous namespace (unit61).
+// Promoted from master_service_l4.cpp anonymous namespace.
 inline bool EnsureDfsRootIdentity(const std::string& root,
                                   const std::string& cluster_id,
                                   std::string& identity, int root_fd) {
@@ -316,7 +316,7 @@ inline bool EnsureDfsRootIdentity(const std::string& root,
 
 // Exercises a small write/fsync/unlink round-trip on the DFS root to verify
 // it is writable. Returns false with a human-readable error on failure.
-// Promoted from master_service_l4.cpp anonymous namespace (unit62).
+// Promoted from master_service_l4.cpp anonymous namespace.
 inline bool ProbeDfsRootWritable(const std::string& root, std::string& error) {
     constexpr size_t kProbeSize = 4096;
     const std::string path =

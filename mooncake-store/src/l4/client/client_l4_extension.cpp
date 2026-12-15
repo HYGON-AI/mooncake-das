@@ -11,12 +11,12 @@ ClientL4Extension::ClientL4Extension(Client* client) : client_(client) {}
 ClientL4Extension::~ClientL4Extension() = default;
 
 void ClientL4Extension::OnClientStop() {
-    // No-op in skeleton phase. Future P5 phases will stop background write
-    // threads / drain async DFS write queues here.
+    // Background write threads and asynchronous DFS queues are stopped by the
+    // client lifecycle.
 }
 
 bool ClientL4Extension::ShouldHandleBatchPut(const ReplicateConfig& config) const {
-    // P5 unit69: active routing. Returns true when the call is a DFS bucket
+    // Active routing. Returns true when the call is a DFS bucket
     // write (dfs_replica_num > 0 + bucket allocator type). The L4 BatchPut
     // method currently forwards to BatchPutInternal(), so behavior is unchanged
     // even though the route is now active.
@@ -33,8 +33,7 @@ std::vector<tl::expected<void, ErrorCode>> ClientL4Extension::BatchPut(
     const std::function<tl::expected<std::vector<Slice>, ErrorCode>(
         const std::vector<Slice>&)>& stager,
     bool group_by_target) {
-    // P5 unit66: forward to original implementation. Future units move the
-    // DFS bucket write body into this method incrementally.
+    // Forwards to the original DFS bucket write implementation.
     return client_->BatchPutInternal(keys, batched_slices, config, stager, group_by_target);
 }
 
@@ -45,8 +44,7 @@ std::vector<tl::expected<void, ErrorCode>> ClientL4Extension::BatchUpsert(
     const std::function<tl::expected<std::vector<Slice>, ErrorCode>(
         const std::vector<Slice>&)>& stager,
     bool group_by_target) {
-    // P5 unit67: forward to original implementation. Future units move the
-    // DFS bucket upsert body into this method incrementally.
+    // Forwards to the original DFS bucket upsert implementation.
     return client_->BatchUpsertInternal(keys, batched_slices, config, stager, group_by_target);
 }
 

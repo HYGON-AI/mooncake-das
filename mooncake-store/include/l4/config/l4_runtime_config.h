@@ -8,9 +8,8 @@
 // an entry is handled by the companion object) is decided by already-existing
 // caller variables, never here.
 //
-// P1 scope: skeleton only. The consuming read sites in
-// distributed_storage_config.cpp are NOT migrated in P1 (that file's intrusion
-// budget is 0; consumption moves in P3-P6). This struct exists so the moving
+// This struct centralizes the bucket-tuning values without changing the
+// existing distributed storage configuration read sites.
 // code has a single, documented target; until then no production path calls
 // L4RuntimeConfig::Current().
 

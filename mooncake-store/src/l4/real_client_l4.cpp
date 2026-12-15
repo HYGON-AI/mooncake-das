@@ -863,6 +863,12 @@ std::vector<std::vector<int>> RealClient::batch_get_session_prefetch_batch(
     if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionPrefetchBatch()) {
         return l4_ext_->BatchGetSessionPrefetchBatch(requests);
     }
+    return BatchGetSessionPrefetchBatchInternal(requests);
+}
+
+std::vector<std::vector<int>>
+RealClient::BatchGetSessionPrefetchBatchInternal(
+    const std::vector<std::vector<std::string>> &requests) {
     std::vector<std::string> keys;
     std::vector<size_t> request_ids;
     for (size_t i = 0; i < requests.size(); ++i) {

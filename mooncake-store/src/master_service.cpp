@@ -588,7 +588,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
                   std::move(writer_config), std::move(write_batch));
           }) {
     // L4 companion object: created unconditionally (D2: no feature switch).
-    // Behavior-neutral in P2; state migrates into it in P3-P6.
+    // Behavior-neutral companion object for L4-specific state.
     l4_ext_ = std::make_unique<l4::MasterL4Extension>(this);
     l4_ext_->SetDfsSnapshotEpoch(generate_uuid());
     l4_ext_->SetDfsHeartbeatIntervalSeconds(std::max<uint32_t>(
@@ -5090,7 +5090,8 @@ void MasterService::UpdateDfsAccess(
     if (!l4_ext_->HasDfsAllocator()) return;
     for (const auto& replica : replicas) {
         if (replica.is_dfs_replica()) {
-            l4_ext_->GetDfsAllocator()->UpdateAccess(key, replica.get_dfs_descriptor());
+            l4_ext_->GetDfsAllocator()->UpdateAccess(
+                key, replica.get_dfs_descriptor());
         }
     }
 }
@@ -8292,7 +8293,7 @@ bool MasterService::RunBucketDfsEvictionImpl(
     double low_utilization_threshold, int low_utilization_eviction_limit,
     int low_utilization_attempt_limit, l4::DfsEvictionInitResult init) {
     // Entry guard (allocator + recovery) now lives in MasterDfsEvictionRunner
-    // (unit52). Retry + force-one fast path moved to Runner in unit53.
+    // Retry + force-one fast path moved to Runner.
     auto* allocator = init.allocator;
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
     const bool low_utilization_eviction = low_utilization_threshold >= 0.0;
@@ -8305,7 +8306,7 @@ bool MasterService::RunBucketDfsEvictionImpl(
     // Buckets already inspected in this cycle. Bounds the scan when every
     // remaining bucket keeps getting rejected.
     std::set<int64_t> attempted;
-    // Retry + force-one fast path moved to Runner in unit53.
+    // Retry + force-one fast path moved to Runner.
     bool evicted = init.evicted;
     int low_utilization_evictions = 0;
     int low_utilization_attempts = 0;
@@ -8947,7 +8948,7 @@ auto MasterService::Ping(const UUID& client_id)
         return response;
     }
     if (auto binding = l4_ext_->MaybeBuildDfsRootBinding()) {
-        response.dfs_root_binding = *binding;
+        response.dfs_root_binding = std::move(*binding);
     }
     return response;
 }

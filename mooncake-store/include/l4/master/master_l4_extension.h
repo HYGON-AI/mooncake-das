@@ -3,16 +3,8 @@
 // Companion object for MasterService (L4 decoupling, pattern A: companion
 // pimpl + single friend).
 //
-// P2 scope: behavior-neutral skeleton. The extension is created unconditionally
-// at construction (D2: no MOONCAKE_L4_* switch) but currently holds no state and
-// changes no behavior. It is the anchor into which bucket recovery / root
-// guard / eviction / write / read-cooperation state moves during P3-P6, one
-// code block at a time, so that each migration unit can be compiled and
-// behavior-verified instead of moving ~80 members and 169 call sites at once.
-//
-// Until state is moved here, MasterService keeps all existing DFS members; the
-// header convergence target (<=15 net lines) is reached incrementally in P3/P4
-// as the code blocks themselves are relocated.
+// The extension is created unconditionally at construction and owns L4-specific
+// recovery, root guard, eviction, write, and read-cooperation state.
 
 #include <atomic>
 #include <chrono>
@@ -56,17 +48,17 @@ class MasterL4Extension {
     /**
      * @brief Shutdown hook invoked from MasterService's destructor.
      *
-     * Currently a no-op; future phases stop L4-owned background threads here
-     * before MasterService state is torn down.
+     * Stops the DFS allocator retry thread before MasterService state is torn
+     * down.
      */
     void OnMasterStop();
 
-    // --- DFS allocator retry thread accessors (P3 unit 1) ---
+    // --- DFS allocator retry thread accessors ---
     //
     // Thin wrappers that forward to MasterService's existing retry-thread
-    // members. State still lives in MasterService in this phase; these
-    // accessors isolate the call sites so the members can move into the
-    // companion object in a later unit without touching call sites again.
+    // members. State still lives in MasterService; these accessors isolate
+    // the call sites from the underlying storage.
+    // companion object without touching call sites again.
 
     /** @brief Start the retry thread if a retry is pending. */
     void StartDfsRetryThreadIfNeeded();
@@ -74,7 +66,7 @@ class MasterL4Extension {
     /** @brief Stop and join the retry thread. */
     void StopDfsRetryThread();
 
-    /** @brief Mark a retry as needed and wake the retry thread. */
+    /** @brief Update whether the DFS retry thread has work pending. */
     void NotifyDfsRetryNeeded(bool needed);
 
     /**
@@ -83,9 +75,7 @@ class MasterL4Extension {
      * Encapsulates the try_to_lock probe over MasterService's
      * dfs_root_guard_mutex_ and the ready/identity checks. Returns
      * std::nullopt when the lock cannot be taken without blocking or the root
-     * guard is not ready, so the Ping path never waits on DFS I/O. Behavior is
-     * byte-identical to the inline block it replaces (master_service.cpp
-     * ~8997-9005).
+     * guard is not ready, so the Ping path never waits on DFS I/O.
      */
     std::optional<DfsRootBinding> MaybeBuildDfsRootBinding();
 
@@ -142,7 +132,7 @@ class MasterL4Extension {
      *
      * Used by the eviction thread timer to compute the next
      * ReconcileDfsRootFiles deadline. State lives in this companion object
-     * (moved from MasterService in P3 unit12).
+     * (moved from MasterService).
      */
     std::chrono::seconds GetDfsRootGuardInterval() const;
 
@@ -159,7 +149,7 @@ class MasterL4Extension {
      *
      * Used by the write-probe cleanup round (ReconcileDfsRootFiles) and the
      * initialization log line. State lives in this companion object (moved
-     * from MasterService in P3 unit17).
+     * from MasterService in 17).
      */
     std::chrono::seconds GetDfsHealthProbeTtl() const;
 
@@ -176,7 +166,7 @@ class MasterL4Extension {
      *
      * Used to schedule the next ReconcileDfsRootFiles cleanup round and in
      * the initialization log. State lives in this companion object (moved
-     * from MasterService in P3 unit17).
+     * from MasterService in 17).
      */
     std::chrono::seconds GetDfsHealthProbeCleanupInterval() const;
 
@@ -192,8 +182,8 @@ class MasterL4Extension {
      * @brief Current DFS heartbeat interval in seconds.
      *
      * Used by the initialization log and the DFS bucket snapshot response.
-     * State lives in this companion object (moved from MasterService in P3
-     * unit19). Memory order is acquire, matching the original inline loads.
+     * State lives in this companion object. Memory order is acquire, matching
+     * the original inline loads.
      */
     uint32_t GetDfsHeartbeatIntervalSeconds() const;
 
@@ -219,8 +209,8 @@ class MasterL4Extension {
      * @brief Current DFS batch timeout fixed budget in milliseconds.
      *
      * Used by the initialization log and the DFS bucket snapshot response.
-     * State lives in this companion object (moved from MasterService in P3
-     * unit19). Memory order is acquire, matching the original inline loads.
+     * State lives in this companion object. Memory order is acquire, matching
+     * the original inline loads.
      */
     uint64_t GetDfsBatchTimeoutFixedMs() const;
 
@@ -246,8 +236,7 @@ class MasterL4Extension {
     /**
      * @brief Whether the DFS root guard has been successfully initialized.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit40). Used by MaybeBuildDfsRootBinding (Ping hot path) and
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by MaybeBuildDfsRootBinding (Ping hot path) and
      * ReconcileDfsRootFiles.
      */
     bool IsDfsRootGuardReady() const;
@@ -261,7 +250,7 @@ class MasterL4Extension {
      * Read-only accessor over MasterService's dfs_root_recovery_needed_.
      * Used by MaybeBuildDfsRootBinding, ReconcileDfsRootFiles, and the test
      * peer (master_service_test_peer.h reads it directly). State still lives
-     * in MasterService in this phase (Route A).
+     * in MasterService while the test peer accesses it directly.
      */
     bool IsDfsRootRecoveryNeeded() const;
 
@@ -271,8 +260,7 @@ class MasterL4Extension {
     /**
      * @brief Whether DFS root identity repair is pending.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit40). Used by MaybeBuildDfsRootBinding and ReconcileDfsRootFiles.
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by MaybeBuildDfsRootBinding and ReconcileDfsRootFiles.
      */
     bool IsDfsRootIdentityRepairPending() const;
 
@@ -282,8 +270,7 @@ class MasterL4Extension {
     /**
      * @brief Current DFS root guard filesystem path.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit38). Used by ReconcileDfsRootFiles to snapshot the root path
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by ReconcileDfsRootFiles to snapshot the root path
      * under the guard mutex.
      */
     const std::string& GetDfsRootGuardPath() const;
@@ -294,8 +281,7 @@ class MasterL4Extension {
     /**
      * @brief Current DFS root guard identity string.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit38). Used by MaybeBuildDfsRootBinding (Ping hot path) and
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by MaybeBuildDfsRootBinding (Ping hot path) and
      * ReconcileDfsRootFiles.
      */
     const std::string& GetDfsRootGuardIdentity() const;
@@ -306,8 +292,7 @@ class MasterL4Extension {
     /**
      * @brief Current DFS root guard inode number.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit39). Used by ReconcileDfsRootFiles to snapshot the expected
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by ReconcileDfsRootFiles to snapshot the expected
      * inode under the guard mutex.
      */
     uint64_t GetDfsRootGuardInode() const;
@@ -318,8 +303,7 @@ class MasterL4Extension {
     /**
      * @brief Whether the DFS root replacement lost data.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit39). Used by RecoverDfsRootAfterReplacement to fold the
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by RecoverDfsRootAfterReplacement to fold the
      * lost-data flag into the current state and update it.
      */
     bool IsDfsRootReplacementLostData() const;
@@ -334,7 +318,7 @@ class MasterL4Extension {
      * because callers construct std::lock_guard / std::unique_lock directly
      * on the mutex; returning by value would copy-construct the lock guard
      * on a temporary (deleted for std::mutex). The member itself still lives
-     * in MasterService in this phase (Route A): the test peer locks
+     * in MasterService because the test peer locks
      * service.dfs_root_guard_mutex_ directly, so it cannot physically move
      * until that test is updated.
      */
@@ -346,7 +330,7 @@ class MasterL4Extension {
      * Read-only accessor over MasterService's dfs_root_guard_device_. Used by
      * InitializeDfsRootGuard to seed the expected device and by
      * ReconcileDfsRootFiles to snapshot it under the guard mutex. State still
-     * lives in MasterService in this phase (Route A): the test peer increments
+     * lives in MasterService because the test peer increments
      * service.dfs_root_guard_device_ directly, so it cannot physically move
      * until that test is updated.
      */
@@ -358,16 +342,14 @@ class MasterL4Extension {
     /**
      * @brief Mutable reference to the DFS snapshot epoch mutex.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit42). Callers construct std::lock_guard<std::mutex> directly.
+     * Physical member of MasterL4Extension (migrated from MasterService). Callers construct std::lock_guard<std::mutex> directly.
      */
     std::mutex& DfsEpochMutexRef();
 
     /**
      * @brief Current DFS snapshot epoch.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit42). Used by master_service_l4.cpp to publish and read the epoch.
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by master_service_l4.cpp to publish and read the epoch.
      */
     const UUID& GetDfsSnapshotEpoch() const;
 
@@ -377,8 +359,7 @@ class MasterL4Extension {
     /**
      * @brief Current DFS root identity.
      *
-     * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit41). Used by InitializeDfsRootGuard validation, the dfs_config
+     * Physical member of MasterL4Extension (migrated from MasterService). Used by InitializeDfsRootGuard validation, the dfs_config
      * snapshot, and ReadExpectedDfsRootFile match check.
      */
     const std::string& GetDfsRootIdentity() const;
@@ -390,14 +371,14 @@ class MasterL4Extension {
      * non-const std::string& out-parameter (see master_service_l4.cpp ~1291).
      * Returning a mutable reference preserves that by-reference write-back
      * semantics byte-for-byte, including exception path ordering. Physical
-     * member of MasterL4Extension (migrated from MasterService in P3 unit41).
+     * member of MasterL4Extension (migrated from MasterService).
      */
     std::string& DfsRootIdentityRef();
 
     /**
      * @brief Low-utilization eviction threshold.
      *
-     * Route A: getter/setter over MasterService's
+     * getter/setter over MasterService's
      * dfs_bucket_low_utilization_threshold_ (double, range [0.0, 1.0]).
      */
     double GetDfsBucketLowUtilizationThreshold() const;
@@ -406,7 +387,7 @@ class MasterL4Extension {
     /**
      * @brief Low-utilization eviction per-tick evictions limit.
      *
-     * Route A: getter/setter over MasterService's
+     * getter/setter over MasterService's
      * dfs_bucket_low_utilization_evictions_per_tick_ (int).
      */
     int GetDfsBucketLowUtilizationEvictionsPerTick() const;
@@ -415,7 +396,7 @@ class MasterL4Extension {
     /**
      * @brief Low-utilization eviction per-tick attempts limit.
      *
-     * Route A: getter/setter over MasterService's
+     * getter/setter over MasterService's
      * dfs_bucket_low_utilization_attempts_per_tick_ (int).
      */
     int GetDfsBucketLowUtilizationAttemptsPerTick() const;
@@ -424,7 +405,7 @@ class MasterL4Extension {
     /**
      * @brief DFS eviction worker pool concurrency.
      *
-     * Route A: getter/setter over MasterService's dfs_eviction_concurrency_
+     * getter/setter over MasterService's dfs_eviction_concurrency_
      * (int, clamped into [1, kMaxDfsEvictionConcurrency]).
      */
     int GetDfsEvictionConcurrency() const;
@@ -433,8 +414,8 @@ class MasterL4Extension {
     /**
      * @brief Whether KVCS eviction is enabled.
      *
-     * Route A: getter/setter over MasterService's dfs_kvcs_eviction_enabled_
-     * (bool). Note: test peer writes this member directly (Route A only).
+     * getter/setter over MasterService's dfs_kvcs_eviction_enabled_
+     * (bool). Note: test peer writes this member directly.
      */
     bool IsDfsKvcsEvictionEnabled() const;
     void SetDfsKvcsEvictionEnabled(bool value);
@@ -442,7 +423,7 @@ class MasterL4Extension {
     /**
      * @brief KVCS eviction high watermark.
      *
-     * Route A: getter/setter over MasterService's
+     * getter/setter over MasterService's
      * dfs_kvcs_eviction_high_watermark_ (double, range [0.0, 1.0]).
      */
     double GetDfsKvcsEvictionHighWatermark() const;
@@ -451,7 +432,7 @@ class MasterL4Extension {
     /**
      * @brief KVCS eviction low watermark.
      *
-     * Route A: getter/setter over MasterService's
+     * getter/setter over MasterService's
      * dfs_kvcs_eviction_low_watermark_ (double, range [0.0, 1.0]).
      */
     double GetDfsKvcsEvictionLowWatermark() const;
@@ -460,7 +441,7 @@ class MasterL4Extension {
     /**
      * @brief Raw pointer to the KVCS capacity provider, or nullptr.
      *
-     * Route A: raw pointer accessor over MasterService's
+     * raw pointer accessor over MasterService's
      * dfs_kvcs_capacity_provider_ (std::unique_ptr<KvcsCapacityProvider>).
      * Used for ->GetCapacity() and ->DeleteObject() call chains.
      */
@@ -479,28 +460,28 @@ class MasterL4Extension {
     /**
      * @brief Mutex guarding the KVCS usage snapshot.
      *
-     * Route A: mutable reference to MasterService's dfs_kvcs_usage_mutex_.
+     * mutable reference to MasterService's dfs_kvcs_usage_mutex_.
      */
     std::mutex& DfsKvcsUsageMutexRef();
 
     /**
      * @brief Current KVCS usage snapshot.
      *
-     * Route A: getter over MasterService's dfs_kvcs_usage_ (DfsUsageSnapshot).
+     * getter over MasterService's dfs_kvcs_usage_ (DfsUsageSnapshot).
      */
     const DfsUsageSnapshot& GetDfsKvcsUsage() const;
 
     /**
      * @brief Assign a new KVCS usage snapshot.
      *
-     * Route A: setter over MasterService's dfs_kvcs_usage_.
+     * setter over MasterService's dfs_kvcs_usage_.
      */
     void SetDfsKvcsUsage(const DfsUsageSnapshot& value);
 
     /**
      * @brief Raw pointer to the current DFS allocator, or nullptr.
      *
-     * Route A: loads MasterService's dfs_allocator_ atomic.
+     * loads MasterService's dfs_allocator_ atomic.
      */
     DfsAllocatorInterface* GetDfsAllocator() const;
 
@@ -520,9 +501,14 @@ class MasterL4Extension {
     void SetDfsAllocatorOwner(std::unique_ptr<DfsAllocatorInterface> value);
 
     /**
+     * @brief Take ownership of the current DFS allocator.
+     */
+    std::unique_ptr<DfsAllocatorInterface> TakeDfsAllocatorOwner();
+
+    /**
      * @brief Mutable reference to the retired allocator generations vector.
      *
-     * Route A: mutable reference to MasterService's retired_dfs_allocators_.
+     * mutable reference to MasterService's retired_dfs_allocators_.
      */
     std::vector<std::unique_ptr<DfsAllocatorInterface>>&
     RetiredDfsAllocatorsRef();
@@ -530,7 +516,7 @@ class MasterL4Extension {
     /**
      * @brief Raw pointer to the current bucket allocator, or nullptr.
      *
-     * Route A: loads MasterService's bucket_allocator_ atomic.
+     * loads MasterService's bucket_allocator_ atomic.
      */
     ImmutableBucketAllocator* GetBucketAllocator() const;
 
@@ -547,9 +533,8 @@ class MasterL4Extension {
     /**
      * @brief Run one DFS bucket eviction cycle.
      *
-     * Delegates to the owned MasterDfsEvictionRunner. The function body still
-     * lives in MasterService::RunBucketDfsEvictionImpl; it migrates here
-     * incrementally.
+     * Delegates to the owned MasterDfsEvictionRunner. The original function
+     * body remains in MasterService::RunBucketDfsEvictionImpl.
      */
     bool RunDfsEviction(
         bool force_one,
@@ -561,22 +546,22 @@ class MasterL4Extension {
     /**
      * @brief Validate the DFS root filesystem mount.
      *
-     * Forwards to MasterDfsRootGuardRunner::ValidateFilesystem (unit56).
+     * Forwards to MasterDfsRootGuardRunner::ValidateFilesystem.
      */
     bool ValidateDfsRootFilesystem(const std::string& root, int root_fd = -1) const;
 
     /**
      * @brief Publish the DFS root identity file.
      *
-     * Delegates to MasterDfsRootGuardRunner::PublishIdentity (unit59 migrated
-     * function body to Runner; helpers promoted to dfs_root_guard_types.h).
+     * Delegates to MasterDfsRootGuardRunner::PublishIdentity; helpers are
+     * defined in dfs_root_guard_types.h.
      */
     bool PublishDfsRootIdentity(const std::string& root, const std::string& identity);
 
     /**
      * @brief Initialize the DFS root guard state.
      *
-     * Delegates to MasterDfsRootGuardRunner::InitializeGuard (unit60 migrated
+     * Delegates to MasterDfsRootGuardRunner::InitializeGuard (60 migrated
      * function body to Runner).
      */
     bool InitializeDfsRootGuard(const std::string& root, const std::string& identity);
@@ -585,14 +570,14 @@ class MasterL4Extension {
      * @brief Prepare the DFS root for initialization.
      *
      * Delegates to MasterDfsRootGuardRunner::PrepareRootForInitialization
-     * (unit62 migrated function body to Runner).
+     * (62 migrated function body to Runner).
      */
     bool PrepareDfsRootForInitialization(const DistributedStorageConfig& dfs_config);
 
     /**
      * @brief Returns true if L4 owns this PutStart call (DFS bucket mode).
      *
-     * P5 unit70: routing skeleton. Currently returns false; future units
+     * Returns whether the extension should handle the request; future implementations
      * evaluate dfs_replica_num > 0 && bucket allocator conditions here.
      */
     bool ShouldHandleWriteStart(const ReplicateConfig& config) const;
@@ -601,7 +586,7 @@ class MasterL4Extension {
      * @brief Mutex guarding bucket recovery critical sections.
      *
      * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit43).
+     * 43).
      */
     std::mutex& DfsBucketRecoveryMutexRef();
 
@@ -609,7 +594,7 @@ class MasterL4Extension {
      * @brief Mutex guarding runtime bucket tuning knobs.
      *
      * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit43). Used by SetDfsMaxBucketCount and SetDfsBucketTuning.
+     * 43). Used by SetDfsMaxBucketCount and SetDfsBucketTuning.
      */
     std::mutex& DfsRuntimeTuningMutexRef();
 
@@ -617,7 +602,7 @@ class MasterL4Extension {
      * @brief Mutable reference to the runtime max bucket count override.
      *
      * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit37). std::optional<int64_t>.
+     * 37). std::optional<int64_t>.
      */
     std::optional<int64_t>& DfsRuntimeMaxBucketCountRef();
 
@@ -625,7 +610,7 @@ class MasterL4Extension {
      * @brief KVCS capacity check interval.
      *
      * Physical member of MasterL4Extension (migrated from MasterService in
-     * P3 unit36). std::chrono::seconds.
+     * 36). std::chrono::seconds.
      */
     std::chrono::seconds GetDfsKvcsCapacityCheckInterval() const;
     void SetDfsKvcsCapacityCheckInterval(std::chrono::seconds value);
@@ -637,7 +622,7 @@ class MasterL4Extension {
      * successful scan, so the next round skips the one-time legacy-root pass.
      * Returning a mutable reference preserves that by-reference write-back
      * semantics byte-for-byte; the flag itself now lives in this companion
-     * object (moved from MasterService in P3 unit15).
+     * object (moved from MasterService).
      */
     bool& DfsHealthProbeInitialScanPendingRef() {
         return dfs_health_probe_initial_scan_pending_;
@@ -650,7 +635,7 @@ class MasterL4Extension {
      * and re-arms it after each cleanup round. Returning a mutable reference
      * preserves both the comparison and the assignment byte-for-byte; the
      * deadline itself now lives in this companion object (moved from
-     * MasterService in P3 unit16).
+     * MasterService).
      */
     std::chrono::steady_clock::time_point& NextDfsHealthProbeCleanupRef() {
         return next_dfs_health_probe_cleanup_;
@@ -684,7 +669,7 @@ class MasterL4Extension {
      */
     void DfsRetryThreadFunc();
 
-    // DFS allocator retry thread state. Moved from MasterService in P3 unit4;
+    // DFS allocator retry thread state. Moved from MasterService in 4;
     // all access is confined to this companion object. Memory orders are
     // preserved byte-for-byte (see master_l4_extension.cpp).
     std::atomic<bool> dfs_retry_running_{false};
@@ -693,111 +678,108 @@ class MasterL4Extension {
     std::mutex dfs_retry_mutex_;
     std::condition_variable dfs_retry_cv_;
 
-    // DFS replica filter mode. Moved from MasterService in P3 unit8. Bit 1
+    // DFS replica filter mode. Moved from MasterService. Bit 1
     // filters DFS allocation/existence checks; Get may still read DFS. The
     // load and exchange use acquire/acq_rel respectively, unchanged.
     std::atomic<uint8_t> dfs_filter_mode_{0};
 
-    // DFS root recovery gating flag. Moved from MasterService in P3 unit9.
+    // DFS root recovery gating flag. Moved from MasterService.
     // CAS acquisition uses acq_rel; RAII reset uses store(release).
     std::atomic<bool> dfs_root_recovery_in_progress_{false};
 
     // Whether DFS replicas should be restored from bucket metadata after
-    // snapshot recovery. Moved from MasterService in P3 unit10. Plain bool:
+    // snapshot recovery. Moved from MasterService. Plain bool:
     // set once during InitDfsAllocatorFromEnvironment, read afterwards.
     bool dfs_restore_from_bucket_metadata_{true};
 
-    // DFS root guard reconciliation interval. Moved from MasterService in P3
-    // unit12. Default 5 seconds, matching the former inline initializer. Set
+    // DFS root guard reconciliation interval. Moved from MasterService
+    // 12. Default 5 seconds, matching the former inline initializer. Set
     // once during MasterService construction via SetDfsRootGuardInterval; read
     // by the eviction thread timer via GetDfsRootGuardInterval.
     std::chrono::seconds dfs_root_guard_interval_{5};
 
     // DFS write-probe "first legacy-root scan pending" flag. Moved from
-    // MasterService in P3 unit15. Default true, matching the former inline
+    // MasterService in 15. Default true, matching the former inline
     // initializer. CleanupRound takes it by reference and clears it on the
     // first successful scan; exposed via DfsHealthProbeInitialScanPendingRef().
     bool dfs_health_probe_initial_scan_pending_{true};
 
-    // Next write-probe cleanup deadline. Moved from MasterService in P3
-    // unit16. Default-constructed (epoch); seeded during MasterService
+    // Next write-probe cleanup deadline. Moved from MasterService
+    // 16. Default-constructed (epoch); seeded during MasterService
     // construction to (now + cleanup_interval) and re-armed by
     // ReconcileDfsRootFiles after each round. Exposed via
     // NextDfsHealthProbeCleanupRef().
     std::chrono::steady_clock::time_point next_dfs_health_probe_cleanup_{};
 
-    // DFS write-probe TTL. Moved from MasterService in P3 unit17. Default
+    // DFS write-probe TTL. Moved from MasterService in 17. Default
     // 3600 seconds, matching the former inline initializer. Set once during
     // MasterService construction via SetDfsHealthProbeTtl; read by
     // ReconcileDfsRootFiles CleanupRound and the initialization log line.
     std::chrono::seconds dfs_health_probe_ttl_{3600};
 
-    // DFS write-probe cleanup interval. Moved from MasterService in P3
-    // unit17. Default 7200 seconds, matching the former inline initializer.
+    // DFS write-probe cleanup interval. Moved from MasterService
+    // 17. Default 7200 seconds, matching the former inline initializer.
     // Set once during MasterService construction via
     // SetDfsHealthProbeCleanupInterval; used to seed and re-arm
     // next_dfs_health_probe_cleanup_.
     std::chrono::seconds dfs_health_probe_cleanup_interval_{7200};
 
-    // DFS heartbeat interval in seconds. Moved from MasterService in P3
-    // unit19. Default 30 seconds, matching the former inline initializer.
+    // DFS heartbeat interval in seconds. Moved from MasterService
+    // . Default 30 seconds, matching the former inline initializer.
     // Set once during MasterService construction via
     // SetDfsHeartbeatIntervalSeconds; updated at runtime via
     // ExchangeDfsHeartbeatIntervalSeconds.
     std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
 
     // DFS batch timeout fixed budget in milliseconds. Moved from MasterService
-    // in P3 unit19. Default kDefaultDfsBatchTimeoutFixedMs, matching the former
+    // in . Default kDefaultDfsBatchTimeoutFixedMs, matching the former
     // inline initializer. Set once during MasterService construction via
     // SetDfsBatchTimeoutFixedMs; updated at runtime via
     // ExchangeDfsBatchTimeoutFixedMs.
     std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
         kDefaultDfsBatchTimeoutFixedMs};
 
-    // Active eviction lease scope count. Migrated from MasterService in P3
-
-    // Low-utilization eviction knobs. Migrated from MasterService in P3
-    // unit35. Defaults match the former inline initializers in
+    // Low-utilization eviction knobs. Migrated from MasterService
+    // 35. Defaults match the former inline initializers in
     // master_service.h.
     double dfs_bucket_low_utilization_threshold_{0.05};
     int dfs_bucket_low_utilization_evictions_per_tick_{1};
     int dfs_bucket_low_utilization_attempts_per_tick_{8};
     int dfs_eviction_concurrency_{8};
 
-    // KVCS capacity check interval. Migrated from MasterService in P3
-    // unit36. Default {5} seconds matches the former inline initializer.
+    // KVCS capacity check interval. Migrated from MasterService
+    // 36. Default {5} seconds matches the former inline initializer.
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
 
-    // Runtime max bucket count override. Migrated from MasterService in P3
-    // unit37. std::optional<int64_t>, no inline initializer (default empty).
+    // Runtime max bucket count override. Migrated from MasterService
+    // 37. std::optional<int64_t>, no inline initializer (default empty).
     std::optional<int64_t> dfs_runtime_max_bucket_count_;
 
-    // DFS root guard path and identity. Migrated from MasterService in P3
-    // unit38. std::string, no inline initializer (default empty).
+    // DFS root guard path and identity. Migrated from MasterService
+    // . std::string, no inline initializer (default empty).
     std::string dfs_root_guard_path_;
     std::string dfs_root_guard_identity_;
 
     // DFS root guard inode and replacement lost-data flag. Migrated from
-    // MasterService in P3 unit39. Defaults match former inline initializers.
+    // MasterService in . Defaults match former inline initializers.
     uint64_t dfs_root_guard_inode_{0};
     bool dfs_root_replacement_lost_data_{false};
 
     // DFS root guard ready and identity repair pending flags. Migrated from
-    // MasterService in P3 unit40. bool{false} matches former inline init.
+    // MasterService in . bool{false} matches former inline init.
     bool dfs_root_guard_ready_{false};
     bool dfs_root_identity_repair_pending_{false};
 
     // Persisted identity token for the configured DFS root. Migrated from
-    // MasterService in P3 unit41. std::string, no inline initializer.
+    // MasterService in 41. std::string, no inline initializer.
     std::string dfs_root_identity_;
 
     // DFS snapshot epoch and its guard mutex. Migrated from MasterService in
-    // P3 unit42. UUID default {} matches former inline initializer.
+    // . UUID default {} matches former inline initializer.
     mutable std::mutex dfs_epoch_mutex_;
     UUID dfs_snapshot_epoch_{};
 
-    // Eviction lease / bucket recovery / runtime tuning mutexes. Migrated from
-    // MasterService in P3 unit43. std::mutex, no inline initializer.
+    // Bucket recovery and runtime tuning mutexes.
     std::mutex dfs_bucket_recovery_mutex_;
     std::mutex dfs_runtime_tuning_mutex_;
 
@@ -805,12 +787,11 @@ class MasterL4Extension {
     // raw pointer is safe and avoids a reference cycle.
     MasterService* master_;
 
-    // DFS bucket eviction runner. Created in unit50; the 458-line function body
-    // migrates here incrementally.
+    // DFS bucket eviction runner. The function body is kept here so eviction
+    // state and dispatch remain together.
     std::unique_ptr<class MasterDfsEvictionRunner> dfs_eviction_runner_;
 
-    // DFS root guard runner. Created in unit56; ValidateDfsRootFilesystem
-    // migrated first.
+    // DFS root guard runner for filesystem validation and root recovery.
     std::unique_ptr<class MasterDfsRootGuardRunner> dfs_root_guard_runner_;
 };
 

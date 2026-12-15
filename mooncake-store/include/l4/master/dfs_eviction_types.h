@@ -32,7 +32,7 @@ struct DfsEvictionInitResult {
 // a condition variable; Run() dispatches a sharded lambda and blocks until all
 // workers finish. Self-contained: no MasterService dependencies.
 //
-// Promoted from MasterService::DfsEvictionWorkerPool (P3 unit51).
+// Promoted from MasterService::DfsEvictionWorkerPool.
 class DfsEvictionWorkerPool {
    public:
     ~DfsEvictionWorkerPool() { Stop(); }

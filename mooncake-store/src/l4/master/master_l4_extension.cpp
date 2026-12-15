@@ -1,6 +1,5 @@
 // Companion object implementation for MasterService (L4 decoupling).
 //
-// P2 scope: behavior-neutral skeleton. See master_l4_extension.h.
 
 #include "l4/master/master_l4_extension.h"
 #include "l4/master/master_dfs_eviction_runner.h"
@@ -66,8 +65,7 @@ void MasterL4Extension::NotifyDfsRetryNeeded(bool needed) {
 
 std::optional<DfsRootBinding> MasterL4Extension::MaybeBuildDfsRootBinding() {
     // Ping hot path: non-blocking probe over the root guard. Never waits on
-    // DFS I/O. Byte-identical to the inline block previously at
-    // master_service.cpp ~8997-9005.
+    // DFS I/O.
     std::unique_lock root_lock(DfsRootGuardMutexRef(), std::try_to_lock);
     if (!root_lock.owns_lock() || !IsDfsRootGuardReady() ||
         IsDfsRootRecoveryNeeded() || IsDfsRootIdentityRepairPending()) {
@@ -334,6 +332,11 @@ void MasterL4Extension::SetDfsAllocatorOwner(
     master_->dfs_allocator_owner_ = std::move(value);
 }
 
+std::unique_ptr<DfsAllocatorInterface>
+MasterL4Extension::TakeDfsAllocatorOwner() {
+    return std::move(master_->dfs_allocator_owner_);
+}
+
 std::vector<std::unique_ptr<DfsAllocatorInterface>>&
 MasterL4Extension::RetiredDfsAllocatorsRef() {
     return master_->retired_dfs_allocators_;
@@ -362,31 +365,30 @@ bool MasterL4Extension::RunDfsEviction(
 
 bool MasterL4Extension::ValidateDfsRootFilesystem(const std::string& root,
                                                     int root_fd) const {
-    // Delegated to MasterDfsRootGuardRunner in unit56.
     return dfs_root_guard_runner_->ValidateFilesystem(root, root_fd);
 }
 
 bool MasterL4Extension::PublishDfsRootIdentity(const std::string& root,
                                                  const std::string& identity) {
-    // Forwarded to Runner (unit59 migrated function body; helpers promoted to
-    // dfs_root_guard_types.h).
+    // Forwarded to the runner; helpers are defined in
+    // dfs_root_guard_types.h.
     return dfs_root_guard_runner_->PublishIdentity(root, identity);
 }
 
 bool MasterL4Extension::InitializeDfsRootGuard(const std::string& root,
                                                 const std::string& identity) {
-    // Forwarded to Runner (unit60 migrated function body).
+    // Forwarded to the runner.
     return dfs_root_guard_runner_->InitializeGuard(root, identity);
 }
 
 bool MasterL4Extension::PrepareDfsRootForInitialization(
     const DistributedStorageConfig& dfs_config) {
-    // Forwarded to Runner (unit62 migrated function body).
+    // Forwarded to the runner.
     return dfs_root_guard_runner_->PrepareRootForInitialization(dfs_config);
 }
 
 bool MasterL4Extension::ShouldHandleWriteStart(const ReplicateConfig& config) const {
-    // P5 unit70: routing skeleton. Currently returns false so PutStart
+    // Returns whether the extension should handle PutStart
     // continues on the MasterService path. Future units flip to real DFS
     // bucket conditions (dfs_replica_num > 0 && HasBucketAllocator()).
     return false;

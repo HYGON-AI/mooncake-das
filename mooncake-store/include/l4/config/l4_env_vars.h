@@ -24,7 +24,7 @@ namespace mooncake::l4 {
     inline static constexpr ::mooncake::EnvironmentVariable<Type> Name { #Name }
 
 // Tuning parameters consumed by the bucket allocator / recovery / eviction
-// flows that move into l4/ during P3-P4. The names are byte-identical to the
+// flows that move into l4/. The names are byte-identical to the
 // ones used by distributed_storage_config.cpp today; default values, clamps and
 // warning text live in l4_runtime_config.h/.cpp.
 struct L4EnvVars {

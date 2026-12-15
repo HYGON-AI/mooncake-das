@@ -100,10 +100,6 @@ DistributedStorageBackend::PrepareReadTasks(
     return tasks;
 }
 
-}  // namespace mooncake
-
-namespace mooncake {
-
 namespace {
 // The baseline batch reader runs tasks concurrently; the DFE merge path uses
 // the shared kFallbackThreads from dfe_io_internal.h instead.

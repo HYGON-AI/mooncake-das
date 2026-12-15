@@ -1584,6 +1584,8 @@ class RealClient : public PyClient {
     std::vector<int> PrefetchSessionKeys(
         const std::vector<std::string> &keys,
         const std::vector<size_t> *request_ids);
+    std::vector<std::vector<int>> BatchGetSessionPrefetchBatchInternal(
+        const std::vector<std::vector<std::string>> &requests);
     std::vector<tl::expected<bool, ErrorCode>> batchIsExistWithPolicy_internal(
         const std::vector<std::string> &keys, ReadSourcePolicy source_policy);
     GetSessionStartResult StartGetSessions(
@@ -1697,9 +1699,8 @@ class RealClient : public PyClient {
     // only when nothing remains quarantined.
     ErrorCode RetryQuarantinedShmsLocked();
 
-    // L4 decoupling companion object (pattern A). Created unconditionally at
-    // construction; currently holds no state. P5 moves batch put / batch upsert
-    // state here incrementally.
+    // L4 decoupling companion object (pattern A), created unconditionally at
+    // construction and owning batch put / batch upsert state.
     std::unique_ptr<l4::RealClientL4Extension> l4_ext_;
 };
 

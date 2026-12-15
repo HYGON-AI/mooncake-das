@@ -3,10 +3,8 @@
 // Companion object for RealClient (L4 decoupling, pattern A: companion pimpl +
 // single friend).
 //
-// P5 scope: behavior-neutral skeleton. The extension is created unconditionally
-// at construction (D2: no MOONCAKE_L4_* switch) but currently holds no state
-// and changes no behavior. It is the anchor into which batch put / batch upsert
-// / async DFS write state moves during P5, one code block at a time.
+// The extension is created unconditionally at construction and owns L4-specific
+// batch put, batch upsert, and asynchronous DFS write state.
 
 #include <cstdint>
 #include <memory>

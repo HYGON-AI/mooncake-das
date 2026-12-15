@@ -13,7 +13,7 @@ namespace l4 {
 
 bool MasterDfsRootGuardRunner::ValidateFilesystem(const std::string& root,
                                                   int root_fd) const {
-    // Moved from MasterService::ValidateDfsRootFilesystem (unit56).
+    // Moved from MasterService::ValidateDfsRootFilesystem.
     if (DistributedStorageConfig::FromEnvironment().allocator_type !=
         DfsAllocatorType::BUCKET) {
         return true;
@@ -35,7 +35,7 @@ bool MasterDfsRootGuardRunner::ValidateFilesystem(const std::string& root,
 
 bool MasterDfsRootGuardRunner::PublishIdentity(const std::string& root,
                                                 const std::string& identity) {
-    // Moved from MasterService::PublishDfsRootIdentity (unit59).
+    // Moved from MasterService::PublishDfsRootIdentity.
     const std::string path = root + "/" + kDfsRootIdentityFileName;
     const DfsIdentityRootFd root_fd(root);
     if (root_fd.get() < 0 || !ValidateFilesystem(root, root_fd.get())) {
@@ -55,7 +55,7 @@ bool MasterDfsRootGuardRunner::PublishIdentity(const std::string& root,
 
 bool MasterDfsRootGuardRunner::InitializeGuard(const std::string& root,
                                                 const std::string& identity) {
-    // Moved from MasterService::InitializeDfsRootGuard (unit60).
+    // Moved from MasterService::InitializeDfsRootGuard.
     struct stat st {};
     if (::stat(root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
         return false;
@@ -104,7 +104,7 @@ bool MasterDfsRootGuardRunner::InitializeGuard(const std::string& root,
 
 bool MasterDfsRootGuardRunner::PrepareRootForInitialization(
     const DistributedStorageConfig& dfs_config) {
-    // Moved from MasterService::PrepareDfsRootForInitialization (unit62).
+    // Moved from MasterService::PrepareDfsRootForInitialization.
     {
         const DfsIdentityRootFd root_fd(dfs_config.fsdir);
         const bool root_allowed =

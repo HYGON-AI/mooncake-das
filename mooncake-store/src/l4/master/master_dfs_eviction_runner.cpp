@@ -13,14 +13,14 @@ bool MasterDfsEvictionRunner::Run(
     double low_utilization_threshold, int low_utilization_eviction_limit,
     int low_utilization_attempt_limit) {
     // Entry guard: no allocator or recovery in progress → early exit.
-    // Moved from MasterService::RunBucketDfsEvictionImpl (unit52).
+    // Moved from MasterService::RunBucketDfsEvictionImpl.
     auto* allocator = master_->l4_ext_->GetBucketAllocator();
     if (!allocator || master_->l4_ext_->IsDfsRootRecoveryInProgress()) {
         return false;
     }
 
     // Pre-loop: retry failed evictions and apply the force-one fast path.
-    // Moved from MasterService::RunBucketDfsEvictionImpl (unit53).
+    // Moved from MasterService::RunBucketDfsEvictionImpl.
     DfsEvictionInitResult init;
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
     init.allocator = allocator;

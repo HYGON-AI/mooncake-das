@@ -14,7 +14,6 @@ namespace l4 {
 // MasterDfsEvictionRunner: MasterService methods delegate here, and this class
 // gradually absorbs the function bodies.
 //
-// Created in unit56.
 class MasterDfsRootGuardRunner {
    public:
     explicit MasterDfsRootGuardRunner(MasterService* master)
@@ -25,17 +24,17 @@ class MasterDfsRootGuardRunner {
     bool ValidateFilesystem(const std::string& root, int root_fd = -1) const;
 
     // Publish DFS root identity. Uses dfs_root_identity_before_publish_hook_
-    // via friend access (unit57 granted friendship).
+    // via friend access.
     bool PublishIdentity(const std::string& root, const std::string& identity);
 
     // Initialize the DFS root guard: validate root directory, verify identity
     // file, create/read probe directories, then seed guard state.
-    // Migrated from MasterService::InitializeDfsRootGuard (unit60).
+    // Migrated from MasterService::InitializeDfsRootGuard.
     bool InitializeGuard(const std::string& root, const std::string& identity);
 
     // Prepare the DFS root for initialization: validate mount, ensure identity
     // file exists, then probe writability.
-    // Migrated from MasterService::PrepareDfsRootForInitialization (unit62).
+    // Migrated from MasterService::PrepareDfsRootForInitialization.
     bool PrepareRootForInitialization(const DistributedStorageConfig& dfs_config);
 
    private:
