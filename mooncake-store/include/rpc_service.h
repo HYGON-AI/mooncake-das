@@ -512,11 +512,12 @@ class WrappedMasterService {
 
 class RpcWorkerPool;
 
-// With a worker pool, every handler except Ping and ServiceReady runs on its
-// worker threads; those two stay on the io threads, which the pool keeps
-// free. Without one, every handler runs inline on the io threads.
+// Ping and ServiceReady stay inline. Epoch queries can run independently
+// of the business pool. Pools must outlive the server's active calls.
+inline constexpr size_t kDfsEpochWorkerThreads = 2;
 void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                         mooncake::WrappedMasterService& wrapped_master_service,
-                        RpcWorkerPool* worker_pool = nullptr);
+                        RpcWorkerPool* worker_pool = nullptr,
+                        RpcWorkerPool* epoch_pool = nullptr);
 
 }  // namespace mooncake

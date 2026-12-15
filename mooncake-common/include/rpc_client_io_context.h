@@ -120,30 +120,28 @@ coro_io::io_context_pool& GetRpcClientIoContextPool(uint32_t thread_count) {
 
 namespace detail {
 
-// Process-wide client-pool registry, keyed by address. A ylt client pool owns
+// Process-wide client-pool registry. A ylt client pool owns
 // background reconnect coroutines that hold references into pool storage
 // (client_pool.hpp's reconnect loop), so freeing a pool while they are
 // suspended is a use-after-free regardless of whether any user request is in
-// flight (#3909). Pools are few in practice (one per distinct master address
-// per process), so they are deliberately kept alive for the process lifetime.
-//
-// The registry key is the address plus the pool's behavioral knobs. Two
-// holders for one address with identical configuration share a pool, which is
-// the case the keep-alive exists for. The same address can also legitimately
-// host different policies at once: the foreground master pool is resilient
-// while an HA probe on that address must fast-fail, and keying by address
-// alone would hand the probe the foreground retry budget.
+// flight (#3909). Keep pools alive for the process lifetime. Holders
+// share a pool only if the address, traffic class and policy match.
+// Dedicated RPCs must not consume foreground connections even when both
+// classes use identical timeout and retry settings.
 inline std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
 SharedPoolRegistryImpl(
     std::string_view address,
     coro_io::client_pool<coro_rpc::coro_rpc_client>::pool_config config,
-    coro_io::io_context_pool& io_context_pool) {
+    coro_io::io_context_pool& io_context_pool,
+    std::string_view traffic_class = {}) {
     using Pool = coro_io::client_pool<coro_rpc::coro_rpc_client>;
     static std::mutex registry_mutex;
     static std::unordered_map<std::string, std::shared_ptr<Pool>> registry;
     std::lock_guard<std::mutex> lock(registry_mutex);
     std::string key;
     key.reserve(address.size() + 64);
+    key.append(traffic_class);
+    key.push_back('\0');
     key.append(address);
     auto append_knob = [&key](auto value) {
         key.push_back('|');
@@ -191,8 +189,11 @@ class RpcClientPool {
     using PoolConfig = ClientPool::pool_config;
 
     explicit RpcClientPool(coro_io::io_context_pool& io_context_pool,
-                           PoolConfig config = {})
-        : io_context_pool_(io_context_pool), config_(std::move(config)) {
+                           PoolConfig config = {},
+                           std::string dedicated_class = {})
+        : io_context_pool_(io_context_pool),
+          config_(std::move(config)),
+          dedicated_class_(std::move(dedicated_class)) {
         // Address replacement supersedes background recovery of the old host.
         config_.host_alive_detect_duration = std::chrono::seconds(0);
     }
@@ -201,8 +202,17 @@ class RpcClientPool {
         std::string_view address) {
         std::lock_guard<std::shared_mutex> lock(mutex_);
         if (!client_pool_ || address_ != address) {
-            client_pool_ = SharedPoolRegistry(address);
+            // Publish both routes under one lock. A failed switch must not
+            // leave foreground and dedicated RPCs pointing at different hosts.
+            auto primary = PoolForAddress(address);
+            auto dedicated =
+                dedicated_class_.empty()
+                    ? nullptr
+                    : detail::SharedPoolRegistryImpl(
+                          address, config_, io_context_pool_, dedicated_class_);
             address_ = address;
+            client_pool_ = std::move(primary);
+            dedicated_pool_ = std::move(dedicated);
         }
         return client_pool_;
     }
@@ -212,15 +222,23 @@ class RpcClientPool {
         return client_pool_;
     }
 
-   private:
-    std::shared_ptr<ClientPool> SharedPoolRegistry(std::string_view address) {
+    std::shared_ptr<ClientPool> GetDedicatedClientPool() const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        return dedicated_pool_;
+    }
+
+    // Probe a candidate without publishing it to concurrent callers.
+    std::shared_ptr<ClientPool> PoolForAddress(std::string_view address) const {
         return detail::SharedPoolRegistryImpl(address, config_,
                                               io_context_pool_);
     }
 
+   private:
     mutable std::shared_mutex mutex_;
     coro_io::io_context_pool& io_context_pool_;
     PoolConfig config_;
+    const std::string dedicated_class_;
+    std::shared_ptr<ClientPool> dedicated_pool_;
     std::string address_;
     std::shared_ptr<ClientPool> client_pool_;
 };

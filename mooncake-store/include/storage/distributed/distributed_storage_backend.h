@@ -300,9 +300,19 @@ class DistributedStorageBackend
         std::shared_ptr<OpenFileHandle> keepalive;
     };
 
+    // Both batch entry points validate a single epoch before resolving keys.
+    // Only failed RPCs are shared. Every new fd needs its own post-open check.
+    struct BucketOpenBatch {
+        UUID epoch;
+        std::optional<ErrorCode> rpc_error = std::nullopt;
+    };
+
+    tl::expected<void, ErrorCode> CheckOpenedBucket(BucketOpenBatch& batch);
+
     tl::expected<ResolvedTarget, ErrorCode> ResolveTarget(
         const DistributedFSDescriptor& descriptor, const std::string& key,
-        bool for_read = false, bool prefer_direct = false);
+        BucketOpenBatch& batch, bool for_read = false,
+        bool prefer_direct = false);
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteShard(
         const std::vector<DfsWriteRequest>& requests);
@@ -322,9 +332,9 @@ class DistributedStorageBackend
         DfsWriteStageTimings* timings);
 
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
-        int64_t bucket_id, const UUID& epoch);
+        int64_t bucket_id, BucketOpenBatch& batch);
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
-    GetOrOpenBucketBuffered(int64_t bucket_id, const UUID& epoch);
+    GetOrOpenBucketBuffered(int64_t bucket_id, BucketOpenBatch& batch);
 
     // Applies the POSIX write-context ioctl (skip per-write mtime, keep range
     // locks) to a freshly opened bucket fd, using the local adapter and
@@ -345,7 +355,7 @@ class DistributedStorageBackend
      * caches stay shared.
      */
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
-    GetOrOpenBucketForRead(int64_t bucket_id, const UUID& epoch);
+    GetOrOpenBucketForRead(int64_t bucket_id, BucketOpenBatch& batch);
 
     /**
      * @brief Open/cache the direct (page-cache-bypassing) read handle for a
@@ -353,7 +363,7 @@ class DistributedStorageBackend
      * read path; callers then fall back to the regular handle.
      */
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
-    GetOrOpenBucketDirect(int64_t bucket_id, const UUID& epoch);
+    GetOrOpenBucketDirect(int64_t bucket_id, BucketOpenBatch& batch);
 
     /**
      * @brief One request scheduled as a single read task.

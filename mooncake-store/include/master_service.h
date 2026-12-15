@@ -2378,8 +2378,10 @@ class MasterService {
     std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
     std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
         kDefaultDfsBatchTimeoutFixedMs};
-    mutable std::mutex dfs_epoch_mutex_;
-    UUID dfs_snapshot_epoch_{};
+    // Published UUIDs are immutable. Keep their addresses valid until all
+    // service readers have drained, independently of allocator retirement.
+    std::list<UUID> dfs_epoch_history_;
+    std::atomic<const UUID*> dfs_snapshot_epoch_{nullptr};
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
     std::atomic<bool> dfs_retry_running_{false};
     std::atomic<bool> dfs_retry_needed_{false};

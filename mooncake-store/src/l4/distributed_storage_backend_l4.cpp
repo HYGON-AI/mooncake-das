@@ -695,15 +695,35 @@ int DistributedStorageBackend::ApplyBucketWriteContext(int fd) {
     return status;
 }
 
+tl::expected<void, ErrorCode> DistributedStorageBackend::CheckOpenedBucket(
+    BucketOpenBatch& batch) {
+    // A queued request can open a replacement file with the same bucket ID.
+    // Confirm after open and before publishing the fd, even within one batch.
+    if (!master_epoch_provider_) return {};
+    auto current = master_epoch_provider_();
+    if (!current) {
+        if (current.error() == ErrorCode::RPC_FAIL ||
+            current.error() == ErrorCode::RPC_TIMEOUT) {
+            batch.rpc_error = current.error();
+        }
+        return tl::make_unexpected(current.error());
+    }
+    if (*current != batch.epoch) {
+        return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
+    }
+    return {};
+}
+
 tl::expected<std::shared_ptr<DistributedStorageBackend::OpenFileHandle>,
              ErrorCode>
 DistributedStorageBackend::GetOrOpenBucketBuffered(int64_t bucket_id,
-                                                   const UUID& epoch) {
+                                                   BucketOpenBatch& batch) {
     {
         std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
         auto it = bucket_id_cache_.find(bucket_id);
         if (it != bucket_id_cache_.end()) return it->second;
     }
+    if (batch.rpc_error) return tl::make_unexpected(*batch.rpc_error);
 
     const std::string path = canonical_root_dir_ + "/" + kBucketFilePrefix +
                              ImmutableBucketAllocator::FormatBucketId(bucket_id) +
@@ -742,16 +762,8 @@ DistributedStorageBackend::GetOrOpenBucketBuffered(int64_t bucket_id,
     handle->fd = fd_guard.release();
     handle->path = path;
 
-    // A queued operation may still carry the old epoch before this client has
-    // observed a restart. Confirm AFTER opening: an old location must never
-    // acquire a newly recreated bucket file. Cached handles need no RPC.
-    if (master_epoch_provider_) {
-        auto current_epoch = master_epoch_provider_();
-        if (!current_epoch) return tl::make_unexpected(current_epoch.error());
-        if (*current_epoch != epoch) {
-            return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
-        }
-    }
+    auto checked = CheckOpenedBucket(batch);
+    if (!checked) return tl::make_unexpected(checked.error());
 
     std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
     // Another thread may have populated the cache while we were opening; keep
@@ -764,13 +776,13 @@ DistributedStorageBackend::GetOrOpenBucketBuffered(int64_t bucket_id,
 tl::expected<std::shared_ptr<DistributedStorageBackend::OpenFileHandle>,
              ErrorCode>
 DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
-                                           const UUID& epoch) {
+                                           BucketOpenBatch& batch) {
     // Direct bucket writes are a POSIX-only feature: the O_DIRECT constraints
     // are adapter specific, and an adapter without them (e.g. hf3fs USRBIO,
     // which already bypasses the page cache) keeps its buffered path.
     if (!distributed_config_.direct_write_enabled ||
         distributed_config_.fs_adapter_type != "posix") {
-        return GetOrOpenBucketBuffered(bucket_id, epoch);
+        return GetOrOpenBucketBuffered(bucket_id, batch);
     }
     // Direct I/O needs the entry offset, aligned_size and payload buffer to
     // share an alignment that is at least the filesystem block size.
@@ -787,6 +799,7 @@ DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
         if (it != bucket_id_direct_write_cache_.end()) return it->second;
     }
 
+    if (batch.rpc_error) return tl::make_unexpected(*batch.rpc_error);
     const std::string path = canonical_root_dir_ + "/" + kBucketFilePrefix +
                              ImmutableBucketAllocator::FormatBucketId(bucket_id) +
                              kBucketDataSuffix;
@@ -821,13 +834,8 @@ DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
     handle->adapter = fs_adapter_.get();
     handle->path = path;
     handle->direct_write = true;
-    if (master_epoch_provider_) {
-        auto current_epoch = master_epoch_provider_();
-        if (!current_epoch) return tl::make_unexpected(current_epoch.error());
-        if (*current_epoch != epoch) {
-            return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
-        }
-    }
+    auto checked = CheckOpenedBucket(batch);
+    if (!checked) return tl::make_unexpected(checked.error());
     // Transfer ownership only after every early return above, so a stale epoch
     // cannot leave both the guard and the handle owning the same fd.
     handle->fd = fd_guard.release();
@@ -840,12 +848,13 @@ DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
 tl::expected<std::shared_ptr<DistributedStorageBackend::OpenFileHandle>,
              ErrorCode>
 DistributedStorageBackend::GetOrOpenBucketForRead(int64_t bucket_id,
-                                                  const UUID& epoch) {
+                                                  BucketOpenBatch& batch) {
     {
         std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
         auto it = bucket_id_read_cache_.find(bucket_id);
         if (it != bucket_id_read_cache_.end()) return it->second;
     }
+    if (batch.rpc_error) return tl::make_unexpected(*batch.rpc_error);
 
     const std::string path = canonical_root_dir_ + "/" + kBucketFilePrefix +
                              ImmutableBucketAllocator::FormatBucketId(bucket_id) +
@@ -871,16 +880,8 @@ DistributedStorageBackend::GetOrOpenBucketForRead(int64_t bucket_id,
     handle->fd = fd_guard.release();
     handle->path = path;
 
-    // A queued operation may still carry the old epoch before this client has
-    // observed a restart. Confirm AFTER opening: an old location must never
-    // acquire a newly recreated bucket file. Cached handles need no RPC.
-    if (master_epoch_provider_) {
-        auto current_epoch = master_epoch_provider_();
-        if (!current_epoch) return tl::make_unexpected(current_epoch.error());
-        if (*current_epoch != epoch) {
-            return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
-        }
-    }
+    auto checked = CheckOpenedBucket(batch);
+    if (!checked) return tl::make_unexpected(checked.error());
 
     std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
     // Another thread may have populated the cache while we were opening; keep
@@ -1135,12 +1136,14 @@ DistributedStorageBackend::CleanupStaleBucketFds(
 tl::expected<std::shared_ptr<DistributedStorageBackend::OpenFileHandle>,
              ErrorCode>
 DistributedStorageBackend::GetOrOpenBucketDirect(int64_t bucket_id,
-                                                 const UUID& epoch) {
+                                                 BucketOpenBatch& batch) {
     {
         std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
         auto it = bucket_id_direct_cache_.find(bucket_id);
         if (it != bucket_id_direct_cache_.end()) return it->second;
     }
+    // Still allow ResolveTarget to reuse a cached buffered handle.
+    if (batch.rpc_error) return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
 
     const std::string path = canonical_root_dir_ + "/" + kBucketFilePrefix +
                              ImmutableBucketAllocator::FormatBucketId(bucket_id) +
@@ -1160,16 +1163,8 @@ DistributedStorageBackend::GetOrOpenBucketDirect(int64_t bucket_id,
     handle->fd = *fd_result;
     handle->adapter = fs_adapter_.get();
 
-    // A queued operation may still carry the old epoch before this client has
-    // observed a restart. Confirm AFTER opening: an old location must never
-    // acquire a newly recreated bucket file. Cached handles need no RPC.
-    if (master_epoch_provider_) {
-        auto current_epoch = master_epoch_provider_();
-        if (!current_epoch) return tl::make_unexpected(current_epoch.error());
-        if (*current_epoch != epoch) {
-            return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
-        }
-    }
+    auto checked = CheckOpenedBucket(batch);
+    if (!checked) return tl::make_unexpected(checked.error());
 
     std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
     // Another thread may have populated the cache while we were opening; keep
@@ -1212,9 +1207,10 @@ DistributedStorageBackend::BatchWriteBucket(
     };
     std::vector<Prepared> prepared;
     prepared.reserve(requests.size());
+    BucketOpenBatch batch{requests.front().descriptor.MasterEpoch()};
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
-        auto target = ResolveTarget(request.descriptor, request.key);
+        auto target = ResolveTarget(request.descriptor, request.key, batch);
         if (!target) {
             results[i] = tl::make_unexpected(target.error());
             continue;
@@ -1392,10 +1388,11 @@ DistributedStorageBackend::PrepareReadTasks(
     std::vector<tl::expected<void, ErrorCode>>& results) {
     std::vector<ReadTask> tasks;
     tasks.reserve(requests.size());
+    BucketOpenBatch batch{requests.front().descriptor.MasterEpoch()};
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
         auto target = ResolveTarget(
-            request.descriptor, request.key, /*for_read=*/true,
+            request.descriptor, request.key, batch, /*for_read=*/true,
             /*prefer_direct=*/!IsBucketMode() ||
                 distributed_config_.direct_read_enabled);
         if (!target) {
@@ -1459,7 +1456,9 @@ void DistributedStorageBackend::ExecuteReadTask(
 tl::expected<DistributedStorageBackend::ResolvedTarget, ErrorCode>
 DistributedStorageBackend::ResolveBufferedReadFallback(
     const DfsReadRequest& request) {
-    auto target = ResolveTarget(request.descriptor, request.key,
+    // This EFAULT retry runs outside the serial batch preparation loop.
+    BucketOpenBatch batch{request.descriptor.MasterEpoch()};
+    auto target = ResolveTarget(request.descriptor, request.key, batch,
                                 /*for_read=*/true, /*prefer_direct=*/false);
     if (target) {
         LOG_FIRST_N(WARNING, 1)

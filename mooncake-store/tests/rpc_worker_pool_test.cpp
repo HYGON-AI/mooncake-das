@@ -11,6 +11,8 @@
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "common/network.h"
+#include "master_client.h"
+#include "rpc_service.h"
 #include "rpc_worker_pool.h"
 
 namespace mooncake {
@@ -143,6 +145,43 @@ TEST_F(RpcWorkerPoolTest, BlockedPooledHandlerLeavesIoThreadFree) {
 
     service.Release();
     slow_caller.join();
+}
+
+TEST_F(RpcWorkerPoolTest, EpochQueryBypassesBlockedBusinessWorker) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
+    config.enable_metric_reporting = false;
+    WrappedMasterService master(config);
+    TestService blocker;
+    RpcWorkerPool business(1);
+    RpcWorkerPool epoch(1);
+    coro_rpc::coro_rpc_server server(1, port_, "127.0.0.1");
+    RegisterRpcService(server, master, &business, &epoch);
+    business.Register<&TestService::Block>(server, blocker);
+    ASSERT_NO_FATAL_FAILURE(Start(server));
+
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect("127.0.0.1:" + std::to_string(port_)),
+              ErrorCode::OK);
+    const auto query = client.MakeDfsMasterEpochProvider();
+    coro_rpc::coro_rpc_client slow;
+    ASSERT_NO_FATAL_FAILURE(Connect(slow));
+    auto pending = std::async(std::launch::async, [&] {
+        return syncAwait(slow.call<&TestService::Block>());
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!blocker.blocked() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(blocker.blocked());
+    // The provider enforces a two-second deadline. Release before any
+    // fatal assertion so a routing regression cannot hang teardown.
+    const auto result = query();
+    blocker.Release();
+    EXPECT_TRUE(pending.get().has_value());
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, master.GetDfsMasterEpoch().value());
 }
 
 }  // namespace
