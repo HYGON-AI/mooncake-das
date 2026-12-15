@@ -60,6 +60,7 @@
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
 #include "metadata_store.h"
+#include "l4/master/dfs_eviction_types.h"
 
 namespace mooncake {
 
@@ -89,6 +90,12 @@ class HaKvBackend;
 class HttpMetadataServer;
 class OpLogBatchStorage;
 class OrderedOpLogWriter;
+
+namespace l4 {
+class MasterL4Extension;
+class MasterDfsEvictionRunner;
+class MasterDfsRootGuardRunner;
+}
 
 namespace test {
 class MasterServiceTestPeer;
@@ -120,6 +127,9 @@ class MasterService {
     friend class test::MasterServiceTestPeer;
     friend class test::PrefetchTaskMasterTest;
     friend class ClientOffboardingWorker;
+    friend class l4::MasterL4Extension;
+    friend class l4::MasterDfsEvictionRunner;
+    friend class l4::MasterDfsRootGuardRunner;
 
    public:
     using NoFProbeFn =
@@ -175,9 +185,10 @@ class MasterService {
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
 
     // 1 filters DFS allocation and existence checks; Get may still read DFS.
-    uint8_t GetDfsFilterMode() const {
-        return dfs_filter_mode_.load(std::memory_order_acquire);
-    }
+    // Delegated to the L4 companion (state moved there). Defined
+    // in master_service_l4.cpp because it needs the full MasterL4Extension
+    // type (master_service.h only forward-declares it).
+    uint8_t GetDfsFilterMode() const;
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
 
     /** Runtime update; an unset field keeps its current value. */
@@ -1747,6 +1758,15 @@ class MasterService {
         double low_utilization_threshold = -1.0,
         int low_utilization_eviction_limit = -1,
         int low_utilization_attempt_limit = -1);
+    // Implementation backing RunBucketDfsEvictionInternal. The public entry
+    // point delegates through l4_ext_->dfs_eviction_runner_.
+    bool RunBucketDfsEvictionImpl(
+        bool force_one,
+        std::optional<int64_t> invalidated_bucket_id,
+        double low_utilization_threshold,
+        int low_utilization_eviction_limit,
+        int low_utilization_attempt_limit,
+        l4::DfsEvictionInitResult init);
     bool TryRecoverDfsSpaceAfterAllocationFailure();
     tl::expected<bool, ErrorCode> IsDfsBucketDataFilePresent(
         int64_t bucket_id) const;
@@ -1772,7 +1792,6 @@ class MasterService {
                                 const std::string& identity);
     DfsInitResult InitDfsAllocatorFromEnvironment(
         const MasterServiceConfig& config);
-    void DfsAllocatorRetryThreadFunc();
     bool InitializeDfsRootGuard(const std::string& root,
                                 const std::string& identity);
     bool RecoverDfsRootAfterReplacement(const std::string& root,
@@ -1891,13 +1910,8 @@ class MasterService {
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
-    std::mutex dfs_runtime_tuning_mutex_;
     static thread_local std::string dfs_last_tuning_error_;
     std::optional<DfsBucketTuning> dfs_runtime_tuning_;
-    // Set by the admin max_bucket_count endpoint. Replayed onto a rebuilt
-    // allocator so a root replacement does not silently restore the startup
-    // value. Guarded by dfs_runtime_tuning_mutex_.
-    std::optional<int64_t> dfs_runtime_max_bucket_count_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
@@ -2312,8 +2326,6 @@ class MasterService {
 
     // cluster id for persistent sub directory
     const std::string cluster_id_;
-    // Persisted identity token for the configured DFS root.
-    std::string dfs_root_identity_;
     // root filesystem directory for persistent storage
     const std::string root_fs_dir_;
     // storage backend eviction configuration
@@ -2352,14 +2364,11 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
+    // L4 companion object, created unconditionally at construction without a
+    // feature switch.
+    std::unique_ptr<l4::MasterL4Extension> l4_ext_;
     std::atomic<bool> enable_dfs_{false};
-    std::atomic<uint8_t> dfs_filter_mode_{0};
     bool enable_dfs_bucket_recovery_{false};
-    bool dfs_restore_from_bucket_metadata_{true};
-    double dfs_bucket_low_utilization_threshold_{0.05};
-    int dfs_bucket_low_utilization_evictions_per_tick_{1};
-    int dfs_bucket_low_utilization_attempts_per_tick_{8};
-    int dfs_eviction_concurrency_{8};
     // Chosen by configuration at startup: ShardAllocator (SHARD, the
     // default) or ImmutableBucketAllocator (BUCKET). The master only ever talks
     // to it through DfsAllocatorInterface.
@@ -2375,27 +2384,10 @@ class MasterService {
     // the bucket-specific lifecycle calls (MarkCommitted, two-phase eviction,
     // recovery, deferred metadata flush) that are not part of the common
     // interface.
-    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
-    std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
-        kDefaultDfsBatchTimeoutFixedMs};
-    mutable std::mutex dfs_epoch_mutex_;
-    UUID dfs_snapshot_epoch_{};
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
-    std::atomic<bool> dfs_retry_running_{false};
-    std::atomic<bool> dfs_retry_needed_{false};
-    std::thread dfs_retry_thread_;
-    std::mutex dfs_retry_mutex_;
-    std::condition_variable dfs_retry_cv_;
     std::mutex dfs_root_guard_mutex_;
-    std::string dfs_root_guard_path_;
-    std::string dfs_root_guard_identity_;
     uint64_t dfs_root_guard_device_{0};
-    uint64_t dfs_root_guard_inode_{0};
-    bool dfs_root_guard_ready_{false};
     bool dfs_root_recovery_needed_{false};
-    bool dfs_root_identity_repair_pending_{false};
-    bool dfs_root_replacement_lost_data_{false};
-    std::atomic<bool> dfs_root_recovery_in_progress_{false};
     // Test-only synchronization point after slow recovery preparation and
     // before the short snapshot commit barrier.
     std::function<void()> dfs_root_recovery_before_commit_hook_;
@@ -2409,23 +2401,14 @@ class MasterService {
     // Test-only fault injection for the root stat call. A non-zero value is
     // treated as the errno from a failed stat; zero uses the real filesystem.
     std::atomic<int> dfs_root_stat_error_for_testing_{0};
-    std::chrono::seconds dfs_root_guard_interval_{5};
-    std::chrono::seconds dfs_health_probe_ttl_{3600};
-    std::chrono::seconds dfs_health_probe_cleanup_interval_{7200};
-    std::chrono::steady_clock::time_point next_dfs_health_probe_cleanup_{};
-    // Legacy probes in the DFS root are scanned only once per master lifetime,
-    // after the first full cleanup interval has elapsed.
-    bool dfs_health_probe_initial_scan_pending_{true};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
-    std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
     bool dfs_kvcs_eviction_enabled_{false};
     double dfs_kvcs_eviction_high_watermark_{0.9};
     double dfs_kvcs_eviction_low_watermark_{0.7};
     mutable std::mutex dfs_kvcs_usage_mutex_;
     DfsUsageSnapshot dfs_kvcs_usage_;
     ShardAllocator* shard_allocator_{nullptr};
-    std::mutex dfs_bucket_recovery_mutex_;
 
     // Segment management
     SegmentManager segment_manager_;
@@ -2772,155 +2755,8 @@ class MasterService {
 
     // Persistent worker pool for parallel per-key DFS bucket eviction
     // validation and metadata erasure, sharded by ObjectRoute::StripeIndex.
-    class DfsEvictionWorkerPool {
-       public:
-        ~DfsEvictionWorkerPool() { Stop(); }
-
-        void Start(size_t worker_count) {
-            if (worker_count <= 1) return;
-            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (stop_ || !workers_.empty()) return;
-            }
-            std::vector<std::thread> created;
-            created.reserve(worker_count);
-            try {
-                for (size_t i = 0; i < worker_count; ++i) {
-                    created.emplace_back(&DfsEvictionWorkerPool::WorkerLoop,
-                                         this, i);
-                }
-            } catch (...) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    stop_ = true;
-                }
-                work_cv_.notify_all();
-                for (auto& worker : created) {
-                    if (worker.joinable()) worker.join();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    stop_ = false;
-                }
-                LOG(ERROR) << "Failed to start DFS eviction worker pool "
-                              "(requested="
-                           << worker_count << ", created=" << created.size()
-                           << "); falling back to inline eviction";
-                return;
-            }
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_) {
-                for (auto& worker : created) {
-                    if (worker.joinable()) worker.join();
-                }
-                return;
-            }
-            workers_ = std::move(created);
-            worker_count_.store(workers_.size(), std::memory_order_release);
-        }
-
-        void Stop() {
-            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
-            std::vector<std::thread> to_join;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                stop_ = true;
-                worker_count_.store(0, std::memory_order_release);
-                to_join.swap(workers_);
-            }
-            work_cv_.notify_all();
-            for (auto& worker : to_join) {
-                if (worker.joinable()) worker.join();
-            }
-        }
-
-        size_t WorkerCount() const noexcept {
-            return worker_count_.load(std::memory_order_acquire);
-        }
-
-        uint64_t ParallelRunCount() const noexcept {
-            return parallel_runs_.load(std::memory_order_acquire);
-        }
-
-        template <typename Fn>
-        bool Run(size_t expected_workers, Fn&& fn) {
-            // Non-blocking try_lock: forced eviction during allocation failure
-            // falls back to inline execution rather than queueing behind a
-            // background eviction pass.
-            std::unique_lock<std::mutex> dispatch_lock(dispatch_mutex_,
-                                                       std::try_to_lock);
-            if (!dispatch_lock.owns_lock()) return false;
-            std::unique_lock<std::mutex> lock(mutex_);
-            if (stop_ || workers_.empty() ||
-                workers_.size() != expected_workers) {
-                return false;
-            }
-            parallel_runs_.fetch_add(1, std::memory_order_relaxed);
-            task_fn_ = [](void* ctx, size_t wid) {
-                (*static_cast<std::remove_reference_t<Fn>*>(ctx))(wid);
-            };
-            task_ctx_ = std::addressof(fn);
-            remaining_workers_.store(workers_.size(),
-                                     std::memory_order_release);
-            ++task_epoch_;
-            work_cv_.notify_all();
-            done_cv_.wait(lock, [this] {
-                return remaining_workers_.load(std::memory_order_acquire) == 0;
-            });
-            task_fn_ = nullptr;
-            task_ctx_ = nullptr;
-            return true;
-        }
-
-       private:
-        void WorkerLoop(size_t worker_id) {
-            uint64_t seen_epoch = 0;
-            while (true) {
-                void (*fn)(void*, size_t) = nullptr;
-                void* ctx = nullptr;
-                {
-                    std::unique_lock<std::mutex> lock(mutex_);
-                    work_cv_.wait(lock, [this, seen_epoch] {
-                        return stop_ || task_epoch_ != seen_epoch;
-                    });
-                    if (stop_) break;
-                    seen_epoch = task_epoch_;
-                    fn = task_fn_;
-                    ctx = task_ctx_;
-                }
-                if (fn != nullptr) {
-                    try {
-                        fn(ctx, worker_id);
-                    } catch (const std::exception& e) {
-                        LOG(ERROR) << "DFS eviction worker " << worker_id
-                                   << " caught exception: " << e.what();
-                    } catch (...) {
-                        LOG(ERROR) << "DFS eviction worker " << worker_id
-                                   << " caught unknown exception";
-                    }
-                }
-                if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) ==
-                    1) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    done_cv_.notify_one();
-                }
-            }
-        }
-
-        std::mutex dispatch_mutex_;
-        std::mutex mutex_;
-        std::condition_variable work_cv_;
-        std::condition_variable done_cv_;
-        std::vector<std::thread> workers_;
-        std::atomic<size_t> worker_count_{0};
-        std::atomic<uint64_t> parallel_runs_{0};
-        bool stop_{false};
-        uint64_t task_epoch_{0};
-        std::atomic<size_t> remaining_workers_{0};
-        void (*task_fn_)(void*, size_t){nullptr};
-        void* task_ctx_{nullptr};
-    };
+    // Kept as an alias for backward compatibility during migration.
+    using DfsEvictionWorkerPool = l4::DfsEvictionWorkerPool;
 
     DfsEvictionWorkerPool dfs_eviction_worker_pool_;
 };

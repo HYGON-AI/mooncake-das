@@ -3,6 +3,7 @@
 // Modified by Hygon Information Technology Co., Ltd., 2026.
 
 #include "l4/real_client_read_internal.h"
+#include "l4/client/real_client_l4_extension.h"
 #include "l4/dfs_h2d_stream_pool.h"
 #include <unistd.h>
 #include <fcntl.h>
@@ -1044,9 +1045,15 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // setup installs the caller's resolved stream count. No DFS env is read
     // while merely creating the wrapper.
     dfs_h2d_stream_pool_ = std::make_unique<DfsH2dStreamPool>(4);
+    // L4 companion object created unconditionally (D2: no feature flag).
+    l4_ext_ = std::make_unique<l4::RealClientL4Extension>(this);
 }
 
 RealClient::~RealClient() {
+    // L4 shutdown hook: stop L4-owned background threads before teardown.
+    if (l4_ext_) {
+        l4_ext_->OnRealClientStop();
+    }
     // All close paths share the same ordered teardown owner.
     // A destructor cannot propagate errors, but a teardown failure (e.g.
     // unconfirmed NoF cleanup) must still leave a trace.
@@ -6545,6 +6552,17 @@ int RealClient::upsert_batch(const std::vector<std::string> &keys,
 std::vector<int64_t> RealClient::batch_get_into(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetInto()) {
+        const auto internal_results =
+            l4_ext_->BatchGetInto(keys, buffers, sizes);
+        std::vector<int64_t> results;
+        results.reserve(internal_results.size());
+        for (const auto &result : internal_results) {
+            results.push_back(to_py_ret(result));
+        }
+        return results;
+    }
+
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() { return batch_get_into_internal(keys, buffers, sizes); },
@@ -7581,6 +7599,15 @@ RealClient::batch_get_session_start_with_sources(
 
 GetSessionStartResult RealClient::batch_get_session_start_with_policy(
     const std::vector<std::string> &keys, ReadSourcePolicy source_policy) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionStartWithPolicy()) {
+        return l4_ext_->BatchGetSessionStartWithPolicy(keys, source_policy);
+    }
+    return batch_get_session_start_with_policy_internal(keys, source_policy);
+}
+
+GetSessionStartResult
+RealClient::batch_get_session_start_with_policy_internal(
+    const std::vector<std::string> &keys, ReadSourcePolicy source_policy) {
     GetSessionStartResult result{
         std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS))),
@@ -7671,6 +7698,14 @@ GetSessionStartResult RealClient::StartGetSessions(
 }
 
 bool RealClient::all_get_sessions_memory(
+    const std::vector<std::string> &keys) const {
+    if (l4_ext_ && l4_ext_->ShouldHandleAllGetSessionsMemory()) {
+        return l4_ext_->AllGetSessionsMemory(keys);
+    }
+    return all_get_sessions_memory_internal(keys);
+}
+
+bool RealClient::all_get_sessions_memory_internal(
     const std::vector<std::string> &keys) const {
     if (keys.empty()) return false;
     auto now = std::chrono::steady_clock::now();
@@ -8292,6 +8327,19 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetIntoMultiBufferRanges()) {
+        return l4_ext_->BatchGetIntoMultiBufferRanges(
+            keys, all_buffers, all_sizes, all_src_offsets);
+    }
+    return batch_get_into_multi_buffer_ranges_internal(keys, all_buffers,
+                                                       all_sizes, all_src_offsets);
+}
+
+std::vector<int> RealClient::batch_get_into_multi_buffer_ranges_internal(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<std::vector<size_t>> &all_src_offsets) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     if (!validate_session_range_batch_arguments(keys, all_buffers, all_sizes,
@@ -8325,6 +8373,14 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
 }
 
 int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionEnd()) {
+        return l4_ext_->BatchGetSessionEnd(keys);
+    }
+    return batch_get_session_end_internal(keys);
+}
+
+int RealClient::batch_get_session_end_internal(
+    const std::vector<std::string> &keys) {
     struct DirectAccessObservation {
         std::string source;
         bool success;
@@ -8907,6 +8963,17 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetIntoMultiBuffers()) {
+        const auto internal_results = l4_ext_->BatchGetIntoMultiBuffers(
+            keys, all_buffers, all_sizes, prefer_alloc_in_same_node);
+        std::vector<int> results;
+        results.reserve(internal_results.size());
+        for (const auto &result : internal_results) {
+            results.push_back(to_py_ret(result));
+        }
+        return results;
+    }
+
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {

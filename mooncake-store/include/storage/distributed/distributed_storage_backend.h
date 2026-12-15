@@ -27,6 +27,10 @@
 
 namespace mooncake {
 
+namespace l4::storage {
+class DistributedStorageBackendL4Extension;
+}
+
 // Filesystem mode is the descriptor-based shard/offset DFS data path. Object
 // storage remains a separate, logical-key-oriented I/O mode.
 enum class DistributedStorageMode {
@@ -85,6 +89,8 @@ class DistributedStorageBackend
     : public StorageBackendInterface,
       public std::enable_shared_from_this<DistributedStorageBackend> {
    public:
+    friend class l4::storage::DistributedStorageBackendL4Extension;
+
     DistributedStorageBackend(
         const FileStorageConfig& file_storage_config,
         const DistributedStorageConfig& distributed_config,
@@ -225,6 +231,9 @@ class DistributedStorageBackend
     tl::expected<bool, ErrorCode> CleanupBucketFd(int64_t bucket_id);
 
    private:
+    std::unique_ptr<l4::storage::DistributedStorageBackendL4Extension>
+        l4_ext_;
+
     struct ShardFile {
         std::string path;
         int read_fd = -1;
@@ -312,6 +321,20 @@ class DistributedStorageBackend
 
     std::vector<tl::expected<void, ErrorCode>> BatchReadBlocking(
         const std::vector<DfsReadRequest>& requests);
+
+    void BatchReadBucket(
+        const std::vector<DfsReadRequest>& requests,
+        std::vector<tl::expected<void, ErrorCode>>& results,
+        std::chrono::steady_clock::time_point timing_start);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchReadInternal(
+        const std::vector<DfsReadRequest>& requests);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchReadTimed(
+        const std::vector<DfsReadRequest>& requests,
+        std::chrono::steady_clock::time_point request_start,
+        uint64_t total_bytes, uint64_t inflight_bytes, uint64_t timeout_ms,
+        std::chrono::steady_clock::time_point deadline);
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
         const std::vector<DfsWriteRequest>& requests,

@@ -80,6 +80,10 @@ struct SessionRangeReadContext {
 
 class RealClient;
 
+namespace l4 {
+class RealClientL4Extension;
+}  // namespace l4
+
 namespace test {
 class PrefetchTeardownTest;
 }  // namespace test
@@ -131,6 +135,8 @@ class ResourceTracker {
 };
 
 class RealClient : public PyClient {
+    friend class l4::RealClientL4Extension;
+
    public:
    public:
     RealClient();
@@ -392,6 +398,25 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const std::vector<std::vector<size_t>> &all_src_offsets,
         std::vector<int> &results, SessionRangeReadContext &context);
+
+    GetSessionStartResult batch_get_session_start_with_policy_internal(
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy source_policy);
+
+    bool all_get_sessions_memory_internal(
+        const std::vector<std::string> &keys) const;
+
+    int batch_get_session_end_internal(
+        const std::vector<std::string> &keys);
+
+    std::vector<int> batch_get_session_refresh_internal(
+        const std::vector<std::string> &keys, ReadSourcePolicy policy);
+
+    std::vector<int> batch_get_into_multi_buffer_ranges_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets);
 
     SessionRangeReadPlan classify_session_range_read_requests(
         std::vector<SessionRangeReadRequest> requests,
@@ -1559,6 +1584,8 @@ class RealClient : public PyClient {
     std::vector<int> PrefetchSessionKeys(
         const std::vector<std::string> &keys,
         const std::vector<size_t> *request_ids);
+    std::vector<std::vector<int>> BatchGetSessionPrefetchBatchInternal(
+        const std::vector<std::vector<std::string>> &requests);
     std::vector<tl::expected<bool, ErrorCode>> batchIsExistWithPolicy_internal(
         const std::vector<std::string> &keys, ReadSourcePolicy source_policy);
     GetSessionStartResult StartGetSessions(
@@ -1671,6 +1698,10 @@ class RealClient : public PyClient {
     // must hold dummy_client_mutex_. Failures stay quarantined; returns OK
     // only when nothing remains quarantined.
     ErrorCode RetryQuarantinedShmsLocked();
+
+    // L4 decoupling companion object (pattern A), created unconditionally at
+    // construction and owning batch put / batch upsert state.
+    std::unique_ptr<l4::RealClientL4Extension> l4_ext_;
 };
 
 }  // namespace mooncake

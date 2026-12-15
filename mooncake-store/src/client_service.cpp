@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "l4/client/client_l4_extension.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_root_identity.h"
 
@@ -787,6 +788,8 @@ Client::Client(const std::string& local_hostname,
     if (!options.Validate(false)) {
         throw std::invalid_argument("Invalid Client DFS execution options");
     }
+    // L4 companion object created unconditionally (D2: no feature flag).
+    l4_ext_ = std::make_unique<l4::ClientL4Extension>(this);
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -817,6 +820,10 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    // L4 shutdown hook: stop L4-owned background threads before teardown.
+    if (l4_ext_) {
+        l4_ext_->OnClientStop();
+    }
     StopDfsWritesAndBufferLogging();
 
     // The I/O observer holds the metric by value, not `this`, so a late
@@ -2034,6 +2041,15 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
+    if (l4_ext_ && l4_ext_->ShouldHandleGet()) {
+        return l4_ext_->Get(object_key, query_result, slices);
+    }
+    return GetInternal(object_key, query_result, slices);
+}
+
+tl::expected<void, ErrorCode> Client::GetInternal(
+    const std::string& object_key, const QueryResult& query_result,
+    std::vector<Slice>& slices) {
     auto result = GetImpl(object_key, query_result, slices);
     if (result || result.error() != ErrorCode::DFS_STALE_HANDLE) return result;
     auto refreshed = Query(object_key);
@@ -2380,6 +2396,22 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
+    const std::vector<std::string>& object_keys,
+    const std::vector<QueryResult>& query_results,
+    std::vector<std::vector<Slice>>& batched_slices,
+    bool prefer_alloc_in_same_node,
+    const std::vector<std::shared_ptr<void>>* dfs_buffer_owners, bool group_by_target) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGet()) {
+        return l4_ext_->BatchGet(object_keys, query_results, batched_slices,
+                                 prefer_alloc_in_same_node, dfs_buffer_owners,
+                                 group_by_target);
+    }
+    return BatchGetInternal(object_keys, query_results, batched_slices,
+                            prefer_alloc_in_same_node, dfs_buffer_owners,
+                            group_by_target);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchGetInternal(
     const std::vector<std::string>& object_keys,
     const std::vector<QueryResult>& query_results,
     std::vector<std::vector<Slice>>& batched_slices,
@@ -5017,6 +5049,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchPut(config)) {
+        return l4_ext_->BatchPut(keys, batched_slices, config, stager,
+                                  group_by_target);
+    }
+    return BatchPutInternal(keys, batched_slices, config, stager,
+                             group_by_target);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutInternal(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -5172,6 +5217,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchPut(config)) {
+        return l4_ext_->BatchUpsert(keys, batched_slices, config, stager,
+                                    group_by_target);
+    }
+    return BatchUpsertInternal(keys, batched_slices, config, stager,
+                               group_by_target);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsertInternal(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,

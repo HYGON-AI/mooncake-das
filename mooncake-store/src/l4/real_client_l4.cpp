@@ -30,6 +30,7 @@
 #include <ylt/struct_json/json_writer.h>
 
 #include "real_client.h"
+#include "l4/client/real_client_l4_extension.h"
 #include "scatter_utils.h"
 #include "registered_pinned_memory.h"
 #include "client_buffer.h"
@@ -638,6 +639,14 @@ int RealClient::set_service_endpoint(const std::string& endpoint) {
 
 std::vector<int> RealClient::batch_get_session_refresh(
     const std::vector<std::string> &keys, ReadSourcePolicy policy) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionRefresh()) {
+        return l4_ext_->BatchGetSessionRefresh(keys, policy);
+    }
+    return batch_get_session_refresh_internal(keys, policy);
+}
+
+std::vector<int> RealClient::batch_get_session_refresh_internal(
+    const std::vector<std::string> &keys, ReadSourcePolicy policy) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     if (!client_) {
@@ -843,10 +852,22 @@ std::shared_ptr<BufferHandle> RealClient::AllocatePrefetchArenaRegion(
 
 std::vector<int> RealClient::batch_get_session_prefetch(
     const std::vector<std::string> &keys) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionPrefetch()) {
+        return l4_ext_->BatchGetSessionPrefetch(keys);
+    }
     return PrefetchSessionKeys<false>(keys, nullptr);
 }
 
 std::vector<std::vector<int>> RealClient::batch_get_session_prefetch_batch(
+    const std::vector<std::vector<std::string>> &requests) {
+    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionPrefetchBatch()) {
+        return l4_ext_->BatchGetSessionPrefetchBatch(requests);
+    }
+    return BatchGetSessionPrefetchBatchInternal(requests);
+}
+
+std::vector<std::vector<int>>
+RealClient::BatchGetSessionPrefetchBatchInternal(
     const std::vector<std::vector<std::string>> &requests) {
     std::vector<std::string> keys;
     std::vector<size_t> request_ids;
@@ -1015,6 +1036,11 @@ std::vector<int> RealClient::PrefetchSessionKeys(
     }
     return results;
 }
+
+template std::vector<int> RealClient::PrefetchSessionKeys<false>(
+    const std::vector<std::string>&, const std::vector<size_t>*);
+template std::vector<int> RealClient::PrefetchSessionKeys<true>(
+    const std::vector<std::string>&, const std::vector<size_t>*);
 
 void RealClient::record_prefetched_tokens(uint64_t tokens) {
     if (client_ != nullptr) {
