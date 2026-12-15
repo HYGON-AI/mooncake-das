@@ -145,6 +145,8 @@ DistributedStorageBackend::DistributedStorageBackend(
     std::unique_ptr<ObjectStorageAdapter> object_storage_adapter,
     std::string expected_root_identity)
     : StorageBackendInterface(file_storage_config),
+      l4_ext_(std::make_unique<l4::storage::DistributedStorageBackendL4Extension>(
+          this)),
       fs_adapter_(std::move(fs_adapter)),
       object_storage_adapter_(std::move(object_storage_adapter)),
       distributed_config_(distributed_config),
@@ -152,9 +154,7 @@ DistributedStorageBackend::DistributedStorageBackend(
       root_binding_(std::make_shared<const DfsRootBinding>(
           DfsRootBinding{std::move(expected_root_identity), {}})),
       root_dir_(distributed_config.fsdir),
-      bucket_epoch_identity_(root_binding_->identity),
-      l4_ext_(std::make_unique<l4::storage::DistributedStorageBackendL4Extension>(
-          this)) {
+      bucket_epoch_identity_(root_binding_->identity) {
     CHECK((fs_adapter_ != nullptr) != (object_storage_adapter_ != nullptr))
         << "DistributedStorageBackend: exactly one I/O adapter is required";
     if (object_storage_adapter_) {
