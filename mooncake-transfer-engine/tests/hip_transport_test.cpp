@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 
+#include "config.h"
 #include "cuda_alike.h"
 #include "transfer_engine.h"
 #include "transfer_metadata.h"  // P2PHANDSHAKE
@@ -42,6 +43,22 @@ void* allocOnDevice(size_t size, int device) {
     return ptr;
 }
 }  // namespace
+
+#ifdef ENABLE_MULTI_PROTOCOL
+TEST(HipTransportTest, DisabledHipSkipsAutoInstallation) {
+    auto& config = globalConfig();
+    const bool previous = config.disable_hip;
+    config.disable_hip = true;
+    TransferEngine engine(true);
+    const int rc = engine.init(P2PHANDSHAKE, "127.0.0.1");
+    config.disable_hip = previous;
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(engine.getTransport("hip"), nullptr);
+    auto desc = engine.getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(desc->protocol.find("hip"), std::string::npos);
+}
+#endif
 
 TEST(HipTransportTest, RestoresActiveDeviceAfterTransfer) {
     int device_count = 0;

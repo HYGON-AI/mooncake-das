@@ -786,11 +786,14 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
-    for (const auto& [env_name, field] :
-         {std::pair{"WITH_NVIDIA_PEERMEM", &config.with_nvidia_peermem},
-          std::pair{"MC_RDMA_DATA_DIRECT", &config.rdma_data_direct},
-          std::pair{"MC_RDMA_DATA_DIRECT_PAIRING",
-                    &config.rdma_data_direct_pairing}}) {
+    for (const auto& [env_name, field] : {
+#ifdef ENABLE_MULTI_PROTOCOL
+             std::pair{"MC_DISABLE_HIP", &config.disable_hip},
+#endif
+             std::pair{"WITH_NVIDIA_PEERMEM", &config.with_nvidia_peermem},
+             std::pair{"MC_RDMA_DATA_DIRECT", &config.rdma_data_direct},
+             std::pair{"MC_RDMA_DATA_DIRECT_PAIRING",
+                       &config.rdma_data_direct_pairing}}) {
         const char* value = std::getenv(env_name);
         if (value == nullptr) {
             continue;

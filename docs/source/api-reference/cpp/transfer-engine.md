@@ -450,6 +450,19 @@ And it will discover the topology between CPU/CUDA and RDMA devices automaticall
 (more device types are working in progress, feedbacks are welcome when the automatic discovery mechanism is not accurate),
 and it will install `Transport` automatically based on the topology.
 
+#### Disabling HIP
+
+With `ENABLE_MULTI_PROTOCOL=ON`, set `MC_DISABLE_HIP=1` before startup to skip
+automatic HIP installation and HIP IPC registration. RDMA can still register
+device memory. The classic Transfer Engine reads the switch once at initialization.
+
+For a peer advertising `rdma,hip`, the engine uses RDMA when it covers the
+target address. It returns `NotSupportedTransport` if you explicitly request
+HIP or only HIP covers a local address. You can still install HIP manually.
+
+Previously, even `MC_DISABLE_HIP=0` lowered HIP's priority. To keep normal
+HIP behavior, leave the variable unset or set it to `0` or `false`.
+
 #### TransferEngine::installTransport
 
 ```cpp

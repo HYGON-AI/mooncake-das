@@ -155,6 +155,73 @@ TEST_F(BatchRouting, DisabledMetacacheStillRoutesLocalSegment) {
     EXPECT_EQ(rdma->addresses, (std::vector<uint64_t>{100, 200}));
 }
 #ifdef ENABLE_MULTI_PROTOCOL
+class HipDisable : public BatchRouting {
+   protected:
+    bool &disabled = globalConfig().disable_hip;
+    bool previous = disabled;
+    std::shared_ptr<RecordingTransport> hip =
+        std::make_shared<RecordingTransport>();
+
+    void SetUp() override {
+        BatchRouting::SetUp();
+        MultiTransportBatchTestPeer::install(multi, "hip", hip);
+        auto desc = add(1, "hip,rdma");
+        desc->name = "local:2";
+        TransferMetadata::BufferDesc buffer{};
+        buffer.addr = 100;
+        buffer.length = 200;
+        buffer.protocol = "hip";
+        desc->buffers.push_back(buffer);
+        buffer.length = 100;
+        buffer.protocol = "rdma";
+        desc->buffers.push_back(buffer);
+    }
+
+    void TearDown() override { disabled = previous; }
+
+    Status submitExplicit(uint64_t id) {
+        Transport::TransferRequest request{};
+        request.target_id = id;
+        request.target_offset = 100;
+        request.length = 16;
+        auto batch = multi.allocateBatchID(1);
+        std::string preferred = "hip";
+        auto status = multi.mp_submitTransfer(batch, {request}, preferred);
+        EXPECT_TRUE(multi.freeBatchID(batch).ok());
+        return status;
+    }
+};
+
+TEST_F(HipDisable, DisabledProtocolCannotBeTheLastResort) {
+    disabled = true;
+    ASSERT_TRUE(submit({{1, 100}}).ok());
+    EXPECT_EQ(rdma->addresses, (std::vector<uint64_t>{100}));
+    EXPECT_TRUE(submit({{1, 200}}).IsNotSupportedTransport());
+    EXPECT_TRUE(submit({{1, 500}}).IsInvalidArgument());
+    EXPECT_TRUE(hip->addresses.empty());
+}
+
+TEST_F(HipDisable, FalsePreservesDevicePreference) {
+    disabled = false;
+    ASSERT_TRUE(submit({{1, 100}}).ok());
+    EXPECT_EQ(hip->addresses, (std::vector<uint64_t>{100}));
+    EXPECT_TRUE(rdma->addresses.empty());
+}
+
+TEST_F(HipDisable, SingleProtocolSegmentIsUnaffected) {
+    disabled = true;
+    add(2, "hip")->name = "local:3";
+    ASSERT_TRUE(submit({{2, 100}}).ok());
+    ASSERT_TRUE(submitExplicit(2).ok());
+    EXPECT_EQ(hip->addresses, (std::vector<uint64_t>{100, 100}));
+}
+
+TEST_F(HipDisable, ExplicitPreferenceCannotBypassDisable) {
+    disabled = true;
+    EXPECT_TRUE(submitExplicit(1).IsNotSupportedTransport());
+    EXPECT_TRUE(hip->addresses.empty());
+}
+
 TEST_F(BatchRouting, MixedProtocolSameTargetStillRoutesByAddress) {
     auto desc = add(1, "rdma,tcp");
     TransferMetadata::BufferDesc a;
