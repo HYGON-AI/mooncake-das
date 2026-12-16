@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -92,6 +93,28 @@
 #include <cassert>
 
 namespace mooncake {
+namespace {
+#ifdef ENABLE_MULTI_PROTOCOL
+// Priority zero is a valid last resort. A disabled protocol has no priority.
+std::optional<int> protocolPriority(const std::string& proto,
+                                    const GlobalConfig& config) {
+    if (proto == "hylink")
+        return config.disable_hylink ? std::nullopt : std::optional{5};
+    if (proto == "hip")
+        return config.disable_hip ? std::nullopt : std::optional{4};
+    if (proto == "maca")
+        return config.disable_maca ? std::nullopt : std::optional{4};
+    if (proto == "musa")
+        return config.disable_musa ? std::nullopt : std::optional{4};
+    if (proto == "shm") return 4;
+    if (proto == "cxl") return 3;
+    if (proto == "rdma") return 2;
+    if (proto == "tcp") return 1;
+    return 0;
+}
+#endif
+}  // namespace
+
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
                                std::string& local_server_name)
     : metadata_(metadata), local_server_name_(local_server_name) {}
@@ -942,20 +965,6 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
     // by both rdma and hip), pick the highest-performance transport by a fixed
     // priority instead of relying on buffer registration order.
     if (proto.find(',') != std::string::npos) {
-        auto protocol_priority = [](const std::string& p) {
-            // hip is intra-node GPU-IPC only. On a cross-node request a
-            // hip+rdma segment must fall through to rdma; allow deployments
-            // that know they need the cross-node path to de-prioritize hip.
-            if (p == "hylink") return std::getenv("MC_DISABLE_HYLINK") ? 0 : 5;
-            if (p == "hip") return std::getenv("MC_DISABLE_HIP") ? 0 : 4;
-            if (p == "maca") return std::getenv("MC_DISABLE_MACA") ? 0 : 4;
-            if (p == "musa") return std::getenv("MC_DISABLE_MUSA") ? 0 : 4;
-            if (p == "shm") return 4;
-            if (p == "cxl") return 3;
-            if (p == "rdma") return 2;
-            if (p == "tcp") return 1;
-            return 0;
-        };
         // hip transport uses GPU IPC, which cannot reach a GPU on another host.
         // The device KV pool is registered under both rdma and hip, so a
         // cross-host target must skip its hip buffers and fall back to rdma.
@@ -966,6 +975,8 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
             target_segment_desc->name, local_server_name_);
         std::string chosen;
         int chosen_priority = -1;
+        bool matched_disabled = false;
+        const auto& config = globalConfig();
         for (const auto& buffer : target_segment_desc->buffers) {
             // CXL buffers locate via offset + cxl_base_addr; all other
             // protocols use the absolute virtual address in buffer.addr.
@@ -980,12 +991,22 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
                     !local_ipc_reachable) {
                     continue;
                 }
-                int priority = protocol_priority(buffer.protocol);
-                if (priority > chosen_priority) {
+                auto priority = protocolPriority(buffer.protocol, config);
+                if (!priority) {
+                    matched_disabled = true;
+                    continue;
+                }
+                if (*priority > chosen_priority) {
                     chosen = buffer.protocol;
-                    chosen_priority = priority;
+                    chosen_priority = *priority;
                 }
             }
+        }
+        if (chosen.empty() && matched_disabled) {
+            return Status::NotSupportedTransport(
+                "No enabled transport for target offset " +
+                std::to_string(entry.target_offset) + " in segment " +
+                std::to_string(entry.target_id));
         }
         if (chosen.empty()) {
             return Status::InvalidArgument(
@@ -1001,7 +1022,7 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
             return Status::NotSupportedTransport("Transport " + chosen +
                                                  " not installed");
         }
-        if (globalConfig().trace) {
+        if (config.trace) {
             LOG(INFO) << "MultiTransport::selectTransport route: target_id="
                       << entry.target_id << " segment_protocol=\"" << proto
                       << "\" local_ipc_reachable=" << local_ipc_reachable
@@ -1049,6 +1070,13 @@ Status MultiTransport::mp_selectTransport(const TransferRequest& entry,
     std::string item;
     while (std::getline(ss, item, ',')) {
         if (!item.empty()) protos.push_back(item);
+    }
+
+    if (protos.size() > 1 &&
+        !protocolPriority(preferred_proto, globalConfig())) {
+        return Status::NotSupportedTransport("Transport " + preferred_proto +
+                                             " disabled for segment " +
+                                             std::to_string(entry.target_id));
     }
 
     // hip GPU IPC and POSIX SHM cannot reach a remote host; downgrade an

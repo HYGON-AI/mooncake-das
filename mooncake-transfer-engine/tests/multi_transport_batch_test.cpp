@@ -14,6 +14,8 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
 #include "common.h"
 #include "config.h"
 #include "multi_transport.h"
@@ -155,6 +157,83 @@ TEST_F(BatchRouting, DisabledMetacacheStillRoutesLocalSegment) {
     EXPECT_EQ(rdma->addresses, (std::vector<uint64_t>{100, 200}));
 }
 #ifdef ENABLE_MULTI_PROTOCOL
+class ProtocolDisable : public BatchRouting,
+                        public ::testing::WithParamInterface<
+                            std::pair<const char *, bool GlobalConfig::*>> {
+   protected:
+    const char *proto = GetParam().first;
+    bool &disabled = globalConfig().*GetParam().second;
+    bool previous = disabled;
+    std::shared_ptr<RecordingTransport> device =
+        std::make_shared<RecordingTransport>();
+
+    void SetUp() override {
+        BatchRouting::SetUp();
+        MultiTransportBatchTestPeer::install(multi, proto, device);
+        auto desc = add(1, std::string(proto) + ",rdma");
+        desc->name = "local:2";
+        TransferMetadata::BufferDesc buffer{};
+        buffer.addr = 100;
+        buffer.length = 200;
+        buffer.protocol = proto;
+        desc->buffers.push_back(buffer);
+        buffer.length = 100;
+        buffer.protocol = "rdma";
+        desc->buffers.push_back(buffer);
+    }
+
+    void TearDown() override { disabled = previous; }
+
+    Status submitExplicit(uint64_t id) {
+        Transport::TransferRequest request{};
+        request.target_id = id;
+        request.target_offset = 100;
+        request.length = 16;
+        auto batch = multi.allocateBatchID(1);
+        std::string preferred = proto;
+        auto status = multi.mp_submitTransfer(batch, {request}, preferred);
+        EXPECT_TRUE(multi.freeBatchID(batch).ok());
+        return status;
+    }
+};
+
+TEST_P(ProtocolDisable, DisabledProtocolCannotBeTheLastResort) {
+    disabled = true;
+    ASSERT_TRUE(submit({{1, 100}}).ok());
+    EXPECT_EQ(rdma->addresses, (std::vector<uint64_t>{100}));
+    EXPECT_TRUE(submit({{1, 200}}).IsNotSupportedTransport());
+    EXPECT_TRUE(submit({{1, 500}}).IsInvalidArgument());
+    EXPECT_TRUE(device->addresses.empty());
+}
+
+TEST_P(ProtocolDisable, FalsePreservesDevicePreference) {
+    disabled = false;
+    ASSERT_TRUE(submit({{1, 100}}).ok());
+    EXPECT_EQ(device->addresses, (std::vector<uint64_t>{100}));
+    EXPECT_TRUE(rdma->addresses.empty());
+}
+
+TEST_P(ProtocolDisable, SingleProtocolSegmentIsUnaffected) {
+    disabled = true;
+    add(2, proto)->name = "local:3";
+    ASSERT_TRUE(submit({{2, 100}}).ok());
+    ASSERT_TRUE(submitExplicit(2).ok());
+    EXPECT_EQ(device->addresses, (std::vector<uint64_t>{100, 100}));
+}
+
+TEST_P(ProtocolDisable, ExplicitPreferenceCannotBypassDisable) {
+    disabled = true;
+    EXPECT_TRUE(submitExplicit(1).IsNotSupportedTransport());
+    EXPECT_TRUE(device->addresses.empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DeviceProtocols, ProtocolDisable,
+    ::testing::Values(std::make_pair("hip", &GlobalConfig::disable_hip),
+                      std::make_pair("hylink", &GlobalConfig::disable_hylink),
+                      std::make_pair("maca", &GlobalConfig::disable_maca),
+                      std::make_pair("musa", &GlobalConfig::disable_musa)));
+
 TEST_F(BatchRouting, MixedProtocolSameTargetStillRoutesByAddress) {
     auto desc = add(1, "rdma,tcp");
     TransferMetadata::BufferDesc a;

@@ -450,6 +450,33 @@ And it will discover the topology between CPU/CUDA and RDMA devices automaticall
 (more device types are working in progress, feedbacks are welcome when the automatic discovery mechanism is not accurate),
 and it will install `Transport` automatically based on the topology.
 
+#### Disabling protocols on multi-protocol segments
+
+With `ENABLE_MULTI_PROTOCOL=ON`, the classic Transfer Engine reads
+`MC_DISABLE_HIP`, `MC_DISABLE_HYLINK`, `MC_DISABLE_MACA`, and `MC_DISABLE_MUSA`
+once when the process first initializes `GlobalConfig`. Set them before
+starting the process. Later environment changes have no effect.
+
+Each switch applies to segments that advertise multiple protocols.
+
+- `1`, `true`, `yes`, `on`, or `enable` turns the disable switch on and excludes the protocol.
+- `0`, `false`, `no`, `off`, or `disable` leaves the protocol at its normal priority (default).
+
+Words are case-insensitive. Invalid values produce a warning at initialization
+and keep the default.
+
+For example, with `MC_DISABLE_HIP=1` on a local `rdma,hip` segment, automatic
+routing selects RDMA if it covers the target address. If only HIP covers that
+address, the request fails with `NotSupportedTransport`. Explicitly requesting
+a disabled protocol on a multi-protocol segment also fails. These switches
+leave single-protocol segments, transport installation and memory registration
+unchanged.
+
+**Compatibility change.** Older versions lowered a protocol's priority whenever
+its variable was present, even for `0`, and could still select it as a last
+resort. Check that an alternative protocol covers each required address before
+enabling a switch. The initiating process applies its own settings.
+
 #### TransferEngine::installTransport
 
 ```cpp

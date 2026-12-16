@@ -101,6 +101,11 @@ struct GlobalConfig {
     // via MC_RDMA_WORKER_IDLE_SPIN_US.
     uint64_t rdma_worker_idle_spin_us = 100000;
     bool metacache = true;
+    // Exclude device protocols only when routing multi-protocol segments.
+    bool disable_hip = false;
+    bool disable_hylink = false;
+    bool disable_maca = false;
+    bool disable_musa = false;
     // Periodically refresh Transfer Engine metadata-derived local caches. 0
     // disables the background poller and preserves the manual
     // syncSegmentCache() behavior. Currently refreshes cached remote segment

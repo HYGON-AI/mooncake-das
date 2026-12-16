@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <optional>
 #include <thread>
 #include <string>
 #include <utility>
@@ -574,6 +575,48 @@ TEST_F(EfaNicSelectionEnvTest, EmptyStringKeepsDefault) {
     loadGlobalConfig(config);
     EXPECT_EQ(config.efa_nic_selection, EfaNicSelection::LOCAL);
 }
+
+#ifdef ENABLE_MULTI_PROTOCOL
+TEST(DeviceProtocolConfigTest, ParsesDisableFlags) {
+    for (auto [name, field] :
+         {std::pair{"MC_DISABLE_HIP", &GlobalConfig::disable_hip},
+          std::pair{"MC_DISABLE_HYLINK", &GlobalConfig::disable_hylink},
+          std::pair{"MC_DISABLE_MACA", &GlobalConfig::disable_maca},
+          std::pair{"MC_DISABLE_MUSA", &GlobalConfig::disable_musa}}) {
+        SCOPED_TRACE(name);
+        std::optional<std::string> previous;
+        if (const char* value = std::getenv(name)) previous = value;
+        unsetenv(name);
+        GlobalConfig defaults;
+        loadGlobalConfig(defaults);
+        EXPECT_FALSE(defaults.*field);
+        for (const char* value : {"1", "TRUE", "yes", "on", "enable"}) {
+            EXPECT_EQ(setenv(name, value, 1), 0);
+            GlobalConfig config;
+            loadGlobalConfig(config);
+            EXPECT_TRUE(config.*field) << value;
+        }
+        for (const char* value : {"0", "False", "no", "off", "disable"}) {
+            EXPECT_EQ(setenv(name, value, 1), 0);
+            GlobalConfig config;
+            config.*field = true;
+            loadGlobalConfig(config);
+            EXPECT_FALSE(config.*field) << value;
+        }
+        for (const char* value : {"", "invalid"}) {
+            EXPECT_EQ(setenv(name, value, 1), 0);
+            GlobalConfig config;
+            loadGlobalConfig(config);
+            EXPECT_FALSE(config.*field) << value;
+        }
+        if (previous) {
+            setenv(name, previous->c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+}
+#endif
 
 class HipKfdPinFixEnvTest : public ::testing::Test {
    protected:
