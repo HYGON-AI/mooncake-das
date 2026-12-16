@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <optional>
 #include <thread>
 #include <string>
 #include <utility>
@@ -574,6 +575,27 @@ TEST_F(EfaNicSelectionEnvTest, EmptyStringKeepsDefault) {
     loadGlobalConfig(config);
     EXPECT_EQ(config.efa_nic_selection, EfaNicSelection::LOCAL);
 }
+
+#ifdef ENABLE_MULTI_PROTOCOL
+TEST(HipConfigTest, ParsesDisableHip) {
+    constexpr auto name = "MC_DISABLE_HIP";
+    std::optional<std::string> previous;
+    if (const char* value = std::getenv(name)) previous = value;
+    const std::pair<const char*, bool> cases[] = {
+        {nullptr, false}, {"1", true}, {"0", false}, {"false", false}};
+    for (const auto& [value, expected] : cases) {
+        EXPECT_EQ(value ? setenv(name, value, 1) : unsetenv(name), 0);
+        GlobalConfig config;
+        if (value) config.disable_hip = !expected;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.disable_hip, expected) << (value ? value : "unset");
+    }
+    if (previous)
+        setenv(name, previous->c_str(), 1);
+    else
+        unsetenv(name);
+}
+#endif
 
 class HipKfdPinFixEnvTest : public ::testing::Test {
    protected:
