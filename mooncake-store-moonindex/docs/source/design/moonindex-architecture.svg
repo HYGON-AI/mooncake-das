@@ -1,0 +1,305 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+viewBox="0 0 1260 630" role="img" aria-labelledby="title desc">
+<title id="title">MoonIndex 集群架构</title>
+<desc id="desc">
+Mooncake Client 从 etcd 获取地址后直连所选 Server。
+各 Server 向 etcd 注册并参与选举。图中 Server 1 当选 GC Leader。
+每台 Server 的读线程池聚合桶热度并定期写回数据库。
+写线程池默认由两条独立通道并发分配，GC 定期扫描桶状态，按容量触发回收。
+</desc>
+<style>
+text {
+  font: 600 20px "PingFang SC", "Microsoft YaHei", sans-serif;
+  text-anchor: middle;
+  fill: #234354;
+}
+rect { stroke-width: 1.4 }
+.panel { fill: #f6f9fb; stroke: #abc1cd }
+.read { fill: #e2efff; stroke: #94bcf4 }
+.write { fill: #ddf6ec; stroke: #85cfb0 }
+.db { fill: #fff3ce; stroke: #e4ac37 }
+.group {
+  fill: none;
+  stroke: #a5b9c6;
+  stroke-width: 2;
+  stroke-dasharray: 9 6;
+}
+.blue { fill: #18579c }
+.green { fill: #08724e }
+.leader { fill: #f4efff; stroke: #7047b2; stroke-width: 3 }
+.badge { fill: #6742a0 }
+.tag { fill: white; font-size: 18px }
+.etcd { fill: #f6f2fe; stroke: #aa91d5 }
+.purple { fill: #64469a }
+.bold { font-size: 22px; font-weight: 700 }
+.small { font-size: 18px }
+.detail { font-size: 17px; font-weight: 500 }
+.count { font-size: 16px; font-weight: 500 }
+.lane { fill: #fafffc; stroke: #95d5b8 }
+</style>
+<defs>
+<marker id="get" markerWidth="10" markerHeight="10"
+refX="9" refY="5" orient="auto-start-reverse"
+markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#2365ad"/>
+</marker>
+<marker id="put" markerWidth="10" markerHeight="10"
+refX="9" refY="5" orient="auto-start-reverse"
+markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#08784e"/>
+</marker>
+<marker id="io" markerWidth="10" markerHeight="10"
+refX="9" refY="5" orient="auto-start-reverse"
+markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#35495d"/>
+</marker>
+<marker id="gc" markerWidth="10" markerHeight="10"
+refX="9" refY="5" orient="auto-start-reverse"
+markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#6849a5"/>
+</marker>
+</defs>
+<rect width="1260" height="630" fill="white"/>
+<rect x="15" y="12" width="1230" height="116"
+ rx="10" class="panel"/>
+<text x="126" y="52" class="bold">
+SGlang
+</text>
+<text x="643" y="52" class="bold">
+Mooncake Client
+</text>
+<text x="1153" y="52" class="bold">
+统一 Buffer
+</text>
+<text x="115" y="104" class="purple">
+① 获取服务列表
+</text>
+<rect x="238" y="69" width="399" height="45"
+ rx="10" class="read"/>
+<text x="437" y="98" class="blue">
+Get / Exist  ·  任一健康 Server
+</text>
+<rect x="654" y="69" width="414" height="45"
+ rx="10" class="write"/>
+<text x="861" y="98" class="green">
+Begin / Commit  ·  Hash(batch_id)
+</text>
+<path d="M115 129V238" fill="none" stroke="#6849a5"
+stroke-width="2.6" marker-end="url(#gc)"
+stroke-dasharray="7 5"
+/>
+<rect x="15" y="239" width="200" height="89"
+ rx="10" class="etcd"/>
+<text x="115" y="275" class="purple bold">
+etcd
+</text>
+<text x="115" y="307" class="purple small">
+服务发现 · 选举
+</text>
+<path d="M230 430H115V329" fill="none" stroke="#6849a5"
+stroke-width="2.6" marker-end="url(#gc)"
+stroke-dasharray="7 5"
+/>
+<text x="115" y="461" class="purple">
+各 Server 注册
+</text>
+<text x="115" y="486" class="purple">
+并参与 GC 选举
+</text>
+<path d="M1153 130V548" fill="none" stroke="#35495d"
+stroke-width="5" marker-end="url(#io)"
+marker-start="url(#io)"
+/>
+<text x="1199" y="269">
+直连
+</text>
+<text x="1199" y="299">
+文件
+</text>
+<text x="1199" y="329">
+I/O
+</text>
+<rect x="231" y="214" width="850" height="278"
+ rx="10" class="group"/>
+<text x="514" y="180">
+② 直连所选 Server
+</text>
+<text x="797" y="180" class="small">
+每批只选一台
+</text>
+<rect x="243" y="227" width="270" height="252"
+ rx="10" class="leader"/>
+<text x="308" y="263" class="bold">
+Server 1
+</text>
+<rect x="368" y="237" width="134" height="36"
+ rx="10" class="badge"/>
+<text x="435" y="262" class="tag">
+GC Leader
+</text>
+<rect x="253" y="281" width="250" height="70"
+ rx="10" class="read"/>
+<text x="378" y="309" class="blue">
+读线程池 · 批量查库
+</text>
+<text x="378" y="336" class="blue detail">
+聚合桶热度 · 定期写回
+</text>
+<rect x="253" y="360" width="250" height="108"
+ rx="10" class="write"/>
+<text x="378" y="389" class="green">
+写线程池 · 并发分配
+</text>
+<rect x="262" y="399" width="112" height="60"
+ rx="10" class="lane"/>
+<text x="318" y="423" class="green small">
+Lane 1
+</text>
+<text x="318" y="447" class="green count">
+激活1 · 预建2
+</text>
+<rect x="382" y="399" width="112" height="60"
+ rx="10" class="lane"/>
+<text x="438" y="423" class="green small">
+Lane 2
+</text>
+<text x="438" y="447" class="green count">
+激活1 · 预建2
+</text>
+<path d="M351 129V226" fill="none" stroke="#2365ad"
+stroke-width="2.6" marker-end="url(#get)"
+stroke-dasharray="7 5"
+/>
+<path d="M351 480V549" fill="none" stroke="#2365ad"
+stroke-width="2.6" marker-end="url(#get)"
+stroke-dasharray="7 5"
+/>
+<path d="M405 129V226" fill="none" stroke="#08784e"
+stroke-width="2.6" marker-end="url(#put)"
+/>
+<path d="M405 480V549" fill="none" stroke="#08784e"
+stroke-width="2.6" marker-end="url(#put)"
+/>
+<rect x="521" y="227" width="270" height="252"
+ rx="10" class="panel"/>
+<text x="656" y="263" class="bold">
+Server 2
+</text>
+<rect x="531" y="281" width="250" height="70"
+ rx="10" class="read"/>
+<text x="656" y="309" class="blue">
+读线程池 · 批量查库
+</text>
+<text x="656" y="336" class="blue detail">
+聚合桶热度 · 定期写回
+</text>
+<rect x="531" y="360" width="250" height="108"
+ rx="10" class="write"/>
+<text x="656" y="389" class="green">
+写线程池 · 并发分配
+</text>
+<rect x="540" y="399" width="112" height="60"
+ rx="10" class="lane"/>
+<text x="596" y="423" class="green small">
+Lane 1
+</text>
+<text x="596" y="447" class="green count">
+激活1 · 预建2
+</text>
+<rect x="660" y="399" width="112" height="60"
+ rx="10" class="lane"/>
+<text x="716" y="423" class="green small">
+Lane 2
+</text>
+<text x="716" y="447" class="green count">
+激活1 · 预建2
+</text>
+<path d="M629 129V226" fill="none" stroke="#2365ad"
+stroke-width="2.6" marker-end="url(#get)"
+stroke-dasharray="7 5"
+/>
+<path d="M629 480V549" fill="none" stroke="#2365ad"
+stroke-width="2.6" marker-end="url(#get)"
+stroke-dasharray="7 5"
+/>
+<path d="M683 129V226" fill="none" stroke="#08784e"
+stroke-width="2.6" marker-end="url(#put)"
+/>
+<path d="M683 480V549" fill="none" stroke="#08784e"
+stroke-width="2.6" marker-end="url(#put)"
+/>
+<rect x="799" y="227" width="270" height="252"
+ rx="10" class="panel"/>
+<text x="934" y="263" class="bold">
+Server N
+</text>
+<rect x="809" y="281" width="250" height="70"
+ rx="10" class="read"/>
+<text x="934" y="309" class="blue">
+读线程池 · 批量查库
+</text>
+<text x="934" y="336" class="blue detail">
+聚合桶热度 · 定期写回
+</text>
+<rect x="809" y="360" width="250" height="108"
+ rx="10" class="write"/>
+<text x="934" y="389" class="green">
+写线程池 · 并发分配
+</text>
+<rect x="818" y="399" width="112" height="60"
+ rx="10" class="lane"/>
+<text x="874" y="423" class="green small">
+Lane 1
+</text>
+<text x="874" y="447" class="green count">
+激活1 · 预建2
+</text>
+<rect x="938" y="399" width="112" height="60"
+ rx="10" class="lane"/>
+<text x="994" y="423" class="green small">
+Lane 2
+</text>
+<text x="994" y="447" class="green count">
+激活1 · 预建2
+</text>
+<path d="M907 129V226" fill="none" stroke="#2365ad"
+stroke-width="2.6" marker-end="url(#get)"
+stroke-dasharray="7 5"
+/>
+<path d="M907 480V549" fill="none" stroke="#2365ad"
+stroke-width="2.6" marker-end="url(#get)"
+stroke-dasharray="7 5"
+/>
+<path d="M961 129V226" fill="none" stroke="#08784e"
+stroke-width="2.6" marker-end="url(#put)"
+/>
+<path d="M961 480V549" fill="none" stroke="#08784e"
+stroke-width="2.6" marker-end="url(#put)"
+/>
+<path d="M271 480V549" fill="none" stroke="#6849a5"
+stroke-width="2.6" marker-end="url(#gc)"
+stroke-dasharray="7 5"
+/>
+<text x="144" y="533" class="purple small">
+定期扫描 · 高水位时淘汰
+</text>
+<text x="517" y="528" class="small">
+查询 / 预留 / 发布
+</text>
+<text x="796" y="528" class="small">
+定期写回桶热度
+</text>
+<rect x="15" y="550" width="1066" height="65"
+ rx="10" class="db"/>
+<text x="548" y="590">
+TiKV 或 FDB　·　对象索引、预留记录、桶状态与最近访问时间
+</text>
+<rect x="1094" y="550" width="151" height="65"
+ rx="10" class="db"/>
+<text x="1169" y="578" class="bold">
+ParaStor
+</text>
+<text x="1169" y="603" class="small">
+Bucket 文件
+</text>
+</svg>
