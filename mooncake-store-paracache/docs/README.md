@@ -1,0 +1,2 @@
+# Mooncake Store ParaCache documents
+
