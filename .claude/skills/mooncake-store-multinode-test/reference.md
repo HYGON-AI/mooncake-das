@@ -1,39 +1,41 @@
 # mooncake-store-multinode-test reference
 
-Condensed restatement of `mooncake-store/tests/e2e/multinode_test/README.md` for agent use.
-If they disagree, the repo README wins.
+Condensed restatement of the toolkit docs for agent use.
 
-## 1. Layout
+## 1. Layout (installed package)
 
 ```
-mooncake-store/tests/e2e/multinode_test/
-├── driver/mcs_ctl.py        # only entry point
+mooncake_store_multinode_test/
+├── driver/mcs_ctl.py        # only entry point (console script: mcs-ctl)
 ├── runtime/
 │   ├── env.sh               # idempotent environment probe
+│   ├── env.py               # prints env.sh so a shell can `. <(python3 -m ...env)`
 │   ├── holder.py            # segment provider; SIGTERM = graceful unmount
 │   └── metrics_sampler.py   # master /metrics + RSS sampler
-├── conf/nodes.conf           # inventory template (ten placeholder nodes)
-├── cases/                    # three directions, FT/ST/RT + per-directory number
-│   ├── functional/           # store contract, no pressure
-│   ├── stress/               # concurrency / capacity / scale
-│   └── reliability/          # unmount / disconnect / restart / failover
-└── presets/*.preset          # gates + parameter overrides
+├── bench/store_kv_bench.py  # load engine
+├── data/
+│   ├── conf/nodes.conf.template   # inventory template (ten placeholder nodes)
+│   ├── cases/               # three directions, FT/ST/RT + per-directory number
+│   │   ├── functional/      # store contract, no pressure
+│   │   ├── stress/          # concurrency / capacity / scale
+│   │   └── reliability/     # unmount / disconnect / restart / failover
+│   └── presets/*.preset     # gates + parameter overrides
+└── skill/                   # this reference and SKILL.md (copied in at build time)
 ```
 
-Paths are derived from the conf location: suite dir = parent of `conf/`, repo root = nearest
-ancestor containing `mooncake-store/benchmarks`, load engine =
-`<repo>/mooncake-store/benchmarks/store_kv_bench.py`. The layout is validated on every start.
+Nodes run modules from the installed package (`python3 -m mooncake_store_multinode_test...`); the
+runner host runs the copied package the same way and needs no installed package. No repo checkout is
+required on any node.
 
 ## 2. Node inventory and `conf ensure`
 
-There are no tiers. `conf ensure` writes exactly one file, `conf/nodes.conf`, with the machines
-in the order given:
+There are no tiers. `conf ensure` writes exactly one file,
+`~/.config/mooncake/multinode_test/nodes.conf`, with the machines in the order given:
 
 ```bash
-mcs_ctl.py conf ensure \
+python3 -m mooncake_store_multinode_test conf ensure \
   --nodes 10.0.0.1,10.0.0.2,10.0.0.3 \
-  --container mooncake_multinode_test \
-  --repo /workspace/mooncake-das
+  --container mooncake_test_ctr
 ```
 
 - `node1` is the first address, `node2` the second, and so on.
@@ -43,10 +45,9 @@ mcs_ctl.py conf ensure \
 - `conf list` shows the node mapping.
 
 For a custom connection shape (scheduler access, several containers on one machine, custom ssh
-aliases), edit `<suite>/conf/nodes.conf` in the shipped shape, or point `--nodes-file` at another
-file. The shipped file lists ten placeholder nodes to show that the inventory is not fixed; a case
-only needs the aliases it declares. `conf ensure` overwrites it in place, so restore the template
-before committing: `git checkout -- <suite>/conf/nodes.conf`.
+aliases), edit `~/.config/mooncake/multinode_test/nodes.conf` in the shipped shape, or point
+`--nodes-file` at another file. The shipped template lists ten placeholder nodes to show that the
+inventory is not fixed; a case only needs the aliases it declares.
 
 ## 3. conf schema
 
@@ -54,8 +55,8 @@ before committing: `git checkout -- <suite>/conf/nodes.conf`.
 [env]
 access    = ssh             # ssh | exec
 python    = python3
-container = mooncake_multinode_test   # example name; use your own container
-repo      = /workspace/mooncake-das  # default for every node
+container = mooncake_test_ctr   # example name; use your own container
+repo      = /  # default for every node
 
 [node1 10.0.0.1]
 container = -               # "-" inherits the [env] default
@@ -80,7 +81,7 @@ For a scheduler cluster, `access = exec` plus an `exec_cmd` template with
 
 ```ini
 [case]
-id       = FT001_put_get_verify
+id       = FT001_put_get_verify_zcopy
 title    = ...
 nodes    = node1,node2,node3  ; aliases this case needs; missing ones = SKIP
 gates    = smoke, release    ; gate markers (selection only)
@@ -123,8 +124,8 @@ numbers are labels; `type` carries the semantics (see `cases/CHECKS.md` in the s
 capacity, otherwise the master reports `insufficient space`.
 
 `io_api = plain` accepts any `value_size`; `zcopy` requires it to be a multiple of 64B. Values
-below 64B (and any unaligned size) therefore use `plain`; `FT004_small_value_64b` exercises the 64B zcopy
-boundary and `ST002_object_count_ceiling` uses 64B `plain` for its metadata-scale fill.
+below 64B (and any unaligned size) therefore use `plain`; `FT005_small_value_64b_zcopy` exercises the 64B zcopy
+boundary and `ST003_object_count_ceiling` uses 64B `plain` for its metadata-scale fill.
 
 A case is self-contained by design: its nodes, process layout, fault targets and checks all live
 in the same file. The file stem must equal `[case] id`, the id must match
@@ -172,17 +173,21 @@ without a preset.
 ## 7. CLI
 
 ```bash
-mcs_ctl.py conf list
-mcs_ctl.py conf ensure --nodes ip1,ip2,... --container NAME --repo /workspace/mooncake-das
-mcs_ctl.py check [--nodes-file PATH]
-mcs_ctl.py cases list
-mcs_ctl.py run [--nodes-file PATH] [--preset NAME] [--cases IDS] [--gate G]
-               [--duration N] [--run-id ID]
-               [--segment-size 4GiB] [--dry-run] [--detach] [--lang zh|en]
-mcs_ctl.py report [run_id] [--lang zh|en]
+mcs-ctl conf list
+mcs-ctl conf ensure --nodes ip1,ip2,... --container NAME
+mcs-ctl check [--nodes-file PATH]
+mcs-ctl cases list
+mcs-ctl run [--nodes-file PATH] [--preset NAME] [--cases IDS] [--gate G]
+            [--duration N] [--run-id ID]
+            [--segment-size 4GiB] [--dry-run] [--detach] [--lang zh|en]
+mcs-ctl report [run_id] [--lang zh|en]
 ```
 
-`--nodes-file` is optional and defaults to `<suite>/conf/nodes.conf`. There is no tier inference:
+`mcs-ctl` is the console script installed with the wheel; on the runner host the equivalent module
+form is `python3 -m mooncake_store_multinode_test <cmd>` (the host uses the copied package directory
+on `PYTHONPATH`).
+
+`--nodes-file` is optional and defaults to `~/.config/mooncake/multinode_test/nodes.conf`. There is no tier inference:
 the driver always uses that one inventory. Cases whose declared nodes are missing are `SKIP`ped
 individually; a gate may therefore mix layouts without refusing to run.
 
@@ -191,7 +196,7 @@ cases (incomplete), `5` environment check failed, `6` master failed to start.
 
 ## 8. Artifacts
 
-On the driver machine, default `<repo-parent>/mcs_run_result/<run_id>/`:
+On the driver machine, default `~/.local/share/mooncake/multinode_test/runs/<run_id>/`:
 
 ```
 driver.log

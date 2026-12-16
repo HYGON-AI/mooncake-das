@@ -1,4 +1,4 @@
-# ST001_concurrency_ladder Multi-node concurrency scaling and latency
+# ST001_concurrency_ladder_zcopy Multi-node concurrency scaling and latency
 # SFMEA: S-10 (S-01 is Master RPC saturation; the two have swapped contents)
 #
 # Scope note: this case varies the lane count on ONE fixed topology; it does not
@@ -11,11 +11,12 @@
 #   constant under pure queueing, and only explodes with lock/resource contention.
 
 [case]
-id       = ST001_concurrency_ladder
+id       = ST001_concurrency_ladder_zcopy
 title    = Multi-node concurrency scaling and latency
 description = 1/8/32-lane ladder on one three-node topology: concurrency must buy throughput and normalized p99 per lane must stay flat.
 nodes    = node1,node2,node3
 gates    = smoke, release
+tags     = data-io
 engine   = store_kv_bench
 scenario = mixed_rw
 

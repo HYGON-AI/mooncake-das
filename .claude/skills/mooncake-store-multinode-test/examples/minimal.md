@@ -5,32 +5,31 @@ selection.
 
 ## 0. User request
 
-> I have 10.0.0.1 / 10.0.0.2 / 10.0.0.3, container `mooncake_multinode_test`,
-> repo `/workspace/mooncake-das` inside each container. Run smoke and give me the report.
+> I have 10.0.0.1 / 10.0.0.2 / 10.0.0.3, container `mooncake_test_ctr`,
+> (toolkit installed in the container). Run smoke and give me the report.
 
 ## 1. Generate the node inventory
 
 ```bash
-python3 <suite>/driver/mcs_ctl.py conf ensure \
+python3 -m mooncake_store_multinode_test conf ensure \
   --nodes 10.0.0.1,10.0.0.2,10.0.0.3 \
-  --container mooncake_multinode_test \
-  --repo /workspace/mooncake-das
+  --container mooncake_test_ctr
 ```
 
 ```text
-conf ensure: 3 machine(s), container=mooncake_multinode_test, repo=/workspace/mooncake-das
+conf ensure: 3 machine(s), container=mooncake_test_ctr, repo=/
   wrote   nodes.conf
 nodes  : node1=10.0.0.1, node2=10.0.0.2, node3=10.0.0.3
 ```
 
-`conf/` now contains the generated `nodes.conf`:
+`~/.config/mooncake/multinode_test/` now contains the generated `nodes.conf`:
 
 ```ini
 [env]
 access    = ssh
 python    = python3
-container = mooncake_multinode_test
-repo      = /workspace/mooncake-das
+container = mooncake_test_ctr
+repo      = /
 
 [node1 10.0.0.1]
 container = -
@@ -48,17 +47,17 @@ repo      = -
 ## 2. Inspect the inventory
 
 ```bash
-python3 <suite>/driver/mcs_ctl.py conf list
+python3 -m mooncake_store_multinode_test conf list
 ```
 
 ```text
 NODE    ADDRESS           CONTAINER               REPO
-node1   10.0.0.1        mooncake_multinode_test  /workspace/mooncake-das
-node2   10.0.0.2        mooncake_multinode_test  /workspace/mooncake-das
-node3   10.0.0.3        mooncake_multinode_test  /workspace/mooncake-das
+node1   10.0.0.1        mooncake_test_ctr        /
+node2   10.0.0.2        mooncake_test_ctr        /
+node3   10.0.0.3        mooncake_test_ctr        /
 ```
 
-Each case owns its process layout. For example `ST002_object_count_ceiling` declares:
+Each case owns its process layout. For example `ST003_object_count_ceiling` declares:
 
 ```ini
 [case]
@@ -78,7 +77,7 @@ segment = 8GiB
 ## 3. Check
 
 ```bash
-python3 <suite>/driver/mcs_ctl.py check
+python3 -m mooncake_store_multinode_test check
 ```
 
 ```text
@@ -91,22 +90,22 @@ checking 3 machine(s) (access=ssh)
   versions consistent: 0.3.14
 
   case layouts:
-  OK   FT001_put_get_verify  1 master(10.0.0.1:5001) / 2 holder(s) (128GiB) / 3 client(s)
-  OK   ST002_object_count_ceiling   1 master(10.0.0.1:5001) / 4 holder(s) (32GiB) / 4 client(s)
+  OK   FT001_put_get_verify_zcopy  1 master(10.0.0.1:5001) / 2 holder(s) (128GiB) / 3 client(s)
+  OK   ST003_object_count_ceiling   1 master(10.0.0.1:5001) / 4 holder(s) (32GiB) / 4 client(s)
   ...
 ```
 
 ## 4. Dry-run the gate
 
 ```bash
-python3 <suite>/driver/mcs_ctl.py run --preset smoke --dry-run
+python3 -m mooncake_store_multinode_test run --preset smoke --dry-run
 ```
 
 ```text
 nodes  : nodes (3 machine(s) / 3 container(s))  access=ssh
-cases  : FT001_put_get_verify, FT002_put_remove_verify, FT004_small_value_64b, ST001_concurrency_ladder (4)
+cases  : FT001_put_get_verify_zcopy, FT003_put_remove_verify, FT005_small_value_64b_zcopy, ST001_concurrency_ladder_zcopy (4)
 
-  FT001_put_get_verify  Write, read back, verify payload
+  FT001_put_get_verify_zcopy  Write, read back, verify payload
     nodes: node1, node2, node3
     - master     master   10.0.0.1:5001
     - holder-a   holder   10.0.0.2:17800          segment=64GiB
@@ -122,27 +121,27 @@ cases  : FT001_put_get_verify, FT002_put_remove_verify, FT004_small_value_64b, S
 ## 5. Run it
 
 ```bash
-python3 <suite>/driver/mcs_ctl.py run --preset smoke --run-id smoke-20261210
+python3 -m mooncake_store_multinode_test run --preset smoke --run-id smoke-20261210
 ```
 
 The driver rebuilds the cluster from each case's `[proc]` sections before every round. The output ends with:
 
 ```text
-  PASS FT001_put_get_verify
-  PASS FT002_put_remove_verify
-  PASS FT004_small_value_64b
-  PASS ST001_concurrency_ladder
+  PASS FT001_put_get_verify_zcopy
+  PASS FT003_put_remove_verify
+  PASS FT005_small_value_64b_zcopy
+  PASS ST001_concurrency_ladder_zcopy
 
-summary -> <repo-parent>/mcs_run_result/smoke-20261210/summary.json
-report  -> <repo-parent>/mcs_run_result/smoke-20261210/report.md
+summary -> ~/.local/share/mooncake/multinode_test/runs/smoke-20261210/summary.json
+report  -> ~/.local/share/mooncake/multinode_test/runs/smoke-20261210/report.md
 ```
 
 ## 6. Fetch the report
 
 ```bash
-scp host:<repo-parent>/mcs_run_result/smoke-20261210/report.md \
-    host:<repo-parent>/mcs_run_result/smoke-20261210/summary.json \
-    host:<repo-parent>/mcs_run_result/smoke-20261210/plan.json \
+scp host:~/.local/share/mooncake/multinode_test/runs/smoke-20261210/report.md \
+    host:~/.local/share/mooncake/multinode_test/runs/smoke-20261210/summary.json \
+    host:~/.local/share/mooncake/multinode_test/runs/smoke-20261210/plan.json \
     ./mcs_run_result/smoke-20261210/
 ```
 
@@ -153,19 +152,19 @@ Answer with `通过 n / 失败 m / 跳过 k`, the failures with numbers, and the
 With only two nodes:
 
 ```bash
-python3 <suite>/driver/mcs_ctl.py conf ensure \
+python3 -m mooncake_store_multinode_test conf ensure \
   --nodes 10.0.0.1,10.0.0.2 \
-  --container mooncake_multinode_test --repo /workspace/mooncake-das
-python3 <suite>/driver/mcs_ctl.py run --preset smoke --dry-run
+  --container mooncake_test_ctr
+python3 -m mooncake_store_multinode_test run --preset smoke --dry-run
 ```
 
 ```text
 nodes  : nodes (2 machine(s) / 2 container(s))  access=ssh
 cases  :  (0)
-         SKIP FT001_put_get_verify: needs node3; nodes.conf has node1, node2
-         SKIP FT002_put_remove_verify: needs node3; nodes.conf has node1, node2
-         SKIP FT004_small_value_64b: needs node3; nodes.conf has node1, node2
-         SKIP ST001_concurrency_ladder: needs node3; nodes.conf has node1, node2
+         SKIP FT001_put_get_verify_zcopy: needs node3; nodes.conf has node1, node2
+         SKIP FT003_put_remove_verify: needs node3; nodes.conf has node1, node2
+         SKIP FT005_small_value_64b_zcopy: needs node3; nodes.conf has node1, node2
+         SKIP ST001_concurrency_ladder_zcopy: needs node3; nodes.conf has node1, node2
 ```
 
 Every current gate case is calibrated on three nodes. Do not improvise a smaller layout; tell the

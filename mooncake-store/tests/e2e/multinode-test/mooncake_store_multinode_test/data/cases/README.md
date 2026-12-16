@@ -4,36 +4,42 @@ Cases are grouped into three directions, and each case belongs to exactly one:
 
 | Directory | Meaning | Current coverage |
 |---|---|---|
-| `functional/` | Basic functionality: the store contract itself, no pressure | write/read, remove, absent-key semantics, 64B boundary, cross-node visibility, chained metadata |
-| `stress/` | Stress: the system is healthy and pushed along one dimension | concurrency ladder, object-count ceiling and eviction; planned byte-watermark and 80M-key cases |
-| `reliability/` | Reliability: the system is interrupted while serving | holder graceful unmount, client disconnect; planned client freeze, master restart/freeze, failover |
+| `function/` | Basic functionality: the store contract itself, no pressure | write/read (zcopy + plain), remove, absent-key semantics, 64B boundary (zcopy + plain), cross-node visibility (zcopy + plain), chained metadata |
+| `stress/` | Stress: the system is healthy and pushed along one dimension | concurrency ladder (zcopy + plain), object-count ceiling and eviction; planned byte-watermark, 80M-key and the rest of the 44-case plan |
+| `reliability/` | Reliability: the system is interrupted while serving | holder graceful unmount, client disconnect; planned client freeze, master restart/freeze, failover, HA, network, scale |
 
-A functional case is a prerequisite rather than a stress test: if write/read is wrong, throughput from
+A function case is a prerequisite rather than a stress test: if write/read is wrong, throughput from
 `stress/` and "no data loss" from `reliability/` mean nothing.
 
 ## Naming rules
 
-`<PREFIX><NNN>_<lower_snake_case_name>`, for example `ST001_concurrency_ladder`.
+`<PREFIX><NNN>_<lower_snake_case_name>`, for example `ST001_concurrency_ladder_zcopy`.
 
-- The prefix is fixed by the directory: `FT` for `functional/`, `ST` for `stress/`, `RT` for
+- The prefix is fixed by the directory: `FT` for `function/`, `ST` for `stress/`, `RT` for
   `reliability/`.
 - `NNN` is a **per-directory** sequence starting at `001`. It is never reused: deleted numbers
   stay gaps so historical reports keep lining up.
 - The name says what is tested, not just the scenario keyword: `RT001_holder_graceful_unmount`,
-  `FT002_put_remove_verify`.
-- The file stem must equal `[case] id`: `FT001_put_get_verify.case` contains
-  `id = FT001_put_get_verify`. The driver fails at load time otherwise.
+  `FT003_put_remove_verify`.
+- When a case must cover both client IO APIs, split it into `_zcopy` and `_plain` variants
+  (e.g. `FT001_put_get_verify_zcopy` / `FT002_put_get_verify_plain`). Only data-plane-sensitive
+  cases are split; metadata operations are plain-only, and other cases use a single API.
+- The file stem must equal `[case] id`: `FT001_put_get_verify_zcopy.case` contains
+  `id = FT001_put_get_verify_zcopy`. The driver fails at load time otherwise.
 - IDs are globally unique; duplicates are a load-time error.
 
-Current allocation:
+Current allocation (10 landed + planned; the full 44-case plan lives in the coverage plan document):
 
 | Range | Directory | Cases |
 |---|---|---|
-| `FT001..FT006` | `functional/` | put/get verify, put/remove verify, absent-key semantics, 64B value, cross-node visibility, put→exist→get chain |
-| `ST001..ST002` | `stress/` | concurrency ladder, object-count ceiling |
-| `RT001..RT002` | `reliability/` | holder graceful unmount, client disconnect |
-| `ST003..ST004` (planned) | `stress/` | byte-watermark eviction, 80M-key scale |
-| `RT003..RT006` (planned) | `reliability/` | client freeze, master restart, master freeze, master failover |
+| `FT001, FT003, FT004, FT005, FT007, FT009` | `function/` | landed: put/get verify (zcopy), put/remove verify, absent-key semantics, 64B value (zcopy), cross-node visibility (zcopy), put→exist→get chain |
+| `ST001, ST003` | `stress/` | landed: concurrency ladder (zcopy), object-count ceiling |
+| `RT001, RT002` | `reliability/` | landed: holder graceful unmount, client disconnect |
+| `FT002, FT006, FT008` (planned, plain) | `function/` | plain counterparts: put/get verify, 64B value, cross-node visibility |
+| `ST002` (planned, plain) | `stress/` | plain counterpart of the concurrency ladder |
+| `FT010..FT018` (planned) | `function/` | short read (zcopy/plain), lease TTL, multi-replica, GPU tensor, config boundary, allocation, keyspace, multi-tenancy |
+| `ST004..ST014` (planned) | `stress/` | byte-watermark, 80M-key, oversize evict, offload, quota/refcount, eviction order, session liveness, singleflight, KV-cache load, large topology, long soak |
+| `RT003..RT012` (planned) | `reliability/` | client freeze, master restart/freeze, failover, metadata accessor, network partition, scale, failover capacity, timeout spin, hf3fs cleanup |
 
 The old pre-reclassification ids are listed in the `Legacy ID map` section at the bottom.
 
@@ -44,7 +50,7 @@ them.
 
 ```ini
 [case]
-id    = ST001_concurrency_ladder
+id    = ST001_concurrency_ladder_zcopy
 nodes = node1,node2,node3
 
 [proc master]
@@ -142,6 +148,60 @@ Two rules that are easy to get wrong:
 
 The list actually selected each time is snapshotted to `<out>/<run_id>/plan.preset`, and skipped cases are written at the end as `# skip` comments.
 
+## Domain tags (tags)
+
+`tags` is a third orthogonal dimension, on top of the directory and the gate:
+
+| Dimension | Answers | Values |
+|---|---|---|
+| directory | *how hard / how it is interrupted* | function / stress / reliability |
+| gate | *when it runs* | smoke / release / nightly |
+| tags | *which Store capability it exercises* | the nine domains below |
+
+### Why tags
+
+1. **Coverage becomes countable.** Nine domains, one ledger each: a glance shows which capability is
+   untested, instead of only "how many cases ran".
+2. **Targeted regression.** When one domain breaks (say capacity accounting),
+   `--tag capacity-eviction` pulls every case that touches it, without remembering case ids.
+3. **Orthogonality keeps the filter honest.** Concurrency / scale / soak / network faults / timeouts
+   are *not* tags — they are *how hard* and *how* a case is run, already expressed by the directory
+   and the load design. Folding them into `tags` would blur "what capability" with "how it is
+   driven", and a `--tag` filter would then be neither complete nor precise.
+
+One case may carry several tags (a main tag plus cross-cutting ones). Select with
+`--tag data-io,liveness-fault` (comma-separated, intersection).
+
+### Three boundary rules (the easy ones to get wrong)
+
+1. **"Allocation" is ambiguous**: replica *placement* (AllocateReplicas) → `metadata`;
+   memory segment/slice *allocation* → `capacity-eviction`.
+2. **"Replica" spans two domains**: replica *consistency* → `data-protection`;
+   replica *adjustment* (rebuild / migrate / drop) → `elasticity`. A case may carry both.
+3. **"Quota" splits two ways**: quota *accounting* (refcount balance, reset on restart) →
+   `capacity-eviction`; quota *isolation between tenants* → `multi-tenancy`.
+
+### The nine domains and their cases
+
+> *Main tag* = the capability the case exists to verify; *auxiliary tag* = a cross-cutting
+> capability it also touches. The ten cases landed in `data/cases/` today are `FT001, FT003,
+> FT004, FT005, FT007, FT009`, `ST001, ST003`, `RT001, RT002`; the rest are planned.
+> ~~Struck~~ ids are kept-but-not-run (unit-test / environment-limited).
+
+| Tag | Contract under test | Cases (main; auxiliary) |
+|---|---|---|
+| `data-io` | put/get/remove/exist semantics, byte identity, cross-node visibility, value/absent-key boundaries, chained visibility; read-path errors (short read, timeout spin, GPU copy) | FT001..FT011, FT014, ST001, ST002, ST012, RT011 (~~FT014~~, ~~ST011~~); aux FT012, FT013, RT008 |
+| `data-protection` | lease/TTL + expiry, checksum (promote without loss, false lease), replica consistency | FT012, FT013; aux RT001, RT006 |
+| `metadata` | keyspace mapping/consistency/dedup, replica placement, accessor lifecycle, config parsing | FT016, FT017, ST013 (~~FT015~~, ~~RT007~~); aux ST005, FT018 |
+| `capacity-eviction` | memory allocation, eviction (trigger/watermark/order), quota/refcount conservation | ST003..ST006, ST008, ST014 (~~ST009~~); aux ST007, RT010 |
+| `tiered-storage` | SSD offload accounting (no loss, no resurrect, RemoveAll), DFS (hf3fs/bucket) cleanup | ST007 (~~RT012~~) |
+| `liveness-fault` | heartbeat/liveness misdetection, loss detection + TTL reclaim, holder/client/master fault, network loss | ST010, RT001..RT005, RT008; aux ST014, RT009 |
+| `ha` | OpLog, primary/backup failover consistency, snapshot, post-failover capacity/accounting | RT006, RT010 |
+| `elasticity` | scale out/in (rebalance), dynamic replicas (rebuild/migrate/drop) | RT009 |
+| `multi-tenancy` | tenant keyspace/metadata/quota isolation, tenant lifecycle | FT018 |
+
+Write `tags = liveness-fault, data-protection` in the `[case]` section (same slot as `gates`).
+
 ## Rounds (`[round-N]`)
 
 Every `[round-N]` section is one independent execution:
@@ -198,13 +258,13 @@ duration = 30s         ; SIGCONT is sent automatically when the time is up
 
 ## Adding a case
 
-1. Pick `functional/`, `stress/` or `reliability/`, then take the next number in that directory
-   (`FTnnn` / `STnnn` / `RTnnn`; run `mcs_ctl.py cases list` first to see the current maximum);
+1. Pick `function/`, `stress/` or `reliability/`, then take the next number in that directory
+   (`FTnnn` / `STnnn` / `RTnnn`; run `mcs-ctl cases list` first to see the current maximum);
 2. Copy an existing case and adapt `[case] [proc] [params] [round-N] [check-N]`;
 3. Name the file exactly `<id>.case`, write the same `id` in `[case]`, and keep the name
    `lower_snake_case`;
 4. Declare `nodes = ...` and make every `[proc] node` one of those aliases;
-5. `mcs_ctl.py cases list` to confirm it is visible, and `--dry-run` to confirm the layout and plan;
+5. `mcs-ctl cases list` to confirm it is visible, and `--dry-run` to confirm the layout and plan;
 6. Add `gates = release` if it should be part of the release gate;
 7. Pick check types and parameters from [`CHECKS.md`](CHECKS.md), not from memory.
 
@@ -215,13 +275,13 @@ reading an old `summary.json` or `report.md`:
 
 | Old ID | New ID | Directory |
 |---|---|---|
-| `TC-BASIC-01` | `FT001_put_get_verify` | `functional/` |
-| `TC-BASIC-02` | `FT002_put_remove_verify` | `functional/` |
-| `TC-BASIC-03` | `FT003_absent_key_semantics` | `functional/` |
-| `TC-BASIC-04` | `FT004_small_value_64b` | `functional/` |
-| `TC-BASIC-05` | `FT005_cross_node_visibility` | `functional/` |
-| `TC-BASIC-06` | `FT006_put_exist_get_chain` | `functional/` |
-| `TC-CONC-01` | `ST001_concurrency_ladder` | `stress/` |
-| `TC-META-01` | `ST002_object_count_ceiling` | `stress/` |
+| `TC-BASIC-01` | `FT001_put_get_verify_zcopy` | `function/` |
+| `TC-BASIC-02` | `FT003_put_remove_verify` | `function/` |
+| `TC-BASIC-03` | `FT004_absent_key_semantics` | `function/` |
+| `TC-BASIC-04` | `FT005_small_value_64b_zcopy` | `function/` |
+| `TC-BASIC-05` | `FT007_cross_node_visibility_zcopy` | `function/` |
+| `TC-BASIC-06` | `FT009_put_exist_get_chain` | `function/` |
+| `TC-CONC-01` | `ST001_concurrency_ladder_zcopy` | `stress/` |
+| `TC-META-01` | `ST003_object_count_ceiling` | `stress/` |
 | `TC-CLNT-01` | `RT001_holder_graceful_unmount` | `reliability/` |
 | `TC-CLNT-02` | `RT002_client_disconnect` | `reliability/` |

@@ -1,4 +1,4 @@
-# FT005_cross_node_visibility Cross-client, cross-node visibility of the same key
+# FT007_cross_node_visibility_zcopy Cross-client, cross-node visibility of the same key
 #
 # Goal: an object written by one process must be readable, byte for byte, by a
 # different process on a different machine. Every other case in the suite uses a
@@ -40,11 +40,12 @@
 # Cost: about 1.5 minutes at 4GiB segments (3.66GiB written + 3.66GiB read back).
 
 [case]
-id       = FT005_cross_node_visibility
+id       = FT007_cross_node_visibility_zcopy
 title    = Cross-client, cross-node visibility of the same key
 description = Two writers fill disjoint id ranges under one shared prefix; a third client on a holder-less machine reads the whole range and must return every payload intact.
 nodes    = node1,node2,node3
 gates    = release
+tags     = data-io
 keyspace = shared
 engine   = store_kv_bench
 scenario = shared_verify

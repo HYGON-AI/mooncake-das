@@ -1,6 +1,6 @@
-# FT006_put_exist_get_chain Write -> exists -> read back, chained on every key
+# FT009_put_exist_get_chain Write -> exists -> read back, chained on every key
 #
-# Goal: the chain that FT003_absent_key_semantics (mixed_metadata) never exercises. There, each
+# Goal: the chain that FT004_absent_key_semantics (mixed_metadata) never exercises. There, each
 # object id receives exactly one operation, so its presence model starts and stays
 # empty: every get hits a key that was never written and every remove deletes a
 # nonexistent key. This case builds the chain explicitly for every id:
@@ -13,7 +13,7 @@
 #
 # Remove is deliberately absent: a get takes a 10s read lease
 # (default_kv_lease_ttl=10000) and CheckRemovable rejects a remove inside that
-# window with -706 OBJECT_HAS_LEASE. Delete-after-write is covered by FT002_put_remove_verify
+# window with -706 OBJECT_HAS_LEASE. Delete-after-write is covered by FT003_put_remove_verify
 # (remove_perf), which performs no read first.
 #
 # Why three clients: three clients put 200k keys each into the shared store, so the chain is
@@ -22,11 +22,12 @@
 # Cost: about 1.5 minutes (600k puts + 600k exists + 600k gets in total).
 
 [case]
-id       = FT006_put_exist_get_chain
+id       = FT009_put_exist_get_chain
 title    = Write -> exists -> read back, chained on every key
 description = For every key: put, then exist must be 1, then get must return the exact payload; the chain mixed_metadata never builds.
 nodes    = node1,node2,node3
 gates    = release
+tags     = data-io
 engine   = store_kv_bench
 scenario = metadata_chain
 
@@ -57,7 +58,7 @@ node   = node3
 listen = node3:17813
 
 [params]
-io_api     = zcopy
+io_api     = plain
 value_size = 65536
 nr_objects = 200000
 

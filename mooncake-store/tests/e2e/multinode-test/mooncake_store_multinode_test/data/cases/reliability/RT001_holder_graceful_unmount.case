@@ -24,6 +24,7 @@ title    = Graceful unmount of a segment provider during read/write
 description = SIGTERM a holder mid read/write: the segment must unmount gracefully, capacity must drop by exactly one segment, and surviving clients must keep serving.
 nodes    = node1,node2,node3
 gates    = release
+tags     = liveness-fault, data-protection
 engine   = store_kv_bench
 scenario = mixed_rw
 

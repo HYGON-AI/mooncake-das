@@ -1,11 +1,11 @@
-# FT004_small_value_64b Smallest legal value (64B) written and read back
+# FT005_small_value_64b_zcopy Smallest legal value (64B) written and read back
 #
-# Goal: the lower boundary of the value size. FT001_put_get_verify runs 64KiB objects; the store also
+# Goal: the lower boundary of the value size. FT001_put_get_verify_zcopy runs 64KiB objects; the store also
 # has to be correct when the value is as small as the alignment rule allows (64B, the allocator's
 # minimum slice), where the per-object metadata dominates and a size mix-up shows up as a wrong
 # length or a truncated payload.
 #
-# How it is judged: same contract as FT001_put_get_verify -- strict write (a failed put aborts the
+# How it is judged: same contract as FT001_put_get_verify_zcopy -- strict write (a failed put aborts the
 # phase), then a sequential read that compares every payload with the bytes regenerated from
 # the object id. A short read or a mismatched payload makes the bench exit 20, a miss becomes
 # an error code, so `zero_error` fails.
@@ -14,20 +14,21 @@
 # object count, not the bytes, is what makes this meaningful -- it pushes 600k keys through
 # allocation and metadata lookup in about a minute.
 #
-# Why three clients: the same three-writer setup as FT001_put_get_verify, so the small-value path is also exercised
+# Why three clients: the same three-writer setup as FT001_put_get_verify_zcopy, so the small-value path is also exercised
 # from several clients against one master.
 #
 # Not covered: values below 64B (not 64B aligned; use io_api = plain), oversized values (a
-# capacity question, ST003_byte_watermark_eviction), and cross-client reads (each client has its own key prefix).
+# capacity question, ST004_byte_watermark_eviction), and cross-client reads (each client has its own key prefix).
 #
 # Cost: about 1 minute.
 
 [case]
-id       = FT004_small_value_64b
+id       = FT005_small_value_64b_zcopy
 title    = Smallest legal value (64B) written and read back
 description = The write/read-back contract with 64B values: 600k keys through the metadata path, every payload compared byte for byte.
 nodes    = node1,node2,node3
 gates    = smoke, release
+tags     = data-io
 engine   = store_kv_bench
 scenario = verify_write
 

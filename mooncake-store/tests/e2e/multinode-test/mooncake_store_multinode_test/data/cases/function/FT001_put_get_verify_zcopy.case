@@ -1,4 +1,4 @@
-# FT001_put_get_verify Write, read back, verify payload
+# FT001_put_get_verify_zcopy Write, read back, verify payload
 #
 # Goal: the most basic store contract -- what was written must come back byte-identical.
 # It is the precondition of every other conclusion: if the payload is wrong, throughput from
@@ -25,11 +25,12 @@
 # Cost: about 1.5 minutes (36.6GiB written + 36.6GiB read back, plus process startup).
 
 [case]
-id       = FT001_put_get_verify
+id       = FT001_put_get_verify_zcopy
 title    = Write, read back, verify payload
 description = Three clients write 200k x 64KiB objects each, then read every object back and compare the payload byte for byte; one mismatch or MISS fails the case.
 nodes    = node1,node2,node3
 gates    = smoke, release
+tags     = data-io
 engine   = store_kv_bench
 scenario = verify_write
 

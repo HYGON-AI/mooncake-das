@@ -21,6 +21,7 @@ title    = Client disconnect during read/write
 description = SIGKILL a client mid read/write: writes to its dead segment may fail with -800, but the cluster must keep serving and release the segment within the TTL.
 nodes    = node1,node2,node3
 gates    = release
+tags     = liveness-fault
 engine   = store_kv_bench
 scenario = mixed_rw
 

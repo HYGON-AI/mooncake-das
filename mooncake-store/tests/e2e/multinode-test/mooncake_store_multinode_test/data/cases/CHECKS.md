@@ -16,7 +16,7 @@ type     = max_p99        ; what to assert
 limit_ms = 1000           ; parameter of that type
 ```
 
-Rules enforced at load time (`mcs_ctl.py cases list` / `check` / `run` fail immediately):
+Rules enforced at load time (`mcs-ctl cases list` / `check` / `run` fail immediately):
 
 - `type` is mandatory and must be one of the types in this document;
 - only the parameters listed for that type are accepted — a typo such as `limit` instead of
