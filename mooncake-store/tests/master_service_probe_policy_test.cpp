@@ -4,6 +4,7 @@
 #include <barrier>
 #include <limits>
 #include <thread>
+#include <unordered_map>
 
 namespace mooncake::test {
 
@@ -160,12 +161,16 @@ TEST_F(BatchProbePolicyTest, ValidationDoesNotLeaseAndEmptyInputIsEmpty) {
 TEST_F(BatchProbePolicyTest, DuplicateKeysAndSameStripePreserveExistence) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
-    const std::string first = "same-stripe-first";
+    std::unordered_map<size_t, std::string> keys_by_stripe;
+    std::string first;
     std::string second;
-    for (int i = 0; i < 100000; ++i) {
-        const std::string candidate = "same-stripe-" + std::to_string(i);
-        if (RouteStripeIndex(candidate) == RouteStripeIndex(first)) {
-            second = candidate;
+    for (size_t i = 0; i <= route::ObjectRoute::kMaxStripeCount; ++i) {
+        std::string candidate = "same-stripe-" + std::to_string(i);
+        const size_t stripe = RouteStripeIndex(service, candidate);
+        auto [it, inserted] = keys_by_stripe.try_emplace(stripe, candidate);
+        if (!inserted) {
+            first = it->second;
+            second = std::move(candidate);
             break;
         }
     }

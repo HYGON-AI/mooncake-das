@@ -19,6 +19,7 @@ USE_ETCD=OFF
 PYPROJECT_BACKUP=""
 BUILD_TYPE="Release"
 BUNDLE_PRIVATE_EXT=0
+DFS_HASH_COUNT=1024
 
 usage() {
     cat <<'EOF'
@@ -38,6 +39,9 @@ Options:
   --etcd        Enable USE_ETCD and STORE_USE_ETCD together
   --bundle-private-ext
                 Include plugins/ in an internal HIP wheel
+  --dfs-hash-count N
+                Set the L3/DFS master metadata hash stripe count
+                (power of two from 2 to 524288, default 1024)
   --skip-deps   Skip `bash dependencies.sh`
   --dry-run     Print commands without executing them
   --jobs N      Override build parallelism
@@ -215,7 +219,8 @@ build_variant() {
             ;;
     esac
     cmake_args+=(-DUSE_SHCA="${use_shca}" -DUSE_HYLINK="${USE_HYLINK}"
-                 -DUSE_HIP="${USE_HIP}" -DUSE_CUDA=OFF)
+                 -DUSE_HIP="${USE_HIP}" -DUSE_CUDA=OFF
+                 "-DMOONCAKE_DFS_HASH_STRIPE_COUNT=${DFS_HASH_COUNT}")
 
     if [ "${DRY_RUN}" -eq 0 ] && \
         { [ "${nic_type}" != standard ] || [ "${GPU_BACKEND}" != hylink ]; }; then
@@ -227,9 +232,11 @@ build_variant() {
 
     echo "==> Building ${package_name} (${nic_description}, ${gpu_description})"
     echo "==> Wheel output: ${FINAL_DIST_DIR}"
+    echo "==> Master metadata hash stripe count default: ${DFS_HASH_COUNT}"
     run_cmd mkdir -p "${REPO_ROOT}/${BUILD_DIR}" "${FINAL_DIST_DIR}"
     unset VERBOSE || true
-    run_cmd cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/${BUILD_DIR}" "${cmake_args[@]}" \
+    run_cmd cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/${BUILD_DIR}" \
+        "${cmake_args[@]}" \
         -DSTORE_USE_JEMALLOC=ON \
         -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DBUILD_SHARED_LIBS=ON \
         -DCMAKE_VERBOSE_MAKEFILE=OFF -DCMAKE_CXX_FLAGS="" \
@@ -254,6 +261,22 @@ while [ $# -gt 0 ]; do
             ;;
         --bundle-private-ext)
             BUNDLE_PRIVATE_EXT=1
+            ;;
+        --dfs-hash-count)
+            if [ $# -lt 2 ] || [[ "$2" == --* || "$2" == -h ]]; then
+                echo "Error: --dfs-hash-count requires a value." >&2
+                exit 1
+            fi
+            case "$2" in
+                2|4|8|16|32|64|128|256|512|1024|2048|4096|8192|16384|32768|65536|131072|262144|524288)
+                    DFS_HASH_COUNT="$2"
+                    ;;
+                *)
+                    echo "Warning: invalid --dfs-hash-count '$2', expected a power of two from 2 to 524288. Using default 1024." >&2
+                    DFS_HASH_COUNT=1024
+                    ;;
+            esac
+            shift
             ;;
         --skip-deps)
             RUN_DEPS=0

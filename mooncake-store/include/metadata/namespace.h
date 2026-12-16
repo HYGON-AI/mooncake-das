@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,12 +41,15 @@ class Namespace final : private route::RouteObserver {
     // `policy`, when set, outlives the namespace; `attachment` is what it hung
     // on this namespace when it was created. Without an `eviction_index` the
     // namespace uses the sharded lease bucket index.
-    explicit Namespace(TenantId id = {}, NamespacePolicy* policy = nullptr,
-                       std::unique_ptr<PolicyAttachment> attachment = nullptr,
-                       std::unique_ptr<EvictionIndex> eviction_index = nullptr)
+    explicit Namespace(
+        TenantId id = {}, NamespacePolicy* policy = nullptr,
+        std::unique_ptr<PolicyAttachment> attachment = nullptr,
+        std::unique_ptr<EvictionIndex> eviction_index = nullptr,
+        size_t stripe_count = route::ObjectRoute::kDefaultStripeCount)
         // The route is built first, so it reads the index before it moves.
-        : objects(this, eviction_index != nullptr &&
-                            eviction_index->observes_reads()),
+        : objects(this,
+                  eviction_index != nullptr && eviction_index->observes_reads(),
+                  stripe_count),
           id_(std::move(id)),
           policy_(policy),
           attachment_(std::move(attachment)),

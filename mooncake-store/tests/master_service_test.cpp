@@ -38,10 +38,12 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <new>
 #include <limits>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -3250,6 +3252,7 @@ TEST_F(MasterServiceTest, UnmountSegmentHidesReplicasBeforeAsyncCleanup) {
 // erased, and every key of a live segment survives. The keys are forced onto
 // one stripe of the route so the sweep returns to it many times.
 TEST_F(MasterServiceTest, ClearInvalidHandlesSweepsStripeAcrossLockBatches) {
+    ScopedEnvVar stripes("MOONCAKE_DFS_HASH_STRIPE_COUNT", "1024");
     auto service = std::make_unique<MasterService>();
     PauseReplicaCleanup(*service);
 
@@ -3263,7 +3266,7 @@ TEST_F(MasterServiceTest, ClearInvalidHandlesSweepsStripeAcrossLockBatches) {
 
     // Enough keys per segment that draining the stripe takes several batches.
     constexpr size_t kKeysPerSegment = 100;
-    const size_t target_stripe = RouteStripeIndex("batch_sweep_seed");
+    const size_t target_stripe = RouteStripeIndex(*service, "batch_sweep_seed");
 
     std::vector<std::string> stale_keys;
     std::vector<std::string> live_keys;
@@ -3272,7 +3275,7 @@ TEST_F(MasterServiceTest, ClearInvalidHandlesSweepsStripeAcrossLockBatches) {
         ASSERT_LT(i, 1000000u)
             << "could not gather enough keys on stripe " << target_stripe;
         const std::string key = "batch_sweep_key_" + std::to_string(i);
-        if (RouteStripeIndex(key) != target_stripe) {
+        if (RouteStripeIndex(*service, key) != target_stripe) {
             continue;
         }
 
@@ -3648,6 +3651,7 @@ TEST_F(MasterServiceTest, ShrinkBucketsIfSparseThresholds) {
 }
 
 TEST_F(MasterServiceTest, BatchEvictShrinksSparseMetadataMaps) {
+    ScopedEnvVar stripes("MOONCAKE_DFS_HASH_STRIPE_COUNT", "1024");
     // Zero lease TTL so every committed object is immediately evictable.
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
@@ -3664,11 +3668,11 @@ TEST_F(MasterServiceTest, BatchEvictShrinksSparseMetadataMaps) {
     // Pick keys that all hash to one stripe of the route so its map grows
     // past the shrink floor; random keys would spread these objects thinly
     // across all 1024 stripes.
-    const size_t target_stripe = RouteStripeIndex("shrink_key_0");
+    const size_t target_stripe = RouteStripeIndex(*service_, "shrink_key_0");
     std::vector<std::string> keys;
     for (size_t i = 0; keys.size() < object_count; ++i) {
         std::string key = "shrink_key_" + std::to_string(i);
-        if (RouteStripeIndex(key) != target_stripe) continue;
+        if (RouteStripeIndex(*service_, key) != target_stripe) continue;
         keys.push_back(std::move(key));
     }
 
@@ -3735,6 +3739,7 @@ TEST_F(MasterServiceTest, BatchEvictCountsARoundOnlyWhenItHadSomethingToDo) {
 }
 
 TEST_F(MasterServiceTest, ClearStaleHandlesShrinksSparseMetadataMaps) {
+    ScopedEnvVar stripes("MOONCAKE_DFS_HASH_STRIPE_COUNT", "1024");
     // Regression for the lease-expire / client-offboarding delete path.
     // ClearInvalidHandles -> ClearStaleHandles can erase tens of millions of
     // keys from a shared tenant; erase() never returns bucket memory, so a
@@ -3754,7 +3759,8 @@ TEST_F(MasterServiceTest, ClearStaleHandlesShrinksSparseMetadataMaps) {
 
     // Gather keys on one stripe of the route so its map grows past the shrink
     // floor; spreading them across all 1024 stripes would leave each map tiny.
-    const size_t target_stripe = RouteStripeIndex("clear_shrink_key_0");
+    const size_t target_stripe =
+        RouteStripeIndex(*service, "clear_shrink_key_0");
     // A few live keys keep the shared tenant alive after the sweep (partial
     // drain, not full erase); the rest are swept and must trigger a shrink.
     constexpr size_t kLiveKeys = 128;
@@ -3766,7 +3772,7 @@ TEST_F(MasterServiceTest, ClearStaleHandlesShrinksSparseMetadataMaps) {
         ASSERT_LT(i, 5000000u)
             << "could not gather enough keys on stripe " << target_stripe;
         const std::string key = "clear_shrink_key_" + std::to_string(i);
-        if (RouteStripeIndex(key) != target_stripe) {
+        if (RouteStripeIndex(*service, key) != target_stripe) {
             continue;
         }
 
@@ -8092,6 +8098,99 @@ TEST_F(MasterServiceTest, DfsBucketUpsertFilterPreservesOldReplica) {
     std::filesystem::remove_all(root, ec);
 }
 
+TEST_F(MasterServiceTest, MetadataStripeCountAppliesToFirstMemoryAndDfsWrite) {
+    using route::ObjectRoute;
+    constexpr auto kStripeEnv = "MOONCAKE_DFS_HASH_STRIPE_COUNT";
+    const std::pair<const char*, size_t> cases[] = {
+        {nullptr, ObjectRoute::kDefaultStripeCount},
+        {"2", ObjectRoute::kMinStripeCount},
+        {"32768", 32768},
+        {"524288", ObjectRoute::kMaxStripeCount},
+        {"1", ObjectRoute::kFallbackStripeCount},
+        {"3072", ObjectRoute::kFallbackStripeCount},
+        {"1048576", ObjectRoute::kFallbackStripeCount},
+        {"18446744073709551615", ObjectRoute::kFallbackStripeCount},
+    };
+    for (const auto& [value, expected] : cases) {
+        SCOPED_TRACE(value ? value : "unset");
+        ScopedEnvVar stripe_env(kStripeEnv);
+        if (value) ASSERT_EQ(::setenv(kStripeEnv, value, 1), 0);
+        const auto root = MakeDfsTestRoot("metadata_stripes");
+        {
+            ScopedBucketDfsEnv env(root, "1048576", "4");
+            MasterService service;
+            const auto context = PrepareSimpleSegment(service);
+            ReplicateConfig config;
+            config.replica_num = 1;
+            config.dfs_replica_num = 1;
+            auto start = service.PutStart(context.client_id, "first",
+                                          TenantId::Default(), 4096, config);
+            ASSERT_TRUE(start.has_value());
+            ASSERT_EQ(start->size(), 2u);
+            EXPECT_NE(FindDfsDescriptor(*start), nullptr);
+            EXPECT_TRUE(std::any_of(start->begin(), start->end(),
+                                    [](const auto& replica) {
+                                        return replica.is_memory_replica();
+                                    }));
+            const auto* ns = MasterServiceTestPeer::Namespaces(service).Lookup(
+                TenantId::Default());
+            ASSERT_NE(ns, nullptr);
+            EXPECT_EQ(ObjectRouteTestPeer::StripeCount(ns->objects), expected);
+        }
+        std::filesystem::remove_all(root);
+    }
+}
+
+TEST_F(MasterServiceTest, DfsBatchRouteAllocationFailureLeavesNoReservation) {
+    const auto root = MakeDfsTestRoot("batch_namespace_failure");
+    {
+        ScopedBucketDfsEnv env(root, "1048576", "4");
+        MasterService service;
+        const auto context = PrepareSimpleSegment(service);
+        const auto& namespaces = MasterServiceTestPeer::Namespaces(service);
+        const auto& tenant = TenantId::Default();
+        ASSERT_EQ(namespaces.Lookup(tenant), nullptr);
+        const auto used_before =
+            MasterServiceTestPeer::GetDfsUsedBytes(service);
+        MasterServiceTestPeer::SetBeforeNamespaceCreateHook(
+            service, [] { throw std::bad_alloc(); });
+
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        const std::vector<std::string> keys{"first", "second"};
+        const std::vector<uint64_t> sizes{4096, 4096};
+        const auto failed = service.BatchPutStart(context.client_id, keys,
+                                                  tenant, sizes, config);
+        MasterServiceTestPeer::SetBeforeNamespaceCreateHook(service, {});
+        ASSERT_EQ(failed.size(), keys.size());
+        for (const auto& result : failed) {
+            ASSERT_FALSE(result.has_value());
+            EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+        }
+        EXPECT_EQ(namespaces.Lookup(tenant), nullptr);
+        auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
+        const auto audit =
+            ImmutableBucketAllocatorTestPeer::AuditLiveKeysAndPending(
+                allocator);
+        EXPECT_TRUE(audit.live_buckets.empty());
+        EXPECT_TRUE(audit.non_zero_pending_buckets.empty());
+        for (const auto& key : keys) {
+            EXPECT_FALSE(allocator.GetBucketIdForKey(key).has_value());
+        }
+        EXPECT_EQ(MasterServiceTestPeer::GetDfsUsedBytes(service), used_before);
+
+        const auto retry = service.BatchPutStart(context.client_id, keys,
+                                                 tenant, sizes, config);
+        ASSERT_EQ(retry.size(), keys.size());
+        for (const auto& result : retry) {
+            ASSERT_TRUE(result.has_value());
+            EXPECT_NE(FindDfsDescriptor(*result), nullptr);
+        }
+    }
+    std::filesystem::remove_all(root);
+}
+
 TEST_F(MasterServiceTest, DfsBucketBatchPutStartAllocatesContiguously) {
     const auto root = MakeDfsTestRoot("batch");
     ScopedBucketDfsEnv env(root, "1048576", "16");
@@ -9050,14 +9149,20 @@ TEST_F(MasterServiceTest,
         {
             MasterService service;
             const auto context = PrepareSimpleSegment(service);
-            std::vector<std::string> keys = {"partial_a", "partial_b"};
+            std::vector<std::string> keys = {"partial_a"};
+            const size_t first_stripe = RouteStripeIndex(service, keys[0]);
+            for (int i = 0; i < 4096 && keys.size() == 1; ++i) {
+                auto candidate = "partial_b_" + std::to_string(i);
+                if (RouteStripeIndex(service, candidate) != first_stripe) {
+                    keys.push_back(std::move(candidate));
+                }
+            }
+            ASSERT_EQ(keys.size(), 2u);
             std::sort(keys.begin(), keys.end(),
                       [&](const auto& a, const auto& b) {
-                          return RouteStripeIndex(a) <
-                                 RouteStripeIndex(b);
+                          return RouteStripeIndex(service, a) <
+                                 RouteStripeIndex(service, b);
                       });
-            ASSERT_NE(RouteStripeIndex(keys[0]),
-                      RouteStripeIndex(keys[1]));
             keys.push_back("partial_active");
             ReplicateConfig config;
             config.replica_num = 1;
@@ -10202,6 +10307,23 @@ TEST_F(MasterServiceTest,
 
 TEST_F(MasterServiceTest,
        DfsBucketParallelEvictionAbortsEarlyOnProtectedKey) {
+    class StripeWarningCounter : public google::LogSink {
+       public:
+        StripeWarningCounter() { google::AddLogSink(this); }
+        ~StripeWarningCounter() override { google::RemoveLogSink(this); }
+
+        void send(google::LogSeverity, const char*, const char*, int,
+                  const struct ::tm*, const char* message,
+                  size_t length) override {
+            if (std::string_view(message, length)
+                    .starts_with("Invalid MOONCAKE_DFS_HASH_STRIPE_COUNT=")) {
+                ++warnings;
+            }
+        }
+
+        std::atomic<size_t> warnings{0};
+    } stripe_logs;
+    ScopedEnvVar stripes("MOONCAKE_DFS_HASH_STRIPE_COUNT", "2048 ");
     const auto root = MakeDfsTestRoot("par_evict_abort_protected");
     ScopedBucketDfsEnv env(root, "1310720", "2", "0", "0.5", "0.2");
     ScopedEnvVar eviction_concurrency("MOONCAKE_DFS_EVICTION_CONCURRENCY", "4");
@@ -10246,8 +10368,37 @@ TEST_F(MasterServiceTest,
             MasterServiceTestPeer::DfsEvictionParallelRunCount(service);
         EXPECT_FALSE(
             MasterServiceTestPeer::RunBucketDfsEviction(service, false));
+        EXPECT_FALSE(
+            MasterServiceTestPeer::RunBucketDfsEviction(service, false));
         EXPECT_EQ(MasterServiceTestPeer::DfsEvictionParallelRunCount(service),
-                  runs_before + 1);
+                  runs_before + 2);
+
+        // A dispatched task keeps the pool busy while eviction falls back
+        // to inline validation of the same protected bucket.
+        std::promise<void> worker_started;
+        auto started = worker_started.get_future();
+        std::promise<void> release_worker;
+        auto release = release_worker.get_future();
+        auto task = std::async(std::launch::async, [&] {
+            return MasterServiceTestPeer::RunDfsEvictionWorkerTask(
+                service, [&](size_t worker) {
+                    if (worker == 0) {
+                        worker_started.set_value();
+                        release.wait();
+                    }
+                });
+        });
+        const auto status = started.wait_for(std::chrono::seconds(5));
+        if (status == std::future_status::ready) {
+            EXPECT_FALSE(
+                MasterServiceTestPeer::RunBucketDfsEviction(service, false));
+        }
+        release_worker.set_value();
+        EXPECT_TRUE(task.get());
+        EXPECT_EQ(status, std::future_status::ready);
+        EXPECT_EQ(MasterServiceTestPeer::DfsEvictionParallelRunCount(service),
+                  runs_before + 3);
+        EXPECT_EQ(stripe_logs.warnings.load(), 1u);
         for (int i = 0; i < kBucket0Keys; ++i) {
             EXPECT_EQ(MasterServiceTestPeer::HasDfsReplicaInMetadata(
                           service, "par_abort_" + std::to_string(i)),

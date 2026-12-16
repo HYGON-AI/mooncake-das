@@ -19,6 +19,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <new>
 #include <set>
 #include <shared_mutex>
 #include <sstream>
@@ -43,6 +44,7 @@
 #include "config/master_metadata_config.h"
 #include "environ.h"
 #include "environment_variables.h"
+#include "integer_parser.h"
 #include "segment.h"
 #include "segment/region_driver.h"
 // nof_runtime.h is compiled unconditionally (returns a null initiator in
@@ -508,10 +510,31 @@ struct MasterService::KvcsDfsEviction {
     eviction::Evictor evictor;
 };
 
+size_t MasterService::ResolveMetadataStripeCount(const Environ& env) {
+    using route::ObjectRoute;
+    constexpr auto variable =
+        DistributedStorageEnvironmentVariables::MOONCAKE_DFS_HASH_STRIPE_COUNT;
+    const auto raw = env.GetTyped(variable);
+    if (!raw) return ObjectRoute::kDefaultStripeCount;
+
+    const auto count = TryParseInteger<size_t>(*raw);
+    if (count && raw->front() != '0' &&
+        ObjectRoute::IsValidStripeCount(*count)) {
+        return *count;
+    }
+    LOG(WARNING) << "Invalid " << variable.name << "='" << *raw
+                 << "': expected a power of two from "
+                 << ObjectRoute::kMinStripeCount << " to "
+                 << ObjectRoute::kMaxStripeCount << "; using default "
+                 << ObjectRoute::kFallbackStripeCount;
+    return ObjectRoute::kFallbackStripeCount;
+}
+
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : graceful_unmount_scheduler_(
+    : metadata_stripe_count_(ResolveMetadataStripeCount(Environ::Process())),
+      graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
               auto result =
                   this->UnmountSegment(record.segment_id, record.client_id);
@@ -808,6 +831,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
         DistributedStorageEnvironmentVariables::
             MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED,
         false);
+    LOG(INFO) << "L3/DFS master metadata hash stripe count="
+              << metadata_stripe_count_;
     InitDfsAllocatorFromEnvironment(config);
     kv_event_publisher_ =
         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
@@ -1111,6 +1136,13 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     // registering duplicate object metadata.
     if (bucket_allocator != nullptr) {
         RestoreRecoveredDfsReplicas(dfs_restore_from_bucket_metadata_);
+        if (metadata_stripe_count_ <
+            static_cast<size_t>(dfs_eviction_concurrency_)) {
+            LOG(WARNING) << "L3/DFS master metadata hash stripe count="
+                         << metadata_stripe_count_
+                         << " is below DFS eviction concurrency="
+                         << dfs_eviction_concurrency_;
+        }
         dfs_eviction_worker_pool_.Start(
             static_cast<size_t>(dfs_eviction_concurrency_));
     }
@@ -8488,8 +8520,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
                     }
                     for (size_t i = 0; i < candidates.size(); ++i) {
                         const size_t shard =
-                            route::ObjectRoute::StripeIndex(
-                                candidates[i].key) %
+                            ns->objects.StripeIndex(candidates[i].key) %
                             pool_workers;
                         shard_indices[shard].push_back(
                             static_cast<uint32_t>(i));
@@ -13223,11 +13254,28 @@ MasterService::BatchPutStart(const UUID& client_id,
     // them; everything else follows the ordinary single-key path.
     std::vector<bool> needs_dfs(keys.size(), false);
     bool any_dfs = false;
-    if (config.dfs_replica_num > 0 && enable_dfs_ && dfs_allocator_ &&
-        dfs_allocator_->IsInitialized()) {
+    const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
+    if (config.dfs_replica_num == 1 && normalized_tenant.IsDefault() &&
+        IsTenantRegistered(normalized_tenant) && enable_dfs_ &&
+        dfs_allocator_ && dfs_allocator_->IsInitialized()) {
         for (size_t i = 0; i < keys.size(); ++i) {
             needs_dfs[i] = !keys[i].empty() && slice_lengths[i] > 0;
             any_dfs = any_dfs || needs_dfs[i];
+        }
+    }
+
+    if (any_dfs && namespaces_.Lookup(normalized_tenant) == nullptr) {
+        // Establish the route first so allocation failure cannot strand
+        // pending bucket entries before any per-key writes are attempted.
+        try {
+            std::shared_lock lock(master_state_mutex_);
+            (void)namespaces_.GetOrCreate(normalized_tenant);
+        } catch (const std::bad_alloc&) {
+            LOG(ERROR) << "Could not allocate metadata route for tenant "
+                       << normalized_tenant;
+            results.assign(keys.size(),
+                           tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+            return results;
         }
     }
 

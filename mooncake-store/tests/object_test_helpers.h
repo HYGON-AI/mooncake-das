@@ -60,10 +60,8 @@ struct ObjectRouteTestPeer {
         return count;
     }
 
-    // The stripe `key` is filed in, for tests that need two keys visited in
-    // a known order.
-    static size_t StripeIndex(std::string_view key) {
-        return route::ObjectRoute::StripeIndex(key);
+    static size_t StripeCount(const route::ObjectRoute& route) {
+        return route.stripes_.size();
     }
 
     // The bucket count of one stripe's map.

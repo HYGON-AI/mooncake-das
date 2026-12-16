@@ -49,6 +49,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -425,19 +426,34 @@ class ObjectRoute {
    public:
     // A stripe's map rehashes under its exclusive lock, which stalls every
     // reader of the stripe, and a batch read touches every stripe. Many
-    // small stripes keep each stall short.
-    static constexpr size_t kStripeCount = 1024;
+    // small stripes keep each stall short. Every namespace allocates its
+    // stripe table up front, and a larger table costs more memory.
+#ifndef MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT
+#define MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT 1024
+#endif
+    static constexpr size_t kMinStripeCount = 2;
+    static constexpr size_t kMaxStripeCount = 524288;
+    static constexpr size_t kFallbackStripeCount = 1024;
+    static constexpr size_t kDefaultStripeCount =
+        MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT;
+    [[nodiscard]] static constexpr bool IsValidStripeCount(size_t count) {
+        return count >= kMinStripeCount && count <= kMaxStripeCount &&
+               (count & (count - 1)) == 0;
+    }
 
-    [[nodiscard]] static size_t StripeIndex(std::string_view key) {
-        return TransparentStringHash{}(key) % kStripeCount;
+    [[nodiscard]] size_t StripeIndex(std::string_view key) const {
+        return TransparentStringHash{}(key) % stripe_count_;
     }
 
     // `observer`, when set, outlives the route; it hears of read releases
     // only when `report_reads` is set.
     explicit ObjectRoute(RouteObserver* observer = nullptr,
-                         bool report_reads = false)
+                         bool report_reads = false,
+                         size_t stripe_count = kDefaultStripeCount)
         : observer_(observer),
-          report_reads_(observer != nullptr && report_reads) {}
+          report_reads_(observer != nullptr && report_reads),
+          stripe_count_(ValidateStripeCount(stripe_count)),
+          stripes_(stripe_count_) {}
     ObjectRoute(const ObjectRoute&) = delete;
     ObjectRoute& operator=(const ObjectRoute&) = delete;
 
@@ -535,6 +551,14 @@ class ObjectRoute {
     friend class Guard;
     friend struct test::ObjectRouteTestPeer;
 
+    static size_t ValidateStripeCount(size_t count) {
+        if (!IsValidStripeCount(count)) {
+            throw std::invalid_argument(
+                "ObjectRoute stripe count out of range");
+        }
+        return count;
+    }
+
     [[nodiscard]] Stripe& StripeOf(std::string_view key) const {
         return stripes_[StripeIndex(key)];
     }
@@ -572,12 +596,16 @@ class ObjectRoute {
     // so that the destructor can catch one. It exists in every build, so the
     // route's layout does not depend on NDEBUG.
     mutable std::atomic<uint32_t> live_cursors_{0};
-    mutable std::array<Stripe, kStripeCount> stripes_;
+    const size_t stripe_count_;
+    mutable std::vector<Stripe> stripes_;
     // Group membership and the one shared Lease per group.
     // Membership is removed before its slot can be erased. The table is
     // destroyed before the stripes holding the key bytes.
     StripedGroupIndex<64, std::string_view> groups_;
 };
+
+static_assert(
+    ObjectRoute::IsValidStripeCount(ObjectRoute::kDefaultStripeCount));
 
 // --- Guard ------------------------------------------------------------------
 
@@ -720,7 +748,7 @@ class ObjectRoute::Cursor {
     // the end. The position is always past the slot stood on, so this
     // resumes from it whichever phase the cursor is in.
     void Settle() NO_THREAD_SAFETY_ANALYSIS {
-        for (; stripe_ < kStripeCount; ++stripe_) {
+        for (; stripe_ < route_.stripe_count_; ++stripe_) {
             Stripe& stripe = route_.stripes_[stripe_];
             if (!stripe_lock_.owns_lock()) {
                 AssertNotInCursor();

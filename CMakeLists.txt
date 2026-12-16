@@ -44,6 +44,22 @@ endif()
 option(MOONCAKE_ENABLE_OPLOG_PERF_METRICS
        "Enable detailed batch OpLog performance metrics" OFF)
 
+# Compiled default for the master metadata route shared by memory and DFS.
+# The master can override this default from its environment at startup.
+set(MOONCAKE_DFS_HASH_STRIPE_COUNT "1024" CACHE STRING
+    "Default number of L3/DFS master metadata hash stripes (power of two, 2 to 524288)")
+set(_mooncake_valid_stripe_counts
+    2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288)
+if(NOT "${MOONCAKE_DFS_HASH_STRIPE_COUNT}" IN_LIST _mooncake_valid_stripe_counts)
+  message(WARNING
+          "Invalid MOONCAKE_DFS_HASH_STRIPE_COUNT='${MOONCAKE_DFS_HASH_STRIPE_COUNT}', expected a power of two from 2 to 524288. Using default 1024.")
+  set(MOONCAKE_DFS_HASH_STRIPE_COUNT "1024" CACHE STRING
+      "Default number of L3/DFS master metadata hash stripes (power of two, 2 to 524288)" FORCE)
+endif()
+message(STATUS "Master metadata hash stripe count default: ${MOONCAKE_DFS_HASH_STRIPE_COUNT}")
+add_compile_definitions(
+  MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT=${MOONCAKE_DFS_HASH_STRIPE_COUNT})
+
 # Without TENT only Mooncake EP builds for XPU: the Store's XPU device gets its
 # SYCL flags from TENT's platform library. Checked before the Store's
 # dependencies are looked up, which would fail first and less clearly.
