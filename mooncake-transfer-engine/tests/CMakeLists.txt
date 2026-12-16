@@ -1,5 +1,9 @@
 set(WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
+add_executable(hip_oam_topology_test ${WORKSPACE}/hip_oam_topology_test.cpp)
+target_include_directories(hip_oam_topology_test PRIVATE ${WORKSPACE}/../include)
+add_test(NAME hip_oam_topology_test COMMAND hip_oam_topology_test)
+
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
   add_executable(adaptive_congestion_control_test
                  ${WORKSPACE}/adaptive_congestion_control_test.cpp)

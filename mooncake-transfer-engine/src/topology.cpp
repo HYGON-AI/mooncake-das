@@ -34,6 +34,12 @@
 #include "cuda_alike.h"
 #include "config.h"
 #include "memory_location.h"
+#if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include "hip_topology.h"
+#endif
 #if defined(USE_CUDA) && !defined(USE_CXI)
 #include "transport/rdma_transport/data_direct_topology.h"
 #endif
@@ -634,6 +640,72 @@ static bool isSameNumaNode(const char *bus1, const char *bus2) {
     return (numa1 != -1 && numa1 == numa2);
 }
 
+#if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
+namespace {
+// Hygon mkfd register-read ABI used by rocSHMEM's OAM discovery.
+// This is deliberately restricted to opt-in gfx936 hosts.
+struct MkfdRegs {
+    uint32_t gpu_id;
+    uint8_t read, pm_pg_lock, use_bank, use_ring;
+    uint32_t se_bank, sh_bank, instance_bank, me, pipe, queue, vmid;
+    uint32_t reg, value;
+};
+static_assert(sizeof(MkfdRegs) == 44);
+
+void completeHipOamTopology(const std::map<std::string, hip_oam::Gpu> &visible,
+                            std::vector<TopologyEntry> &topology) {
+    if (visible.size() < 2) {
+        VLOG(1) << "HIP OAM: no visible gfx936 sibling";
+        return;
+    }
+    const std::string root = "/sys/devices/virtual/kfd/kfd/topology/nodes/";
+    std::map<std::string, uint32_t> ids;
+    for (int i = 0; i < 256; ++i) {
+        const auto dir = root + std::to_string(i);
+        uint32_t id;
+        if (!(std::ifstream(dir + "/gpu_id") >> id) || !id) continue;
+        std::ifstream properties(dir + "/properties");
+        auto bdf = hip_oam::pciAddress(properties);
+        if (visible.count(bdf) && !ids.emplace(bdf, id).second) {
+            LOG(WARNING) << "HIP OAM: ambiguous KFD mapping for " << bdf;
+            return;
+        }
+    }
+    if (ids.size() != visible.size()) {
+        LOG(WARNING) << "HIP OAM: incomplete HIP/KFD PCI mapping";
+        return;
+    }
+    int fd = open("/dev/mkfd", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        PLOG(WARNING) << "HIP OAM: cannot open /dev/mkfd";
+        return;
+    }
+    std::map<uint32_t, std::string> sockets;
+    for (const auto &[bdf, id] : ids) {
+        MkfdRegs args{};
+        args.gpu_id = id;
+        args.read = 1;
+        args.reg = 0x5A08C;  // REG_SOCKET_ID
+        if (ioctl(fd, _IOWR('M', 0x18, MkfdRegs), &args) < 0 ||
+            args.value >= 8 || !sockets.emplace(args.value, bdf).second) {
+            LOG(WARNING) << "HIP OAM: missing or invalid socket ID for " << bdf;
+            close(fd);
+            return;
+        }
+    }
+    close(fd);
+    hip_oam::complete(visible, sockets, topology,
+                      [](auto oam, const auto &bdf, const auto &sibling,
+                         const TopologyEntry &entry) {
+                          LOG(INFO)
+                              << "HIP OAM " << oam << ": " << entry.name << " ("
+                              << bdf << ") via " << sibling << " prefers "
+                              << entry.preferred_hca.front();
+                      });
+}
+}  // namespace
+#endif
+
 static std::vector<TopologyEntry> discoverCudaTopology(
     const std::vector<InfinibandDevice> &all_hca, int *rc) {
     std::vector<TopologyEntry> topology;
@@ -666,6 +738,11 @@ static std::vector<TopologyEntry> discoverCudaTopology(
             }
         }
     }
+#endif
+#if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
+    const char *oam = std::getenv("MC_HIP_OAM");
+    const bool use_oam = oam && std::string_view(oam) == "1";
+    std::map<std::string, hip_oam::Gpu> visible;
 #endif
     for (int i = 0; i < device_count; i++) {
         char pci_bus_id[20];
@@ -723,6 +800,18 @@ static std::vector<TopologyEntry> discoverCudaTopology(
         const auto &candidate_preferred_hca =
             same_numa_hca.empty() ? all_hca : same_numa_hca;
 
+#if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
+        if (use_oam) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, i) == hipSuccess &&
+                std::string_view(prop.gcnArchName).substr(0, 6) == "gfx936" &&
+                (prop.gcnArchName[6] == ':' || prop.gcnArchName[6] == 0))
+                visible.emplace(
+                    pci_bus_id,
+                    hip_oam::Gpu{topology.size(), !same_numa_hca.empty()});
+        }
+#endif
+
         for (const auto &hca : candidate_preferred_hca) {
             int distance = getPciDistance(hca.pci_bus_id.c_str(), pci_bus_id);
             if (distance >= 0) {
@@ -750,6 +839,9 @@ static std::vector<TopologyEntry> discoverCudaTopology(
                           .preferred_hca = std::move(preferred_hca),
                           .avail_hca = std::move(avail_hca)});
     }
+#if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
+    if (use_oam) completeHipOamTopology(visible, topology);
+#endif
     return topology;
 }
 #endif
