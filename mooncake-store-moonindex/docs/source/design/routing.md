@@ -42,7 +42,7 @@ Connection 将连接故障和恢复事件反馈给 Router，影响本进程后�
 | Begin | 从当前健康候选中均匀随机选一台 | 一条 Lane 为整批分配空间 |
 | Get / Exist | 从当前健康候选中均匀随机选一台 | Read Pool 批查共享索引 |
 | Commit（含 ABORT 分支） | 提交/撤销时独立随机选一台健康实例 | Write Pool 校验信息并发布索引或条件删除 PENDING |
-| Server 间 RPC | 调用方按目标身份查本地成员表 | 按地址直连目标实例 |
+| Server 间 RPC | 调用方按目标身份（`server_id` + `epoch`）查本地成员表 | 按地址直连目标实例（如 GC Leader 分发 `ReclaimBucket`） |
 
 Commit 和查询共用随机选路逻辑。Commit 仍是写请求，由写线程池执行，
 无需转发给分配空间的 Server。
@@ -252,8 +252,10 @@ Client 已经选好目标 Server，接收方不将业务请求转发给其他 Se
    目标缺失、不可用或代际不匹配时，向调用方返回原因，禁止随机改投。
 
 首版 Get、Exist、Begin 和 Commit 均由 Client 直接调用目标实例。
-各 Server 仅聚合 Get 命中的桶热度，定期写回数据库。GC 从数据库扫描桶状态。
-因此无需为这些操作建立 Server 间的常驻全连接。
+各 Server 仅聚合 Get 命中的桶热度，定期写回数据库。GC Leader 扫描桶状态
+并将满宽限期的 `CLEANING` 桶通过上述定向调用（`ReclaimBucket`）分发给
+集群内所有健康 `READY` Server 并行回收（仅由 GC Leader 按需向各 Worker
+发起出站连接，普通读写无需建立 Server 间常驻全连接）。
 
 ### 4.4 成员同步中断与本机租约失效
 

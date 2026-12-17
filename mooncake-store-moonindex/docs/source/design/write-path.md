@@ -92,7 +92,7 @@ MoonIndex 作为允许丢失重算的共享 KV Cache，以“绝不返回脏数�
 2. **对 GC 路径的契约（对齐 [eviction.md](eviction.md)）**：
    - 切桶或优雅下线置 `SEALED` 时必须固化 `BucketState.allocated_bytes = mem_tail`（供低利用率优先淘汰使用）；
    - 低利用率与常规高水位 LRU 淘汰仅从已过 **30 秒 + 时钟偏差保护**（`now_ms - state_changed_ms >= 30000 + clock_skew_grace_ms`）的 `SEALED` 桶中选取，绝不淘汰 `ACTIVE` 桶；
-   - 桶进入 `CLEANING` 后禁止任何新 Begin 与 Commit；物理删桶仍由 `CLEANING` 读保护宽限期（默认 `60s`）兜底，满宽限期后按 `BucketMember` 分批 CAS 删除仍指向本桶的 `ObjectIndex`（含过期 `PENDING`）及 `BucketMember`，再 `unlink` 文件并删除 `BucketState`。
+   - 桶进入 `CLEANING` 后禁止任何新 Begin 与 Commit；物理删桶仍由 `CLEANING` 读保护宽限期（默认 `60s`）兜底，满宽限期后由 GC Leader 分发给全集群健康 `READY` Server 并行回收：**先 `unlink` 桶文件，再按 `BucketMember` 分批 CAS 删除仍指向本桶的 `ObjectIndex`（含过期 `PENDING`）及 `BucketMember`，最后确认成员清空后删除 `BucketState`**。
 
 ---
 

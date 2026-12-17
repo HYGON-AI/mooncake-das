@@ -21,13 +21,12 @@
    - 集群内 `bucket_capacity` 和对齐粒度全局固定。
    - GC Leader 每轮直接扫描 `BucketState` 统计桶数：**仅当 `ACTIVE 桶数 + SEALED 桶数 > high_watermark_buckets` 时触发常规 LRU 淘汰**；未入库的预创建桶与 `CLEANING` 桶均不计入水位。不设置写入硬上限快照键，单独监控清理积压和 DFS 实际剩余空间。
    - 正常淘汰与低利用率淘汰均只选择**已过 30 秒统一占位期限 + 时钟偏差保护**的 `SEALED` 桶；若候选不足，继续等待，绝不淘汰 `ACTIVE` 桶。
-4. **先按子批反向表 CAS 删索引，再 `unlink` 文件，最后删除 `BucketState`**：
-   - 桶进入 `CLEANING` 后立即阻断新读取和迟到提交，并等待读保护与在途 I/O 宽限期结束；
-   - 固定代际和桶号，按起始偏移分页扫描 `BucketMember(server_epoch, bucket_id, start_offset)`，按有界完整子批在事务内重查 `BucketState` 与 `ObjectIndex`、CAS 删除仍指向本桶的正向记录（含过期 `PENDING`）及已处理的反向行；
-   - 确认 `BucketMember` 清空后，校验挂载健康再 `unlink` 桶文件，最后删除 `BucketState` 记录。
-5. **单 GC Leader 调度 + 30 分钟双向集合对账**：
-   - 复用现有 `EtcdLeaderCoordinator` 选出唯一 GC Leader，在独立低优先级后台线程池内并发清理，宕机切主后新 Leader 扫描 `BucketState` 幂等续做。
-   - 每 30 分钟执行一次 DFS 与 `BucketState` 的双向集合对账（先扫 DFS 再扫 DB），结合 DFS 文件名中的 `server_epoch` 与 `ServiceDiscovery` 活跃成员列表自动排除在线 Server 的活跃预建池，防止误删未入库预建文件。
+4. **先改状态，再分发全集群并行回收（先删桶文件，再删 key 元数据，最后删 `BucketState`）**：
+   - GC Leader 在 TiKV/FDB 中原子将目标桶置为 `CLEANING`（立即阻断新读取与迟到提交），待读保护与在途 I/O 宽限期满后，通过 Server 间定向 RPC 将回收任务均匀**分发给集群内所有健康 `READY` Server（含自身）并行执行**；
+   - 被分配的 Worker Server 严格按序执行：**① 校验挂载健康与 `BucketState == CLEANING` 后先 `unlink` 桶文件**（物理空间即时释放）→ **② 固定代际和桶号，按起始偏移分页扫描 `BucketMember(server_epoch, bucket_id, start_offset)`，在事务内重查 `BucketState == CLEANING` 与 `ObjectIndex`，CAS 删除代际和桶号均匹配的正向记录（含过期 `PENDING`）及已处理的反向行** → **③ 同事务确认 `BucketMember` 为空后条件删除 `BucketState` 记录**。
+5. **单 GC Leader 调度分发 + 全 Server 执行 + 30 分钟双向集合对账**：
+   - 复用现有 `EtcdLeaderCoordinator` 选出唯一 GC Leader 负责扫描选桶、状态跃迁、任务分发与故障重派；全部健康 `READY` Server 共同承担 DFS 文件删除与元数据清理，消除单机回收瓶颈；Worker 宕机或 GC Leader 切主后，未完成的 `CLEANING` 桶均由 Leader 重新分发幂等续做。
+   - 每 30 分钟由 GC Leader 执行一次 DFS 与 `BucketState` 的双向集合对账（先扫 DFS 再扫 DB），结合 DFS 文件名中的 `server_epoch` 与 `ServiceDiscovery` 活跃成员列表自动排除在线 Server 的活跃预建池，防止误删未入库预建文件。
 
 ### 1.2 现有代码复用边界
 
@@ -51,8 +50,8 @@ GC 与淘汰模块的所有状态跃迁、清理与对账逻辑必须严格满�
 | **G2** | 桶数统计唯一真值零漂移 | 不维护全局桶数计数器，每轮 GC 直接扫描 `BucketState` 汇总 `ACTIVE`/`SEALED`/`CLEANING` 桶数，异常退役、宕机与重放均不会造成计数漂移。 |
 | **G3** | 只淘汰满提交保护期的 `SEALED` 桶 | 低利用率淘汰与常规 LRU 均仅选择 `state == SEALED` 且 `now_ms - state_changed_ms >= 30000 + clock_skew_grace_ms` 的桶，绝不淘汰 `ACTIVE` 桶（热度刷新不修改 `state_changed_ms`）。 |
 | **G4** | 读保护与在途 I/O 宽限期优先 | 常规/低利用率进入 `CLEANING` 的桶，必须等待 `now_ms - state_changed_ms >= gc_retire_grace_period_ms` 后才开始物理回收（`gc_retire_grace_period_ms >= read_protection_window_ms + clock_skew_grace_ms`，且满足在途文件 I/O 安全条件）。 |
-| **G5** | CAS 删索引绝不误伤新副本 | 清理 `CLEANING` 桶内 `ObjectIndex`（含 `COMMITTED` 与残留/过期 `PENDING`）时，在事务内重查 `BucketState == CLEANING` 与当前正向记录，仅当 正向记录的 `server_epoch` 和 `bucket_id` 分别匹配待清理桶 时删除；若已被新写入接管指向新桶，只删除已处理的 `BucketMember` 行。 |
-| **G6** | 先删索引后删文件，终态移除记录 | 回收 `CLEANING` 桶严格遵循「按 `BucketMember` 分批 CAS 删正向记录与反向行 → `unlink` 桶文件 → 删除 `BucketState`」；保证文件被删前索引已清空，结果未知时重扫不跳过未确认子批，终态不留墓碑。 |
+| **G5** | CAS 删索引绝不误伤新副本 | 清理 `CLEANING` 桶内 `ObjectIndex`（含 `COMMITTED` 与残留/过期 `PENDING`）时，在事务内重查 `BucketState == CLEANING` 与当前正向记录，仅当正向记录的 `server_epoch` 和 `bucket_id` 分别匹配待清理桶时删除；若已被新写入接管指向新桶，只删除已处理的 `BucketMember` 行。 |
+| **G6** | 先改状态、再删文件、再删元数据、终态移除记录 | 回收 `CLEANING` 桶严格遵循「GC Leader 置 `CLEANING` 并等满宽限期 → 分发给健康 `READY` Server → 校验挂载健康后先 `unlink` 桶文件 → 按 `BucketMember` 分批 CAS 删 `ObjectIndex`（含 `PENDING`）与反向行 → 同事务确认 `BucketMember` 为空后删除 `BucketState`」；文件删除失败不继续删元数据；元数据未清完前保留 `CLEANING` 支持跨节点断点续删，终态不留墓碑。 |
 | **G7** | 挂载健康、活跃预建池排除与差异熔断 | `unlink` 与双向对账前必须校验 `CheckDfsMount == kPresent`（对账同时校验 `.mooncake_dfs_root_identity`）；对账遇 `D_dfs_only` 严禁删除 `server_epoch` 仍在线的活跃预建文件；单轮总差异超阈值立即熔断只告警不删。 |
 
 ---
@@ -78,44 +77,52 @@ stateDiagram-v2
     ACTIVE --> SEALED : "正常切桶 / 优雅下线（固化 mem_tail）/ GC 孤儿接管（st_blocks 估算或 UINT64_MAX）"
     ACTIVE --> CLEANING : "缺失桶复核或对账二次 stat ENOENT 紧急退役"
     SEALED --> CLEANING : "低利用率优先淘汰 / 高水位 LRU 淘汰 / 缺失桶复核或对账 ENOENT"
-    CLEANING --> [*] : "满宽限期：先按 BucketMember CAS 删索引，再 unlink 文件，最后删除 BucketState"
+    CLEANING --> [*] : "满宽限期由 GC Leader 分发至健康 Server：先 unlink 文件，再按 BucketMember CAS 删元数据，最后确认成员清空并删 BucketState"
 ```
 
 ---
 
-## 4. GC Leader 选举与并发架构
+## 4. GC Leader 选举与分布式并行回收架构
 
-### 4.1 选主、初始化与失主
+### 4.1 选主、初始化、失主与全集群分工
 
 1. **选举机制**：集群内全部 `READY` Server（≤ 20 台）复用 `EtcdLeaderCoordinator`，在独立 etcd 目录 `/moonindex/{cluster}/gc_leader` 上竞争唯一 Leader 锁（租约 TTL 默认 `15s`，每 `5s` 续租）。
-2. **当选初始化（防误判孤儿桶）**：
-   - 新当选 GC Leader 必须先确认本机 `ServiceDiscovery`（Range + Watch）已完成全量成员同步且快照有效，才允许启动孤儿桶接管与 30 分钟双向对账（防止刚启动成员表为空时误将全集群在线 `ACTIVE` 桶当孤儿封存，或误删在线 Server 的预建文件）。
-3. **失主与优雅退出**：
-   - `on_leadership_lost` 回调触发时立即置位 `is_leader_ = false`，停止发起新的退役事务、清理任务与对账；
-   - 已在途的单批 CAS 清理事务与 `unlink` 因均针对 `CLEANING` 桶且具备条件校验与幂等性，自然收尾或提前中止，绝不破坏数据一致性；
-   - Server 进入 `DRAINING` 优雅下线时主动调用 `ReleaseLeadership` 触发快速切主。
-4. **兼任职责隔离**：GC Leader 继续处理前台读写 RPC，所有 GC 扫描、索引删除、文件删除与对账均运行在独立低优先级线程池与独立后台 DB 并发配额中，**绝不挤压 20 ms 读 / 100 ms 写均值与 P99/P99.9 尾延迟基线**。
+2. **职责解耦（Leader 调度 + 全 Server 执行）**：
+   - **GC Leader（1 台）**：负责周期扫描 `BucketState`、孤儿 `ACTIVE` 桶接管、低利用率/高水位 LRU 选桶置 `CLEANING`、维护全集群在途回收分发账本、Worker 失败退避与超时重派，以及每 30 分钟执行双向集合对账；
+   - **全部健康 `READY` Server（含 Leader 自身，最多 20 台）**：接收 GC Leader 通过 Server 间定向 RPC（见 [routing.md](routing.md) §4.3）派发的 `ReclaimBucket` 任务，在各自独立的低优先级后台回收线程池与低优 DB 配额中执行「先删桶文件 → 再删 key 元数据 → 最后删 `BucketState`」，将 DFS 删除与 DB 清理吞吐线性扩展至全集群。
+3. **当选初始化（防误判孤儿桶）**：
+   - 新当选 GC Leader 必须先确认本机 `ServiceDiscovery`（Range + Watch）已完成全量成员同步且快照有效，才允许启动孤儿桶接管、任务分发与 30 分钟双向对账（防止刚启动成员表为空时误将全集群在线 `ACTIVE` 桶当孤儿封存，或误删在线 Server 的预建文件）。
+4. **失主与优雅退出**：
+   - `on_leadership_lost` 回调触发时立即置位 `is_leader_ = false`，停止发起新的退役事务、分发 RPC 与对账，并清空本地内存分发账本；
+   - 各 Worker 上已在途的 `unlink` 与单批 CAS 清理事务因均针对 `CLEANING` 桶且具备条件校验与幂等性，自然收尾或安全退出，绝不破坏数据一致性；
+   - Server 进入 `DRAINING` 优雅下线时主动调用 `ReleaseLeadership` 触发快速切主，同时拒绝接收新的 `ReclaimBucket` 派发。
+5. **前后台资源隔离**：所有 Server（含 GC Leader）均继续处理前台读写 RPC，GC 调度、文件删除、索引清理与对账全部运行在独立低优先级线程池与独立后台 DB 并发配额中，**绝不挤压 20 ms 读 / 100 ms 写均值与 P99/P99.9 尾延迟基线**。
 
-### 4.2 GC Leader 内部并发架构
+### 4.2 GC Leader 调度分发与 Worker 并发执行架构
 
 ```mermaid
 flowchart LR
     ETCD["etcd（选主 + 成员 Range/Watch）"] --> COORD["EtcdLeaderCoordinator（唯一 GC Leader）"]
-    DISC["ServiceDiscovery 活跃 server_epoch 快照"] --> SCHED
+    DISC["ServiceDiscovery 活跃 READY 成员与 epoch 快照"] --> SCHED
     DISC --> RECON
     COORD -->|"is_leader == true"| SCHED["GC 周期调度器（每 5s）"]
     COORD -->|"is_leader == true"| RECON["双向集合对账器（每 30m）"]
 
     SCHED -->|"1. 扫 BucketState"| DB_SCAN["低优 DB 扫描配额"]
     SCHED -->|"2. 孤儿封存 / 低利用率 / 高水位 LRU 置 CLEANING"| DB_TX["低优 DB 写事务配额"]
-    SCHED -->|"3. 投递满宽限期 CLEANING 桶"| Q_CLEAN["待清理桶去重队列（有界）"]
+    SCHED -->|"3. 满宽限期 CLEANING 桶按负载分发"| DISP["任务分发器（inflight_reclaim_tasks + 退避队列）"]
 
-    Q_CLEAN --> W_IDX["索引清理线程池（按 BucketMember 分批 CAS 删 ObjectIndex）"]
-    W_IDX --> DB_DEL["独立 DB 清理限速配额"]
-    W_IDX -->|"BucketMember 清空后"| W_FS["文件删除线程池（CheckDfsMount + unlink + 删 BucketState）"]
-    W_FS --> DFS["ParaStor DFS"]
-    W_FS -->|"失败入队退避"| BACKOFF["delete_failure_backoff 退避队列"]
-    BACKOFF -.到点重投.-> Q_CLEAN
+    DISP -->|"定向 RPC ReclaimBucket（校验 epoch）"| W1["Server 1 后台回收池"]
+    DISP -->|"定向 RPC ReclaimBucket（校验 epoch）"| W2["Server 2 后台回收池"]
+    DISP -->|"定向 RPC ReclaimBucket（校验 epoch）"| WN["Server N 后台回收池"]
+
+    W1 -->|"Step 2: CheckDfsMount + unlink"| DFS["ParaStor DFS"]
+    W2 -->|"Step 2: CheckDfsMount + unlink"| DFS
+    WN -->|"Step 2: CheckDfsMount + unlink"| DFS
+
+    W1 -->|"Step 3: BucketMember CAS 删索引 + 删 BucketState"| DB_DEL["各 Server 独立低优 DB 清理配额"]
+    W2 -->|"Step 3: BucketMember CAS 删索引 + 删 BucketState"| DB_DEL
+    WN -->|"Step 3: BucketMember CAS 删索引 + 删 BucketState"| DB_DEL
 
     RECON -->|"先 readdir DFS，再扫 BucketState"| DFS
     RECON --> DB_SCAN
@@ -175,49 +182,84 @@ GC Leader 每隔 `eviction_check_interval_ms`（默认 `5000 ms`）执行 1 轮�
 
 ---
 
-## 6. `CLEANING` 桶回收执行流程
+## 6. `CLEANING` 桶全集群分发与回收执行流程
 
-阶段 D 遍历本轮扫描到的全部 `CLEANING` 桶，按宽限期与安全条件投递至去重清理队列（代际和桶号均相同的桶同时至多有 1 个在途清理任务）。
+阶段 D 遍历本轮扫描到的全部 `CLEANING` 桶，按宽限期与安全条件由 **GC Leader 均匀分发给集群内所有健康 `READY` Server（含自身）并行回收**（代际和桶号均相同的桶同时至多有 1 个在途回收任务）。
 
-### 6.1 宽限期判定与回收三步法
+### 6.1 Server 间分发协议（`ReclaimBucket`）与调度规则
+
+复用 [routing.md](routing.md) §4.3 的 Server 间定向调用机制（指定目标 `server_id` 与 `epoch`，禁止随机改投）：
+
+```cpp
+struct ReclaimBucketRequest {
+    uint64_t target_epoch;          // 期望目标 Server 的注册代际，接收端核对防发错旧实例
+    uint64_t server_epoch;          // 待回收桶的创建注册代际
+    uint32_t bucket_id;             // 待回收桶的本地桶号（Worker 按统一规则拼接文件名）
+    int64_t state_changed_ms;       // 进入 CLEANING 的时间戳（供接收端二次复核宽限期）
+    bool skip_grace_period;         // 仅经健康挂载复核文件已 ENOENT 缺失的紧急退役桶置 true
+};
+
+struct ReclaimBucketResponse {
+    ErrorCode status;               // OK（已受理或已完成）/ UNAVAILABLE_IN_CURRENT_STATUS（非 READY 或回收池满）/ INTERNAL_ERROR
+    std::string detail;
+};
+```
+
+**GC Leader 分发与容错规则**：
+1. **单桶唯一在途**：GC Leader 内存维护 `inflight_reclaim_tasks[(server_epoch, bucket_id)] = (target_server, target_epoch, dispatched_at_ms)`，同一 `(server_epoch, bucket_id)` 同一时刻只派发给 1 台 Worker Server；
+2. **负载均衡选目标**：从 `ServiceDiscovery` 中选取所有健康 `READY` Server（含自身；本机入选直接投递本地回收池免网络 RPC），优先选择当前在途任务数最少且未超过单机上限 `worker_reclaim_concurrency`（默认 `4`）的实例；
+3. **完成回收、失败退避与宕机重派**：
+   - Worker 异步执行完成后回报结果（或在下一轮 `BucketState` 扫描发现该 `(server_epoch, bucket_id)` 已消失即自然清账）；
+   - 若 Worker 返回挂载异常、`unlink` 失败或池满，GC Leader 从在途表移除并将该桶写入 `delete_failure_backoff`（单机挂载异常时同时标记避开该故障 Worker，重派给其他健康 Server）；
+   - 若目标 Worker 宕机/下线（`ServiceDiscovery` 消失或 `epoch` 变化）或任务超时超过 `reclaim_dispatch_timeout_ms`（默认 `180s`）仍见 `BucketState == CLEANING`，GC Leader 清理原在途记录并在下一轮重新分发给另一台健康 Server。
+
+### 6.2 宽限期判定与回收三步法（改状态 → 删文件 → 删元数据 → 删 `BucketState`）
 
 ```mermaid
 flowchart TD
-    IN["扫描到 BucketState(B) == CLEANING"] --> GRACE{"满足读保护与在途 I/O 宽限期（now_ms - state_changed_ms >= gc_retire_grace_period_ms）？"}
+    IN["GC Leader 扫描到 BucketState(B) == CLEANING"] --> GRACE{"满足读保护与在途 I/O 宽限期（now_ms - state_changed_ms >= gc_retire_grace_period_ms）？"}
     GRACE -->|"否（非物理文件已缺失）"| WAIT["等待下一轮扫描"]
-    GRACE -->|"是（或已确认文件缺失）"| STEP1["Step 1：按代际和桶号分页扫描 BucketMember"]
+    GRACE -->|"是（或已确认文件缺失）"| DISP["GC Leader 选最少负载的健康 READY Server，定向派发 ReclaimBucket(server_epoch, bucket_id)"]
 
-    STEP1 --> EMPTY{"BucketMember 扫描为空？"}
-    EMPTY -->|"否"| CAS["事务内处理有界完整子批：重查 BucketState==CLEANING，去重 key 后读 ObjectIndex，仅删代际和桶号都匹配 B 的正向记录（含 PENDING）并删已处理 BucketMember 行"]
-    CAS --> UNK{"事务结果未知？"}
-    UNK -->|"是"| RESCAN["从本批起点重新扫描，不跳过未确认子批"]
-    RESCAN --> STEP1
-    UNK -->|"否（成功）"| STEP1
-
-    EMPTY -->|"是（反向与正向成员已清空）"| MNT{"Step 2：CheckDfsMount == kPresent？"}
-    MNT -->|"否（挂载异常）"| FAIL["保留 CLEANING，入 delete_failure_backoff 指数退避并告警"]
+    DISP --> VERIFY["Worker 复核本机 READY、target_epoch 与 BucketState(B) == CLEANING"]
+    VERIFY --> MNT{"Step 2（先删桶文件）：CheckDfsMount == kPresent？"}
+    MNT -->|"否（挂载异常）"| FAIL["中止回收并返回失败：保留 CLEANING，Leader 入退避队列或改派其他健康 Server"]
     MNT -->|"是"| UNLINK["unlink(bucket_{server_epoch}_{bucket_id:06d}.data)"]
     UNLINK --> URES{"返回 OK 或 ENOENT？"}
     URES -->|"否（EIO / EACCES / ESTALE）"| FAIL
-    URES -->|"是"| STEP3["Step 3：原子条件删除 BucketState(B)（校验 state == CLEANING）"]
-    STEP3 --> DONE["回收完成"]
+
+    URES -->|"是（桶文件已删除，DFS 空间立即释放）"| STEP3["Step 3（再删 key 元数据）：按代际和桶号分页扫描 BucketMember(server_epoch, bucket_id, start_offset)"]
+    STEP3 --> EMPTY{"BucketMember 扫描为空？"}
+    EMPTY -->|"否"| CAS["事务内处理有界完整子批：重查 BucketState==CLEANING，去重 key 后读 ObjectIndex，仅删代际和桶号都匹配 B 的正向记录（含 PENDING）并删已处理 BucketMember 行"]
+    CAS --> UNK{"事务结果未知？"}
+    UNK -->|"是"| RESCAN["从本批起点重新扫描，不跳过未确认子批"]
+    RESCAN --> STEP3
+    UNK -->|"否（成功）"| STEP3
+
+    EMPTY -->|"是（所有成员已清空）"| STEP4["最后事务：同事务复核 BucketState(B)==CLEANING 且 Scan(BucketMember, B, limit=1) 为空 -> 删除 BucketState(B)"]
+    STEP4 --> DONE["回收完成"]
 ```
 
-**关键实现细节**：
+**关键实现细节与并发安全证明**：
 
-1. **提交期限届满 ≠ DFS I/O 已排空**：即使 `SEALED` 桶已等满 30 秒提交保护期才进入 `CLEANING`，仍可能有读请求在进入 `CLEANING` 前一瞬间拿到读位置（或极端慢写仍持有句柄），因此物理删桶仍必须由 `CLEANING` 后的读保护宽限期兜底——以 `state_changed_ms` 计时等待 `gc_retire_grace_period_ms`（默认 `60s`，满足 `>= read_protection_window_ms + clock_skew_grace_ms`）并满足在途 I/O 安全条件后才执行 `unlink`（仅对经健康挂载复核 `stat == ENOENT` 确认文件已物理消失的紧急退役桶，可跳过等待直接清理索引）。
-2. **按完整子批分页 CAS 删除（G5、G6）**：
+1. **为什么「先改 `CLEANING` → 满宽限期 → 先 `unlink` 桶文件 → 再删 key 元数据 → 最后删 `BucketState`」100% 安全且更快？**
+   - **读写隔离安全**：早在进入 `CLEANING` 时（Step 1），全集群所有新 `Get`/`Exist` 查 `BucketState` 均直接返回 `OBJECT_NOT_FOUND`、所有迟到 `Commit` 均被拒绝返回 `BUCKET_NOT_FOUND`、新 `Begin` 视原桶已退役直接分配新桶覆盖；且 `unlink` 前已等满 `gc_retire_grace_period_ms`（默认 `60s`，满足 `>= read_protection_window_ms + clock_skew_grace_ms`），确保正常在途读与 I/O 已排空（仅对经健康挂载复核 `stat == ENOENT` 确认文件已物理消失的紧急退役桶，可跳过等待）。
+   - **物理空间即时释放**：宽限期满后先 `unlink` 桶文件，无需等待几十万个 key 的元数据分页删除完成即可立刻释放 ParaStor 物理容量；而 `BucketState(B)` 仍保持 `CLEANING` 直至全部元数据清完，绝不会产生无主孤儿索引。
+   - **删文件失败绝不提前删索引**：若 `CheckDfsMount` 异常或 `unlink` 返回 `EIO`/`EACCES`，Worker 立即中止并保留 `CLEANING`，绝不跳过文件删除去删 `BucketMember` 或 `BucketState`，防止遗留永不回收的孤儿数据文件。
+2. **按完整子批分页 CAS 删除 key 元数据（G5、G6）**：
    - `BucketMember` 每行打包一个子批的 `keys[]`（最多 256 key），每次清理事务处理有界数量的完整子批（默认每事务最多展开 `gc_index_delete_batch_keys = 256` 个去重 key，或单事务按字节预算截断，适配 FDB 10 MB / 5s 硬限）；
    - 先对本批涉及的所有 key 去重（同一 key 超时重写可能出现在同桶多个子批中），在事务内**重查 `BucketState(B) == CLEANING`**（TiKV 适配器需加锁复核，防写偏序）并批查 `ObjectIndex(keys)`；
    - 仅当 正向记录的 `server_epoch` 和 `bucket_id` 与 B 的两列均一致 时删除该正向记录（同时覆盖 `COMMITTED` 与过期/残留 `PENDING`）；若已指向其他新桶 `B2` 则保留 `ObjectIndex` 不动；无论是否删除正向记录，同一事务内删除本批已处理的 `BucketMember` 行；
    - 若事务返回**结果未知**，严禁推进游标跳过，重新从当前 `start_offset` 扫描重试（全流程天然幂等）。
-3. **宕机断点续做**：
-   - 宕机在 Step 1 中途：新 Leader 扫描 `BucketState` 仍见 `CLEANING`，重扫剩余 `BucketMember` 续删；
-   - 宕机在 Step 1 完成、Step 2 前：新 Leader 扫 `BucketMember` 为空，校验挂载后 `unlink`；
-   - 宕机在 Step 2 完成、Step 3 前：新 Leader 扫 `BucketMember` 为空，重执行 `unlink` 得 `ENOENT`（视作成功），再删除 `BucketState`。
-4. **待删积压与失败退避保护**：
-   - `unlink` 或挂载检查失败时入 `delete_failure_backoff` 指数退避（`5s -> 10s -> ... -> 300s`，挂载恢复重置）；
-   - 当 `cleaning_count >= max_inflight_cleaning_buckets`（默认 `max(gc_file_delete_concurrency * 2, 16)`）或失败积压达 `max_delete_failure_backlog`（默认 `32`）时，阶段 B/C 暂停将新 `SEALED` 桶置 `CLEANING`，防止 DFS 故障期间把健康缓存全数退役导致雪崩。
+3. **最终删 `BucketState` 的防并发空检**：
+   - 在最后删除 `BucketState(B)` 的事务中，必须**在同一事务内复核 `BucketState(B) == CLEANING` 且 `Scan(BucketMember, B, limit=1)` 为空**后再执行 `Delete(BucketState(B))`。即使极端超时重派导致 2 台 Worker 短暂并行处理同一个 `CLEANING` 桶，也绝不会在另一台 Worker 尚未清完 `BucketMember` 前提前删掉 `BucketState(B)`；后完成者见 `BucketState(B)` 已不存在即幂等返回成功。
+4. **Worker / Leader 任意节点宕机断点续做**：
+   - **Worker 宕机在 `unlink` 前**：`BucketState` 仍为 `CLEANING`，Leader 感知下线或超时后重派给另一台健康 Server 执行 `unlink` + 删元数据 + 删 `BucketState`；
+   - **Worker 宕机在 `unlink` 后、元数据清理中途**：重派后的新 Worker 再次 `unlink` 得 `ENOENT`（幂等视作已删），继续扫描剩余 `BucketMember` 删完剩余 `ObjectIndex` 与反向行，最后删 `BucketState`；
+   - **GC Leader 宕机切主**：新 Leader 扫描 `BucketState` 仍能看到所有 `CLEANING` 桶并重新分发给全集群健康 Server，无缝续做。
+5. **待删积压与失败退避保护**：
+   - 回收失败时由 Leader 写入 `delete_failure_backoff` 指数退避（`5s -> 10s -> ... -> 300s`；单台 Worker 挂载异常时直接排除该 Worker 改派其他健康 Server）；
+   - 当 `cleaning_count >= max_inflight_cleaning_buckets`（默认 `max(worker_reclaim_concurrency * active_servers, 32)`）或失败积压达 `max_delete_failure_backlog`（默认 `32`）时，阶段 B/C 暂停将新 `SEALED` 桶置 `CLEANING`，防止 DFS 故障期间把健康缓存全数退役导致雪崩。
 
 ---
 
@@ -252,7 +294,7 @@ flowchart TD
    - 若发生数据库回档或目录切换：通过 `.mooncake_dfs_root_identity` 校验 + 差异熔断（`max(50, ceil(5% * |S_db|))`）双重拦截，避免误删历史数据。
 2. **先扫 DFS 再扫 DB 无并发竞态**：
    - **并发激活入库**：文件原本已存在 DFS（或刚创建且 `server_epoch ∈ E_live`）。若扫 DFS 前已建文件、扫 DB 时已激活，则两者均有；若扫 DFS 时未激活，因 `server_epoch ∈ E_live` 被直接排除；若扫 DFS 时未建文件、扫 DB 时已建并激活（落入 `D_db_only`），二次 `stat()` 会立即看到文件存在而跳过。
-   - **并发清理删除**（`CLEANING` → 删索引 → `unlink` → 删 `BucketState`）：若 `unlink` 前扫到 DFS、随后 `BucketState` 被删，落入 `D_dfs_orphan` 后冷静期复核 + `unlink` 得 `ENOENT` 无害；若 `unlink` 后扫 DFS、DB 仍为 `CLEANING`，落入 `D_db_only` 直接跳过 `CLEANING`。
+   - **并发清理删除**（`CLEANING` → `unlink` → 删索引 → 删 `BucketState`）：若 `unlink` 后扫 DFS、DB 仍为 `CLEANING`（正在清理元数据），落入 `D_db_only` 直接跳过 `CLEANING`；若 `unlink` 前扫到 DFS、随后 `BucketState` 被删，落入 `D_dfs_orphan` 后经冷静期复核与 `unlink` 得 `ENOENT` 无害。
 
 ### 7.3 白名单、冷静期与二次复核细节
 
@@ -287,14 +329,15 @@ flowchart TD
 | | 14 | 清理事务返回 `COMMIT_RESULT_UNKNOWN` | 适配器返回结果未知 | 不推进游标，从当前 `start_offset` 重扫重做（幂等） | 守住 G6，绝不漏删正向/反向索引 |
 | | 15 | CAS 删 `ObjectIndex` 时同 key 已被新桶 `B2` 接管 | 正向记录的代际或桶号与 B1 不同 | 跳过删除 `ObjectIndex`，仅删除已处理的 `BucketMember` 行 | 守住 G5，零误删新对象 |
 | | 16 | `CLEANING` 桶内残留未 Commit 的过期 `PENDING` 占位 | CAS 同时比对 `server_epoch` 和 `bucket_id`，不限对象状态 | 与 `COMMITTED` 一并 CAS 删除 | 防止死占位长期污染 `ObjectIndex` |
-| | 17 | 回收 Step 1 / Step 2 / Step 3 中途 Leader 崩溃 | `BucketState` 仍为 `CLEANING` | 新 Leader 重扫剩余 `BucketMember` → `unlink`（忽略 `ENOENT`）→ 删除 `BucketState` | 守住 G6，完全幂等续删 |
-| | 18 | GC 节点 ParaStor 挂载异常（`kMissing` / `kError`） | `CheckDfsMount` | 立即中止 `unlink`，桶保留 `CLEANING` 入退避队列并告警 | 守住 G7，绝不删 `BucketState` 留下孤儿文件 |
-| | 19 | `unlink` 持续报错（`EIO` / `EACCES`） | POSIX errno | 入 `delete_failure_backoff` 指数退避；积压达上限暂停退役新 `SEALED` 桶 | 防止删不掉文件却清空健康缓存 |
-| | 20 | 4,000 Client 长期持有已 `unlink` 桶的打开 fd | Client 按 `file_path`（代际）和 `shard_idx`（桶号）缓存 fd + LRU/空闲 TTL 自动关闭 | 及时关闭冷桶 fd，`Commit` 被拒 `BUCKET_NOT_FOUND` 立即清写 fd | 避免 ParaStor 物理块滞留 |
-| **双向对账** | 21 | 挂载点被切换为新目录或误连其他集群 | `.mooncake_dfs_root_identity` 校验失败 | 立即中止对账并触发 P0 告警，不删任何文件或记录 | 守住 G7 |
-| | 22 | 存储分区/批量丢失/元数据库回档导致差异飙升 | `|D_dfs_orphan| + |D_db_only| > max(50, ceil(5% * |S_db|))` | 触发对账熔断：只告警打点，本轮不执行任何删除或退役 | 守住 G7，防止灾难性误删 |
-| | 23 | 对账扫描到在线 Server 尚未激活入库的预建桶文件 | `file.server_epoch ∈ E_live` | 直接剔除不纳入 `D_dfs_orphan` | 100% 保护活跃预建桶池 |
-| | 24 | 对账与并发激活/删除桶竞态 | 先扫 DFS 再扫 DB + 冷静期 + 二次复核 | `CLEANING` 跳过，`D_db_only` 二次 `stat == ENOENT`，`D_dfs_orphan` 删前单点查 DB | 零并发误删 |
+| | 17 | Worker 回收中途宕机（`unlink` 后、元数据未删完）或 GC Leader 切主 | Worker 下线/超时或 `BucketState` 仍为 `CLEANING` | GC Leader（或新 Leader）将 `CLEANING` 桶重新分发给另一台健康 Server：重跑 `unlink`（遇 `ENOENT` 幂等跳过）→ 续删剩余 `BucketMember`/`ObjectIndex` → 复核空成员后删 `BucketState` | 守住 G6，跨节点完全幂等续删 |
+| | 18 | 某台 Worker Server 的 ParaStor 挂载异常（`kMissing` / `kError`） | `CheckDfsMount` | Worker 立即中止 `unlink` 并返回失败（绝不继续删元数据），Leader 保留 `CLEANING`、排除该故障 Worker 并改派给其他健康 Server（全集群异常时入退避并告警） | 守住 G6、G7，绝不留孤儿文件 |
+| | 19 | `unlink` 持续报错（`EIO` / `EACCES`） | POSIX errno | Worker 中止回收不删元数据，Leader 入 `delete_failure_backoff` 指数退避；积压达上限暂停退役新 `SEALED` 桶 | 防止删不掉文件却清空健康缓存 |
+| | 20 | 极端超时重派导致 2 台 Worker 短暂并行回收同 1 个 `CLEANING` 桶 | 超时重派并发 | `unlink`（含 `ENOENT`）与 `BucketMember` CAS 均天然幂等；最终删除 `BucketState` 事务内强制校验 `Scan(BucketMember, limit=1)` 为空，绝不提前删 `BucketState` | 守住 G5、G6，并发回收零误删 |
+| | 21 | 4,000 Client 长期持有已 `unlink` 桶的打开 fd | Client 按 `file_path`（代际）和 `shard_idx`（桶号）缓存 fd + LRU/空闲 TTL 自动关闭 | 及时关闭冷桶 fd，`Commit` 被拒 `BUCKET_NOT_FOUND` 立即按代际和桶号清写 fd | 避免 ParaStor 物理块滞留 |
+| **双向对账** | 22 | 挂载点被切换为新目录或误连其他集群 | `.mooncake_dfs_root_identity` 校验失败 | 立即中止对账并触发 P0 告警，不删任何文件或记录 | 守住 G7 |
+| | 23 | 存储分区/批量丢失/元数据库回档导致差异飙升 | `|D_dfs_orphan| + |D_db_only| > max(50, ceil(5% * |S_db|))` | 触发对账熔断：只告警打点，本轮不执行任何删除或退役 | 守住 G7，防止灾难性误删 |
+| | 24 | 对账扫描到在线 Server 尚未激活入库的预建桶文件 | `file.server_epoch ∈ E_live` | 直接剔除不纳入 `D_dfs_orphan` | 100% 保护活跃预建桶池 |
+| | 25 | 对账与并发激活/删除桶竞态 | 先扫 DFS 再扫 DB + 冷静期 + 二次复核 | `CLEANING` 跳过（含已 `unlink` 正在删元数据的窗口），`D_db_only` 二次 `stat == ENOENT`，`D_dfs_orphan` 删前单点查 DB | 零并发误删 |
 
 ---
 
@@ -315,11 +358,11 @@ flowchart TD
 | 低利用率 | `low_utilization_threshold` | `0.05` | `allocated_bytes / bucket_capacity < 5%` 触发（`0` 关闭） |
 | 低利用率 | `low_utilization_evictions_per_tick` / `attempts` | `1` / `8` | 每轮低利用率优先淘汰限速（独立于高水位） |
 | 回收限速 | `max_retire_per_tick` | `16` | 单轮常规 LRU 最多置 `CLEANING` 的桶数 |
-| 回收限速 | `max_inflight_cleaning_buckets` | `max(gc_file_delete_concurrency * 2, 16)` | 同时在途 `CLEANING` 桶上限（背压阀） |
+| 回收限速 | `max_inflight_cleaning_buckets` | `max(worker_reclaim_concurrency * active_servers, 32)` | 全集群同时在途 `CLEANING` 桶上限（背压阀） |
 | 回收限速 | `max_delete_failure_backlog` | `32` | 删除失败退避队列上限，超限暂停新退役 |
-| 回收并发 | `gc_index_cleanup_concurrency` | `8` | 并发执行索引 CAS 清理的桶工作线程数 |
-| 回收并发 | `gc_index_delete_batch_keys` | `256` | 单次清理事务展开的最大去重 key 数（按完整子批切分） |
-| 回收并发 | `gc_file_delete_concurrency` | `8` | 并发执行 `unlink` + 删 `BucketState` 的工作线程数 |
+| 分发与并发 | `worker_reclaim_concurrency` | `4` | 单台健康 `READY` Server 同时并发回收的 `CLEANING` 桶上限（20 台集群总并发达 80 桶） |
+| 分发与并发 | `reclaim_dispatch_timeout_ms` | `180000 ms`（3 分钟） | GC Leader 派发给 Worker 后的超时重派阈值 |
+| 分发与并发 | `gc_index_delete_batch_keys` | `256` | 单次清理事务展开的最大去重 key 数（按完整子批切分） |
 | 双向对账 | `reconcile_interval_ms` | `1800000 ms`（30 分钟） | 双向集合对账周期 |
 | 双向对账 | `reconcile_diff_circuit_breaker` | `max(50, ceil(0.05 * |S_db|))` | 差异熔断阈值，超限只告警不删 |
 | 双向对账 | `reconcile_max_actions_per_round` | `32` | 单轮对账最多执行的清理/退役动作数 |
@@ -331,17 +374,17 @@ flowchart TD
 
 - **选主与扫描**：`moonindex_gc_is_leader`、`moonindex_gc_tick_duration_ms`、`moonindex_gc_bucket_scan_duration_ms`。
 - **集群桶数与水位**：`moonindex_cluster_buckets{state=active|sealed|cleaning}`、`moonindex_cluster_high_watermark_buckets`、`moonindex_gc_orphan_buckets_adopted_total`、`moonindex_gc_insufficient_candidates_total`。
-- **淘汰与回收**：`moonindex_gc_buckets_retired_total{reason=low_utilization|lru_watermark|physical_file_missing}`、`moonindex_gc_index_entries_deleted_total{outcome=deleted|skipped_superseded}`、`moonindex_gc_member_rows_deleted_total`、`moonindex_gc_buckets_reclaimed_total`、`moonindex_gc_delete_failures_total{stage=mount|unlink|db}`、`moonindex_gc_delete_failure_backlog`。
+- **分发、淘汰与回收**：`moonindex_gc_buckets_retired_total{reason=low_utilization|lru_watermark|physical_file_missing}`、`moonindex_gc_reclaim_dispatched_total{target_server, result=ok|rejected|timeout}`、`moonindex_gc_worker_inflight_reclaims`、`moonindex_gc_index_entries_deleted_total{outcome=deleted|skipped_superseded}`、`moonindex_gc_member_rows_deleted_total`、`moonindex_gc_buckets_reclaimed_total`、`moonindex_gc_delete_failures_total{stage=mount|unlink|db}`、`moonindex_gc_delete_failure_backlog`。
 - **双向对账**：`moonindex_reconcile_duration_ms`、`moonindex_reconcile_diff_total{side=dfs_orphan|db_only}`、`moonindex_reconcile_skipped_live_precreated_total`、`moonindex_reconcile_circuit_breaker_tripped_total`、`moonindex_reconcile_actions_total{action=unlink_orphan|clean_missing}`。
 
 ### 9.3 故障注入与验证矩阵
 
 1. **按桶数高水位 LRU 与提交保护期**：令 `ACTIVE + SEALED > high_watermark_buckets`，验证仅淘汰已过 30s + 时钟偏差保护期且 `last_access_ms` 最早的 `SEALED` 桶；验证 `Exist` 命中不推迟淘汰、未入库预建桶与 `CLEANING` 桶不计入高水位、候选不足时不淘汰 `ACTIVE` 桶。
 2. **低利用率优先淘汰（独立于高水位）**：在低于高水位时构造 1 个写入 2% 即封存的 `SEALED` 桶，验证在 30s+ 保护期内不被淘汰，期满后每轮限速淘汰 1 个；构造 `allocated_bytes == UINT64_MAX` 的孤儿封存桶，验证跳过低利用率走常规 LRU。
-3. **先按 `BucketMember` CAS 删索引后删文件（G5、G6）**：淘汰桶 `B1` 前将同 key 写入新桶 `B2` 并留存过期 `PENDING` 占位；验证满宽限期后先清空全部 `BucketMember(B1, *)` 与指向 `B1` 的 `ObjectIndex`（含 `PENDING`），`B2` 的正向记录完好，再 `unlink` 文件并删除 `BucketState(B1)`；注入清理事务 `COMMIT_RESULT_UNKNOWN`，验证重扫不跳过未确认子批。
-4. **GC Leader 宕机断点续删**：分别在 Step 1（删一半子批）、Step 2（已 `unlink` 未删 `BucketState`）强杀 Leader，验证新 Leader 扫描 `CLEANING` 桶幂等续删完成。
-5. **孤儿 `ACTIVE` 桶接管与 Discovery 空表保护**：模拟新 Leader 未完成 Discovery 同步不接管任何桶；同步完成后强杀某 Server，验证其 `ACTIVE` 桶按 `st_blocks * 512` 估算 `allocated_bytes` 后置 `SEALED`（文件缺失则直接置 `CLEANING`）。
-6. **挂载异常与删除积压背压**：注入 `CheckDfsMount == kMissing` 或 `unlink` 返回 `EIO`，验证中止 `unlink`、不删 `BucketState`，且积压满后暂停退役健康 `SEALED` 桶。
+3. **全集群分发与「改状态 → 删文件 → 删元数据 → 删 `BucketState`」（G5、G6）**：淘汰桶 `B1` 前将同 key 写入新桶 `B2` 并留存过期 `PENDING` 占位；验证 GC Leader 置 `CLEANING` 且满宽限期后将回收任务均匀分发至多台健康 Server，Worker 先 `unlink` 桶文件立即释放 DFS 空间，再按 `BucketMember` 分批 CAS 清空指向 `B1` 的 `ObjectIndex`（含 `PENDING`）且 `B2` 完好，最后同事务确认 `BucketMember` 为空并删除 `BucketState(B1)`；注入清理事务 `COMMIT_RESULT_UNKNOWN`，验证重扫不跳过未确认子批。
+4. **Worker 与 GC Leader 宕机断点续删 + 并发重派安全**：分别在 Worker `unlink` 前、`unlink` 后删一半子批时强杀 Worker（及强杀 GC Leader），验证 Leader（或新 Leader）将 `CLEANING` 桶重派给另一台健康 Server 幂等续删完成；模拟 2 台 Worker 同时处理同一 `CLEANING` 桶，验证不会在 `BucketMember` 未空前提前删除 `BucketState`。
+5. **孤儿 `ACTIVE` 桶接管与 Discovery 空表保护**：模拟新 Leader 未完成 Discovery 同步不接管任何桶；同步完成后强杀某 Server，验证其 `ACTIVE` 桶按 `st_blocks * 512` 估算 `allocated_bytes` 后置 `SEALED`（文件缺失则直接置 `CLEANING` 并分发清理）。
+6. **单机挂载异常改派与删除积压背压**：向某台 Worker 注入 `CheckDfsMount == kMissing` 或 `unlink` 返回 `EIO`，验证该 Worker 中止回收且**不继续删元数据或 `BucketState`**，Leader 改派给其他健康 Server 成功回收；全集群挂载异常时验证退避并暂停退役健康 `SEALED` 桶。
 7. **双向对账与在线预建池保护**：
    - 在线 Server 的预建池空文件（DB 无记录但 `server_epoch ∈ E_live`）验证 100% 跳过不删；
    - 放置离线 `server_epoch` 无主桶文件与无关文件 `notes.txt`，验证无关文件被白名单忽略、无主文件经冷静期二次复核且单点查 DB 不存在后被 `unlink`；

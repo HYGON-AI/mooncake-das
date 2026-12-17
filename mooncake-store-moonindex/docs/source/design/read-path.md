@@ -206,10 +206,10 @@ sequenceDiagram
         DFS-->>Client: 返回数据，CRC-32C 校验通过
     end
 
-    Note over GC,DFS: 等待宽限期 G（gc_retire_grace_period_ms >= W + clock_skew_grace_ms）结束后
-    GC->>DB: 1. 按 BucketMember 分批 CAS 删除仍指向 B 的 ObjectIndex（含 PENDING）与 BucketMember
-    GC->>DFS: 2. CheckDfsMount 后 unlink(bucket_{server_epoch}_{bucket_id:06d}.data)
-    GC->>DB: 3. 删除 BucketState(B)
+    Note over GC,DFS: 等待宽限期 G（gc_retire_grace_period_ms >= W + clock_skew_grace_ms）结束后，GC Leader 分发给健康 Server 并行回收
+    GC->>DFS: 1. Worker 校验挂载与 CLEANING 后先 unlink(bucket_{server_epoch}_{bucket_id:06d}.data)
+    GC->>DB: 2. 按 BucketMember 分批 CAS 删除代际和桶号均匹配 B 的 ObjectIndex（含 PENDING）与 BucketMember
+    GC->>DB: 3. 同事务确认 BucketMember 为空后删除 BucketState(B)
 ```
 
 1. **查询早于退役**：无 `BucketState` 缓存 + 单快照直查确保 `T_query < T_clean`。
