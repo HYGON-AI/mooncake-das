@@ -11,7 +11,7 @@ FoundationDB（FDB）。所有 Server 共享三张逻辑表。Begin 在同一事
 | `BucketMember` | `server_epoch`、`bucket_id`、`start_offset` | 本次分配的 key 列表 | 按桶枚举和清理 |
 | `BucketState` | `server_epoch`、`bucket_id` | 状态、最近访问时间、状态变更时间、封桶已分配字节数 | 水位、利用率与淘汰 |
 
-![三张表如何处理同一个对象的超时重写](moonindex-index-layout.svg)
+![三张表如何处理同一个对象的超时重写](image/moonindex-index-layout.svg)
 
 图 1　两个 Server 都分配了本地 1 号桶。A 超时后在代际 10087 的桶中重新发布，
 B 仍指向代际 10086 的桶。GC 清理旧桶时分别核对代际和桶号，保留 A，

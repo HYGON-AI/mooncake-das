@@ -21,7 +21,7 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 
 ## 2. 集群架构
 
-![MoonIndex 集群架构与数据库适配层](moonindex-cluster-overview.svg)
+![MoonIndex 集群架构与数据库适配层](image/moonindex-cluster-overview.svg)
 
 图 1　① Mooncake Client 每 30 秒从 etcd 刷新成员列表。
 ② Client 为每次 RPC 独立选择一台 Server 并直连。
@@ -92,7 +92,7 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 
 ## 3. 写入路径
 
-![写入正反向索引、异步写文件与发布对象](moonindex-write-sequence.svg)
+![写入正反向索引、异步写文件与发布对象](image/moonindex-write-sequence.svg)
 
 图 2　步骤 ④ 确认 Mooncake Client 已接收数据，调用方可复用源缓冲区。
 Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文件后，
@@ -142,7 +142,7 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
    通过 IndexStore 写入 TiKV 或 FDB。对同一个桶，持久化时取库中已有时间
    与本次写入时间的较大值，避免较早的访问记录覆盖较新的记录。
 
-![通过适配层写回桶热度与扫描桶状态](moonindex-bucket-eviction.svg)
+![通过适配层写回桶热度与扫描桶状态](image/moonindex-bucket-eviction.svg)
 
 图 3　Server A 和 B 对桶 B7 的最后一次 Get 命中分别发生在
 10:01 和 10:00。B 在 10:03 的 Exist 命中不更新热度。

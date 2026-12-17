@@ -12,7 +12,7 @@ Lane 并发保护（Client 侧读写 RPC 均不换 Server 重试）。
 
 ## 1. 路由层架构与职责
 
-![Mooncake Client 路由层、MoonIndex Server 集群及依赖](moonindex-routing.svg)
+![Mooncake Client 路由层、MoonIndex Server 集群及依赖](image/moonindex-routing.svg)
 
 图 1　上方展示 Mooncake Client 内的路由层。虚线表示访问 etcd，
 实线表示进程内调用、业务 RPC 和数据库访问。三条 RPC 连线表示可选目标，
@@ -194,7 +194,7 @@ target = candidates[uniform_random(0, n - 1)]
 
 ## 4. Server 端路由
 
-![MoonIndex Server 入站分发、注册和实例间调用](moonindex-server-routing.svg)
+![MoonIndex Server 入站分发、注册和实例间调用](image/moonindex-server-routing.svg)
 
 图 2　同一台 Server 有两种角色。接收业务 RPC 时，它在本机选择处理队列。
 发起实例间 RPC 时，它通过本地路由层解析指定目标。成员管理在后台运行，
