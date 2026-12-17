@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
 viewBox="0 0 1120 424" role="img" aria-labelledby="title desc">
-<title id="title">从查询命中到按桶淘汰</title>
+<title id="title">从 Get 命中到按桶淘汰</title>
 <desc id="desc">
-两台 Server 定期写回桶访问时间，GC 定期从数据库读取所有桶状态。
+两台 Server 只写回最近的 Get 命中时间，GC 定期从数据库读取所有桶状态。
 使用率达到高水位后，GC 优先选择最近访问时间最早的封存桶 B2。
 </desc>
 <style>
@@ -46,14 +46,14 @@ fill="#edf5ff" stroke="#a1c6ef"/>
 <path d="M298 291H417" class="line" stroke-dasharray="6 4"/>
 <g text-anchor="middle">
 <text x="356" y="129" class="gc">B7  10:01</text>
-<text x="356" y="276" class="gc">B7  10:03</text>
+<text x="356" y="276" class="gc">B7  10:00</text>
 <rect x="418" y="73" width="266" height="268" rx="12"
 fill="#f4efff" stroke="#c5aff0"/>
 <text x="551" y="108" class="head gc">TiKV 或 FDB</text>
 <text x="551" y="156">保留较新的访问时间</text>
 <rect x="443" y="179" width="216" height="55" rx="8"
 fill="#fff" stroke="#c5aff0"/>
-<text x="551" y="214" class="head gc">B7　10:03</text>
+<text x="551" y="214" class="head gc">B7　10:01</text>
 <text x="551" y="278">桶状态 · 已分配字节数</text>
 <text x="551" y="309">最近访问时间</text>
 <path d="M684 207H797" class="line"/>
@@ -66,8 +66,8 @@ fill="#f4f7fb" stroke="#c1cfdf"/>
 fill="#fff6df" stroke="#e5c77a"/>
 <text x="943" y="196" class="head cold">B2　09:20　优先淘汰</text>
 <text x="943" y="253">B5　09:46</text>
-<text x="943" y="307">B7　10:03</text>
-<text x="165" y="392" class="read">Get 和 Exist 命中都计入</text>
+<text x="943" y="307">B7　10:01</text>
+<text x="165" y="392" class="read">仅 Get 命中更新热度</text>
 <text x="551" y="392" class="gc">迟到的旧时间不会覆盖新时间</text>
 <text x="943" y="392">未达高水位则跳过淘汰</text>
 </g>
