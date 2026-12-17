@@ -178,13 +178,15 @@ target = candidates[uniform_random(0, n - 1)]
 ### 3.4 Commit 如何跨实例发布（含 ABORT 分支）
 
 1. Begin 的接收方在同一事务中写入 `PENDING`（记录 `put_start_time_ms`）和
-   桶反向成员。Client 将位置、长度和开始时间交给后台任务。副本的 `file_path`
-   只传创建桶的 `server_epoch`（十进制字符串），`shard_idx` 传本地桶号。
+   逐 key 空值桶反向成员。Client 将位置、长度和开始时间交给后台任务。副本的
+   `file_path` 只传创建桶的 `server_epoch`（十进制字符串），`shard_idx` 传
+   本地桶号。
 2. 文件写入完成并满足跨客户端可见性要求后，Client 从健康候选中随机选一台
    Server，发送 `CommitBatchPut(COMMIT)` 分别提交原 `server_epoch`、`bucket_id`、
-   偏移、长度和校验值；若本地暂存或写盘失败，可异步随机选一台健康 Server
-   发送 `CommitBatchPut(ABORT)` 按 `(server_epoch, bucket_id, offset)` 条件删除
-   对应的 `PENDING` 记录（数据库无 `ABORTED` 状态）。
+   偏移、长度和校验值（无需读取 `BucketMember`）；
+   若本地暂存或写盘失败，可异步随机选一台健康 Server 发送 `CommitBatchPut(ABORT)`
+   按 `(server_epoch, bucket_id, offset)` 条件删除对应的 `PENDING` 记录
+   （数据库无 `ABORTED` 状态）。
 3. 接收方核对桶状态和未过期（30 秒内）的正向占位，匹配后发布 `COMMITTED`。
    处理 Commit/ABORT 不改变桶的分配权，也无需访问原分配者的内存。
 

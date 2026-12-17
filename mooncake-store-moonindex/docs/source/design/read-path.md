@@ -207,12 +207,12 @@ sequenceDiagram
             DFS-->>Client: 返回数据，CRC-32C 校验通过
         end
     and Worker 收到分发后立刻清理元数据
-        GC->>DB: 1. 按 BucketMember 分批 CAS 删除代际和桶号均匹配 B 的 ObjectIndex（含 PENDING）与 BucketMember
+        GC->>DB: 1. 按 (server_epoch, bucket_id) 前缀分页扫描 BucketMember，CAS 删除代际和桶号均匹配 B 的 ObjectIndex（含 PENDING）与本批 BucketMember
     end
 
     Note over GC,DFS: 延迟等满 30s 宽限期 G（gc_retire_grace_period_ms = 30s >= W + clock_skew_grace_ms）后执行删文件
     GC->>DFS: 2. Worker 校验挂载与 CLEANING 后延迟 unlink(bucket_{server_epoch}_{bucket_id:06d}.data)
-    GC->>DB: 3. 文件删除成功且同事务确认 BucketMember 为空后，删除 BucketState(B)
+    GC->>DB: 3. 文件删除成功且同事务确认 Scan(BucketMember, prefix, limit=1) 为空后，删除 BucketState(B)
 ```
 
 1. **查询早于退役**：无 `BucketState` 缓存 + 单快照直查确保 `T_query < T_clean`。

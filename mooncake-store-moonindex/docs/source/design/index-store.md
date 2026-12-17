@@ -8,7 +8,7 @@ FoundationDB（FDB）。所有 Server 共享三张逻辑表。Begin 在同一事
 | 逻辑表 | 业务 Key | Value | 主要访问 |
 | --- | --- | --- | --- |
 | `ObjectIndex` | 完整 ObjectKey | 状态、代际、桶号、偏移、长度及占位开始时间或校验值 | 按 key 去重和读取 |
-| `BucketMember` | `server_epoch`、`bucket_id`、`start_offset` | 本次分配的 key 列表 | 按桶枚举和清理 |
+| `BucketMember` | `server_epoch`、`bucket_id`、完整 `ObjectKey` | 空（0 B） | 按桶前缀枚举和清理 |
 | `BucketState` | `server_epoch`、`bucket_id` | 状态、最近访问时间、状态变更时间、封桶已分配字节数 | 水位、利用率与淘汰 |
 
 ![三张表如何处理同一个对象的超时重写](image/moonindex-index-layout.svg)
@@ -139,31 +139,30 @@ GC 清理。不创建预留明细表、过期索引或定时删除任务。
 
 ### 3.2 BucketMember 桶反向表
 
-**Key** 按顺序写入三个独立字段，共 20 B。
+采用**逐 key 空值**结构，每个分配到该桶的 `ObjectKey` 对应一行，无需在 Value
+中打包子批列表。查询或清理时按 `(server_epoch, bucket_id)` 前缀扫描。
 
 | Key 字段 | 编码 | 含义 |
 | --- | --- | --- |
-| `server_epoch` | uint64 | 创建桶的注册代际 |
-| `bucket_id` | uint32 | 本地桶号 |
-| `start_offset` | uint64 | 本子批实际分配的首个对象的字节偏移 |
+| `server_epoch` | uint64，8 B | 创建桶的注册代际 |
+| `bucket_id` | uint32，4 B | 本地桶号 |
+| `object_key` | bytes，变长 | 完整 `ObjectKey` 字节串 |
 
-每个子批只占用一个桶。不同子批写不同的行，无需改写整个桶的列表。
+**Value** 为空（`0 B`）。不同 key 写不同的行，同一 key 在同一桶内超时重写
+时自动覆盖同一行（天然去重，不产生同桶重复成员）。已存在、在途跳过和批内
+重复项不写入。
 
-**Value** 按分配顺序记录本次新增或超时重分配的 key。
-采用 `uint16 count` 和重复的 `(uint16 length, bytes key)`。
-长度按字节计，编码前检查范围。已存在、在途跳过和批内重复项不写入。
-没有新分配时不创建空行。
+在 **Begin** 事务中与正向占位一起写入，保证 Client 崩溃时仍可找到 `PENDING`。
+`CommitBatchPut(COMMIT / ABORT)` 均不写反向表。反向表记录曾分配到该桶的
+历史成员，同一 key 跨桶超时重写后会分别出现在多个桶的反向表中，不能据此
+判断对象当前是否命中。
 
-在 **Begin** 中与正向占位一起提交，保证 Client 崩溃时仍可找到
-`PENDING`。Commit 不再写反向表。反向表记录分配历史，同一 key
-超时重写后可以出现在多个子批中，不能据此判断对象当前是否命中。
-
-子批同时受桶边界、对象数、事务编码大小和后端单条记录上限约束。
-沿用最多 256 个对象、事务预算 256 KiB 的初始设置。
-[FDB 限制](https://apple.github.io/foundationdb/known-limitations.html)
-包括单个物理 Key 最多 10,000 B、Value 最多 100,000 B。
-适配器要计入前缀及编码开销。预计超限时先拆子批，单个对象仍超限时
-返回参数错误，不能截断 key。
+由于 Value 为空，反向表不再受后端单 Value 上限（如 FDB 100,000 B）约束，
+仅受单 Key 上限（[FDB 限制](https://apple.github.io/foundationdb/known-limitations.html)
+单个物理 Key 最多 10,000 B，适配器需计入前缀及 12 B 桶标识开销）与单事务
+对象数/总字节预算约束（沿用最多 256 个对象、事务预算 256 KiB 的初始设置）。
+预计超事务预算前先拆子批；单个对象触发单 Key 上限时返回 `INVALID_PARAMS`，
+不能截断 key。
 
 ### 3.3 BucketState 桶状态表
 
@@ -205,7 +204,8 @@ Key（12 B）和 Value（25 B）合计 37 B。桶容量和对齐粒度为集群�
 
 Lane 先按输入顺序去重，结合内存尾指针规划不重叠区间。
 按下表逐 key 判定，在每个子批的写事务内复核。仅当目标桶仍为本次注册
-持有的 ACTIVE 桶时，才能同时写入正向占位和一条反向记录。
+持有的 ACTIVE 桶时，才能同时为本次实际分配的每个 key 写入正向占位和
+对应的逐 key 反向记录 `BucketMember(server_epoch, bucket_id, object_key) = ""`。
 
 | 正向记录及所在桶 | Begin 结果 |
 | --- | --- |
@@ -228,7 +228,7 @@ Lane 先按输入顺序去重，结合内存尾指针规划不重叠区间。
 
 以上事务不包含任何 DFS I/O。文件写入失败、主动放弃或占位超时都
 不会复用原空间。当本地暂存或 DFS 写盘失败时，Client 可通过
-`CommitBatchPut` 的 `ABORT` 分支按原始 key 和 `(bucket_id, offset)`
+`CommitBatchPut` 的 `ABORT` 分支按原始 key 和 `(server_epoch, bucket_id, offset)`
 条件删除匹配的 `PENDING`（绝不删除 `COMMITTED` 或其他新分配，无 `ABORTED`
 状态）；反向记录留待整桶回收。
 
@@ -236,18 +236,19 @@ Lane 先按输入顺序去重，结合内存尾指针规划不重叠区间。
 
 Client 写完并确认跨客户端可见后，带回原分配的完整位置、key、长度和
 CRC，通过 `CommitBatchPut(COMMIT)` 发布；若本地暂存或写盘失败，可通过
-`CommitBatchPut(ABORT)` 触发条件删除。接收方在同一事务内处理整个子批。
+`CommitBatchPut(ABORT)` 触发条件删除。接收方在同一事务内处理整个子批，
+**两条分支均不读写 `BucketMember`**。
 
 - **`COMMIT` 分支**：
   1. Client 从原分配的 `file_path` 取得 `server_epoch`，从 `shard_idx`
-     取得 `bucket_id`，分别随 `CommitBatchPut(COMMIT)` 发送。接收方用这两个
-     字段及 `start_offset` 查询反向成员，核对提交列表的完整性和顺序。
-     逐项核对原代际和桶号，确认桶处于 `ACTIVE` 或 `SEALED`。
-  2. 逐项核对 `PENDING` 的代际、桶号、偏移、长度及期限。仅在
-     `now_ms - put_start_time_ms < 30000` 时可发布；超过 30 秒即使未被接管也
-     拒绝提交。缺失、超时或位置不符都不能覆盖现有记录。其他可读位置已有
-     有效 `COMMITTED` 时保留原记录，同一事务中发布其余匹配项。遇到其他分配
-     的 `PENDING`、缺失、超时或位置/顺序不符时，整个子批不发布。
+     取得 `bucket_id`，分别随 `CommitBatchPut(COMMIT)` 发送（不读取
+     `BucketMember`）。接收方读取并锁定复核 `BucketState(server_epoch, bucket_id)`，
+     确认桶处于 `ACTIVE` 或 `SEALED`。
+  2. 批读 `ObjectIndex(keys)`，逐项核对 `PENDING` 的代际、桶号、偏移、
+     长度及期限。仅在 `now_ms - put_start_time_ms < 30000` 时可发布；超过
+     30 秒即使未被接管也拒绝提交。缺失、超时或位置不符都不能覆盖现有记录。
+     其他可读位置已有有效 `COMMITTED` 时保留原记录，同一事务中发布其余匹配
+     项。遇到其他分配的 `PENDING`、缺失、超时或位置不符时，整个子批不发布。
   3. 对匹配项一次性将 `PENDING` 改为 `COMMITTED`，用 CRC 替换 `put_start_time_ms`。
      同代际、桶号、偏移、长度和 CRC 完全一致的已发布项视为幂等成功。结果未知
      或 RPC 超时时，Client 不换 Server 重试，不重新分配，也不凭一次超时发起
@@ -296,20 +297,22 @@ CRC，通过 `CommitBatchPut(COMMIT)` 发布；若本地暂存或写盘失败，
    时间启动 30 秒读保护延迟计时。GC Leader 无需干等宽限期，当轮直接通过
    Server 间定向 RPC 将回收任务均匀分发给集群内所有健康 `READY` Server
    并行执行。
-4. 被分配的 Server 并行执行两项清理：**① 立刻删元数据**：指定 `server_epoch`
-   和 `bucket_id`，按 `start_offset` 分页扫描反向表，每次处理有界数量的
-   完整子批，在事务内重查桶状态和正向位置，仅删除代际与桶号均匹配的正向
-   记录（包括过期 `PENDING`），同时删除已处理的反向行（重复 key 先去重；
-   结果未知时重新扫描，不跨过未确认完成的成员）；**② 延迟 30 秒删文件**：
+4. 被分配的 Server 并行执行两项清理：**① 立刻删元数据**：按
+   `(server_epoch, bucket_id)` 前缀分页扫描 `BucketMember`（每事务固定
+   `limit`，如 256 行），直接从 Key 提取 `object_key`（天然无同桶重复，
+   无需解码 Value），在事务内重查桶状态和正向位置，仅删除代际与桶号均匹配
+   的正向记录（包括过期 `PENDING`），同时删除本批 `BucketMember` 行（结果
+   未知时从本批起点重新扫描，不跨过未确认完成的成员）；**② 延迟 30 秒删文件**：
    **提交期限届满不能证明在途读与 DFS I/O 已排空**，物理桶文件必须延迟等满
    30 秒读保护宽限期且校验挂载健康与 `CLEANING` 状态后再执行 `unlink`
    （仅已确认物理缺失的桶跳过等待）。
 5. 只有当**桶文件确认 `unlink` 成功（或 `ENOENT`）**且**在同一事务内确认
-   反向成员为空、状态仍为 `CLEANING`** 时，才删除 `BucketState`。任一分支
-   未完成前 `BucketState` 均保持 `CLEANING`；Worker 宕机、挂载异常或切主
-   后，未完成的 `CLEANING` 桶均由 Leader 重新分发，幂等续做（重复 `unlink`
-   遇 `ENOENT` 视作成功）。预创建文件未入库，单独对账；仅凭数据库查无此桶
-   不能判定文件可删，尤其要排除活跃预建池和数据库回档。
+   `Scan(BucketMember, prefix, limit=1)` 为空、状态仍为 `CLEANING`** 时，
+   才删除 `BucketState`。任一分支未完成前 `BucketState` 均保持 `CLEANING`；
+   Worker 宕机、挂载异常或切主后，未完成的 `CLEANING` 桶均由 Leader 重新
+   分发，幂等续做（重复 `unlink` 遇 `ENOENT` 视作成功）。预创建文件未入库，
+   单独对账；仅凭数据库查无此桶不能判定文件可删，尤其要排除活跃预建池和
+   数据库回档。
 
 ## 5. 评审与验收
 
@@ -328,11 +331,11 @@ P99、P99.9、超时率，以及数据库带宽、IOPS 和事务重试次数。
 | 相同代际、不同桶号 | `file_path` 相同，按 `shard_idx` 区分文件、上报和热度 |
 | 百亿级容量与持续回填 | 计入变长 key、过期占位和历史反向成员，实测放大与回收速度 |
 
-以容量估算为例。假设完整 key 固定为 64 B，每子批 64 个新对象，
-没有未清理的旧分配。单个已发布对象的正向记录为 97 B，反向记录均摊
-`(20 + 2) / 64 + 2 + 64 ≈ 66.34 B`。百亿对象的两类索引约为
-1.63 TB（十进制单份逻辑量），另加每桶 37 B。磁盘预算还要计算
-适配层编码、副本、历史版本、日志和后台压缩峰值。
+以容量估算为例。假设完整 key 固定为 64 B，没有未清理的旧分配。
+单个已发布对象的正向记录为 `64 + 33 = 97 B`，逐 key 空值反向记录为
+`12 + 64 = 76 B`（`12 B` 桶标识 + `key_len`，Value 为 `0 B`）。
+百亿对象的两类索引合计约为 **1.73 TB**（十进制单份逻辑量），另加每桶 37 B。
+磁盘预算还要计算适配层编码、副本、历史版本、日志和后台压缩峰值。
 
 实现前需验证各后端的桶状态事务保护、跨节点时钟误差上界、在途文件
 I/O 排空条件和预建孤儿文件回收策略。三张表不提供独立的历史提交结果
