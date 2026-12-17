@@ -128,7 +128,9 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
 
 1. Client 随机选择一台健康 Server，发送整批 key。
    Read Pool 批查 IndexStore，确认对象已发布且所在桶仍可读。
-2. 对于 Get，Server 返回桶标识、偏移、长度及读保护信息。
+2. 对于 Get，Server 返回位置、长度、校验值及读保护信息。
+   Begin 和 Get 的副本中，`file_path` 仅填 `server_epoch` 的十进制字符串，
+   `shard_idx` 填本地 `bucket_id`。Client 打开文件时才按两者构造文件名。
    Client 合并同桶相邻区间，直接从 DFS 读取并校验，按原顺序返回。
    对于 Exist，Server 只返回存在性结果，Client 无需读取文件。
 3. **只有 Get 命中才更新桶热度。** Exist 命中不更新访问时间。
@@ -168,7 +170,7 @@ GC Leader 定期扫描桶状态表，按状态计数并读取最近访问时间�
 2. **整桶退役。** GC Leader 将桶置为 CLEANING，拒绝新读和迟到提交。
    一次淘汰影响该桶的全部 key。
 3. **释放空间。** 待已有访问结束后，GC 按桶反向索引枚举成员，
-   仅删除仍指向该桶的正向记录，包括遗留的 PENDING。清理反向索引、
+   仅删除代际和桶号均匹配的正向记录，包括遗留的 PENDING。清理反向索引、
    回收文件后删除桶状态记录。
 
 ## 6. 可行性与评审重点

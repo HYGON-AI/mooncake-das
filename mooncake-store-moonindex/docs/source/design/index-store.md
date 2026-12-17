@@ -7,15 +7,15 @@ FoundationDB（FDB）。所有 Server 共享三张逻辑表。Begin 在同一事
 
 | 逻辑表 | 业务 Key | Value | 主要访问 |
 | --- | --- | --- | --- |
-| `ObjectIndex` | 完整 ObjectKey | 状态、位置、长度、截止时间或校验值 | 按 key 去重和读取 |
-| `BucketMember` | BucketID + 子批起始偏移 | 本次分配的 key 列表 | 按桶枚举和清理 |
-| `BucketState` | BucketID | 桶状态、最近访问时间、状态变更时间、封桶已分配字节数 | 可读性、水位、低利用率与淘汰 |
+| `ObjectIndex` | 完整 ObjectKey | 状态、代际、桶号、偏移、长度及期限或校验值 | 按 key 去重和读取 |
+| `BucketMember` | `server_epoch`、`bucket_id`、`start_offset` | 本次分配的 key 列表 | 按桶枚举和清理 |
+| `BucketState` | `server_epoch`、`bucket_id` | 状态、最近访问时间、状态变更时间、封桶已分配字节数 | 水位、利用率与淘汰 |
 
 ![三张表如何处理同一个对象的超时重写](moonindex-index-layout.svg)
 
-图 1　旧桶 B7 先后为 A、B 分配空间。B 已提交，A 超时后在 B9 重新写入。
-两个桶都留有 A 的反向记录。清理 B7 时，GC 查询当前正向记录，
-跳过已指向 B9 的 A，只删除仍指向 B7 的 B。
+图 1　两个 Server 都分配了本地 1 号桶。A 超时后在代际 10087 的桶中重新发布，
+B 仍指向代际 10086 的桶。GC 清理旧桶时分别核对代际和桶号，保留 A，
+删除 B。仅检查桶号会误删 A。
 
 ## 1. 数据库适配层
 
@@ -56,26 +56,50 @@ GC 清理完成后插入新成员。
 后缀。业务 key 不按固定长度截断，也不以短哈希替代。下文长度按紧凑
 二进制编码计算，不含物理前缀、格式版本和数据库内部开销。
 
-| BucketID 组成 | 编码 | 分配规则 |
-| --- | --- | --- |
-| `server_epoch` | uint64，8 B | Server 独立创建 etcd 注册键时的 CreateRevision |
-| `bucket_seq` | uint32，4 B | 本次注册内由各 Lane 和预建线程共享的递增序号 |
+### 2.1 代际和桶号独立存储
 
-BucketID 共 12 B，按上表顺序编码。数值字段采用大端序。
-[路由层](routing.md)继续用 IP:Port 定位服务。文件位于同一 DFS 根目录，
-无需按 Server 或 Lane 建子目录。序号十进制显示，最少六位。
+| KV 字段 | 编码 | 来源 |
+| --- | --- | --- |
+| `server_epoch` | uint64，8 B | 创建桶的 Server 注册键的 CreateRevision |
+| `bucket_id` | uint32，4 B | 该次注册内由各 Lane 和预建线程共享的本地自增序号 |
+
+`bucket_id` 只表示本地桶号（原称 `bucket_seq`）。不同注册代际可以使用
+相同桶号。三张表都将两个字段分别编码、分别解码，不将代际打包进桶号。
+数值字段采用大端序。适配层按表中列出的字段顺序编码物理 Key。
+
+[路由层](routing.md)用 IP:Port 定位当前服务。Begin、Get 和 Commit
+使用原分配桶的 `server_epoch`，与处理请求的 Server 当前代际无关。
+
+### 2.2 副本返回与文件定位
+
+MoonIndex 复用 `DistributedFSDescriptor`。Begin 分配结果和 Get 命中结果
+按相同规则填充副本字段。**`file_path` 只填创建桶的 `server_epoch`
+的十进制字符串，`shard_idx` 只填本地桶号。** 响应不携带文件名或挂载目录。
+
+| 数据库字段 | 副本字段 | 示例 |
+| --- | --- | --- |
+| `server_epoch` | `file_path` | `10086` → `"10086"` |
+| `bucket_id` | `shard_idx` | `1` → `1` |
+| `offset` | `offset` | `1048576` |
+| `object_size` | `object_size` | `4096` |
+
+现有 `shard_idx` 为有符号 32 位，限制桶号为 `1..INT32_MAX`，
+耗尽时停止取号，禁止截断或回绕。Client 只在 MoonIndex 模式下将
+`file_path` 解析为无符号十进制代际，拒绝空值、非数字及越界值。
+
+Client 打开文件时，按本地配置的 DFS 根目录和以下规则构造路径。
+预创建、缺失桶复核和 GC 删除文件使用同一命名规则。所有桶位于同一目录。
 
 ```text
-BucketID  = (10086, 1)
-file_path = bucket_10086_000001.data
-shard_idx = 1
+副本字段     file_path = "10086"    shard_idx = 1
+本地文件名   bucket_{server_epoch}_{bucket_id:06d}.data
+实际路径     /mnt/parastor/moonindex/bucket_10086_000001.data
 ```
 
-Server 为 Begin 和 Get 生成相对文件名。Client 拼接本地挂载根目录。
-现有 `shard_idx` 为有符号 32 位，仅承载本地序号，取值限制为
-`1..INT32_MAX`，耗尽时停止取号，禁止截断或回绕。
-FD 缓存、文件打开、I/O 合并、副本比较和缺失桶上报都要保留完整文件身份。
-现有 `DfsReplicaData` 转换会丢弃 `file_path`，MoonIndex 路径需保留它。
+FD 缓存、I/O 合并和副本比较都要同时核对两个字段。仅 `file_path` 相同
+可能是同一代际的不同桶，仅 `shard_idx` 相同可能是不同代际的同号桶。
+缺失桶上报分别携带代际和桶号。现有 `DfsReplicaData` 转换会丢弃
+`file_path`，MoonIndex 路径须保留此字段。传统 DFS 模式沿用原有语义。
 
 **分配身份不可复用。** 桶文件排他创建。重启使用新的注册代际和新桶，
 不恢复旧桶的尾指针。若 etcd 回档或集群重建，须先隔离旧写入者，
@@ -92,7 +116,8 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 | 字段 | 编码 | PENDING | COMMITTED |
 | --- | --- | --- | --- |
 | `state` | uint8 | 0，写入中 | 1，已发布 |
-| `bucket_id` | BucketID | 分配的桶 | 同一桶 |
+| `server_epoch` | uint64 | 创建桶的注册代际 | 保留原值 |
+| `bucket_id` | uint32 | 本地桶号 | 保留原值 |
 | `offset` | uint64 | 桶内字节偏移 | 同一偏移 |
 | `object_size` | uint64 | 原始长度，字节 | 同一长度 |
 | `expire_at_ms` | uint64 | 到期时间，毫秒 | 省略 |
@@ -101,8 +126,8 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 
 `aligned_size` 根据集群固定对齐粒度向上取整，检查溢出和桶边界。
 `file_path`、Lane、Batch ID、访问时间均不逐 key 持久化。
-`(bucket_id, offset)` 唯一标识一次物理分配，代替额外的
-`generation` 字段。位置校验防止旧请求误发布，不能替代调用方身份认证。
+校验一次分配时逐项比较 `server_epoch`、`bucket_id` 和 `offset`，
+无需另存 `generation`。位置校验防止旧请求误发布，不能替代调用方身份认证。
 
 **600 秒后惰性覆盖。** Begin 使用服务端时间计算
 `expire_at_ms = now_ms + 600000`。到期后旧 Commit 失效，
@@ -112,8 +137,14 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 
 ### 3.2 BucketMember 桶反向表
 
-**Key** 为 `(bucket_id, start_offset)`，其中 `start_offset` 是本子批
-实际分配的首个对象的字节偏移，使用 uint64，整个 Key 为 20 B。
+**Key** 按顺序写入三个独立字段，共 20 B。
+
+| Key 字段 | 编码 | 含义 |
+| --- | --- | --- |
+| `server_epoch` | uint64 | 创建桶的注册代际 |
+| `bucket_id` | uint32 | 本地桶号 |
+| `start_offset` | uint64 | 本子批实际分配的首个对象的字节偏移 |
+
 每个子批只占用一个桶。不同子批写不同的行，无需改写整个桶的列表。
 
 **Value** 按分配顺序记录本次新增或超时重分配的 key。
@@ -134,7 +165,12 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 
 ### 3.3 BucketState 桶状态表
 
-**Key** 为 12 B 的 `BucketID`。每个已激活且尚未清理完的桶对应一条记录。
+每个已激活且尚未清理完的桶对应一条记录。查询时分别指定以下两个字段。
+
+| Key 字段 | 编码 | 含义 |
+| --- | --- | --- |
+| `server_epoch` | uint64 | 创建桶的注册代际 |
+| `bucket_id` | uint32 | 本地桶号 |
 
 | Value 字段 | 编码 | 语义 |
 | --- | --- | --- |
@@ -198,9 +234,10 @@ PENDING，不能删除 COMMITTED 或其他分配。反向记录留待整桶回�
 Client 写完并确认跨客户端可见后，带回原分配的完整位置、key、长度和
 CRC。接收方在同一事务内处理整个子批。
 
-1. 用 BucketID 和子批起始偏移读取反向成员，核对提交列表的完整性和
-   顺序。校验桶处于 ACTIVE 或 SEALED。
-   通过文件名还原完整 BucketID，不能只比较 `shard_idx`。
+1. Client 从原分配的 `file_path` 取得 `server_epoch`，从 `shard_idx`
+   取得 `bucket_id`，分别随 Commit 发送。接收方用这两个字段及
+   `start_offset` 查询反向成员，核对提交列表的完整性和顺序。
+   逐项核对原代际和桶号，确认桶处于 ACTIVE 或 SEALED。
 2. 逐项核对 PENDING 的桶、偏移、长度及期限。仅在
    `now_ms < expire_at_ms` 时可发布。缺失、超时或位置不符都不能
    覆盖现有记录。其他位置已有同内容的有效 COMMITTED 时保留原记录，
@@ -210,19 +247,21 @@ CRC。接收方在同一事务内处理整个子批。
    同位置、长度和 CRC 完全一致的已发布项视为幂等成功。结果未知时按
    原始分配重查，不重新分配，也不凭一次超时撤销可能已发布的数据。
 
-**同一个桶内的迟到提交。** 假设时间为服务端统一时间，偏移单位为字节。
+**同一个桶内的迟到提交。** 本例中 `server_epoch = 10086`、
+`bucket_id = 7` 始终不变。时间为服务端统一时间，偏移单位为字节。
 
 | 时间 | 事件 | 正向表 A |
 | --- | --- | --- |
-| 10:00:00 | 第一次 Begin，截止 10:10:00 | PENDING，桶 B7，偏移 0 |
+| 10:00:00 | 第一次 Begin，截止 10:10:00 | PENDING，偏移 0 |
 | 10:10:00 | 到期，无后台清理 | 旧行仍在，读取未命中 |
-| 10:10:05 | 第二次 Begin 覆盖 | PENDING，桶 B7，偏移 1048576 |
+| 10:10:05 | 第二次 Begin 覆盖 | PENDING，偏移 1048576 |
 | 10:10:06 | 旧 Commit 到达，偏移不符 | 拒绝，保持第二次占位 |
-| 10:10:07 | 第二次 Commit 成功 | COMMITTED，桶 B7，偏移 1048576 |
+| 10:10:07 | 第二次 Commit 成功 | COMMITTED，偏移 1048576 |
 
 ### 4.3 Get、Exist 与热度
 
-同一只读快照先批查正向表，再按去重后的 BucketID 批查桶状态。
+同一只读快照先批查正向表，只有 `server_epoch` 和 `bucket_id` 分别相同
+才视为同一桶。按此规则去重后批查桶状态，热度聚合使用相同规则。
 仅 COMMITTED 且桶处于 ACTIVE 或 SEALED 时命中。Get 返回位置、
 长度、CRC 和读保护信息。Exist 只返回存在性。任一批查失败按请求失败
 处理，不能伪装成整批未命中。
@@ -245,8 +284,8 @@ CRC。接收方在同一事务内处理整个子批。
 3. 条件更新为 CLEANING，记录状态变更时间。从此拒绝新读取和提交。
    以该时间恢复读保护窗口。**提交期限届满不能证明 DFS I/O 已排空**，
    删除文件前仍需满足访问保护和在途 I/O 安全条件。
-4. 按 BucketID 扫描反向表。每次处理有界数量的完整子批，
-   在事务内重查桶状态和正向位置，仅删除仍指向本桶的正向记录
+4. 指定 `server_epoch` 和 `bucket_id`，按 `start_offset` 分页扫描反向表。
+   在事务内重查桶状态和正向位置，仅删除代际与桶号均匹配的正向记录
    （包括过期 PENDING），同时删除已处理的反向行。重复 key 先去重。
    结果未知时重新扫描，不跨过未确认完成的成员。
 5. 确认成员已清空，完成文件删除后再删除桶状态。切主后可从 CLEANING
@@ -266,7 +305,8 @@ P99、P99.9、超时率，以及数据库带宽、IOPS 和事务重试次数。
 | 切桶并发 Begin、Commit 与异常退役 | 拒绝旧桶新增分配，允许正常迟到发布，清理后无新增成员 |
 | 热度刷新与退役并发 | 旧刷新不能撤销退役或复活桶 |
 | GC 中断、旧 key 在新桶重填 | 故障后继续清理，保留新桶中的对象 |
-| 相同本地序号、不同注册代际 | 文件打开、FD 复用和异常上报均不串桶 |
+| 相同桶号、不同代际 | `file_path` 分别为 `"10086"` 和 `"10087"`，不共用 FD |
+| 相同代际、不同桶号 | `file_path` 相同，按 `shard_idx` 区分文件、上报和热度 |
 | 百亿级容量与持续回填 | 计入变长 key、过期占位和历史反向成员，实测放大与回收速度 |
 
 以容量估算为例。假设完整 key 固定为 64 B，每子批 64 个新对象，

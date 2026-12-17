@@ -24,9 +24,9 @@
 
 | 层次 | 复用现有 `mooncake-store` 能力（不重造） | MoonIndex 新增/改造部分（本文重点） |
 | --- | --- | --- |
-| **Client 对外 API** | 完整保持 `Get`、`BatchGet`、`BatchQuery`、`BatchQueryReadOnly`、`IsExist`、`BatchIsExist`、`BatchIsExistByReplicaType` 等签名与返回语义 | 内部适配 MoonIndex 读客户端，将 `BatchGetMetaResponse` 映射为现有 `QueryResult`（**保留完整 `file_path`**、`offset`、`object_size`、`aligned_size`、`object_checksum`、`lease_timeout`） |
-| **Client 路由与 RPC** | 复用进程内 `ServerRouter` / `ConnectionManager`（30 秒轮询 etcd，见 [routing.md](routing.md)） | `BatchGetMeta` / `BatchExist` 均匀随机选路与**至多 1 次故障转移**；将原同步 `BatchInvalidateDfsBuckets` 改为**异步限流** `ReportMissingBuckets`（携带完整 `file_path`） |
-| **Client DFS 数据面** | 完整复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、按对齐长度读取、同桶相邻区间合并、`AcquireInflightReadUntil` 在途准入与 `DfsBatchGetTimeoutMs` 超时保护）、`VerifyObjectChecksum`（CRC-32C）、`RealClient` 统一 Buffer/Prefetch 机制 | FD 缓存与打开改为按完整 `file_path` 索引（配置 LRU + 空闲 TTL 自动关闭）；进入 DFS 读前预检 `read_protection_window_ms`；遇 `ENOENT`/`ESTALE` 失效本地 fd 并按保护期条件触发异步缺失桶上报 |
+| **Client 对外 API** | 完整保持 `Get`、`BatchGet`、`BatchQuery`、`BatchQueryReadOnly`、`IsExist`、`BatchIsExist`、`BatchIsExistByReplicaType` 等签名与返回语义 | 内部适配 MoonIndex 读客户端，将 `BatchGetMetaResponse` 映射为现有 `QueryResult`（**保留 `file_path` 和 `shard_idx`**、`offset`、`object_size`、`aligned_size`、`object_checksum`、`lease_timeout`） |
+| **Client 路由与 RPC** | 复用进程内 `ServerRouter` / `ConnectionManager`（30 秒轮询 etcd，见 [routing.md](routing.md)） | `BatchGetMeta` / `BatchExist` 均匀随机选路与**至多 1 次故障转移**；将原同步 `BatchInvalidateDfsBuckets` 改为**异步限流** `ReportMissingBuckets`（分别携带 `server_epoch` 和 `bucket_id`） |
+| **Client DFS 数据面** | 完整复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、按对齐长度读取、同桶相邻区间合并、`AcquireInflightReadUntil` 在途准入与 `DfsBatchGetTimeoutMs` 超时保护）、`VerifyObjectChecksum`（CRC-32C）、`RealClient` 统一 Buffer/Prefetch 机制 | FD 缓存与打开按代际和桶号定位（配置 LRU + 空闲 TTL 自动关闭）；进入 DFS 读前预检 `read_protection_window_ms`；遇 `ENOENT`/`ESTALE` 失效本地 fd 并按保护期条件触发异步缺失桶上报 |
 | **MoonIndex Server** | 复用 `CheckDfsMount`（`dfs_mount_health`）检测本机挂载健康 | `RpcDispatcher` 读准入与 Read Pool 隔离；批内去重 + 同 MVCC 快照 2 轮分片并发批查；分片双缓冲 `Get` 热度聚合与防复活周期写回 `BucketState.last_access_ms`；缺失桶后台去重复核并置 `CLEANING` |
 
 ---
@@ -39,11 +39,11 @@
 | --- | --- | --- |
 | **R1** | 未发布与已退役对象永不命中 | 仅当 `ObjectIndex.state == COMMITTED` 且**同一只读快照**中 `BucketState.state ∈ {ACTIVE, SEALED}` 时返回命中；`PENDING` 占位、`CLEANING` 桶及已删除桶一律返回 `NOT_FOUND`。 |
 | **R2** | 绝不返回损坏或截断数据 | `BatchGet` 读取 DFS 字节后必须通过 CRC-32C 校验才返回成功；短读、I/O 错误或校验不匹配严格 Fail-Closed，绝不向上层推理引擎暴露脏 KV Cache。 |
-| **R3** | 桶不可变与完整文件身份防串读 | 桶文件 append-only 不可变且 `BucketID = (server_epoch, bucket_seq)` 永不复用；Client 按完整 `file_path`（而非仅 `shard_idx`）定位文件与缓存 fd，即便极端慢读越过 GC 宽限期，最坏仅遇 `ENOENT`/`ESTALE` 安全失败。 |
+| **R3** | 桶不可变与完整文件身份防串读 | 桶文件 append-only 不可变且同一代际内的本地桶号永不复用。Client 同时核对 `file_path` 和 `shard_idx` 来定位文件和复用 fd，即便极端慢读越过 GC 宽限期，最坏仅遇 `ENOENT`/`ESTALE` 安全失败。 |
 | **R4** | 逐 Key 独立返回且保持输入顺序 | `BatchGet` 与 `BatchExist` 按输入下标逐 key 独立返回结果；单个 key 未命中、单桶缺失或单对象 CRC 失败仅影响对应 key，不截断同批其他 key。 |
 | **R5** | 纯时间窗口读保护不等式 | GC 进入 `CLEANING` 后的物理删桶宽限期严格满足 `gc_retire_grace_period_ms >= read_protection_window_ms + clock_skew_grace_ms`，且 Client 有效 DFS 读超时受剩余读保护窗口截断；读路径零 DB 写事务、零跨 Server 协调。 |
 | **R6** | 仅 Get 计热、单调不倒退且不复活已删桶 | 仅成功的 `Get` 命中更新本机热度（`Exist` 不更新）；后台写回 `BucketState.last_access_ms = max(last_access_ms, local_access_ms)` 时跳过 `CLEANING` 与缺失记录，绝不重建已删除的桶，也绝不修改 `state_changed_ms`。 |
-| **R7** | 缺失桶上报不得误伤健康桶 | 任何 Client 的缺失桶上报均不可直接修改数据库；必须由 Server 先调用 `CheckDfsMount` 验证自身挂载健康，再对完整 `file_path` 执行 `stat == ENOENT` 独立复核后才可将 `ACTIVE`/`SEALED` 桶置为 `CLEANING`。 |
+| **R7** | 缺失桶上报不得误伤健康桶 | 任何 Client 的缺失桶上报均不可直接修改数据库；必须由 Server 先调用 `CheckDfsMount` 验证自身挂载健康，再按代际和桶号构造文件名并独立复核 `stat == ENOENT`后才可将 `ACTIVE`/`SEALED` 桶置为 `CLEANING`。 |
 
 ### 2.1 对象与桶状态可读性判定矩阵
 
@@ -53,7 +53,7 @@ Server Read Pool 在同一只读快照中读取 `ObjectIndex` 与 `BucketState`�
 | --- | --- | --- | --- | --- |
 | 不存在 | — | `NOT_FOUND` | `false` | 否 |
 | `PENDING` | 任意 | `NOT_FOUND`（I1/R1：未发布不可读） | `false` | 否 |
-| `COMMITTED` | `ACTIVE` / `SEALED` | `HIT`（返回 `file_path`、偏移、长度、CRC-32C 与读保护信息） | `true` | **仅 Get 命中更新，Exist 不更新** |
+| `COMMITTED` | `ACTIVE` / `SEALED` | `HIT`（返回 `file_path`、`shard_idx`、偏移、长度、CRC-32C 与读保护信息） | `true` | **仅 Get 命中更新，Exist 不更新** |
 | `COMMITTED` | `CLEANING` / 记录缺失（已删除） | `NOT_FOUND`（桶已退役或已回收） | `false` | 否 |
 
 ---
@@ -80,7 +80,7 @@ Server Read Pool 在同一只读快照中读取 `ObjectIndex` 与 `BucketState`�
    - 若 `U <= max_db_read_chunk_keys`（默认 `256`），直接发起 1 次 `BatchGet(ObjectIndex, unique_keys)`；
    - 若 `U > max_db_read_chunk_keys`，按 `256` key 切分多个只读分片，在 Read Pool DB 读并发配额约束下并发执行。
 4. **第 2 轮批查去重后的 `BucketState`**：
-   - 从第 1 轮命中 `state == COMMITTED` 的对象中提取去重 `BucketID` 集合（由于写入局部性，通常仅命中 **1～8 个桶**）；
+   - 从第 1 轮命中 `state == COMMITTED` 的对象中按 `server_epoch` 和 `bucket_id` 两列去重（由于写入局部性，通常仅命中 **1～8 个桶**）；
    - 若无任何 `COMMITTED` 对象，直接跳过第 2 轮返回全 `NOT_FOUND`；
    - 否则在同一快照中发起 `BatchGet(BucketState, distinct_bids)`，按 §2.1 矩阵过滤可读性，并将结果按原输入顺序扇出填回响应数组；任一批查失败按请求失败处理，**绝不伪装成整批未命中**。
 
@@ -105,7 +105,7 @@ Server Read Pool 在同一只读快照中读取 `ObjectIndex` 与 `BucketState`�
 | --- | --- | --- | --- |
 | `BatchGetMeta` | `Get` / `BatchGet` / `BatchQuery` / `BatchQueryReadOnly` | 从健康 `READY` 候选中**均匀随机**选 1 台 Server，整批直发 | 遇连接故障、`SERVER_BUSY`、`SERVER_NOT_READY` 或 `RETRYABLE_ERROR` 且剩余预算充足时，本地排除该实例并换另一台健康 Server **故障转移重试至多 1 次**（最多尝试 2 次） |
 | `BatchExist` | `IsExist` / `BatchIsExist` / `BatchIsExistByReplicaType` | 同上，均匀随机选 1 台健康 `READY` Server，整批直发 | 同上，**故障转移重试至多 1 次** |
-| `ReportMissingBuckets` | Client 在读保护期内直读 DFS 遇 `ENOENT` 时异步触发 | 后台队列按 `file_path` 去重限流，随机选 1 台健康 `READY` Server 异步发送 | **Best-Effort（不阻塞前台，最多换节点试 1 次）**，失败仅打点告警 |
+| `ReportMissingBuckets` | Client 在读保护期内直读 DFS 遇 `ENOENT` 时异步触发 | 后台队列按代际和桶号去重限流，随机选 1 台健康 `READY` Server 异步发送 | **Best-Effort（不阻塞前台，最多换节点试 1 次）**，失败仅打点告警 |
 
 ### 4.2 RPC 接口定义
 
@@ -125,8 +125,8 @@ enum class ReadKeyStatus : uint8_t {
 
 struct ReadObjectLocation {
     ReadKeyStatus status;
-    std::string file_path;            // 完整相对文件名，如 "bucket_10086_000001.data"
-    uint32_t shard_idx;               // 仅承载本地序号 bucket_seq（1..INT32_MAX）
+    std::string file_path;  // 仅返回代际字符串，如 "10086"
+    int32_t shard_idx;      // 本地桶号，1..INT32_MAX
     uint64_t offset;                  // 桶内对齐偏移
     uint64_t object_size;             // 原始有效字节数
     uint64_t aligned_size;            // 按集群固定对齐粒度向上取整后的字节数（供 O_DIRECT 读取）
@@ -160,9 +160,14 @@ struct BatchExistResponse {
 #### 4.2.3 `ReportMissingBuckets`（缺失桶异步复核上报）
 
 ```cpp
+struct MissingBucketReport {
+    uint64_t server_epoch;
+    uint32_t bucket_id;
+};
+
 struct ReportMissingBucketsRequest {
     std::string client_id;
-    std::vector<std::string> file_paths; // 读保护期内遇 ENOENT 的去重完整相对文件名（不可仅传 shard_idx）
+    std::vector<MissingBucketReport> buckets;
     std::string reason;                  // 如 "dfs_read_enoent_before_lease_deadline"
 };
 
@@ -194,7 +199,7 @@ sequenceDiagram
     Client->>Server: BatchGetMeta(keys)
     Server->>DB: 只读快照查询 ObjectIndex + BucketState(B)
     DB-->>Server: ObjectIndex=COMMITTED，BucketState(B)=SEALED（T_query < T_clean）
-    Server-->>Client: HIT(file_path, offset, size, crc32c, read_protection_window_ms = W)
+    Server-->>Client: HIT(file_path, shard_idx, offset, size, crc32c, read_protection_window_ms = W)
 
     Note over GC,DB: T_clean（>= T_query）：GC 选中冷桶 B，原子置 BucketState(B) = CLEANING
     GC->>DB: BucketState(B): SEALED -> CLEANING（更新 state_changed_ms）
@@ -202,27 +207,33 @@ sequenceDiagram
 
     rect rgb(237, 245, 255)
         Note over Client,DFS: 读保护窗口 W 内（Client 有效超时截断为 min(dfs_timeout, 剩余 W)）
-        Client->>DFS: 按完整 file_path 合并对齐区间执行 O_DIRECT preadv(B)
+        Client->>DFS: 按代际和桶号匹配文件并合并对齐区间执行 O_DIRECT preadv(B)
         DFS-->>Client: 返回数据，CRC-32C 校验通过
     end
 
     Note over GC,DFS: 等待宽限期 G（gc_retire_grace_period_ms >= W + clock_skew_grace_ms）结束后
     GC->>DB: 1. 按 BucketMember 分批 CAS 删除仍指向 B 的 ObjectIndex（含 PENDING）与 BucketMember
-    GC->>DFS: 2. CheckDfsMount 后 unlink(bucket_{epoch}_{seq}.data)
+    GC->>DFS: 2. CheckDfsMount 后 unlink(bucket_{server_epoch}_{bucket_id:06d}.data)
     GC->>DB: 3. 删除 BucketState(B)
 ```
 
 1. **查询早于退役**：无 `BucketState` 缓存 + 单快照直查确保 `T_query < T_clean`。
 2. **宽限期覆盖所有正常在途读**：要求 `gc_retire_grace_period_ms >= read_protection_window_ms + clock_skew_grace_ms`（如 `W = 30s`、`clock_skew_grace = 3s`、`G = 60s`；调大 `BatchGet` 超时时须同步放大 `W` 与 `G`）；Client 将当次 DFS 读盘有效超时截断为 `min(dfs_batch_get_timeout_ms, remaining_read_protection_window_ms)`。
-3. **极端长尾 Fail-Closed 兜底**：读前超过 `t_start + W` 直接跳过 I/O 返 `BATCH_GET_LEASE_EXPIRED`；已打开 fd 在 POSIX/ParaStor 下保留 inode 至 close，通过 CRC-32C 校验则有效；冷打开撞上已 `unlink` 文件遇 `ENOENT`/`ESTALE` 清 fd 缓存并单 key 返回未命中，因桶不可变且 `BucketID` 永不复用（R3），绝不串读。
+3. **极端长尾 Fail-Closed 兜底**：读前超过 `t_start + W` 直接跳过 I/O 返 `BATCH_GET_LEASE_EXPIRED`；已打开 fd 在 POSIX/ParaStor 下保留 inode 至 close，通过 CRC-32C 校验则有效；冷打开撞上已 `unlink` 文件遇 `ENOENT`/`ESTALE` 清 fd 缓存并单 key 返回未命中，因桶不可变且同一代际内桶号永不复用（R3），绝不串读。
 
 ### 4.4 现有 Mooncake Client 对外接口兼容映射
 
+MoonIndex 副本的 `file_path` 只填创建桶的 `server_epoch` 十进制字符串，
+`shard_idx` 只填本地 `bucket_id`。例如 `file_path = "10086"`、
+`shard_idx = 1`，Client 打开时才生成 `bucket_10086_000001.data`。
+缺失桶上报时分别传递解析后的代际和桶号，详见
+[数据库表与事务设计](index-store.md) §2.2。
+
 | 现有 `mooncake-store` Client API | MoonIndex 模式下的内部映射 |
 | --- | --- |
-| `BatchQuery(keys, ...)` / `BatchQueryReadOnly(keys, ...)` | 针对 DFS/MoonIndex 层调用 `BatchGetMeta`，将每个 `HIT` 封装为 `QueryResult`：`DistributedFSDescriptor{file_path, offset, object_size, aligned_size, shard_idx}`（**MoonIndex 路径须保留完整 `file_path`**，不可在 `DfsReplicaData` 转换时丢弃）、`object_checksum = crc32c`、`lease_timeout = t_start + read_protection_window_ms`；`NOT_FOUND` 映射为 `ErrorCode::OBJECT_NOT_FOUND`。 |
+| `BatchQuery(keys, ...)` / `BatchQueryReadOnly(keys, ...)` | 针对 DFS/MoonIndex 层调用 `BatchGetMeta`，将每个 `HIT` 封装为 `QueryResult`：`DistributedFSDescriptor{file_path, offset, object_size, aligned_size, shard_idx}`（**MoonIndex 路径须保留代际和本地桶号**，不可在 `DfsReplicaData` 转换时丢弃）、`object_checksum = crc32c`、`lease_timeout = t_start + read_protection_window_ms`；`NOT_FOUND` 映射为 `ErrorCode::OBJECT_NOT_FOUND`。 |
 | `Get(key, slices)` / `BatchGet(keys, slices)` | 先经 `BatchQuery` 获取 `QueryResult`，再复用现有 `BatchGet(keys, query_results, slices)` 数据面路径执行 DFS 读取与校验。 |
-| `BatchGet(keys, query_results, batched_slices)` | 复用现有 `DistributedStorageBackend::BatchRead`、`VerifyObjectChecksum`、统一 Buffer 与 `RealClient` Prefetch/Session 逻辑；FD 缓存改按完整 `file_path` 索引，进入 DFS 读取前预检 `read_lease_deadline`，遇 `FILE_NOT_FOUND` 改为异步限流 `ReportMissingBuckets`。 |
+| `BatchGet(keys, query_results, batched_slices)` | 复用现有 `DistributedStorageBackend::BatchRead`、`VerifyObjectChecksum`、统一 Buffer 与 `RealClient` Prefetch/Session 逻辑；FD 缓存按代际和桶号索引，进入 DFS 读取前预检 `read_lease_deadline`，遇 `FILE_NOT_FOUND` 改为异步限流 `ReportMissingBuckets`。 |
 | `IsExist(key)` / `BatchIsExist(keys, ...)` / `BatchIsExistByReplicaType(keys, ReplicaType::DFS)` | 针对 DFS/MoonIndex 层调用 `BatchExist`，逐 key 返回 `tl::expected<bool, ErrorCode>`，**不更新桶热度**，也不触发 DFS 文件 I/O。 |
 
 ---
@@ -251,7 +262,7 @@ sequenceDiagram
         DB-->>S1: 返回对象元数据
         S1->>DB: 同快照第 2 轮：批查去重后的 BucketState
         DB-->>S1: 返回桶状态
-        Note over S1: 过滤 COMMITTED + ACTIVE/SEALED，仅 Get 命中更新分片热度表 BucketID -> max(ts)
+        Note over S1: 过滤 COMMITTED + ACTIVE/SEALED，仅 Get 命中更新分片热度表，按代际和桶号取最大时间
         S1-->>Client: BatchGetMetaResponse(items[], read_protection_window_ms)
     else Server 1 连接失败 / BUSY / 非 READY / DB 可重试错误
         S1-->>Client: 失败（ConnectionManager 本地临时排除 S1）
@@ -264,7 +275,7 @@ sequenceDiagram
 
     rect rgb(237, 245, 255)
         Note over Client,DFS: 复用现有 DistributedStorageBackend::BatchRead 数据面
-        Note over Client: 预检 read_protection_window，执行在途读准入并按完整 file_path 合并相邻对齐区间
+        Note over Client: 预检 read_protection_window，执行在途读准入并按代际和桶号匹配文件并合并相邻对齐区间
         Client->>DFS: O_DIRECT preadv（EFAULT 自动回退 Buffered）读 aligned_size
         DFS-->>Client: 返回对象字节
         Note over Client: 逐对象 VerifyObjectChecksum(CRC-32C)；未命中/失败项按单 key 返回错误
@@ -274,7 +285,7 @@ sequenceDiagram
     Note over S1,DB: 后台周期（每 5s）：各 Server 双缓冲 swap 脏热度表，跳 CLEANING/缺失，按 max 写回 BucketState.last_access_ms（不改 state_changed_ms）
 ```
 
-- **`BatchGet`**：Metadata 查询 + 仅 `Get` 命中记录热度 + Client 数据面预检读保护、按完整 `file_path` 合并直读并校验 CRC-32C。
+- **`BatchGet`**：Metadata 查询 + 仅 `Get` 命中记录热度 + Client 数据面预检读保护、按代际和桶号合并直读并校验 CRC-32C。
 - **`BatchExist`**：路由、故障转移、批内去重与同快照 2 轮批查与 `BatchGetMeta` 一致；不读 DFS 文件，且 **`Exist` 命中不更新桶热度**（仅有存在性查询的桶不会延后淘汰，见 [architecture.md](architecture.md) §4）。
 
 ### 5.2 桶热度聚合与周期防复活写回
@@ -282,13 +293,13 @@ sequenceDiagram
 每台 Server 独立维护 `BucketHeatTracker` 与 `BucketHeatFlusher`：
 
 1. **分片内存聚合（仅 `BatchGetMeta` 命中，零前台阻塞）**：
-   - 采用 64 分片（按 12 B `BucketID` 哈希）存储 `BucketID -> max_access_ms`；
-   - Read Pool 工作线程**仅在 `BatchGetMeta` 全部 DB 分片成功且确认命中后**，对涉及的去重 `BucketID`（`ACTIVE`/`SEALED` 均记录）更新 `entry = max(entry, now_ms)`；失败请求与 `BatchExist` 均跳过。
+   - 按代际和桶号散列到 64 个分片，每桶保存 `max_access_ms`；
+   - Read Pool 工作线程**仅在 `BatchGetMeta` 全部 DB 分片成功且确认命中后**，对按代际和桶号去重的桶（`ACTIVE`/`SEALED` 均记录）更新 `entry = max(entry, now_ms)`；失败请求与 `BatchExist` 均跳过。
 2. **双缓冲周期换出**：
    - 后台 `BucketHeatFlusher` 每隔 `heat_flush_interval_ms`（默认 `5000 ms`）对各分片短锁 `swap` 换出脏表，Read Pool 立即写入新空表，互不阻塞。
 3. **防复活条件取 Max 写回 `BucketState`**：
    - 使用独立低优先级后台 DB 配额，按 `heat_flush_batch_size`（默认 `64`～`128` 桶/事务）切分小事务；
-   - 单事务内批读 `BucketState(bids)`：
+   - 按代际和桶号在同一事务内批读 `BucketState`：
      1. 过滤掉不存在或 `state == CLEANING` 的桶（**R6：绝不重建已删除桶，绝不撤销退役**）；
      2. 仅对满足 `local_access_ms > bucket_state.last_access_ms` 的桶更新 `last_access_ms = local_access_ms`，**严禁修改 `state`、`state_changed_ms` 与 `allocated_bytes`**；
      3. 若遇 OCC 冲突（多 Server 同周期写回或与 `ACTIVE -> SEALED` / `SEALED -> CLEANING` 并发），重读重试（≤ 2 次）。
@@ -298,19 +309,19 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    READ["Client 直读 DFS file_path 返回 ENOENT / ESTALE"] --> EVICT["清理本地该 file_path 的 fd 缓存，前台单 key 立即返回 FILE_NOT_FOUND"]
+    READ["Client 直读桶文件 返回 ENOENT / ESTALE"] --> EVICT["按代际和桶号清理本地 fd 缓存，前台单 key 立即返回 FILE_NOT_FOUND"]
     EVICT --> CHK{"当前 steady_clock 仍在读保护窗口内？"}
     CHK -->|"否（已超读保护期，大概率正常 GC 淘汰）"| SKIP_C["不上报，仅记本地统计指标"]
-    CHK -->|"是（保护期内异常缺失）"| DEDUP_C["Client 按 file_path 冷却去重（30s）并入有界异步队列（满则丢弃）"]
-    DEDUP_C --> RPC["异步发送 ReportMissingBuckets(file_paths[]) 至随机健康 Server"]
+    CHK -->|"是（保护期内异常缺失）"| DEDUP_C["Client 按代际和桶号冷却去重（30s）并入有界异步队列（满则丢弃）"]
+    DEDUP_C --> RPC["异步发送 ReportMissingBuckets(buckets[]) 至随机健康 Server"]
 
-    RPC --> DEDUP_S["Server 后台低优先级线程按 file_path 单机冷却去重（10s）并还原 12B BucketID"]
+    RPC --> DEDUP_S["Server 后台低优先级线程按代际和桶号单机冷却去重（10s）"]
     DEDUP_S --> MNT{"调用 CheckDfsMount 检查本机挂载健康？"}
     MNT -->|"挂载异常 / kMissing / kError"| ABORT_S["拒绝退役（返回 VERIFY_UNAVAILABLE）并打挂载告警"]
-    MNT -->|"挂载健康 kPresent"| STAT{"Server 对完整 file_path 执行 stat()"}
+    MNT -->|"挂载健康 kPresent"| STAT{"Server 按代际和桶号构造路径并执行 stat()"}
     STAT -->|"文件存在（stat == 0）"| FALSE_ALARM["返回 STILL_EXISTS_ON_DFS 并告警（疑似 Client 本地挂载故障，不误伤健康桶）"]
     STAT -->|"其他 errno（非 ENOENT）"| ABORT_S
-    STAT -->|"确认 ENOENT"| TX["IndexStore 原子条件更新 BucketState(BucketID)"]
+    STAT -->|"确认 ENOENT"| TX["IndexStore 原子条件更新 BucketState(server_epoch, bucket_id)"]
     TX --> STATE{"库中当前 BucketState"}
     STATE -->|"ACTIVE / SEALED"| CLEAN["原子置 CLEANING（更新 state_changed_ms），阻断读写并围栏切桶，交 GC 按 BucketMember CAS 清理"]
     STATE -->|"CLEANING / 记录不存在"| DONE_R["幂等返回 ALREADY_CLEANING_OR_DELETED（未入库预建桶天然不触碰）"]
@@ -353,7 +364,7 @@ flowchart LR
 
 - **元数据 RPC 故障转移（封顶 2 次尝试）**：仅在连接失败、`SERVER_NOT_READY`、`SERVER_BUSY`、`RETRYABLE_ERROR` 且剩余预算充足时本地排除故障实例并切换另一台健康 Server 重试 1 次；`INVALID_PARAMS`、Client 关闭中或无剩余预算绝不重试。
 - **读保护边界竞态**：单快照直查保证查询与 `SEALED -> CLEANING` 原子二选一；读前超期直接跳过 DFS I/O 返回 `BATCH_GET_LEASE_EXPIRED` 且不上报缺失桶；已打开 fd 依赖 POSIX/ParaStor inode 保留语义与 CRC-32C 校验兜底；冷打开撞上已 `unlink` 文件返回 `FILE_NOT_FOUND`（单 key 失败，绝不串读）。
-- **Client 数据面复用与 fd 回收**：沿用 `O_DIRECT` 遇 `EFAULT` 自动回退 Buffered、`AcquireInflightReadUntil` 在途限流与 `shared_ptr<BufferHandle>` 持有防超时 UAF、`VerifyObjectChecksum` 逐 key Fail-Closed；本地只读 fd 缓存按**完整 `file_path`** 索引并配 LRU 上限（512）+ 空闲 TTL（120s）自动关闭，确保已 `unlink` 桶及时释放物理块。
+- **Client 数据面复用与 fd 回收**：沿用 `O_DIRECT` 遇 `EFAULT` 自动回退 Buffered、`AcquireInflightReadUntil` 在途限流与 `shared_ptr<BufferHandle>` 持有防超时 UAF、`VerifyObjectChecksum` 逐 key Fail-Closed；本地只读 fd 缓存按代际和桶号索引并配 LRU 上限（512）+ 空闲 TTL（120s）自动关闭，确保已 `unlink` 桶及时释放物理块。
 
 ### 7.2 全量异常场景汇总矩阵
 
@@ -379,12 +390,12 @@ flowchart LR
 | | 18 | 热度写回遭遇 DB 过载/超时或 Server 崩溃 | 写回失败 / 进程退出 | 失败批次合并回下一周期（最多 3 周期防积压）；崩溃丢 ≤ 1 周期热度 | 绝不阻塞前台读 |
 | | 19 | 延迟热度写回撞上 `CLEANING` 或已删除桶 | 写回事务检查 `BucketState` | 发现 `CLEANING` 或缺失直接跳过 | 守住 R6，绝不重建已删桶或撤销退役 |
 | **读保护与缺失桶复核** | 20 | 慢读进入 DFS I/O 前超过 `read_protection_window_ms` | Client 本地 `steady_clock` 预检 | 跳过 DFS I/O，返回 `BATCH_GET_LEASE_EXPIRED`，不上报缺失桶 | 守住 R5 |
-| | 21 | 极端慢读冷打开撞上 GC 已 `unlink` 的桶文件 | `open` 返回 `ENOENT`/`ESTALE` | 清理本地 `file_path` fd 缓存，单 key 返回 `FILE_NOT_FOUND`（超保护期不上报） | 守住 R3、R4 |
+| | 21 | 极端慢读冷打开撞上 GC 已 `unlink` 的桶文件 | `open` 返回 `ENOENT`/`ESTALE` | 按代际和桶号清理本地 fd 缓存，单 key 返回 `FILE_NOT_FOUND`（超保护期不上报） | 守住 R3、R4 |
 | | 22 | 单 Client 节点挂载异常误报缺失桶 | Server `CheckDfsMount` 健康且 `stat == 0` | 返回 `STILL_EXISTS_ON_DFS` 并告警，**绝不修改 `BucketState`** | 守住 R7，零误伤健康桶 |
 | | 23 | Server 自身挂载异常收到缺失桶上报 | `CheckDfsMount` 返回 `kMissing`/`kError` | 返回 `VERIFY_UNAVAILABLE` 并告警，拒绝退役 | 守住 R7 |
 | | 24 | 物理桶文件确被误删（`ACTIVE` / `SEALED` 桶） | Server 挂载健康 + `stat == ENOENT` | 原子置 `CLEANING`（阻断新读写并围栏切桶），交 GC 按 `BucketMember` CAS 清理 | 坏桶快速隔离回收 |
-| | 25 | 4,000 Client 同时命中缺失桶引发上报风暴 | Client 30s + Server 10s 按 `file_path` 去重限流 | 绝大多数重复上报在本地/入口折叠丢弃 | 零风暴冲击 ParaStor 与 DB |
-| **DFS 数据面（复用层）** | 26 | 相同 `bucket_seq`（`shard_idx`）、不同 `server_epoch` 的桶共存 | 按完整 `file_path` 索引 FD 缓存与上报 | 彻底区分不同注册代际的桶文件 | 守住 R3，绝不串桶 |
+| | 25 | 4,000 Client 同时命中缺失桶引发上报风暴 | Client 30s + Server 10s 按代际和桶号去重限流 | 绝大多数重复上报在本地/入口折叠丢弃 | 零风暴冲击 ParaStor 与 DB |
+| **DFS 数据面（复用层）** | 26 | 相同 `bucket_id`（`shard_idx`）、不同 `server_epoch` 的桶共存 | 按代际和桶号区分 FD 缓存与上报 | 彻底区分不同注册代际的桶文件 | 守住 R3，绝不串桶 |
 | | 27 | `O_DIRECT` 读遇 `EFAULT` 或不支持 | `DirectReadAt` 返回 `FILE_INVALID_BUFFER`/`NOT_SUPPORTED` | 自动回退 Buffered 句柄重读（复用 `DistributedStorageBackend`） | 兼容异构内存布局 |
 | | 28 | `preadv` 返回 `EIO` 或异常短读 | POSIX 读结果校验 | 仅对应 key 返回 `FILE_READ_FAIL`，不影响同批其他 key | 守住 R2、R4 |
 | | 29 | 读回数据 CRC-32C 校验不匹配 | `VerifyObjectChecksum` 失败 | 仅对应 key 返回 `CHECKSUM_MISMATCH` 并计数，绝不交付脏数据 | 守住 R2、R4 |
@@ -406,13 +417,13 @@ flowchart LR
 | 读保护（R5） | `read_protection_window_ms` | `30000 ms` | 返回给 Client 的相对读保护窗口；Client 实际超时受 `min(dfs_batch_get_timeout_ms, remaining_read_protection_window_ms)` 截断 |
 | 读保护（R5） | `gc_retire_grace_period_ms` | `60000 ms` | 进入 `CLEANING` 至 `unlink` 前的读保护与在途 I/O 宽限期，**硬约束**：`>= read_protection_window_ms + clock_skew_grace_ms` |
 | 读保护（R5） | `clock_skew_grace_ms` | `3000 ms` | 跨节点时钟偏移保护窗 |
-| 桶热度写回 | `heat_tracker_shards` | `64` | 内存桶热度分片数（按 12 B `BucketID` 分片） |
+| 桶热度写回 | `heat_tracker_shards` | `64` | 内存桶热度分片数（按代际和桶号分片） |
 | 桶热度写回 | `heat_flush_interval_ms` | `5000 ms` | 各 Server 定期批量写回 `BucketState.last_access_ms` 周期 |
 | 桶热度写回 | `heat_flush_batch_size` | `64`～`128` 桶/事务 | 每次热度写回小事务包含的最大桶数 |
 | 桶热度写回 | `heat_flush_max_retry_cycles` | `3` | 写回失败脏数据最多跨周期保留次数 |
-| 缺失桶复核 | `client_missing_bucket_cooldown_ms` / `server_` | `30000 ms` / `10000 ms` | Client / Server 按完整 `file_path` 冷却去重间隔 |
+| 缺失桶复核 | `client_missing_bucket_cooldown_ms` / `server_` | `30000 ms` / `10000 ms` | Client / Server 按代际和桶号冷却去重间隔 |
 | Client 路由 | `read_rpc_max_attempts` | `2`（首试 + 最多 1 次故障转移） | `BatchGetMeta` / `BatchExist` 统一上限 |
-| Client fd 缓存 | `client_read_fd_cache_max_entries` / `idle_ttl_ms` | `512` / `120000 ms` | 按完整 `file_path` 缓存只读 fd，LRU + 空闲超时自动关闭 |
+| Client fd 缓存 | `client_read_fd_cache_max_entries` / `idle_ttl_ms` | `512` / `120000 ms` | 按代际和桶号缓存只读 fd，LRU + 空闲超时自动关闭 |
 
 ### 8.2 核心可观测性指标
 
@@ -431,6 +442,6 @@ flowchart LR
 4. **大批量分片读与部分 DB 失败**：发送 2,000 key（含 200 个批内重复 key）的 `BatchGet`/`BatchExist`，验证去重、分片并发查询及结果原序一致；对第 3 个 DB 分片注入超时，验证整次 RPC 返回 `RETRYABLE_ERROR`（不伪装未命中）并成功故障转移。
 5. **仅 Get 计热、并发热度写回与防复活（R6）**：Server A 和 B 的 `Get` 分别在 `10:01` 和 `10:00` 命中桶 `B7`，B 的 `Exist` 在 `10:03` 命中同桶；先写回 A 再写回 B，验证 `BucketState(B7).last_access_ms` 仍为 `10:01` 且 `state_changed_ms` 未变；GC 删除桶 `B2` 后触发延迟写回，验证不会重建 `BucketState(B2)`。
 6. **缺失桶误报与真实丢失复核（R7）**：模拟单 Client 报 `ENOENT` 但 Server 挂载健康且文件存在，验证返 `STILL_EXISTS_ON_DFS`、桶保持可读；模拟 Server 自身挂载不健康，验证拒绝退役；真实删除某 `ACTIVE` 桶文件后触发上报，验证 Server 复核将其置 `CLEANING` 且原 Owner Lane 自动弃用并切入新桶。
-7. **同序号跨代际隔离与 CRC-32C 拦截（R2、R3、R4）**：验证不同 `server_epoch` 拥有相同 `bucket_seq`（`shard_idx`）时 FD 缓存与缺失上报不串桶；篡改桶文件中 1 个对象的 1 字节，验证仅该对象返回 `CHECKSUM_MISMATCH`，同批其余健康对象返回 `OK`。
+7. **同序号跨代际隔离与 CRC-32C 拦截（R2、R3、R4）**：验证不同 `server_epoch` 拥有相同 `bucket_id`（`shard_idx`）时 FD 缓存与缺失上报不串桶；篡改桶文件中 1 个对象的 1 字节，验证仅该对象返回 `CHECKSUM_MISMATCH`，同批其余健康对象返回 `OK`。
 8. **Client 对外接口与 fd 回收验证**：通过现有 `Client::BatchQuery` / `BatchGet` / `BatchIsExist` 回归套验证零 API 破坏；模拟冷桶被 GC `unlink` 后验证 Client 空闲 fd 按 `client_read_fd_idle_ttl_ms` / LRU 自动关闭。
 9. **20 ms 读延迟基线压测**：在模拟 4,000 Client 并发混合读写回填负载下，验证正常运行时读 RPC 算术平均延迟 ≤ 20 ms，重点检查写队列打满或热度写回抖动时的 P99 和 P99.9；按 RPC 方法分别报告均值、P99、P99.9、样本量和超时率，切主、Server 故障及恢复时段单独统计。

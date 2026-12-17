@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 393"
  role="img" aria-labelledby="title desc">
 <title id="title">正反向索引与桶状态</title>
-<desc id="desc">A 的占位过期后在 B9 重新发布，B 仍指向待清理的 B7。
+<desc id="desc">两个代际的本地桶号都是 1。A 已在代际 10087 重写，B 仍属于代际 10086。
 GC 按旧桶的反向表检查两个 key，保留 A 并删除 B。</desc>
 <style>
 text {
@@ -46,18 +46,18 @@ rect { stroke-width: 1.5; rx: 10px }
 <rect x="824" y="108" width="282" height="72"/>
 <rect x="824" y="200" width="282" height="72"/>
 </g>
-<text x="175" y="137" class="member">旧桶 B7 · 两次分配</text>
+<text x="175" y="137" class="member">代际 10086 · 桶号 1</text>
 <text x="175" y="164">0 → A　4096 → B</text>
-<text x="175" y="229" class="member">新桶 B9 · 偏移 0</text>
-<text x="175" y="256">A</text>
-<text x="570" y="137" class="index">B → B7 · 偏移 4096</text>
-<text x="570" y="164">COMMITTED</text>
-<text x="570" y="229" class="index">A → B9 · 偏移 0</text>
-<text x="570" y="256">COMMITTED</text>
-<text x="965" y="137" class="bucket">B7 · CLEANING</text>
-<text x="965" y="164">不可读</text>
-<text x="965" y="229" class="bucket">B9 · ACTIVE</text>
-<text x="965" y="256">可读</text>
+<text x="175" y="229" class="member">代际 10087 · 桶号 1</text>
+<text x="175" y="256">0 → A</text>
+<text x="570" y="137" class="index">B → 代际 10086 · 桶号 1</text>
+<text x="570" y="164">COMMITTED · 偏移 4096</text>
+<text x="570" y="229" class="index">A → 代际 10087 · 桶号 1</text>
+<text x="570" y="256">COMMITTED · 偏移 0</text>
+<text x="965" y="137" class="bucket">代际 10086 · 桶号 1</text>
+<text x="965" y="164">CLEANING · 不可读</text>
+<text x="965" y="229" class="bucket">代际 10087 · 桶号 1</text>
+<text x="965" y="256">ACTIVE · 可读</text>
 <g class="edge" marker-end="url(#tip)">
 <path d="M317 143H418"/>
 <path d="M317 236H418"/>
@@ -69,5 +69,5 @@ rect { stroke-width: 1.5; rx: 10px }
 <text x="384" y="180" class="caption">查 A</text>
 <rect x="20" y="308" width="1100" height="63"
  fill="#f6f9fb" stroke="#cddae2"/>
-<text x="570" y="346">清理 B7 时，A 已指向 B9，保留 A。B 仍指向 B7，删除 B。</text>
+<text x="570" y="346">清理代际 10086 的 1 号桶时，保留已指向代际 10087 的 A，只删除 B。</text>
 </svg>

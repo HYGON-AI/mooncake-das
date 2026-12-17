@@ -180,9 +180,10 @@ target = candidates[low64 % n]
 ### 3.4 Commit 如何跨实例发布
 
 1. Begin 的接收方在同一事务中写入 PENDING 和桶反向成员。
-   Client 将 Batch ID、完整文件名、偏移、长度和期限交给后台任务。
+   Client 将 Batch ID、位置、长度和期限交给后台任务。副本的 `file_path`
+   只传创建桶的 `server_epoch`（十进制字符串），`shard_idx` 传本地桶号。
 2. 文件写入完成并满足跨客户端可见性要求后，Client 从健康候选中
-   随机选一台，提交原分配信息和校验值。
+   随机选一台，分别提交原 `server_epoch`、`bucket_id`、偏移、长度和校验值。
 3. 接收方核对桶状态和未过期的正向占位，匹配后发布 COMMITTED。
    处理 Commit 不改变桶的分配权，也无需访问原分配者的内存。
 

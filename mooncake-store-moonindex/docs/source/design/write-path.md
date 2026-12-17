@@ -13,7 +13,7 @@ MoonIndex Server 批量占位、Client 异步写 DFS（ParaStor）到无状态 C
 本文聚焦 MoonIndex 自身端到端写入链路：
 
 - **Mooncake Client（MoonIndex Write Client）**：复用本地 `ServerRouter` 选路（30 秒周期轮询 etcd）、
-  发起 `BeginBatchPut`、统一 Buffer 暂存、按完整 `file_path` 缓存写 fd 并后台合并写 DFS、
+  发起 `BeginBatchPut`、统一 Buffer 暂存、按代际和本地桶号缓存写 fd 并后台合并写 DFS、
   跨客户端可见性保障、CRC-32C 校验计算、无状态 `CommitBatchPut` / 可选 `AbortBatchPut` 与优雅退出排空。
 - **MoonIndex Server（写入侧）**：`RpcDispatcher` 准入与队列隔离、Write Pool 与
   Allocation Lane 串行分配、服务端按事务/单值上限与切桶边界切分子批（sub-batch）、
@@ -28,7 +28,10 @@ MoonIndex 写入客户端保持与现有 `mooncake-store` Client 对外接口兼
 
 1. **统一 Buffer 复用**：复用 `ClientBufferAllocator`（`DfsBufferUsageKind::kWrite`）执行 4 KiB 及以上对齐的暂存分配与用量统计，支持 GPU/加速器 D2H 与 Host `memcpy` 拷贝。
 2. **桶内数据布局与直写复用**：沿用 `BucketEntryLayout` 的 `[value bytes][zero padding]` 对齐布局，不写 key 头；默认通过 `PosixFsAdapter` 的 `O_DIRECT` + `pwritev`（及已有区间合并能力）直写共享桶文件。
-3. **完整文件身份保留**：`BucketID = (server_epoch, bucket_seq)` 对应相对文件名 `bucket_{server_epoch}_{bucket_seq:06d}.data`，Client 侧 FD 缓存、文件打开、I/O 合并与副本比较均须保留完整 `file_path`，不能仅用 `shard_idx`（详见 [index-store.md](index-store.md) §2）。
+3. **文件定位**。Begin 返回的 `file_path` 只含创建桶的 `server_epoch`
+   十进制字符串，`shard_idx` 只含本地 `bucket_id`。Client 同时核对
+   这两个字段来复用 FD、合并 I/O 和比较副本。文件名在打开时生成，
+   详见 [index-store.md](index-store.md) §2。
 4. **L3 内存双写解耦**：当推理引擎（如 SGLang）同时启用 L3 内存缓存与 MoonIndex L4 时，MoonIndex 写入运行在独立异步通道上。MoonIndex 分配拒绝、截断、Buffer 分配失败或后台写盘超时**均不得阻塞或回滚 L3 内存副本发布**，也不得长时间占用推理引擎源显存/内存。
 
 ---
@@ -46,7 +49,7 @@ MoonIndex 作为允许丢失重算的共享 KV Cache，以“绝不返回脏数�
 | **I5** | 分配期前缀连续性 | 服务端在单 Lane 内按输入顺序分配并切分子批；去重跳过不破坏前缀连续；一旦遇到真正的分配错误，立即停止后续所有 key 分配（**只能前面成功后面失败，绝不能后面成功前面失败**）。 |
 | **I6** | 子批写入全成全败 | 服务端返回的每个子批是独立的异步写与 Commit/Abort 单元。单个子批内任意 key/I/O run 写失败、刷盘失败或超期，该子批整体放弃提交（并可选撤销 `PENDING` 占位）；不同子批之间可独立成功或失败。 |
 | **I7** | 桶内已分配区间永不复用 | 桶为 Append-Only，尾指针 `mem_tail` 严格单调递增；后续写盘失败、Abort 或占位超时**绝不回退 `mem_tail`、不复用死空间**，残留空间随整桶 GC 回收。 |
-| **I8** | 状态与位置围栏 | Begin 事务强制校验目标桶为本次注册代际持有的 `ACTIVE` 桶（TiKV 须事务内锁定复核 `BucketState` 防写偏序）；Commit 事务强制校验 `BucketMember(bucket_id, start_offset)` 完整性与顺序、`BucketState ∈ {ACTIVE, SEALED}`、逐项 `PENDING` 的 `(bucket_id, offset, object_size)` 及 `now_ms < expire_at_ms`，阻止僵尸 Server 或迟到 Client 污染数据。 |
+| **I8** | 状态与位置围栏 | Begin 事务强制校验目标桶为本次注册代际持有的 `ACTIVE` 桶（TiKV 须事务内锁定复核 `BucketState` 防写偏序）；Commit 事务强制校验 `BucketMember(server_epoch, bucket_id, start_offset)` 完整性与顺序、`BucketState ∈ {ACTIVE, SEALED}`、逐项 `PENDING` 的 `(server_epoch, bucket_id, offset, object_size)` 及 `now_ms < expire_at_ms`，阻止僵尸 Server 或迟到 Client 污染数据。 |
 
 ### 2.1 同 Key 冲突决策表
 
@@ -57,7 +60,7 @@ MoonIndex 作为允许丢失重算的共享 KV Cache，以“绝不返回脏数�
 | `PENDING`（已过 600s + 时钟偏差保护） | 新写入（B 接管重写） | 为 B 分配新物理位置并惰性覆盖旧 `PENDING`；A 残留写入的旧区间不复用，随整桶 GC 清理 |
 | `COMMITTED`（原桶 `ACTIVE`/`SEALED`） | 长度相同（`value_size` 一致） | 返回 `ALREADY_EXISTS` 跳过写盘（同长同内容由上层内容哈希 key 保证，前台不算内容哈希） |
 | `COMMITTED`（原桶 `ACTIVE`/`SEALED`） | 长度不同（`value_size` 不一致） | 返回 `FAILED_CONTENT_CONFLICT`，拒绝写入并触发前缀截断与告警 |
-| 已 Abort / 已超时被 B 接管 | A 旧 I/O 恢复后迟到的 Commit | 逐项位置 `(bucket_id, offset)` 或期限校验失败，整子批拒绝提交；因物理空间不复用，旧 I/O 绝不覆盖 B 新数据 |
+| 已 Abort / 已超时被 B 接管 | A 旧 I/O 恢复后迟到的 Commit | 逐项位置 `(server_epoch, bucket_id, offset)` 或期限校验失败，整子批拒绝提交；因物理空间不复用，旧 I/O 绝不覆盖 B 新数据 |
 
 > **补充说明**：Client 收到 `ALREADY_EXISTS` 或 `IN_FLIGHT` 时，视作不打断前缀的去重跳过，仅对返回 `PENDING`（已获分配）的项执行统一 Buffer 拷贝与 DFS 写盘。
 
@@ -71,14 +74,14 @@ MoonIndex 作为允许丢失重算的共享 KV Cache，以“绝不返回脏数�
 
 | 逻辑表 | Key | 写路径写入内容 | 写路径并发约束 |
 | --- | --- | --- | --- |
-| `ObjectIndex` | 完整 `ObjectKey` | Begin 写 `PENDING`（37 B：`state`, `bucket_id`, `offset`, `object_size`, `expire_at_ms`）；Commit 改为 `COMMITTED`（33 B：CRC-32C 替换 `expire_at_ms`）；可选 Abort 条件删除匹配的 `PENDING` | 同 key 并发 Begin 须先读后写，冲突方明确回滚后重读重规划 |
-| `BucketMember` | `(bucket_id: 12B, start_offset: 8B)` | Begin 为本子批实际新分配/覆盖的 key 写入 1 行（`uint16 count` + 重复 `(uint16 len, bytes key)`）；Commit 与 Abort **均不写此表** | 不同子批 `start_offset` 互不重叠，零行冲突；跳过项不写入，全跳过不写空行 |
-| `BucketState` | `BucketID`（12 B：大端序 `server_epoch: 8B + bucket_seq: 4B`） | 新桶激活写 `ACTIVE`（`last_access_ms = state_changed_ms = now_ms`，`allocated_bytes = 0`）；切桶/优雅下线直接置 `SEALED`（更新 `state_changed_ms = now_ms`，固化 `allocated_bytes = mem_tail`） | 常规同桶 Begin/Commit 不改写此行；**TiKV（Snapshot Isolation）须在事务内锁定复核 `BucketState`** 防止与 GC `SEALED -> CLEANING` 产生写偏序 |
+| `ObjectIndex` | 完整 `ObjectKey` | Begin 写 `PENDING`（37 B：`state`, `server_epoch`, `bucket_id`, `offset`, `object_size`, `expire_at_ms`）；Commit 改为 `COMMITTED`（33 B：CRC-32C 替换 `expire_at_ms`）；可选 Abort 条件删除匹配的 `PENDING` | 同 key 并发 Begin 须先读后写，冲突方明确回滚后重读重规划 |
+| `BucketMember` | `server_epoch` (8 B)、`bucket_id` (4 B)、`start_offset` (8 B) | Begin 为本子批实际新分配/覆盖的 key 写入 1 行（`uint16 count` + 重复 `(uint16 len, bytes key)`）；Commit 与 Abort **均不写此表** | 不同子批 `start_offset` 互不重叠，零行冲突；跳过项不写入，全跳过不写空行 |
+| `BucketState` | `server_epoch` (8 B)、`bucket_id` (4 B) | 新桶激活写 `ACTIVE`（`last_access_ms = state_changed_ms = now_ms`，`allocated_bytes = 0`）；切桶/优雅下线直接置 `SEALED`（更新 `state_changed_ms = now_ms`，固化 `allocated_bytes = mem_tail`） | 常规同桶 Begin/Commit 不改写此行；**TiKV（Snapshot Isolation）须在事务内锁定复核 `BucketState`** 防止与 GC `SEALED -> CLEANING` 产生写偏序 |
 
-### 3.2 BucketID、文件身份与预创建桶
+### 3.2 代际、本地桶号与预创建桶
 
-- **无全局发号器**：`BucketID = (server_epoch, bucket_seq)`，其中 `server_epoch` 为本机创建 etcd 注册键时的 `CreateRevision`，`bucket_seq` 由本机各 Lane 与预建线程共享原子递增（范围 `1..INT32_MAX`，耗尽停止取号，禁止截断或回绕）。
-- **文件命名与排他创建**：统一置于同一 DFS 根目录，命名为 `bucket_{server_epoch}_{bucket_seq:06d}.data`（如 `bucket_10086_000001.data`）。预建线程使用 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate` 排他创建并放入本机共享预建池；**激活前不写入 `BucketState`**。
+- **无全局发号器**：KV 独立保存两个字段。`server_epoch` 为本机创建 etcd 注册键时的 `CreateRevision`，`bucket_id` 由本机各 Lane 与预建线程共享原子递增（范围 `1..INT32_MAX`，耗尽停止取号，禁止截断或回绕）。
+- **文件命名与排他创建**：统一置于同一 DFS 根目录，命名为 `bucket_{server_epoch}_{bucket_id:06d}.data`（如 `bucket_10086_000001.data`）。预建线程使用 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate` 排他创建并放入本机共享预建池；**激活前不写入 `BucketState`**。
 - **单桶与单记录限制**：`bucket_capacity` 与 `alignment` 全群固定；子批同时受桶边界、256 对象上限、256 KiB 事务预算及 FDB 单 Key ≤ 10,000 B / 单 Value ≤ 100,000 B（含前缀与编码开销）约束，预计超限前先拆子批，单对象仍超限返回 `FAILED_INVALID_ARG`。
 
 ### 3.3 跨模块数据契约（供读路径与 GC 对齐）
@@ -86,7 +89,7 @@ MoonIndex 作为允许丢失重算的共享 KV Cache，以“绝不返回脏数�
 1. **对读路径的契约（对齐 [read-path.md](read-path.md)）**：
    - `Get` / `Exist` 仅当 `ObjectIndex.state == COMMITTED` 且 `BucketState.state ∈ {ACTIVE, SEALED}` 时返回命中；`PENDING` 与 `CLEANING`/缺失桶一律返回未命中。
    - **仅成功的 `Get` 命中更新桶热度，`Exist` 不更新**；热度写回不得修改 `BucketState.state_changed_ms`。
-   - `Get` 返回完整 `file_path`、偏移、长度、`crc32c` 与读保护信息。
+   - `Get` 返回 `file_path`（代际字符串）、`shard_idx`（本地桶号）、偏移、长度、`crc32c` 与读保护信息。
 2. **对 GC 路径的契约（对齐 [eviction.md](eviction.md)）**：
    - 切桶或优雅下线置 `SEALED` 时必须固化 `BucketState.allocated_bytes = mem_tail`（供低利用率优先淘汰使用）；
    - 低利用率与常规高水位 LRU 淘汰仅从已过 **600 秒 + 时钟偏差保护**（`now_ms - state_changed_ms >= 600000 + clock_skew_grace_ms`）的 `SEALED` 桶中选取，绝不淘汰 `ACTIVE` 桶；
@@ -127,7 +130,7 @@ enum class KeyReserveStatus : uint8_t {
     PENDING = 0,                // 已分配位置并写入 PENDING，Client 需写 DFS 并 Commit
     ALREADY_EXISTS = 1,         // 已发布（COMMITTED）、桶可读且长度一致，跳过写盘
     IN_FLIGHT = 2,              // 已有未过期 PENDING（含批内重复），跳过写盘
-    FAILED_NO_SPACE = 3,        // DFS 物理 ENOSPC 或本地 bucket_seq 耗尽（前缀截断）
+    FAILED_NO_SPACE = 3,        // DFS 物理 ENOSPC 或本地 bucket_id 耗尽（前缀截断）
     FAILED_NO_BUCKET = 4,       // 预创建桶池耗尽超时（前缀截断）
     FAILED_OBJECT_TOO_LARGE = 5,// 对齐后超过单桶容量（前缀截断）
     FAILED_DB_TIMEOUT = 6,      // IndexStore 事务超时或已熔断（前缀截断）
@@ -146,9 +149,8 @@ struct AllocatedItemGrant {
 };
 
 struct SubBatchGrant {
-    std::string file_path;          // 完整相对文件名，如 "bucket_10086_000001.data"
-    uint64_t server_epoch;          // 12B BucketID 高 8B（etcd CreateRevision）
-    uint32_t bucket_seq;            // 12B BucketID 低 4B（1..INT32_MAX）
+    std::string file_path;  // 仅含创建桶的代际，如 "10086"
+    int32_t shard_idx;      // 本地桶号，如 1
     uint64_t start_offset;          // 本子批首个分配对象的字节偏移（BucketMember 定位键）
     uint64_t alignment;             // 集群固定对齐粒度（>= 4096）
     int64_t expire_at_ms;           // 服务端权威截止时间（now_ms + 600000）
@@ -173,7 +175,8 @@ struct CommitItem {
 };
 
 struct CommitBatchPutRequest {
-    std::string file_path;          // 完整相对文件名，接收方据此还原 12B BucketID
+    uint64_t server_epoch;  // 由原分配的 file_path 解析
+    uint32_t bucket_id;     // 由原分配的 shard_idx 取得
     uint64_t start_offset;          // BucketMember 定位键
     std::vector<CommitItem> items;  // 按原分配顺序排列
 };
@@ -204,8 +207,9 @@ struct AbortItem {
 };
 
 struct AbortBatchPutRequest {
-    std::string file_path;          // 完整相对文件名（还原 12B BucketID）
-    std::vector<AbortItem> items;   // 仅条件删除匹配 (bucket_id, offset) 的 PENDING
+    uint64_t server_epoch;
+    uint32_t bucket_id;
+    std::vector<AbortItem> items;  // 仅删除代际、桶号和偏移均匹配的 PENDING
     std::string reason;
 };
 
@@ -221,7 +225,7 @@ stateDiagram-v2
     state "ObjectIndex" as ObjState {
         [*] --> PENDING : "Begin 事务写入（600s 有效，同时写 BucketMember）"
         PENDING --> COMMITTED : "同位置 Commit 成功（CRC 替换 expire_at_ms，可读）"
-        PENDING --> [*] : "可选 Abort 按 (bucket_id, offset) 条件删除"
+        PENDING --> [*] : "可选 Abort 按 (server_epoch, bucket_id, offset) 条件删除"
         PENDING --> PENDING : "超过 600s + 时钟偏差后被新 Begin 惰性覆盖"
         PENDING --> [*] : "GC 清理 CLEANING 桶时按 BucketMember CAS 删除"
         COMMITTED --> PENDING : "原桶已确认退役后被新 Begin 覆盖"
@@ -249,7 +253,7 @@ sequenceDiagram
 
     rect rgb(235, 248, 242)
         Note over S1,DB: 进入 1 条 Allocation Lane 串行处理，按子批上限与切桶边界切分为 SubBatch 0..k
-        S1->>DB: Begin Tx(SubBatch 0): 锁定复核 BucketState(ACTIVE)，写 ObjectIndex(PENDING, 600s) + BucketMember(bid, start_offset)
+        S1->>DB: Begin Tx(SubBatch 0): 锁定复核 BucketState(ACTIVE)，写 ObjectIndex(PENDING, 600s) + BucketMember(server_epoch, bucket_id, start_offset)
         DB-->>S1: Tx 0 Committed
         opt 跨桶切换（从单机共享预建池取新桶，预建桶未入库）
             S1->>DB: Begin Tx(SubBatch 1): 旧桶 ACTIVE->SEALED(固化 mem_tail)，新桶写 ACTIVE，写 ObjectIndex(PENDING) + BucketMember
@@ -266,10 +270,10 @@ sequenceDiagram
 
     par 每个 SubBatch 作为独立异步写单元并行执行
         Note over Client: 检查 deadline，合并同桶相邻对齐区间，在暂存 Host Buffer 上计算每对象 CRC-32C
-        Client->>DFS: 按完整 file_path 打开（严禁 O_CREAT）执行 O_DIRECT pwritev（或 Buffered + fdatasync）
+        Client->>DFS: 按代际和桶号生成文件名，打开文件（严禁 O_CREAT）执行 O_DIRECT pwritev（或 Buffered + fdatasync）
         DFS-->>Client: 全部区间写盘完成
         Note over Client: 立即释放统一 Buffer（不等待网络 Commit）
-        Client->>S2: 无状态 CommitBatchPut(file_path, start_offset, items_with_crc)
+        Client->>S2: 无状态 CommitBatchPut(server_epoch, bucket_id, start_offset, items_with_crc)
         S2->>DB: Commit Tx: 读 BucketMember 验完整性与顺序，锁定复核 BucketState(ACTIVE/SEALED)，核对 PENDING；更新为 COMMITTED
         DB-->>S2: Tx Committed
         S2-->>Client: CommitBatchPutResponse(OK)
@@ -295,10 +299,10 @@ sequenceDiagram
      3. 到达输入末尾。
 3. **单子批 Begin 事务内容**：
    - **桶状态校验与切桶**：
-     - 常规写入：事务内读取并锁定复核 `BucketState(cur_bid)`（TiKV 防 SI 写偏序），要求 `state == ACTIVE` 且 `cur_bid.server_epoch == self.epoch`；
-     - 切入新桶 `new_bid`（从单机共享预建池弹出，未入库）：若 `BucketState(new_bid)` 不存在则插入 `ACTIVE`（`last_access_ms = state_changed_ms = now_ms`，`allocated_bytes = 0`）；若前次切桶事务超时不确定导致已存在 `ACTIVE` 则允许继续使用；
-     - 同步封存旧桶 `old_bid`：若 `BucketState(old_bid).state == ACTIVE`，在同一事务内置为 `SEALED`，写入 `state_changed_ms = now_ms` 并**固化 `allocated_bytes = old_bid.mem_tail`**（供低利用率优先淘汰使用；若切桶事务超时不确定，将 `old_bid` 加入本地轻量 `pending_seal_buckets` 后台补置 `SEALED`）。
-   - **写入正反向索引**：事务内复核本子批各 `ObjectIndex`（若并发被抢占则冲突回滚后重读重规划，≤ 2 次），统一计算 `expire_at_ms = now_ms + 600000`，写入全部 `ObjectIndex(PENDING)` 以及 1 行 `BucketMember(bid, start_offset)`（仅含本次实际新增/覆盖的 key）。
+     - 常规写入：事务内读取并锁定复核 `BucketState(server_epoch, bucket_id)`（TiKV 防 SI 写偏序），要求 `state == ACTIVE` 且 `server_epoch == self.epoch`；
+     - 切入新桶（从单机共享预建池弹出，未入库）：若 `BucketState(server_epoch, new_bucket_id)` 不存在则插入 `ACTIVE`（`last_access_ms = state_changed_ms = now_ms`，`allocated_bytes = 0`）；若前次切桶事务超时不确定导致已存在 `ACTIVE` 则允许继续使用；
+     - 同步封存旧桶：若 `BucketState(server_epoch, old_bucket_id).state == ACTIVE`，在同一事务内置为 `SEALED`，写入 `state_changed_ms = now_ms` 并**固化 `allocated_bytes = old_bucket.mem_tail`**（供低利用率优先淘汰使用；若切桶事务超时不确定，将旧桶的代际和桶号加入本地轻量 `pending_seal_buckets` 后台补置 `SEALED`）。
+   - **写入正反向索引**：事务内复核本子批各 `ObjectIndex`（若并发被抢占则冲突回滚后重读重规划，≤ 2 次），统一计算 `expire_at_ms = now_ms + 600000`，写入全部 `ObjectIndex(PENDING)` 以及 1 行 `BucketMember(server_epoch, bucket_id, start_offset)`（仅含本次实际新增/覆盖的 key）。
    - 事务明确提交成功后，推进 Lane 内存 `mem_tail = planned_tail`、重置 `db_consecutive_timeouts = 0`，将子批加入响应列表并继续处理余下 key。
 4. **共享预创建桶池切桶**：稳态下从单机共享预建池（目标 `2 × num_lanes`，默认 4 个）零等待弹出新桶并异步补桶；极端耗尽时的有界等待与前缀截断见 §6.2。
 
@@ -316,8 +320,9 @@ sequenceDiagram
 
 1. **入池超期短路**：先检查 `now >= sub_batch_deadline`；超期直接跳过 I/O，释放 Buffer 并转入可选 `AbortBatchPut`。
 2. **后台计算 CRC-32C**：在暂存 Host Buffer 上逐对象计算 `crc32c`（仅覆盖 `object_size` 有效字节，不含 padding）。
-3. **按完整 `file_path` 打开或复用写 fd**：
-   - 本地写 fd 缓存以完整 `file_path` 为键（不能只用 `shard_idx`），配置 **LRU 容量上限与空闲 TTL 自动关闭**，避免长期持有已被 GC `unlink` 的文件；
+3. **按代际和桶号打开或复用写 fd**：
+   - 从 `file_path` 解析代际，从 `shard_idx` 取得本地桶号。仅当两者都相同时
+     才复用写 fd。冷打开时按 §3.2 构造文件名。配置 **LRU 容量上限与空闲 TTL 自动关闭**，避免长期持有已被 GC `unlink` 的文件；
    - 冷打开**严禁携带 `O_CREAT`**，默认使用 `O_RDWR | O_DIRECT | O_CLOEXEC`（并按需应用 ParaStor 写上下文 ioctl）；显式关闭 `direct_write_enabled` 时使用 Buffered fd。
 4. **相邻区间合并、`pwritev` 与可见性落盘**：
    - 按 `offset` 递增合并相邻对齐区间为连续写段（`run`），遵守 `IOV_MAX = 1024` 上限，循环处理 `EINTR` 与合法短写；
@@ -331,12 +336,12 @@ sequenceDiagram
 
 Client 随机选择 1 台健康 `READY` Server 发送 `CommitBatchPut`（失败跨机重试 ≤ 3 次）。接收方在 Write Pool 单个 ACID 事务内执行：
 
-1. 由 `file_path` 还原 12 B `BucketID`，读取 `BucketMember(bucket_id, start_offset)`，核对提交列表的完整性与顺序（不符返回 `POSITION_OR_ORDER_MISMATCH`；缺失返回 `RESERVATION_MISSING`）。
-2. 读取并锁定复核 `BucketState(bucket_id)`（TiKV 防 SI 写偏序）：校验 `state ∈ {ACTIVE, SEALED}`；若已 `CLEANING` 或不存在返回 `BUCKET_NOT_WRITABLE`（**Client 收到后立即清理该 `file_path` 的本地写 fd 缓存并停止重试**）。
+1. 按请求中原分配的代际、桶号和子批起始偏移读取 `BucketMember(server_epoch, bucket_id, start_offset)`，核对提交列表的完整性与顺序（不符返回 `POSITION_OR_ORDER_MISMATCH`；缺失返回 `RESERVATION_MISSING`）。
+2. 读取并锁定复核 `BucketState(server_epoch, bucket_id)`（TiKV 防 SI 写偏序）：校验 `state ∈ {ACTIVE, SEALED}`；若已 `CLEANING` 或不存在返回 `BUCKET_NOT_WRITABLE`（**Client 收到后立即清理代际和桶号均匹配的本地写 fd 缓存并停止重试**）。
 3. 批量读取 `ObjectIndex(keys)` 并逐项核对：
-   - **幂等已发布项**：若当前已是 `COMMITTED` 且 `(bucket_id, offset, object_size, crc32c)` 完全一致，视为幂等成功；
+   - **幂等已发布项**：若当前已是 `COMMITTED` 且 `(server_epoch, bucket_id, offset, object_size, crc32c)` 完全一致，视为幂等成功；
    - **其他位置已发布同内容**：若其他可读位置已有同长度有效 `COMMITTED`，保留原记录，同一事务发布其余匹配项；
-   - **待发布匹配项**：须为 `PENDING`、`(bucket_id, offset, object_size)` 精确匹配且 `now_ms < expire_at_ms`；
+   - **待发布匹配项**：须为 `PENDING`、`(server_epoch, bucket_id, offset, object_size)` 精确匹配且 `now_ms < expire_at_ms`；
    - 若任一项遇到其他分配的 `PENDING`、缺失、过期或长度/内容冲突，整子批不发布并返回对应终态错误。
 4. 原子将所有待发布匹配项更新为 `COMMITTED`（CRC-32C 替换 `expire_at_ms`）；若全项均已幂等发布则返回 `ALREADY_COMMITTED`。
 5. 若 Commit 事务返回**结果未知**：按原分配重查/幂等重试（不重新分配，也不凭一次超时撤销可能已发布的数据）。
@@ -344,7 +349,7 @@ Client 随机选择 1 台健康 `READY` Server 发送 `CommitBatchPut`（失败�
 #### 可选无状态 Abort 事务
 
 若启用显式 `AbortBatchPut`（用于加速释放失败项的 600s `IN_FLIGHT` 阻塞）：
-- 接收方根据 `file_path` 还原 `BucketID`，在 1 个事务内批量读取 `ObjectIndex`，**仅对 `state == PENDING && bucket_id == req.bucket_id && offset == item.offset` 的记录执行条件删除**（绝不删除 `COMMITTED` 或其他新分配的 `PENDING`）；
+- 接收方在 1 个事务内批量读取 `ObjectIndex`，**仅对 `state == PENDING && server_epoch == req.server_epoch && bucket_id == req.bucket_id && offset == item.offset` 的记录执行条件删除**（绝不删除 `COMMITTED` 或其他新分配的 `PENDING`）；
 - **不删除 `BucketMember` 行**，留待整桶 GC 一并回收。
 
 ---
@@ -387,7 +392,7 @@ flowchart LR
 
 1. **本地排他预建（不入库）**：
    - 目标预建数 `ready_bucket_target = 2 × num_lanes`（默认 `4` 个），并发度 `2`；
-   - 原子递增本机 `bucket_seq`（上限 `INT32_MAX`），拼接 `bucket_{server_epoch}_{bucket_seq:06d}.data`，以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 排他创建文件后入共享池并 `notify_all()`；**激活前不写 `BucketState`**；
+   - 原子递增本机 `bucket_id`（上限 `INT32_MAX`），拼接 `bucket_{server_epoch}_{bucket_id:06d}.data`，以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 排他创建文件后入共享池并 `notify_all()`；**激活前不写 `BucketState`**；
    - 创建失败时删除半成品文件、递增 `bucket_creation_failure_sequence_`、记录错误并进入指数退避窗口。
 2. **极端耗尽降级**：
    - 切桶发现共享池为空时，若处于失败退避期且无在途建桶，**立即返回错误**；否则唤醒补桶并在 `bucket_pool_cv_.wait_until(deadline)` 上做有界等待（上限 `min(bucket_rollover_wait_ms, remaining_rpc_budget)`，默认 `200 ms`）；
@@ -428,7 +433,7 @@ flowchart TD
 - **Server 宕机、重启与僵尸围栏**：
   - 重启使用新 etcd `CreateRevision`（新 `server_epoch`）与全新共享预建池，**绝不恢复旧桶尾指针**；
   - 优雅下线（`DRAINING`）：停接新 RPC → 发布 `DRAINING` → 排空已接收 RPC → 将自身所有 `ACTIVE` 桶置为 `SEALED`（固化 `mem_tail`）→ 删除本机预建池空文件 → 校验 `CreateRevision` 注销退出；
-  - 异常崩溃：在途子批仍可向任意健康 Server 完成 `Commit`；GC Leader 通过比对 `BucketID.server_epoch` 发现下线后，将孤儿 `ACTIVE` 桶估算 `allocated_bytes`（或 `UINT64_MAX`）并置 `SEALED`，遗留预建空文件由 30 分钟双向对账清理；
+  - 异常崩溃：在途子批仍可向任意健康 Server 完成 `Commit`；GC Leader 通过比对 `server_epoch` 发现下线后，将孤儿 `ACTIVE` 桶估算 `allocated_bytes`（或 `UINT64_MAX`）并置 `SEALED`，遗留预建空文件由 30 分钟双向对账清理；
   - 僵尸 Server 防护：`MembershipManager` 失活即主动停写；即便迟到 Begin 发往 DB，也被 `BucketState == ACTIVE` 事务锁定校验拦截。
 - **Client 优雅退出（`Drain`）**：拒绝新写、唤醒 Buffer 等待者、取消未开始 I/O 的队列任务并可选发 `AbortBatchPut`，对在途 `pwritev` 任务有界等待排空防悬空指针。
 
@@ -449,7 +454,7 @@ flowchart TD
 | | 11 | Client 与原 Begin Server 网络分区 | Commit 无状态随机选其他健康节点 | Commit/Abort 天然绕开分区节点完成发布/撤销 | 无单点依赖 |
 | **Server 与桶池** | 12 | 多 Server 并发抢写同一热点 key | Begin 事务 OCC 冲突 | `mem_tail` 不推进，重读 `ObjectIndex` 重规划重试 ≤ 2 次，落败方见 `IN_FLIGHT` 跳过 | 守住 I4，不浪费空间 |
 | | 13 | 切桶时单机共享预建池耗尽 | 预建池为空 | 退避期立即失败；否则唤醒补桶并有界等待；仍无桶前缀截断返 `FAILED_NO_BUCKET` | 守住 I5，不阻塞前台 |
-| | 14 | 后台排他预建桶文件失败（DFS 故障/`ENOSPC`）或 `bucket_seq` 耗尽 | `open(O_EXCL)`/`ftruncate` 失败 | 删除半成品文件（未入库无需改 DB），更新失败序号并指数退避 | 避免风暴重试 |
+| | 14 | 后台排他预建桶文件失败（DFS 故障/`ENOSPC`）或 `bucket_id` 耗尽 | `open(O_EXCL)`/`ftruncate` 失败 | 删除半成品文件（未入库无需改 DB），更新失败序号并指数退避 | 避免风暴重试 |
 | | 15 | Server 进程宕机 / OOM / 同地址重启 | etcd 租约过期或 `CreateRevision` 变更 | 新 `server_epoch` 新建桶池不复用旧桶；GC 接管孤儿 `ACTIVE` 估算 `allocated_bytes` 置 `SEALED`；遗留预建空文件由 30m 对账回收 | 已写数据可发布、旧桶不泄漏 |
 | | 16 | 僵尸 Server（STW / 与 etcd 断连脑裂） | `MembershipManager` 失活 + `BucketState` 事务锁围栏 | 主动停止准入；即便发往 DB 也被 `BucketState == ACTIVE` 事务校验拦截 | 杜绝脑裂写串，守住 I2、I8 |
 | | 17 | Server 优雅退出 / 滚动升级 | `READY -> DRAINING` | 停接新 RPC → 发布 `DRAINING` → 置自身 `ACTIVE` 桶为 `SEALED`（固化 `mem_tail`）→ 删本机预建空文件 → 注销退出 | 升级零停顿，在途 Commit 跨机完成 |
@@ -462,7 +467,7 @@ flowchart TD
 | | 24 | Commit 时占位过 600s / 已撤销 / 桶已 `CLEANING` / key 已被 B 接管 | Commit 事务原子校验失败 | 返回终态错误，Client 停重试（`BUCKET_NOT_WRITABLE` 同步清本地写 fd 缓存）；因物理空间不复用，旧 I/O 绝不覆盖 B 数据 | 守住 I1、I2、I7、I8 |
 | | 25 | `COMMITTED` 同 key 写入不同长度 | Begin 预读/事务内长度比对 | 返回 `FAILED_CONTENT_CONFLICT`、高优告警并前缀截断 | 守住 I4、I5 |
 | | 26 | 节点间时钟轻微偏移 | NTP + `clock_skew_grace_ms` | 过期覆盖叠加时钟偏差保护；无法确认到期时暂不接管 | 安全性不受轻微偏移影响 |
-| **DFS 文件系统** | 27 | 桶文件 `open` 失败 / `ENOENT` / `ESTALE` | POSIX errno | 清理本地 `file_path` 写 fd 缓存；不可恢复时整子批失败并可选 Abort，**严禁 `O_CREAT` 新建孤儿文件** | 守住 I1、I6 |
+| **DFS 文件系统** | 27 | 桶文件 `open` 失败 / `ENOENT` / `ESTALE` | POSIX errno | 按代际和桶号清理本地写 fd 缓存；不可恢复时整子批失败并可选 Abort，**严禁 `O_CREAT` 新建孤儿文件** | 守住 I1、I6 |
 | | 28 | `O_DIRECT` 不支持或缓冲/偏移不对齐 | `EINVAL` / `EOPNOTSUPP` | 严禁静默降级为无刷盘 Buffered 写；整子批失败并告警 | 守住跨客户端可见性 I1 |
 | | 29 | `pwritev` 报错（`EIO`/`ENOSPC`）或异常短写 | syscall 返回错误或 0 | 中止该子批剩余 run，释放 Buffer，整子批失败 | 守住 I6（单子批全成全败） |
 | | 30 | Buffered 模式 `fdatasync` 失败或超时 | `fdatasync` 非 0 | 禁止 Commit，释放 Buffer，整子批失败 | 守住跨客户端可见性 I1 |
@@ -490,7 +495,7 @@ flowchart TD
 | DB 保护 | `index_tx_timeout_ms` | `2000 ms` | 单次事务超时（低于 FDB 5s 硬限） |
 | DB 保护 | `db_timeout_circuit_breaker_threshold` | 连续 `3` 次超时 | 触发 Lane 写熔断，冷却期默认 `5000 ms` |
 | Client 写盘 | `direct_write_enabled` | `true` | 默认 `O_DIRECT`；置 `false` 时启用 Buffered + `fdatasync` |
-| Client fd 缓存 | `client_write_fd_cache_max_entries` / `idle_ttl_ms` | `512` / `120000 ms` | 按完整 `file_path` 缓存写 fd，LRU + 空闲超时自动关闭 |
+| Client fd 缓存 | `client_write_fd_cache_max_entries` / `idle_ttl_ms` | `512` / `120000 ms` | 按代际和本地桶号缓存写 fd，LRU + 空闲超时自动关闭 |
 | Client 重试 | `commit_abort_max_attempts` | `3` | 后台无状态 Commit/Abort 跨机尝试上限（Begin 固定 `1`，不重试） |
 
 ### 8.2 核心可观测性指标与基线验收
@@ -518,8 +523,8 @@ flowchart TD
 3. **连续超时熔断**：注入连续 DB 超时，验证达阈值后熔断器打开不再空跳耗尽桶空间，恢复后半开自愈。
 4. **分配期前缀截断（I5）**：构造跨 2 个桶的 400-key 批次，在切桶时耗尽预建池或注入 `FAILED_CONTENT_CONFLICT`，验证前桶前缀成功且可读、后桶全部截断。
 5. **子批写盘 All-or-Nothing（I6）**：在同一子批第 2 个 `pwritev` 注入 `EIO` 或 `fdatasync` 失败，验证该子批 0 个 key 发布；同批另一健康子批正常发布。
-6. **原 Server 宕机无状态 Commit**：在 Begin 返回后、Client 写盘完成前强杀原 Server，验证 Client 随机向存活 Server 完成 Commit（经 `BucketMember` 校验与 `file_path` 还原 `BucketID`），且 GC Leader 将孤儿 `ACTIVE` 桶置为 `SEALED`。
+6. **原 Server 宕机无状态 Commit**：在 Begin 返回后、Client 写盘完成前强杀原 Server，验证 Client 随机向存活 Server 完成 Commit（按原分配的代际、桶号和起始偏移校验 `BucketMember`），且 GC Leader 将孤儿 `ACTIVE` 桶置为 `SEALED`。
 7. **僵尸 Server 脑裂围栏与 TiKV 写偏序（I8）**：模拟 Server A 与 etcd 断连致 GC 将其激活桶置 `SEALED`/`CLEANING`，恢复其 DB 通路后发起 Begin 验证 100% 被拦截；`CLEANING` 桶的迟到 Commit 返回 `BUCKET_NOT_WRITABLE` 并清理本地写 fd。
 8. **热点同 key 并发去重与 600s 边界重写（I4）**：多 Client 并发向不同 Server 写入相同 prefix key，验证同一 600s 有效期内仅 1 份授权；超时后同桶重新分配新偏移，验证旧 Commit 与旧 Abort 均不能改变新位置。
-9. **相同本地序号、不同注册代际**：验证不同 `server_epoch` 拥有相同 `bucket_seq`（`shard_idx`）时，Client 写 fd 缓存、打开与提交互不串桶。
+9. **相同本地序号、不同注册代际**：验证不同 `server_epoch` 拥有相同 `bucket_id`（`shard_idx`）时，Client 写 fd 缓存、打开与提交互不串桶。
 10. **[基线性能验收](baseline.md)**：模拟多 Client 并发读写，分别验证 `BeginBatchPut` 和 `CommitBatchPut` 的平均延迟 ≤ 100 ms，重点检查各方法的 P99 和 P99.9；Client 异步写文件耗时另计；单独报告故障和切主期间的均值、P99、P99.9、样本量和超时率。
