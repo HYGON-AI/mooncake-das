@@ -20,7 +20,7 @@
 3. **按桶数单高水位触发常规 LRU 淘汰**：
    - 集群内 `bucket_capacity` 和对齐粒度全局固定。
    - GC Leader 每轮直接扫描 `BucketState` 统计桶数：**仅当 `ACTIVE 桶数 + SEALED 桶数 > high_watermark_buckets` 时触发常规 LRU 淘汰**；未入库的预创建桶与 `CLEANING` 桶均不计入水位。不设置写入硬上限快照键，单独监控清理积压和 DFS 实际剩余空间。
-   - 正常淘汰与低利用率淘汰均只选择**已过 600 秒固定占位期限 + 时钟偏差保护**的 `SEALED` 桶；若候选不足，继续等待，绝不淘汰 `ACTIVE` 桶。
+   - 正常淘汰与低利用率淘汰均只选择**已过 30 秒统一占位期限 + 时钟偏差保护**的 `SEALED` 桶；若候选不足，继续等待，绝不淘汰 `ACTIVE` 桶。
 4. **先按子批反向表 CAS 删索引，再 `unlink` 文件，最后删除 `BucketState`**：
    - 桶进入 `CLEANING` 后立即阻断新读取和迟到提交，并等待读保护与在途 I/O 宽限期结束；
    - 固定代际和桶号，按起始偏移分页扫描 `BucketMember(server_epoch, bucket_id, start_offset)`，按有界完整子批在事务内重查 `BucketState` 与 `ObjectIndex`、CAS 删除仍指向本桶的正向记录（含过期 `PENDING`）及已处理的反向行；
@@ -49,7 +49,7 @@ GC 与淘汰模块的所有状态跃迁、清理与对账逻辑必须严格满�
 | --- | --- | --- |
 | **G1** | 唯一调度与脑裂安全 | 任一时刻至多 1 台 GC Leader 当选；所有状态跃迁与清理均经由 `IndexStoreAdapter` 事务条件校验（TiKV 需对 `BucketState` 事务内加锁复核，防 Snapshot Isolation 写偏序），即便发生短暂切主或脑裂也绝不破坏状态机或误删活跃数据。 |
 | **G2** | 桶数统计唯一真值零漂移 | 不维护全局桶数计数器，每轮 GC 直接扫描 `BucketState` 汇总 `ACTIVE`/`SEALED`/`CLEANING` 桶数，异常退役、宕机与重放均不会造成计数漂移。 |
-| **G3** | 只淘汰满提交保护期的 `SEALED` 桶 | 低利用率淘汰与常规 LRU 均仅选择 `state == SEALED` 且 `now_ms - state_changed_ms >= 600000 + clock_skew_grace_ms` 的桶，绝不淘汰 `ACTIVE` 桶（热度刷新不修改 `state_changed_ms`）。 |
+| **G3** | 只淘汰满提交保护期的 `SEALED` 桶 | 低利用率淘汰与常规 LRU 均仅选择 `state == SEALED` 且 `now_ms - state_changed_ms >= 30000 + clock_skew_grace_ms` 的桶，绝不淘汰 `ACTIVE` 桶（热度刷新不修改 `state_changed_ms`）。 |
 | **G4** | 读保护与在途 I/O 宽限期优先 | 常规/低利用率进入 `CLEANING` 的桶，必须等待 `now_ms - state_changed_ms >= gc_retire_grace_period_ms` 后才开始物理回收（`gc_retire_grace_period_ms >= read_protection_window_ms + clock_skew_grace_ms`，且满足在途文件 I/O 安全条件）。 |
 | **G5** | CAS 删索引绝不误伤新副本 | 清理 `CLEANING` 桶内 `ObjectIndex`（含 `COMMITTED` 与残留/过期 `PENDING`）时，在事务内重查 `BucketState == CLEANING` 与当前正向记录，仅当 正向记录的 `server_epoch` 和 `bucket_id` 分别匹配待清理桶 时删除；若已被新写入接管指向新桶，只删除已处理的 `BucketMember` 行。 |
 | **G6** | 先删索引后删文件，终态移除记录 | 回收 `CLEANING` 桶严格遵循「按 `BucketMember` 分批 CAS 删正向记录与反向行 → `unlink` 桶文件 → 删除 `BucketState`」；保证文件被删前索引已清空，结果未知时重扫不跳过未确认子批，终态不留墓碑。 |
@@ -146,7 +146,7 @@ GC Leader 每隔 `eviction_check_interval_ms`（默认 `5000 ms`）执行 1 轮�
 1. **前置背压检查**：若 `cleaning_count >= max_inflight_cleaning_buckets` 或 `delete_failure_backlog` 达上限，跳过本阶段。
 2. **候选筛选**：从所有 `SEALED` 桶中筛选同时满足以下条件的桶：
    - `allocated_bytes != UINT64_MAX` 且 `bucket_capacity > 0`；
-   - **满足提交保护期**：`now_ms - state_changed_ms >= submission_protection_ms`（按固定 600 秒占位期限 + 时钟偏差保护，默认 `600000 + clock_skew_grace_ms`，防止仍在有效期内的在途提交被提前中断，且避免刚切桶的桶被误判）；
+   - **满足提交保护期**：`now_ms - state_changed_ms >= submission_protection_ms`（按统一 30 秒占位期限 + 时钟偏差保护，默认 `30000 + clock_skew_grace_ms`，防止仍在有效期内的在途提交被提前中断，且避免刚切桶的桶被误判）；
    - `allocated_bytes / bucket_capacity < low_utilization_threshold`（默认 `0.05`，即 `< 5%`；设为 `0` 关闭；`allocated_bytes == 0` 的完全空封存桶自然命中）。
 3. **排序与限速**：
    - 按 `(allocated_bytes / bucket_capacity 升序, last_access_ms 升序, state_changed_ms 升序, server_epoch 升序, bucket_id 升序)` 排序（优先淘汰最空且最冷的桶）；
@@ -165,13 +165,13 @@ GC Leader 每隔 `eviction_check_interval_ms`（默认 `5000 ms`）执行 1 轮�
    - 仅当 `watermark_buckets > high_watermark_buckets` 时触发常规 LRU 淘汰；未超过则直接结束本阶段。
    - **不维护全局写入硬上限快照**：`CLEANING` 桶单独统计与监控，同时监控清理积压和 ParaStor 实际剩余空间（当物理空间真正吃紧时，预建桶或写盘的 `ENOSPC` 自动触发既有退避与告警）。
 2. **候选筛选与排序**：
-   - 仅选择 `state == SEALED` 且已过提交保护期（`now_ms - state_changed_ms >= submission_protection_ms`，即 `>= 600s + clock_skew_grace_ms`）的桶；
+   - 仅选择 `state == SEALED` 且已过提交保护期（`now_ms - state_changed_ms >= submission_protection_ms`，即 `>= 30s + clock_skew_grace_ms`）的桶；
    - 按 `(last_access_ms 升序, state_changed_ms 升序, server_epoch 升序, bucket_id 升序)` 排序（最久未 `Get` 访问优先）；
-   - **若合格 `SEALED` 候选不足**：继续等待（绝不淘汰 `ACTIVE` 桶，也不提前破坏未满 600 秒保护期的 `SEALED` 桶），并上报指标告警。
+   - **若合格 `SEALED` 候选不足**：继续等待（绝不淘汰 `ACTIVE` 桶，也不提前破坏未满 30 秒保护期的 `SEALED` 桶），并上报指标告警。
 3. **逐桶退役与限速**：
    - 依次对队首冷桶执行原子条件事务：`state == SEALED` → `state = CLEANING`，写入 `state_changed_ms = now_ms`；
    - 停止条件（任一满足即停）：`watermark_buckets <= high_watermark_buckets`、达到单轮退役上限 `max_retire_per_tick`（默认 `16`）、或 `cleaning_count >= max_inflight_cleaning_buckets` / 删除失败积压满；
-   - *并发冲突说明*：若退役事务与 `Heat Flusher` 或尾批 `Commit` 在 `BucketState` 上冲突，由事务串行化重试；一旦 `CLEANING` 落库，新 `Get`/`Exist` 立即未命中、迟到 `Commit` 返回 `BUCKET_NOT_WRITABLE` 并清理本地写 fd，`Heat Flusher` 自动跳过 `CLEANING` 桶。
+   - *并发冲突说明*：若退役事务与 `Heat Flusher` 或尾批 `Commit` 在 `BucketState` 上冲突，由事务串行化重试；一旦 `CLEANING` 落库，新 `Get`/`Exist` 立即未命中、迟到 `Commit` 返回 `BUCKET_NOT_FOUND` 并清理本地写 fd，`Heat Flusher` 自动跳过 `CLEANING` 桶。
 
 ---
 
@@ -205,7 +205,7 @@ flowchart TD
 
 **关键实现细节**：
 
-1. **提交期限届满 ≠ DFS I/O 已排空**：即使 `SEALED` 桶已等满 600 秒提交保护期才进入 `CLEANING`，仍可能有读请求在进入 `CLEANING` 前一瞬间拿到读位置（或极端慢写仍持有句柄），因此 `CLEANING` 后仍必须以 `state_changed_ms` 计时等待 `gc_retire_grace_period_ms`（默认 `60s`，满足 `>= read_protection_window_ms + clock_skew_grace_ms`）并满足在途 I/O 安全条件后才执行 `unlink`（仅对经健康挂载复核 `stat == ENOENT` 确认文件已物理消失的紧急退役桶，可跳过等待直接清理索引）。
+1. **提交期限届满 ≠ DFS I/O 已排空**：即使 `SEALED` 桶已等满 30 秒提交保护期才进入 `CLEANING`，仍可能有读请求在进入 `CLEANING` 前一瞬间拿到读位置（或极端慢写仍持有句柄），因此物理删桶仍必须由 `CLEANING` 后的读保护宽限期兜底——以 `state_changed_ms` 计时等待 `gc_retire_grace_period_ms`（默认 `60s`，满足 `>= read_protection_window_ms + clock_skew_grace_ms`）并满足在途 I/O 安全条件后才执行 `unlink`（仅对经健康挂载复核 `stat == ENOENT` 确认文件已物理消失的紧急退役桶，可跳过等待直接清理索引）。
 2. **按完整子批分页 CAS 删除（G5、G6）**：
    - `BucketMember` 每行打包一个子批的 `keys[]`（最多 256 key），每次清理事务处理有界数量的完整子批（默认每事务最多展开 `gc_index_delete_batch_keys = 256` 个去重 key，或单事务按字节预算截断，适配 FDB 10 MB / 5s 硬限）；
    - 先对本批涉及的所有 key 去重（同一 key 超时重写可能出现在同桶多个子批中），在事务内**重查 `BucketState(B) == CLEANING`**（TiKV 适配器需加锁复核，防写偏序）并批查 `ObjectIndex(keys)`；
@@ -278,10 +278,10 @@ flowchart TD
 | **孤儿桶接管** | 5 | 普通 Server 崩溃遗留未入库预建空文件 | `server_epoch ∉ E_live`（30m 双向对账） | 冷静期复核 + 单点查 `BucketState` 不存在 + 健康挂载下 `unlink` | 无主预建文件最终回收，不误删在线预建池 |
 | | 6 | 普通 Server 崩溃遗留 `ACTIVE` 桶，缺精确 `mem_tail` | `server_epoch ∉ E_live` | 健康挂载下 `stat().st_blocks * 512` 估算 `allocated_bytes` 置 `SEALED`；`stat` 失败写 `UINT64_MAX` 跳过低利用率走 LRU | 守住 G3，不误杀有效热桶 |
 | | 7 | 孤儿 `ACTIVE` 桶接管 `stat` 时已 `ENOENT` | `stat == ENOENT`（挂载健康） | 直接原子置 `CLEANING` 走标准 CAS 清理 | 避免缺失桶继续对读路径可见 |
-| **水位与淘汰** | 8 | 刚封存的 `SEALED` 桶仍有 600s 内有效在途 `Commit` | `now_ms - state_changed_ms < 600s + clock_skew_grace_ms` | 低利用率与常规 LRU 均跳过，等待提交保护期满后再淘汰 | 守住 G3，不打断正常异步提交 |
-| | 9 | 达到高水位但所有 `SEALED` 桶均未满 600s 保护期（或全为 `ACTIVE`） | 合格候选集为空 | 继续等待，**绝不淘汰 `ACTIVE` 桶**，上报候选不足高优告警与 DFS 剩余空间监控 | 守住 G3，提示检查水位与桶容量配置 |
+| **水位与淘汰** | 8 | 刚封存的 `SEALED` 桶仍有 30s 内有效在途 `Commit` | `now_ms - state_changed_ms < 30s + clock_skew_grace_ms` | 低利用率与常规 LRU 均跳过，等待提交保护期满后再淘汰 | 守住 G3，不打断正常异步提交 |
+| | 9 | 达到高水位但所有 `SEALED` 桶均未满 30s 保护期（或全为 `ACTIVE`） | 合格候选集为空 | 继续等待，**绝不淘汰 `ACTIVE` 桶**，上报候选不足高优告警与 DFS 剩余空间监控 | 守住 G3，提示检查水位与桶容量配置 |
 | | 10 | 写速长期高于删速（`CLEANING` 积压或 DFS 空间告急） | 清理积压指标 + DFS 剩余空间监控 + `ENOSPC` | 限速背压保护健康缓存，写盘/预建遇 `ENOSPC` 进入失败退避与告警，待 GC 释放空间恢复 | 防止盲目退役雪崩 |
-| | 11 | 退役事务与 `Heat Flusher` 或尾批 `Commit` 并发冲突 | OCC 冲突 / TiKV `BucketState` 锁冲突 | 事务串行化重试；GC 胜出置 `CLEANING` 后，迟到 `Commit` 返 `BUCKET_NOT_WRITABLE` 并清写 fd，`Heat Flusher` 跳过 | 守住 G1，热度绝不覆写状态或修改 `state_changed_ms` |
+| | 11 | 退役事务与 `Heat Flusher` 或尾批 `Commit` 并发冲突 | OCC 冲突 / TiKV `BucketState` 锁冲突 | 事务串行化重试；GC 胜出置 `CLEANING` 后，迟到 `Commit` 返 `BUCKET_NOT_FOUND` 并清写 fd，`Heat Flusher` 跳过 | 守住 G1，热度绝不覆写状态或修改 `state_changed_ms` |
 | | 12 | TiKV Snapshot Isolation 写偏序（`Begin`/`Commit` 与 `CLEANING` 并发） | `IndexStoreAdapter` 事务内锁并复核 `BucketState` | 适配器在写事务内对 `BucketState` 加锁复核，阻止清理完成后插入新成员 | 守住 G1、G5 |
 | **索引与文件回收** | 13 | 超大 `CLEANING` 桶清理触发事务大小/超时上限 | 按完整子批分页（约 256 去重 key/批） | 严格低于 FDB 10 MB / 5s 硬限；超限自动缩减每批子批数重试 | 绝不触发大事务失败 |
 | | 14 | 清理事务返回 `COMMIT_RESULT_UNKNOWN` | 适配器返回结果未知 | 不推进游标，从当前 `start_offset` 重扫重做（幂等） | 守住 G6，绝不漏删正向/反向索引 |
@@ -290,7 +290,7 @@ flowchart TD
 | | 17 | 回收 Step 1 / Step 2 / Step 3 中途 Leader 崩溃 | `BucketState` 仍为 `CLEANING` | 新 Leader 重扫剩余 `BucketMember` → `unlink`（忽略 `ENOENT`）→ 删除 `BucketState` | 守住 G6，完全幂等续删 |
 | | 18 | GC 节点 ParaStor 挂载异常（`kMissing` / `kError`） | `CheckDfsMount` | 立即中止 `unlink`，桶保留 `CLEANING` 入退避队列并告警 | 守住 G7，绝不删 `BucketState` 留下孤儿文件 |
 | | 19 | `unlink` 持续报错（`EIO` / `EACCES`） | POSIX errno | 入 `delete_failure_backoff` 指数退避；积压达上限暂停退役新 `SEALED` 桶 | 防止删不掉文件却清空健康缓存 |
-| | 20 | 4,000 Client 长期持有已 `unlink` 桶的打开 fd | Client 按 `file_path`（代际）和 `shard_idx`（桶号）缓存 fd + LRU/空闲 TTL 自动关闭 | 及时关闭冷桶 fd，`Commit` 被拒 `BUCKET_NOT_WRITABLE` 立即清写 fd | 避免 ParaStor 物理块滞留 |
+| | 20 | 4,000 Client 长期持有已 `unlink` 桶的打开 fd | Client 按 `file_path`（代际）和 `shard_idx`（桶号）缓存 fd + LRU/空闲 TTL 自动关闭 | 及时关闭冷桶 fd，`Commit` 被拒 `BUCKET_NOT_FOUND` 立即清写 fd | 避免 ParaStor 物理块滞留 |
 | **双向对账** | 21 | 挂载点被切换为新目录或误连其他集群 | `.mooncake_dfs_root_identity` 校验失败 | 立即中止对账并触发 P0 告警，不删任何文件或记录 | 守住 G7 |
 | | 22 | 存储分区/批量丢失/元数据库回档导致差异飙升 | `|D_dfs_orphan| + |D_db_only| > max(50, ceil(5% * |S_db|))` | 触发对账熔断：只告警打点，本轮不执行任何删除或退役 | 守住 G7，防止灾难性误删 |
 | | 23 | 对账扫描到在线 Server 尚未激活入库的预建桶文件 | `file.server_epoch ∈ E_live` | 直接剔除不纳入 `D_dfs_orphan` | 100% 保护活跃预建桶池 |
@@ -308,10 +308,10 @@ flowchart TD
 | 选主 | `orphan_adopt_grace_ms` | `30000 ms` | 成员表全空保护窗，防 Discovery 异常误接管 |
 | 扫描与水位 | `high_watermark_buckets` | 按集群配额与单桶容量配置（如 `floor(0.90 * quota / bucket_capacity)`） | `ACTIVE + SEALED > high_watermark_buckets` 触发常规 LRU 淘汰 |
 | 扫描与水位 | `eviction_check_interval_ms` | `5000 ms` | GC Leader 周期扫描 `BucketState` 间隔 |
-| 保护期 | `pending_ttl_ms` | `600000 ms`（600 秒） | 固定占位有效期（对齐 [index-store.md](index-store.md)） |
+| 保护期 | `pending_ttl_ms` | `30000 ms`（30 秒） | 统一占位有效期（对齐代码库 `DEFAULT_PUT_START_DISCARD_TIMEOUT = 30` 与 [index-store.md](index-store.md)） |
 | 保护期 | `clock_skew_grace_ms` | `3000 ms` | 跨节点时钟偏移保护窗 |
-| 保护期 | `submission_protection_ms` | `>= pending_ttl_ms + clock_skew_grace_ms`（默认 `603000 ms`） | `SEALED` 桶进入低利用率/常规 LRU 淘汰前的最小封存提交保护期 |
-| 保护期 | `gc_retire_grace_period_ms` | `60000 ms` | 进入 `CLEANING` 后至 `unlink` 前的读保护与在途 I/O 宽限期，**硬约束**：`>= read_protection_window_ms + clock_skew_grace_ms` |
+| 保护期 | `submission_protection_ms` | `>= pending_ttl_ms + clock_skew_grace_ms`（默认 `33000 ms`） | `SEALED` 桶进入低利用率/常规 LRU 淘汰前的最小封存提交保护期 |
+| 保护期 | `gc_retire_grace_period_ms` | `60000 ms` | 进入 `CLEANING` 后至 `unlink` 前的读保护与在途 I/O 宽限期（物理删桶兜底），**硬约束**：`>= read_protection_window_ms + clock_skew_grace_ms` |
 | 低利用率 | `low_utilization_threshold` | `0.05` | `allocated_bytes / bucket_capacity < 5%` 触发（`0` 关闭） |
 | 低利用率 | `low_utilization_evictions_per_tick` / `attempts` | `1` / `8` | 每轮低利用率优先淘汰限速（独立于高水位） |
 | 回收限速 | `max_retire_per_tick` | `16` | 单轮常规 LRU 最多置 `CLEANING` 的桶数 |
@@ -336,8 +336,8 @@ flowchart TD
 
 ### 9.3 故障注入与验证矩阵
 
-1. **按桶数高水位 LRU 与提交保护期**：令 `ACTIVE + SEALED > high_watermark_buckets`，验证仅淘汰已过 600s + 时钟偏差保护期且 `last_access_ms` 最早的 `SEALED` 桶；验证 `Exist` 命中不推迟淘汰、未入库预建桶与 `CLEANING` 桶不计入高水位、候选不足时不淘汰 `ACTIVE` 桶。
-2. **低利用率优先淘汰（独立于高水位）**：在低于高水位时构造 1 个写入 2% 即封存的 `SEALED` 桶，验证在 600s+ 保护期内不被淘汰，期满后每轮限速淘汰 1 个；构造 `allocated_bytes == UINT64_MAX` 的孤儿封存桶，验证跳过低利用率走常规 LRU。
+1. **按桶数高水位 LRU 与提交保护期**：令 `ACTIVE + SEALED > high_watermark_buckets`，验证仅淘汰已过 30s + 时钟偏差保护期且 `last_access_ms` 最早的 `SEALED` 桶；验证 `Exist` 命中不推迟淘汰、未入库预建桶与 `CLEANING` 桶不计入高水位、候选不足时不淘汰 `ACTIVE` 桶。
+2. **低利用率优先淘汰（独立于高水位）**：在低于高水位时构造 1 个写入 2% 即封存的 `SEALED` 桶，验证在 30s+ 保护期内不被淘汰，期满后每轮限速淘汰 1 个；构造 `allocated_bytes == UINT64_MAX` 的孤儿封存桶，验证跳过低利用率走常规 LRU。
 3. **先按 `BucketMember` CAS 删索引后删文件（G5、G6）**：淘汰桶 `B1` 前将同 key 写入新桶 `B2` 并留存过期 `PENDING` 占位；验证满宽限期后先清空全部 `BucketMember(B1, *)` 与指向 `B1` 的 `ObjectIndex`（含 `PENDING`），`B2` 的正向记录完好，再 `unlink` 文件并删除 `BucketState(B1)`；注入清理事务 `COMMIT_RESULT_UNKNOWN`，验证重扫不跳过未确认子批。
 4. **GC Leader 宕机断点续删**：分别在 Step 1（删一半子批）、Step 2（已 `unlink` 未删 `BucketState`）强杀 Leader，验证新 Leader 扫描 `CLEANING` 桶幂等续删完成。
 5. **孤儿 `ACTIVE` 桶接管与 Discovery 空表保护**：模拟新 Leader 未完成 Discovery 同步不接管任何桶；同步完成后强杀某 Server，验证其 `ACTIVE` 桶按 `st_blocks * 512` 估算 `allocated_bytes` 后置 `SEALED`（文件缺失则直接置 `CLEANING`）。

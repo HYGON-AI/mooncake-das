@@ -2,9 +2,9 @@
 
 Mooncake Client 启动时从 etcd 获取 Server 列表，随后每 30 秒轮询一次。
 业务请求只读取本地成员快照和连接健康状态。
-**Begin 为整批选择一台 Server。Get、Exist 和 Commit 各自随机选择
-一台健康 Server。** 各实例独立管理桶池，共享对象正向索引、
-桶反向索引和桶状态。分配空间和发布索引可以由不同实例完成。
+**Begin、Get、Exist 和 Commit 均各自随机选择一台健康 Server。**
+各实例独立管理桶池，共享对象正向索引、桶反向索引和桶状态。
+分配空间和发布索引可以由不同实例完成。
 
 本文细化[整体架构设计](architecture.md)中的第 2.2 节。
 读写模块负责请求错误处理、重复 key 的事务冲突处理、预留有效性校验和
@@ -39,9 +39,9 @@ Connection 将连接故障和恢复事件反馈给 Router，影响本进程后�
 
 | RPC | 如何选择目标 | Server 如何处理 |
 | --- | --- | --- |
-| Begin | Batch ID 低 64 位对健康候选数取模 | 一条 Lane 为整批分配空间 |
+| Begin | 从当前健康候选中均匀随机选一台 | 一条 Lane 为整批分配空间 |
 | Get / Exist | 从当前健康候选中均匀随机选一台 | Read Pool 批查共享索引 |
-| Commit | 提交时独立随机选一台健康实例 | Write Pool 校验提交信息并发布索引 |
+| Commit（含 ABORT 分支） | 提交/撤销时独立随机选一台健康实例 | Write Pool 校验信息并发布索引或条件删除 PENDING |
 | Server 间 RPC | 调用方按目标身份查本地成员表 | 按地址直连目标实例 |
 
 Commit 和查询共用随机选路逻辑。Commit 仍是写请求，由写线程池执行，
@@ -106,7 +106,7 @@ RPC 入口。Client 只查询成员，不注册自身。
    或代际变化的旧连接，原子替换快照。同代际保留本地健康状态。
    成功读到空列表时发布空快照，禁止继续使用旧成员。
 4. 查询失败或超时则保留最近一次成功的快照，下一轮再查。首次成功前
-   或没有健康候选时，业务请求立即返回 `NO_AVAILABLE_SERVER`。
+   或没有健康候选时，业务请求立即返回 `DFS_SERVICE_UNAVAILABLE`。
    RPC 失败只触发本地健康处理，不额外查询 etcd。
 
 **Server 通过 Range + Watch 同步。**
@@ -145,47 +145,48 @@ Router（`ServerRouter`）在成员或健康状态变化时重建只读候选数
 
 每次选路只读一次快照，数组长度和下标访问使用同一版本。
 Client 在发起业务 RPC 时读取当前候选列表，包括异步任务发出的 Commit。
-候选数为零时立即返回「无可用 Server」，避免取模或同步等待 etcd。
+候选数为零时立即返回 `DFS_SERVICE_UNAVAILABLE`（无可用 Server），避免越界或同步等待 etcd。
 
-### 3.2 Get、Exist 和 Commit 共用随机选路
+### 3.2 读写请求统一随机选路
 
-每次 RPC 从当前候选数组中等概率选择一个下标，整批发给对应实例。
-首版不查询 Server 负载，不给实例设置权重。Get 和 Exist 由读线程池
-批查共享索引。Commit 的接收实例可以与 Begin 相同，也可以不同。
+`Begin`、`Get`、`Exist` 和 `Commit` 共用同一套均匀随机选路逻辑：每次 RPC 从
+当前健康候选数组中等概率选择一个下标，整批发给对应实例。首版不查询 Server
+负载，不给实例设置权重。Get 和 Exist 由读线程池批查共享索引；Begin 与
+Commit 由写线程池处理，Commit 的接收实例可以与 Begin 相同，也可以不同。
 
 ### 3.3 Batch Put 与 Begin
 
-Mooncake Client 在首次发起 Batch Put 时生成一个 **128 位随机数**
-作为 Batch ID。跨线程传递时复用完整 ID（Client 侧读写 RPC 均不换 Server 重试）。
-对 16 字节表示约定使用大端序，最后 8 字节按无符号整数解释。
+Mooncake Client 发起 Batch Put 时**无需生成或传递 `batch_id`**，直接按
+随机选路为整批选择一台健康 Server：
 
 ```text
 candidates = snapshot.healthy_servers
 n = size(candidates)
 if n == 0:
-    return NO_AVAILABLE_SERVER
+    return DFS_SERVICE_UNAVAILABLE
 
-low64 = uint64_be(batch_id[8:16])
-target = candidates[low64 % n]
+target = candidates[uniform_random(0, n - 1)]
 ```
 
-下标从 0 开始。直接取模，无需再次哈希或逐个计算 Server 得分。
-同一批内的 key 不参与选路，由目标 Server 内的一条 Lane 统一分配。
-取模有助于均衡批次数，单批大小差异仍可能导致字节数和 IOPS 不均。
+同一批内的 key 不参与选路，也不拆批，由目标 Server 内的一条 Allocation Lane
+统一分配连续空间，保持批量 I/O 局部性。随机选路有助于均衡批次数，单批大小
+差异仍可能导致字节数和 IOPS 不均。
 
-**复用 Batch ID 并不保证每次都选到同一台 Server。**
-不同 Client 看到的成员、健康状态可能不同。相同 key 也可能随不同批次
-到达不同 Server。重复 key 的互斥由共享数据库事务保证。
+不同 Client 并发写入相同 key 时，请求可能到达不同 Server。重复 key 的互斥
+由共享数据库事务保证（见 [数据库表与事务设计](index-store.md)）。
 
-### 3.4 Commit 如何跨实例发布
+### 3.4 Commit 如何跨实例发布（含 ABORT 分支）
 
-1. Begin 的接收方在同一事务中写入 PENDING 和桶反向成员。
-   Client 将 Batch ID、位置、长度和期限交给后台任务。副本的 `file_path`
+1. Begin 的接收方在同一事务中写入 `PENDING`（记录 `put_start_time_ms`）和
+   桶反向成员。Client 将位置、长度和开始时间交给后台任务。副本的 `file_path`
    只传创建桶的 `server_epoch`（十进制字符串），`shard_idx` 传本地桶号。
-2. 文件写入完成并满足跨客户端可见性要求后，Client 从健康候选中
-   随机选一台，分别提交原 `server_epoch`、`bucket_id`、偏移、长度和校验值。
-3. 接收方核对桶状态和未过期的正向占位，匹配后发布 COMMITTED。
-   处理 Commit 不改变桶的分配权，也无需访问原分配者的内存。
+2. 文件写入完成并满足跨客户端可见性要求后，Client 从健康候选中随机选一台
+   Server，发送 `CommitBatchPut(COMMIT)` 分别提交原 `server_epoch`、`bucket_id`、
+   偏移、长度和校验值；若本地暂存或写盘失败，可异步随机选一台健康 Server
+   发送 `CommitBatchPut(ABORT)` 按 `(server_epoch, bucket_id, offset)` 条件删除
+   对应的 `PENDING` 记录（数据库无 `ABORTED` 状态）。
+3. 接收方核对桶状态和未过期（30 秒内）的正向占位，匹配后发布 `COMMITTED`。
+   处理 Commit/ABORT 不改变桶的分配权，也无需访问原分配者的内存。
 
 `server_epoch` 区分同一地址的注册代际。原桶的创建代际与处理 Commit
 的实例代际可以不同。跨实例校验和迟到提交规则见
@@ -224,8 +225,7 @@ etcd 客户端由进程持有。路由层复用其接入能力，不为每台对
 ### 4.2 入站请求如何分发
 
 `RpcDispatcher` 位于每台 Server 的 RPC 入口，执行轻量校验和队列分发。
-Client 已经选好目标 Server。接收方不对 Batch ID 再次取模，
-也不把业务请求转发给其他 Server。
+Client 已经选好目标 Server，接收方不将业务请求转发给其他 Server。
 
 1. **检查准入。** 读取本机服务状态。只有 READY 实例接收新的业务 RPC。
    即使 Client 的成员快照尚未更新，正在排空的实例也会拒绝新请求。
@@ -272,7 +272,7 @@ Watch 反映进程看到的集群成员，本机准入由自身注册和续租�
 
 成员变更写入 etcd 后，正常情况下 Client 在下一轮查询成功时看到新状态，
 等待时间最多约为 30 秒加查询耗时。轮询失败会延长这个窗口。
-连接异常或收到 `SERVER_NOT_READY` 时，Client 立即在本地临时排除该实例
+连接异常或收到 `UNAVAILABLE_IN_CURRENT_STATUS` 时，Client 立即在本地临时排除该实例
 （供后续请求规避），无需等下一轮；当前读写 RPC 均直接失败返回，不换 Server 重试。
 
 | 事件 | Client 路由表变化 | 已取得预留的批次 |
@@ -324,7 +324,7 @@ Client 进程估算。集群最多 20 个 Server，etcd 为 3 节点，
 | 指定实例重启后收到旧代际的定向调用 | 拒绝执行，不转发到其他实例 |
 | 写队列饱和 | 写请求返回繁忙，RPC I/O 线程仍能分发读请求 |
 | 下线、重启、旧连接延迟返回 | 旧连接事件不改变新代际的健康状态 |
-| Client 轮询超时或返回空表 | 超时保留旧快照，成功空表清空候选，不取模 |
+| Client 轮询超时或返回空表 | 超时保留旧快照，成功空表清空候选，返回 `DFS_SERVICE_UNAVAILABLE` |
 | 两次轮询间同地址重启 | 按创建版本识别新实例，隔离旧连接和健康事件 |
 | Client 周期轮询 | 核对 30 秒间隔和每秒请求峰值，确认业务失败不追加查询 |
 | Server Watch 中断、历史压缩 | 全量恢复后成员一致，续租和准入独立判断 |
