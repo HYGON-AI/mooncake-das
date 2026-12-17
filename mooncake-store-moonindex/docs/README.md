@@ -6,3 +6,4 @@
 - [数据库表与事务设计](source/design/index-store.md)
 - [写入路径详细设计](source/design/write-path.md)
 - [读路径详细设计](source/design/read-path.md)
+- [淘汰与 GC 详细设计](source/design/eviction.md)
