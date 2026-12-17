@@ -253,7 +253,7 @@ Client 已经选好目标 Server，接收方不将业务请求转发给其他 Se
 
 首版 Get、Exist、Begin 和 Commit 均由 Client 直接调用目标实例。
 各 Server 仅聚合 Get 命中的桶热度，定期写回数据库。GC Leader 扫描桶状态
-并将满宽限期的 `CLEANING` 桶通过上述定向调用（`ReclaimBucket`）分发给
+并将 `CLEANING` 桶立即通过上述定向调用（`ReclaimBucket`）分发给
 集群内所有健康 `READY` Server 并行回收（仅由 GC Leader 按需向各 Worker
 发起出站连接，普通读写无需建立 Server 间常驻全连接）。
 

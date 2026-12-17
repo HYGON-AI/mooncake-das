@@ -196,24 +196,27 @@ sequenceDiagram
     DB-->>Server: ObjectIndex=COMMITTED，BucketState(B)=SEALED（T_query < T_clean）
     Server-->>Client: OK(file_path, shard_idx, offset, size, crc32c, read_protection_window_ms = W)
 
-    Note over GC,DB: T_clean（>= T_query）：GC 选中冷桶 B，原子置 BucketState(B) = CLEANING
+    Note over GC,DB: T_clean（>= T_query）：GC 选中冷桶 B，原子置 BucketState(B) = CLEANING 并立即分发给健康 Server
     GC->>DB: BucketState(B): SEALED -> CLEANING（更新 state_changed_ms）
     Note over DB: T_clean 之后，全集群所有新 Get/Exist 均不再命中 B
 
-    rect rgb(237, 245, 255)
-        Note over Client,DFS: 读保护窗口 W 内（Client 有效超时截断为 min(dfs_timeout, 剩余 W)）
-        Client->>DFS: 按代际和桶号匹配文件并合并对齐区间执行 O_DIRECT preadv(B)
-        DFS-->>Client: 返回数据，CRC-32C 校验通过
+    par 在途读与立刻删元数据并行（在途读不依赖 ObjectIndex）
+        rect rgb(237, 245, 255)
+            Note over Client,DFS: 读保护窗口 W（默认 25s）内，Client 有效超时截断为 min(dfs_timeout, 剩余 W)
+            Client->>DFS: 按代际和桶号匹配文件并合并对齐区间执行 O_DIRECT preadv(B)
+            DFS-->>Client: 返回数据，CRC-32C 校验通过
+        end
+    and Worker 收到分发后立刻清理元数据
+        GC->>DB: 1. 按 BucketMember 分批 CAS 删除代际和桶号均匹配 B 的 ObjectIndex（含 PENDING）与 BucketMember
     end
 
-    Note over GC,DFS: 等待宽限期 G（gc_retire_grace_period_ms >= W + clock_skew_grace_ms）结束后，GC Leader 分发给健康 Server 并行回收
-    GC->>DFS: 1. Worker 校验挂载与 CLEANING 后先 unlink(bucket_{server_epoch}_{bucket_id:06d}.data)
-    GC->>DB: 2. 按 BucketMember 分批 CAS 删除代际和桶号均匹配 B 的 ObjectIndex（含 PENDING）与 BucketMember
-    GC->>DB: 3. 同事务确认 BucketMember 为空后删除 BucketState(B)
+    Note over GC,DFS: 延迟等满 30s 宽限期 G（gc_retire_grace_period_ms = 30s >= W + clock_skew_grace_ms）后执行删文件
+    GC->>DFS: 2. Worker 校验挂载与 CLEANING 后延迟 unlink(bucket_{server_epoch}_{bucket_id:06d}.data)
+    GC->>DB: 3. 文件删除成功且同事务确认 BucketMember 为空后，删除 BucketState(B)
 ```
 
 1. **查询早于退役**：无 `BucketState` 缓存 + 单快照直查确保 `T_query < T_clean`。
-2. **宽限期覆盖所有正常在途读**：要求 `gc_retire_grace_period_ms >= read_protection_window_ms + clock_skew_grace_ms`（如 `W = 30s`、`clock_skew_grace = 3s`、`G = 60s`；调大 `BatchGet` 超时时须同步放大 `W` 与 `G`）；Client 将当次 DFS 读盘有效超时截断为 `min(dfs_batch_get_timeout_ms, remaining_read_protection_window_ms)`。
+2. **30 秒延迟删文件覆盖所有正常在途读**：桶置 `CLEANING` 后 Worker 可立刻删除 `ObjectIndex`/`BucketMember`（不影响已拿到位置的在途读），而物理文件延迟到 `gc_retire_grace_period_ms` 满后才 `unlink`；要求 `gc_retire_grace_period_ms >= read_protection_window_ms + clock_skew_grace_ms`（默认 `W = 25s`、`clock_skew_grace = 3s`、`G = 30s`；调大 `BatchGet` 超时时须同步放大 `W` 与 `G`）；Client 将当次 DFS 读盘有效超时截断为 `min(dfs_batch_get_timeout_ms, remaining_read_protection_window_ms)`。
 3. **极端长尾 Fail-Closed 兜底**：读前超过 `t_start + W` 直接跳过 I/O 返 `BATCH_GET_LEASE_EXPIRED`；已打开 fd 在 POSIX/ParaStor 下保留 inode 至 close，通过 CRC-32C 校验则有效；冷打开撞上已 `unlink` 文件遇 `ENOENT`/`ESTALE` 清 fd 缓存并单 key 返回未命中，因桶不可变且同一代际内桶号永不复用（R3），绝不串读。
 
 ### 4.4 现有 Mooncake Client 对外接口兼容映射
@@ -404,8 +407,8 @@ flowchart LR
 | 服务端查询 | `read_db_timeout_ms` | `1000 ms` | 单次读 RPC 的 DB 超时上限（远低于 FDB 5s，且受 RPC 剩余预算截断） |
 | 服务端隔离 | `read_pool_threads` / `read_pool_queue_size` | 如 `32` 线程 / 队列 `2048` | 与 Write Pool 完全物理隔离 |
 | 服务端隔离 | `read_db_concurrency_limit` | 如单机 `64`～`128` | 独立于写路径与后台任务 |
-| 读保护（R5） | `read_protection_window_ms` | `30000 ms` | 返回给 Client 的相对读保护窗口；Client 实际超时受 `min(dfs_batch_get_timeout_ms, remaining_read_protection_window_ms)` 截断 |
-| 读保护（R5） | `gc_retire_grace_period_ms` | `60000 ms` | 进入 `CLEANING` 至 `unlink` 前的读保护与在途 I/O 宽限期，**硬约束**：`>= read_protection_window_ms + clock_skew_grace_ms` |
+| 读保护（R5） | `read_protection_window_ms` | `25000 ms`（25 秒） | 返回给 Client 的相对读保护窗口；Client 实际超时受 `min(dfs_batch_get_timeout_ms, remaining_read_protection_window_ms)` 截断 |
+| 读保护（R5） | `gc_retire_grace_period_ms` | `30000 ms`（30 秒） | 进入 `CLEANING` 后延迟执行物理 `unlink` 的读保护宽限期（与元数据清理并行重叠），**硬约束**：`>= read_protection_window_ms + clock_skew_grace_ms` |
 | 读保护（R5） | `clock_skew_grace_ms` | `3000 ms` | 跨节点时钟偏移保护窗 |
 | 桶热度写回 | `heat_tracker_shards` | `64` | 内存桶热度分片数（按代际和桶号分片） |
 | 桶热度写回 | `heat_flush_interval_ms` | `5000 ms` | 各 Server 定期批量写回 `BucketState.last_access_ms` 周期 |
