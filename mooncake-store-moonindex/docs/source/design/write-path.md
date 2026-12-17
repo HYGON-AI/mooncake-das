@@ -1,5 +1,11 @@
 # MoonIndex 写入路径详细设计
 
+> **版本说明**　下文保留原写入协议供评审。涉及持久化、分配、去重、
+> 发布和封桶的旧约定已由[数据库表与事务设计](index-store.md)取代。
+> 现行 Begin 在同一事务写入正向 PENDING 和桶反向成员，600 秒后由
+> 下次 Put 惰性覆盖。Commit 只发布匹配的占位。尾指针仅存于 Lane，
+> 预建桶不入库。当前版本不再使用独立预留表、全局号段和按字节计费。
+
 本文是 [MoonIndex 整体架构设计](architecture.md) 的写入子系统详细设计，以
 [设计基线](baseline.md) 与 [服务发现与请求路由](routing.md) 为前置约束，
 覆盖从 Mooncake Client 发起 `BatchPut`、MoonIndex Server 批量预留、Client 异步写
@@ -86,7 +92,10 @@ MoonIndex 作为允许丢失重算的共享 KV Cache，以“绝不返回脏数�
 
 ---
 
-## 3. 数据模型与 IndexStore 设计
+## 3. 数据模型与 IndexStore 设计（旧版）
+
+> 当前三张表的字段和事务规则见[数据库表与事务设计](index-store.md)。
+> 本节旧键空间仅用于对照，不作为建表依据。
 
 IndexStore 对下封装 TiKV 与 FoundationDB（FDB）的 ACID 事务能力，对上暴露统一 KV 事务原语。
 为满足 [设计基线](baseline.md) 中的百亿级 key 规模及高并发写吞吐（≤ 20 台 Server、4,000 个 Client），

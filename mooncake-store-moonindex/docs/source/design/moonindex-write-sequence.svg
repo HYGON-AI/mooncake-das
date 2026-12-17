@@ -113,8 +113,8 @@ Batch Put
  stroke-width="2.5"
  marker-end="url(#put)"
 />
-<text x="661" y="200" class="green sm">
-② 推进桶尾指针
+<text x="640" y="200" class="green sm">
+② 写占位和反向成员
 </text>
 <path d="M947 259H536" fill="none" stroke="#08784e"
  stroke-width="2.5"
@@ -130,7 +130,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="416" y="293" class="green sm">
-③ 返回位置和凭据
+③ 返回位置和期限
 </text>
 <rect x="162" y="328" width="270" height="47"
  rx="10" class="read"/>
@@ -180,7 +180,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="845" y="595" class="green sm">
-⑦ 同步发布正反向索引
+⑦ 置为 COMMITTED
 </text>
 <path d="M947 653H743" fill="none" stroke="#08784e"
  stroke-width="2.5"

@@ -1,5 +1,10 @@
 # MoonIndex 读路径详细设计
 
+> **版本说明**　本文沿用同快照两轮批查和 Get 计热。下文的旧键名、
+> 状态枚举及文件定位规则以[数据库表与事务设计](index-store.md)为准。
+> 仅 COMMITTED 且桶为 ACTIVE 或 SEALED 时命中。桶进入 CLEANING 后
+> 拒绝读取。热度并入桶状态，文件身份使用完整的 `file_path`。
+
 本文是 [MoonIndex 整体架构设计](architecture.md) 的读取与桶热度写回子系统详细设计，以
 [设计基线](baseline.md)、[服务发现与请求路由](routing.md) 和 [写入路径详细设计](write-path.md)
 为前置约束，覆盖从 Mooncake Client 发起 `BatchGet` / `BatchExist`、MoonIndex Server
@@ -63,7 +68,7 @@ Server Read Pool 在同一 MVCC 只读快照中读取 `obj:{key}` 与 `bucket_st
 
 ### 3.1 键空间复用与读侧访问特征
 
-读路径完全复用 [write-path.md](write-path.md) §3.1 定义的 IndexStore 键空间，不新增写路径热点耦合：
+当前读路径使用[对象正向表和桶状态表](index-store.md)。下表保留原方案的访问关系供对照。
 
 | 操作 | 访问键集 | 事务类型 | 与写路径冲突关系 |
 | --- | --- | --- | --- |

@@ -3,7 +3,7 @@ viewBox="0 0 1120 424" role="img" aria-labelledby="title desc">
 <title id="title">从 Get 命中到按桶淘汰</title>
 <desc id="desc">
 各 Server 通过 IndexStoreAdapter 写回最近的 Get 命中时间，GC 定期扫描桶状态。
-使用率达到高水位后，GC 优先选择最近访问时间最早的封存桶 B2。
+计入水位的桶数超过高水位后，GC 优先选择最近访问时间最早的封存桶 B2。
 </desc>
 <style>
 text {
@@ -57,14 +57,14 @@ fill="#e5f5f5" stroke="#42918d"/>
 <rect x="443" y="211" width="216" height="46" rx="8"
 fill="#fff" stroke="#e4ac37"/>
 <text x="551" y="241" class="head gc">B7　10:01</text>
-<text x="551" y="289">桶状态 · 已分配字节数</text>
+<text x="551" y="289">桶状态 · 状态变更时间</text>
 <text x="551" y="318">最近访问时间</text>
 <path d="M684 207H797" class="line"/>
 <text x="740" y="193" class="gc">桶状态</text>
 <rect x="798" y="73" width="290" height="268" rx="12"
 fill="#f4f7fb" stroke="#c1cfdf"/>
-<text x="943" y="109" class="head">容量使用率 ≥ 高水位</text>
-<text x="943" y="145">按最近访问时间排序</text>
+<text x="943" y="109" class="head">桶数 &gt; 高水位</text>
+<text x="943" y="145">可淘汰桶按访问时间排序</text>
 <rect x="817" y="163" width="252" height="51" rx="8"
 fill="#fff6df" stroke="#e5c77a"/>
 <text x="943" y="196" class="head cold">B2　09:20　优先淘汰</text>
@@ -72,6 +72,6 @@ fill="#fff6df" stroke="#e5c77a"/>
 <text x="943" y="307">B7　10:01</text>
 <text x="165" y="392" class="read">仅 Get 命中更新热度</text>
 <text x="551" y="392" class="gc">迟到的旧时间不会覆盖新时间</text>
-<text x="943" y="392">未达高水位则跳过淘汰</text>
+<text x="943" y="392">未超过高水位则跳过淘汰</text>
 </g>
 </svg>

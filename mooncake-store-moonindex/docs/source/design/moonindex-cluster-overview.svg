@@ -5,7 +5,7 @@ viewBox="0 0 1260 708" role="img" aria-labelledby="title desc">
 Mooncake Client 启动时查询 etcd，随后每 30 秒刷新地址，直连所选 Server。
 各 Server 向 etcd 注册并参与选举。图中 Server 1 当选 GC Leader。
 读线程池只聚合 Get 命中的桶热度。每条 Lane 独占一个激活桶，预建池在单机内共享。
-写线程池默认由两条独立通道并发分配，GC 定期扫描桶状态，按容量触发回收。
+写线程池默认由两条独立通道并发分配，GC 定期扫描桶状态，按桶数触发回收。
 每台 Server 通过内置的 IndexStoreAdapter 访问 TiKV 或 FDB。
 数据库保存对象正向索引、桶反向索引和桶状态。
 </desc>
@@ -284,7 +284,7 @@ stroke-width="2.6" marker-end="url(#gc)"
 stroke-dasharray="7 5"
 />
 <text x="144" y="533" class="purple small">
-定期扫描 · 高水位时淘汰
+桶数超高水位时淘汰
 </text>
 <text x="517" y="528" class="small">
 查索引 · 发布 · 更新桶
