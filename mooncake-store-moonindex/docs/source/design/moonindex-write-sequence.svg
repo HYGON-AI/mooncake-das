@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg"
  viewBox="0 0 1260 725" role="img" aria-labelledby="title desc">
 <title id="title">MoonIndex 批量预留、异步文件写入与跨实例提交</title>
-<desc id="desc">Client 向 A 预留，写完文件后随机选中 B。B 从共享数据库校验预留并发布。</desc>
+<desc id="desc">Client 向 A 预留，写完文件后随机选中 B。A 和 B 通过 IndexStoreAdapter 访问数据库。</desc>
 <style>
 text {
   font: 600 20px "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -82,12 +82,11 @@ Server B
 </text>
 <path d="M743 77V699" stroke="#99adbc"
  stroke-width="1.4" stroke-dasharray="6 6"/>
-<rect x="861" y="24" width="172" height="52"
- rx="10" class="db"/>
-<text x="947" y="57" class="gold">
-TiKV / FDB
-</text>
-<path d="M947 77V699" stroke="#99adbc"
+<rect x="845" y="18" width="204" height="64"
+ rx="10" fill="#e5f5f5" stroke="#42918d"/>
+<text x="947" y="44" class="sm" style="fill:#155d5c">IndexStoreAdapter</text>
+<text x="947" y="68" class="sm muted">TiKV 或 FDB</text>
+<path d="M947 83V699" stroke="#99adbc"
  stroke-width="1.4" stroke-dasharray="6 6"/>
 <rect x="1074" y="24" width="158" height="52"
  rx="10" class="db"/>
@@ -115,7 +114,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="661" y="200" class="green sm">
-② 持久化预留
+② 推进桶尾指针
 </text>
 <path d="M947 259H536" fill="none" stroke="#08784e"
  stroke-width="2.5"
@@ -131,7 +130,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="416" y="293" class="green sm">
-③ 位置与预留凭据
+③ 返回位置和凭据
 </text>
 <rect x="162" y="328" width="270" height="47"
  rx="10" class="read"/>
@@ -152,7 +151,7 @@ Batch Put
 调用方可复用源缓冲区
 </text>
 <text x="849" y="389" class="blue sm">
-预留已持久化，其他 Client 暂时无法读取
+对象尚未发布，其他 Client 暂时无法读取
 </text>
 <path d="M297 462H1153" fill="none" stroke="#966315"
  stroke-width="2.5"
@@ -181,7 +180,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="845" y="595" class="green sm">
-⑦ 校验预留并发布
+⑦ 同步发布正反向索引
 </text>
 <path d="M947 653H743" fill="none" stroke="#08784e"
  stroke-width="2.5"

@@ -118,7 +118,7 @@ text {
  a181 16 0 0 0 362 0V647Z"/>
 <ellipse cx="229" cy="647" rx="181" ry="16" class="db"/>
 <text x="229" y="693" class="">TiKV / FDB</text>
-<text x="229" y="721" class="cap">索引、预留记录与桶状态</text>
+<text x="229" y="721" class="cap">对象正向索引、桶反向索引、桶状态</text>
 <path class="db" d="M465 647V732
  a172 16 0 0 0 344 0V647Z"/>
 <ellipse cx="637" cy="647" rx="172" ry="16" class="db"/>

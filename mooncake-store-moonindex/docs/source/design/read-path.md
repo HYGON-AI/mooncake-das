@@ -451,9 +451,9 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- |
 | **Client 路由与前台** | 1 | 非法入参（空批、空 key、超 `max_read_batch_keys`） | Client / Server 参数校验 | 立即返回 `INVALID_PARAMS`，**不触发故障转移** | 防止恶意/异常大请求耗尽资源 |
 | | 2 | 本地路由快照未就绪或无健康 `READY` Server（`n == 0`） | `ServerRouter` 快照为空 | 立即返回 `NO_AVAILABLE_SERVER`（不阻塞等 etcd） | 保护前台延迟，推理引擎按 miss 重算 |
-| | 3 | etcd 瞬时不可达 / Watch 断连 | `ServiceDiscovery` | 沿用最近有效成员快照 + 本地连接健康摘除，后台恢复订阅 | 读流量不因 etcd 抖动中断 |
+| | 3 | Client 轮询 etcd 失败 | `ServiceDiscovery` | 保留最近成功的成员快照，结合本地健康状态选路，下一轮再查 | 有健康候选时可继续读 |
 | | 4 | 目标 Server 建连失败 / 连接断开 / 进程宕机 | `ConnectionManager` 返回网络错 | 临时摘除该 `(server_id, epoch)`，选另一台健康 Server **故障转移重试 1 次** | 平滑容忍单点宕机 |
-| | 5 | Client 成员快照略陈旧，命中正在 `DRAINING` 的 Server | Server 返回 `SERVER_NOT_READY` | 不等待 Watch 收敛，直接换另一台健康 Server **重试 1 次** | 缩容/滚动升级零感知 |
+| | 5 | Client 成员快照略陈旧，命中正在 `DRAINING` 的 Server | Server 返回 `SERVER_NOT_READY` | 本地排除该实例，换另一台健康 Server **重试 1 次** | 无需等待下一轮查询 |
 | | 6 | 服务端返回响应长度与请求 `keys.size()` 不一致 | Client 协议防御性校验 | 判定 `RPC_FAIL` 并触发 1 次故障转移 | 防止下标错位越界 |
 | | 7 | 两次尝试均失败或前台超时预算耗尽 | 重试计数 = 2 或超时 | 立即返回失败（按缓存未命中处理），绝不循环重试 | 杜绝 4,000 Client 重试雪崩 |
 | | 8 | Client 正在关闭（`shutting_down_`） | 状态标志检查 | 拒绝新读请求、丢弃未发缺失桶上报、排空在途读 | 无析构期悬空引用 |

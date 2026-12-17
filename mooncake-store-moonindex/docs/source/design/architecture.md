@@ -21,11 +21,13 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 
 ## 2. 集群架构
 
-![MoonIndex 集群架构与服务职责](moonindex-architecture.svg)
+![MoonIndex 集群架构与数据库适配层](moonindex-cluster-overview.svg)
 
-图 1　① Mooncake Client 从 etcd 获取服务地址。② Client 为每次 RPC
-独立选择一台 Server 并直连。蓝色虚线表示查询，绿色实线表示预留和提交，
+图 1　① Mooncake Client 每 30 秒从 etcd 刷新成员列表。
+② Client 为每次 RPC 独立选择一台 Server 并直连。
+蓝色虚线表示查询，绿色实线表示写入流程，
 右侧粗线表示 Client 直连 ParaStor 读写文件。
+下方的 IndexStoreAdapter 连接 TiKV 或 FDB，数据库只保存三张逻辑表。
 
 各 Server 向 etcd 注册并参与 GC 选举。图中以 **Server 1 当选 GC Leader**
 为例。它继续处理普通读写和热度写回，同时负责全局扫描和整桶淘汰。
@@ -40,14 +42,21 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 | Write Pool | 调度写批次，处理空间预留和元数据发布 |
 | Allocation Lane | 独占一个激活桶，切桶时从本机共享预建池取桶 |
 | GC Leader | 当选的 Server 兼任，定期扫描桶状态并按水位淘汰冷桶 |
-| IndexStore | 封装事务索引，后端选用 TiKV 或 FoundationDB（FDB） |
+| IndexStore | 定义对象查询、索引发布和桶管理等业务操作 |
+| IndexStoreAdapter | 向 IndexStore 提供统一的批量读写、范围扫描和事务接口 |
+| TiKV 或 FoundationDB（FDB） | 持久化对象正向索引、桶反向索引和桶状态 |
 | etcd | 保存服务地址，协调 GC 选举 |
 | DFS | 保存共享桶文件，供 Client 按偏移和长度访问 |
 
+图中的 **IndexStoreAdapter（数据库适配层）** 位于各 Server 进程内。
+部署时按所选后端加载对应实现。三张逻辑表分别支持按 key 查找对象位置、
+按桶枚举已发布的 key，以及查询桶的生命周期、已分配字节数和最近访问时间。
+
 ### 2.2 服务发现与路由
 
-Mooncake Client 和各 Server 从 etcd 获取实例列表，跟踪成员变化。
-Client 在本地选路，直连目标 Server。模块架构和路由规则见
+Mooncake Client 启动时直接查询 etcd，随后每 30 秒全量刷新成员列表。
+Client 结合本地连接健康状态选路，直连目标 Server。各 Server 继续通过
+Range + Watch 跟踪成员变化。模块架构和路由规则见
 [服务发现与请求路由](routing.md)。
 
 - **写入。** Client 首次发起 Batch Put 时生成 128 位随机 Batch ID。
@@ -78,10 +87,11 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 
 ## 3. 写入路径
 
-![批量预留、客户端异步写文件与提交时序](moonindex-batch-put.svg)
+![分配空间、异步写文件与发布正反向索引](moonindex-write-sequence.svg)
 
 图 2　步骤 ④ 确认 Mooncake Client 已接收数据，调用方可复用源缓冲区。
-图中 Server A 负责预留，Client 随机选中 Server B 处理提交。
+Server A 通过 IndexStoreAdapter 更新桶尾指针。Client 写完文件后，
+随机选中 Server B，通过同一接口发布正反向索引。
 步骤 ⑦ 的发布事务成功后，其他 Client 才能查到新位置。
 
 ### 3.1 整批分配与切桶
@@ -98,16 +108,17 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 
 ### 3.2 预留、异步写入与发布
 
-1. **批量预留。** Server 将对象占位、桶身份、偏移、长度和新尾指针
-   一起写入 IndexStore。事务成功后才返回位置和预留凭据。
-   预留记录只表示位置已分配，此时查询不能命中。
+1. **批量预留。** Server 为新对象分配区间，在桶状态表中推进尾指针，
+   成功后向 Client 返回位置和预留凭据。数据库不持久化预留记录。
+   此时对象尚未发布，查询不能命中。
 2. **本地接收。** Client 将数据复制到自己的 Buffer，成功交给后台队列后，
    向引擎返回“已接收”。
 3. **异步写文件。** Client 后台按桶合并相邻的授权区间，直接写入 DFS。
    Client 保留文件 I/O 正在使用的 Buffer 区间，直至写入完成。
 4. **批量发布。** 数据写完并满足跨客户端可见性要求后，Client 随机选择
-   一台健康 Server，携带 Batch ID 和预留凭据提交成功项。接收方通过
-   IndexStore 核对共享预留、范围和桶状态，在独立事务中发布可读位置。
+   一台健康 Server，携带 Batch ID 和预留凭据提交成功项。接收方核对
+   提交信息与桶状态，通过 IndexStore 在同一事务中更新对象正向索引和
+   桶反向索引。
    提交无需转发给分配者，也不改变桶的分配权。
 
 ## 4. 读取与桶热度写回
@@ -124,7 +135,7 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
    通过 IndexStore 写入 TiKV 或 FDB。对同一个桶，持久化时取库中已有时间
    与本次写入时间的较大值，避免较早的访问记录覆盖较新的记录。
 
-![各实例定期写回热度，GC 周期扫描并选择冷桶](moonindex-bucket-lru.svg)
+![通过适配层写回桶热度与扫描桶状态](moonindex-bucket-eviction.svg)
 
 图 3　Server A 和 B 对桶 B7 的最后一次 Get 命中分别发生在
 10:01 和 10:00。B 在 10:03 的 Exist 命中不更新热度。
@@ -144,7 +155,7 @@ GC Leader 定期从 TiKV 或 FDB 扫描**全部桶的状态记录**，
 
 > 容量使用率 = 所有未回收桶的已分配字节数之和 ÷ MoonIndex 容量配额
 
-预留事务一旦成功，对应区间就计入用量，无需等待文件写完。
+桶尾指针推进成功后，对应区间就计入用量，无需等待文件写完。
 空的预创建桶贡献 0 字节。桶内未分配的剩余空间不计入。
 例如，配额为 100 GiB，两个桶分别已分配 48 GiB 和 32 GiB，
 另有四个空预创建桶，则桶数为 6，使用率为 80%。
@@ -158,8 +169,9 @@ GC Leader 定期从 TiKV 或 FDB 扫描**全部桶的状态记录**，
    从早到晚选择可回收的封存桶。激活桶和预创建桶不参与排序。
 2. **整桶退役。** GC Leader 更新桶状态，停止向新请求提供桶内对象。
    一次淘汰影响该桶的全部 key。
-3. **释放空间。** 待已有访问结束后，回收桶文件、清理关联索引，
-   更新集群容量和桶数。热度决定回收顺序，桶状态决定能否回收。
+3. **释放空间。** 待已有访问结束后，GC 按桶反向索引枚举成员，
+   仅删除仍指向该桶的正向索引，清理桶反向索引并回收文件，
+   更新集群容量和桶数。
 
 ## 6. 可行性与评审重点
 

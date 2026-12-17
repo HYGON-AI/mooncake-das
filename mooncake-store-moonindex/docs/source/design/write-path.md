@@ -639,7 +639,7 @@ flowchart TD
 | | 4 | GPU D2H / Host `memcpy` 失败 | 拷贝接口返回错误 | 释放已申请 Buffer，中止该子批及后续子批暂存并异步 Abort | 不写脏数据，守住 I1、I5 |
 | | 5 | 后台写队列满 / Client 正在关闭 | 有界队列入队失败 / `shutting_down_` | 立即释放 Buffer，异步发 `AbortBatchPut`，前台返回失败 | 不 OOM、不阻塞前台 |
 | | 6 | Client 进程崩溃（`SIGKILL` / OOM） | 无显式通知 | 租约 TTL + `clock_skew_grace_ms` 到期后由新写接管占位、Sealer 清理并封存桶 | 半成品永不可读，守住 I1、I7 |
-| **网络与 etcd** | 7 | etcd 瞬时不可达 / 服务列表略陈旧 / 空候选 | Discovery Watch 断开 / `candidates.empty()` | 已有快照沿用最近成员表并结合本地健康状态选路；候选为空返回 `NO_AVAILABLE_SERVER` 不取模 | 短暂失联不中断写入，对齐 `routing.md` |
+| **网络与 etcd** | 7 | etcd 瞬时不可达 / 服务列表略陈旧 / 空候选 | Client 轮询失败或 `candidates.empty()` | 轮询失败保留最近成功的快照，按本地健康状态选路。成功读取空列表则清空快照。无健康候选时返回 `NO_AVAILABLE_SERVER` | 写请求不等待 etcd |
 | | 8 | `BeginBatchPut` 连接失败 / 超时 / 响应丢包 | RPC 错误或超时 | **前台绝不重试**，立即返回失败；若服务端已提交，预留随租约到期自动释放 | 保护前台延迟，守住 I2、I7 |
 | | 9 | `CommitBatchPut` 失败 / 超时 / 响应丢包 | RPC 错误或 `RETRYABLE_ERROR` | 跨其他健康 Server 重试 ≤ 3 次；服务端凭 `ALREADY_COMMITTED` 幂等返回 | 无状态容错，不丢已写盘数据 |
 | | 10 | `AbortBatchPut` 失败 / 超时 | RPC 错误 | 跨其他健康 Server 重试 ≤ 3 次；全失败由租约 TTL 兜底 | 占位与桶封存最终收敛 |
