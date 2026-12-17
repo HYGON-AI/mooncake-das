@@ -137,7 +137,7 @@ IndexStore 对下封装 TiKV 与 FoundationDB（FDB）的 ACID 事务能力，�
    - Get / Exist 读取 `obj:{key}` 时，仅当 `state == PUBLISHED` 且对应 `bucket_state:{bucket_id}.state ∈ {ACTIVE, SEALING, SEALED}` 才允许返回命中；
    - Get 需携带 `crc32c` 返回给 Client，Client 从 DFS 读取后校验，若校验失败视为读失败/未命中（不向引擎返回损坏数据）。
 2. **对 GC 路径的契约**：
-   - GC 仅允许对 `state == SEALED` 的桶发起退役（`SEALED -> RETIRING`），绝不退役 `CREATING` / `PRECREATED` / `ACTIVE` / `SEALING` 桶（孤儿桶需先经由 §7.4 状态跃迁收敛）；
+   - 常规 LRU 淘汰中，GC 仅允许对 `state == SEALED` 的桶发起退役（`SEALED -> RETIRING`），绝不退役 `CREATING` / `PRECREATED` / `ACTIVE` / `SEALING` 桶（孤儿桶需先经由 §7.4 状态跃迁收敛）；唯一例外是物理文件异常丢失紧急退役：当读路径触发缺失桶上报且 Server 在健康挂载点复核确认 `stat == ENOENT` 时，允许将 `ACTIVE`/`SEALING`/`SEALED` 桶直接置为 `RETIRING`（立即通过 I8 围栏原 Owner Lane 切桶并交由 GC 清理残留索引与预留，仍严禁触碰 `CREATING`/`PRECREATED` 桶，详见 [read-path.md](read-path.md) §5.3）；
    - GC 在清理 `RETIRING` 桶内 `obj:{key}` 时，**必须执行条件删除（CAS）**：仅当 `obj:{key}.bucket_id == retiring_bucket_id` 时才删除，防止误删已经被新写入接管并指向新桶的同名 key！
    - 终端状态的 `res:{sub_batch_id}`（`COMMITTED` / `ABORTED` / `EXPIRED`）在保留一段诊断/幂等窗口（如 10 分钟）后，由后台清理任务或随所在桶删除一并回收。
 
@@ -279,8 +279,10 @@ stateDiagram-v2
     PRECREATED --> ACTIVE : "Lane 切桶弹出，首个 Reserve 事务原子激活"
     PRECREATED --> DELETED : "Server 优雅退出 / 宕机，GC Leader 删除空桶"
     ACTIVE --> SEALING : "容量不足切桶 / Server 下线 / etcd 租约过期由 GC 接管"
+    ACTIVE --> RETIRING : "异常：健康挂载复核物理文件 ENOENT 紧急退役（围栏切桶）"
     SEALING --> SEALED : "res_by_bucket:{bid}:* 清空（已提交/撤销/租约到期清理）"
-    SEALED --> RETIRING : "GC Leader 达高水位选中冷桶退役"
+    SEALING --> RETIRING : "异常：健康挂载复核物理文件 ENOENT 紧急退役"
+    SEALED --> RETIRING : "GC Leader 达高水位选中冷桶退役 / 物理文件缺失复核"
     RETIRING --> DELETED : "读保护期结束，CAS 删 obj 索引 + unlink 桶文件"
     DELETED --> [*]
 ```
