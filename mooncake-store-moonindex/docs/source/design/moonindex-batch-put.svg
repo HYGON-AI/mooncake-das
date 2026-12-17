@@ -1,216 +1,210 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-viewBox="0 0 1120 708" role="img" aria-labelledby="title desc">
-<title id="title">一次 BatchPut 的两个返回时点</title>
-<desc id="desc">
-先预留，再复制到客户端缓冲区并返回。写文件成功后提交，提交成功后才能命中。
-</desc>
+ viewBox="0 0 1260 725" role="img" aria-labelledby="title desc">
+<title id="title">MoonIndex 批量预留、异步文件写入与跨实例提交</title>
+<desc id="desc">Client 向 A 预留，写完文件后随机选中 B。B 从共享数据库校验预留并发布。</desc>
 <style>
-text { font-family: "PingFang SC", "Microsoft YaHei", sans-serif }
+text {
+  font: 600 20px "PingFang SC", "Microsoft YaHei", sans-serif;
+  fill: #234354;
+  text-anchor: middle;
+}
+rect { stroke-width: 1.6 }
+.frame { fill: #f6f9fb; stroke: #aec3cf }
+.card { fill: #fff; stroke: #afc5d2 }
+.read { fill: #e2efff; stroke: #94bcf4 }
+.write { fill: #ddf6ec; stroke: #85cfb0 }
+.db { fill: #fff3ce; stroke: #e4ac37 }
+.ctl { fill: #f4efff; stroke: #baa4df }
+.title { font-size: 24px; font-weight: 700 }
+.head { font-size: 22px; font-weight: 700 }
+.sm { font-size: 18px }
+.muted { fill: #496577; font-weight: 500 }
+.blue { fill: #18579c }
+.green { fill: #08724e }
+.purple { fill: #64469a }
+.gold { fill: #85530b }
 </style>
 <defs>
-<marker id="ink" markerWidth="8" markerHeight="8"
-refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-<path d="M0 0L8 4L0 8Z" fill="#293f57"/>
+<marker id="ink" markerWidth="10" markerHeight="10"
+ refX="9" refY="5" orient="auto-start-reverse"
+ markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#35566b"/>
 </marker>
-<marker id="blue" markerWidth="8" markerHeight="8"
-refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-<path d="M0 0L8 4L0 8Z" fill="#15559a"/>
+<marker id="control" markerWidth="10" markerHeight="10"
+ refX="9" refY="5" orient="auto-start-reverse"
+ markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#7551aa"/>
 </marker>
-<marker id="teal" markerWidth="8" markerHeight="8"
-refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-<path d="M0 0L8 4L0 8Z" fill="#006958"/>
+<marker id="put" markerWidth="10" markerHeight="10"
+ refX="9" refY="5" orient="auto-start-reverse"
+ markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#08784e"/>
 </marker>
-<marker id="gold" markerWidth="8" markerHeight="8"
-refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-<path d="M0 0L8 4L0 8Z" fill="#89530c"/>
+<marker id="get" markerWidth="10" markerHeight="10"
+ refX="9" refY="5" orient="auto-start-reverse"
+ markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#2365ad"/>
 </marker>
-<marker id="violet" markerWidth="8" markerHeight="8"
-refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-<path d="M0 0L8 4L0 8Z" fill="#6946a1"/>
-</marker>
-<marker id="white" markerWidth="8" markerHeight="8"
-refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-<path d="M0 0L8 4L0 8Z" fill="#1a3551"/>
+<marker id="dfs" markerWidth="10" markerHeight="10"
+ refX="9" refY="5" orient="auto-start-reverse"
+ markerUnits="userSpaceOnUse">
+<path d="M0 0L10 5L0 10Z" fill="#966315"/>
 </marker>
 </defs>
-<rect x="1" y="1" width="1118" height="706" rx="12"
-fill="#fff" stroke="#cbd9e7" stroke-width="1.4"/>
-<rect x="21" y="20" width="142" height="52" rx="12"
-fill="#f4f7fb" stroke="#c1cfdf" stroke-width="1.4"/>
-<text x="92" y="53" text-anchor="middle"
-fill="#293f57" font-size="19" font-weight="650">
+<rect width="1260" height="725" fill="white"/>
+<rect x="8" y="8" width="1244" height="709"
+ rx="13" class="card"/>
+<rect x="23" y="24" width="128" height="52"
+ rx="10" class="frame"/>
+<text x="87" y="57" class="">
 推理引擎
 </text>
-<path d="M92 72V680"
-fill="none" stroke="#293f57" stroke-width="1"
-stroke-dasharray="6 5"
-/>
-<rect x="211" y="20" width="208" height="52" rx="12"
-fill="#edf5ff" stroke="#a1c6ef" stroke-width="1.4"/>
-<text x="315" y="53" text-anchor="middle"
-fill="#15559a" font-size="19" font-weight="650">
+<path d="M87 77V699" stroke="#99adbc"
+ stroke-width="1.4" stroke-dasharray="6 6"/>
+<rect x="185" y="24" width="224" height="52"
+ rx="10" class="read"/>
+<text x="297" y="57" class="blue">
 Mooncake Client
 </text>
-<path d="M315 72V680"
-fill="none" stroke="#293f57" stroke-width="1"
-stroke-dasharray="6 5"
-/>
-<rect x="445.5" y="20" width="211" height="52" rx="12"
-fill="#e6f8f4" stroke="#85cabb" stroke-width="1.4"/>
-<text x="551" y="53" text-anchor="middle"
-fill="#006958" font-size="19" font-weight="650">
-MoonIndex Server
+<path d="M297 77V699" stroke="#99adbc"
+ stroke-width="1.4" stroke-dasharray="6 6"/>
+<rect x="446" y="24" width="180" height="52"
+ rx="10" class="write"/>
+<text x="536" y="57" class="green">
+Server A
 </text>
-<path d="M551 72V680"
-fill="none" stroke="#293f57" stroke-width="1"
-stroke-dasharray="6 5"
-/>
-<rect x="695.5" y="20" width="175" height="52" rx="12"
-fill="#fff6df" stroke="#e5c77a" stroke-width="1.4"/>
-<text x="783" y="53" text-anchor="middle"
-fill="#89530c" font-size="19" font-weight="650">
-TiKV 或 FDB
+<path d="M536 77V699" stroke="#99adbc"
+ stroke-width="1.4" stroke-dasharray="6 6"/>
+<rect x="654" y="24" width="178" height="52"
+ rx="10" class="write"/>
+<text x="743" y="57" class="green">
+Server B
 </text>
-<path d="M783 72V680"
-fill="none" stroke="#293f57" stroke-width="1"
-stroke-dasharray="6 5"
-/>
-<rect x="930" y="20" width="160" height="52" rx="12"
-fill="#fff6df" stroke="#e5c77a" stroke-width="1.4"/>
-<text x="1010" y="53" text-anchor="middle"
-fill="#89530c" font-size="19" font-weight="650">
+<path d="M743 77V699" stroke="#99adbc"
+ stroke-width="1.4" stroke-dasharray="6 6"/>
+<rect x="861" y="24" width="172" height="52"
+ rx="10" class="db"/>
+<text x="947" y="57" class="gold">
+TiKV / FDB
+</text>
+<path d="M947 77V699" stroke="#99adbc"
+ stroke-width="1.4" stroke-dasharray="6 6"/>
+<rect x="1074" y="24" width="158" height="52"
+ rx="10" class="db"/>
+<text x="1153" y="57" class="gold">
 DFS 桶文件
 </text>
-<path d="M1010 72V680"
-fill="none" stroke="#293f57" stroke-width="1"
-stroke-dasharray="6 5"
+<path d="M1153 77V699" stroke="#99adbc"
+ stroke-width="1.4" stroke-dasharray="6 6"/>
+<path d="M87 115H297" fill="none" stroke="#2365ad"
+ stroke-width="2.5"
+ marker-end="url(#get)"
 />
-<path d="M92 118H315"
-fill="none" stroke="#15559a" stroke-width="2.4"
-marker-end="url(#blue)"
-/>
-<text x="203.5" y="108" text-anchor="middle"
-fill="#15559a" font-size="17" font-weight="550">
-BatchPut
+<text x="192" y="104" class="blue sm">
+Batch Put
 </text>
-<path d="M315 166H551"
-fill="none" stroke="#006958" stroke-width="2.4"
-marker-end="url(#teal)"
+<path d="M297 162H536" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ marker-end="url(#put)"
 />
-<text x="433" y="156" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
-① 批量申请位置
+<text x="416" y="151" class="green sm">
+① Begin · 整批取模选 A
 </text>
-<path d="M551 214H783"
-fill="none" stroke="#006958" stroke-width="2.4"
-marker-end="url(#teal)"
+<path d="M536 211H947" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ marker-end="url(#put)"
 />
-<text x="667" y="204" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
+<text x="661" y="200" class="green sm">
 ② 持久化预留
 </text>
-<path d="M783 259H551"
-fill="none" stroke="#006958" stroke-width="2.4"
-stroke-dasharray="6 5"
-marker-end="url(#teal)"
+<path d="M947 259H536" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ stroke-dasharray="7 5"
+ marker-end="url(#put)"
 />
-<text x="667" y="249" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
+<text x="661" y="248" class="green sm">
 事务成功
 </text>
-<path d="M551 306H315"
-fill="none" stroke="#006958" stroke-width="2.4"
-stroke-dasharray="6 5"
-marker-end="url(#teal)"
+<path d="M536 304H297" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ stroke-dasharray="7 5"
+ marker-end="url(#put)"
 />
-<text x="433" y="296" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
+<text x="416" y="293" class="green sm">
 ③ 位置与预留凭据
 </text>
-<rect x="199" y="327" width="232" height="42" rx="12"
-fill="#edf5ff" stroke="#a1c6ef" stroke-width="1.4"/>
-<text x="315" y="355" text-anchor="middle"
-fill="#15559a" font-size="17" font-weight="650">
-复制数据到 Client Buffer
+<rect x="162" y="328" width="270" height="47"
+ rx="10" class="read"/>
+<text x="297" y="359" class="blue">
+复制到 Buffer 并入队
 </text>
-<path d="M315 409H92"
-fill="none" stroke="#15559a" stroke-width="2.4"
-stroke-dasharray="6 5"
-marker-end="url(#blue)"
+<path d="M297 409H87" fill="none" stroke="#2365ad"
+ stroke-width="2.5"
+ stroke-dasharray="7 5"
+ marker-end="url(#get)"
 />
-<text x="203.5" y="399" text-anchor="middle"
-fill="#15559a" font-size="17" font-weight="550">
+<text x="192" y="398" class="blue sm">
 ④ 已接收
 </text>
-<rect x="483" y="335" width="568" height="69" rx="12"
-fill="#edf5ff" stroke="#a1c6ef" stroke-width="1.4"/>
-<text x="767" y="364.5" text-anchor="middle"
-fill="#15559a" font-size="20" font-weight="650">
-此时调用方可复用源缓冲区
+<rect x="495" y="329" width="707" height="80"
+ rx="10" class="read"/>
+<text x="849" y="362" class="blue">
+调用方可复用源缓冲区
 </text>
-<text x="767" y="391.5" text-anchor="middle"
-fill="#15559a" font-size="17" font-weight="500">
-新对象仍处于预留状态，其他 Client 不能读取
+<text x="849" y="389" class="blue sm">
+预留已持久化，其他 Client 暂时无法读取
 </text>
-<path d="M315 459H1010"
-fill="none" stroke="#89530c" stroke-width="2.4"
-marker-end="url(#gold)"
+<path d="M297 462H1153" fill="none" stroke="#966315"
+ stroke-width="2.5"
+ marker-end="url(#dfs)"
 />
-<text x="662.5" y="449" text-anchor="middle"
-fill="#89530c" font-size="17" font-weight="550">
-⑤ Client 后台异步写入桶文件
+<text x="841" y="451" class="gold sm">
+⑤ 后台异步写入桶文件
 </text>
-<path d="M1010 504H315"
-fill="none" stroke="#89530c" stroke-width="2.4"
-stroke-dasharray="6 5"
-marker-end="url(#gold)"
+<path d="M1153 509H297" fill="none" stroke="#966315"
+ stroke-width="2.5"
+ stroke-dasharray="7 5"
+ marker-end="url(#dfs)"
 />
-<text x="662.5" y="494" text-anchor="middle"
-fill="#89530c" font-size="17" font-weight="550">
+<text x="840" y="498" class="gold sm">
 文件写入完成
 </text>
-<path d="M315 553H551"
-fill="none" stroke="#006958" stroke-width="2.4"
-marker-end="url(#teal)"
+<path d="M297 558H743" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ marker-end="url(#put)"
 />
-<text x="433" y="543" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
-⑥ 提交成功写入的项
+<text x="416" y="547" class="green sm">
+⑥ Commit · 随机选中 B
 </text>
-<path d="M551 600H783"
-fill="none" stroke="#006958" stroke-width="2.4"
-marker-end="url(#teal)"
+<path d="M743 606H947" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ marker-end="url(#put)"
 />
-<text x="667" y="590" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
-⑦ 发布可读位置
+<text x="845" y="595" class="green sm">
+⑦ 校验预留并发布
 </text>
-<path d="M783 648H551"
-fill="none" stroke="#006958" stroke-width="2.4"
-stroke-dasharray="6 5"
-marker-end="url(#teal)"
+<path d="M947 653H743" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ stroke-dasharray="7 5"
+ marker-end="url(#put)"
 />
-<text x="667" y="638" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
+<text x="845" y="642" class="green sm">
 事务成功
 </text>
-<path d="M551 682H315"
-fill="none" stroke="#006958" stroke-width="2.4"
-stroke-dasharray="6 5"
-marker-end="url(#teal)"
+<path d="M743 692H297" fill="none" stroke="#08784e"
+ stroke-width="2.5"
+ stroke-dasharray="7 5"
+ marker-end="url(#put)"
 />
-<text x="433" y="672" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="550">
+<text x="416" y="681" class="green sm">
 后台收到提交结果
 </text>
-<rect x="826" y="575" width="264" height="87" rx="12"
-fill="#e6f8f4" stroke="#85cabb" stroke-width="1.4"/>
-<text x="958" y="613.5" text-anchor="middle"
-fill="#006958" font-size="20" font-weight="650">
+<rect x="977" y="569" width="253" height="105"
+ rx="10" class="write"/>
+<text x="1103" y="613" class="green">
 发布事务成功后
 </text>
-<text x="958" y="640.5" text-anchor="middle"
-fill="#006958" font-size="17" font-weight="500">
+<text x="1103" y="646" class="green sm">
 其他 Client 才能命中
 </text>
 </svg>
