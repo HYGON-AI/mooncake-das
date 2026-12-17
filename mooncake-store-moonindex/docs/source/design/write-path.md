@@ -99,15 +99,15 @@ MoonIndex 作为允许丢失重算的共享 KV Cache，以“绝不返回脏数�
 
 ## 4. RPC 协议与状态机
 
-### 4.1 选路与重试总览
+### 4.1 选路与不重试策略总览
 
 对齐 [routing.md](routing.md) §1.2、§3.2–§3.4：
 
-| RPC 方法 | 调用时机 | 路由方式（`ServerRouter`，30s 轮询 etcd） | 客户端重试策略 |
+| RPC 方法 | 调用时机 | 路由方式（`ServerRouter`，30s 轮询 etcd） | 客户端故障处理策略 |
 | --- | --- | --- | --- |
-| `BeginBatchPut` | 前台热路径（源显存/内存仍被占用） | 生成 128 位随机 `batch_id`（大端序），`uint64_be(batch_id[8:16]) % n` 选 1 台健康 `READY` Server | **绝不重试**（无论超时、连接失败或非 `READY` 立即失败返回，避免久占推理引擎内存/显存） |
-| `CommitBatchPut` | 后台写盘并满足可见性之后（前台已返回、Buffer 已释放） | **完全无状态**，从健康 `READY` 候选中均匀随机选 1 台 Server | 遇网络/节点故障或 `RETRYABLE_ERROR` 换其他健康 Server 重试至多 **3 次**；遇终态错误立即停止（若结果未知按原位置重查/幂等重试，绝不重新分配） |
-| `AbortBatchPut`（可选） | 前台 Buffer 暂存失败或后台写盘失败/超期后异步调用 | **完全无状态**，从健康 `READY` 候选中均匀随机选 1 台 Server | 跨其他健康 Server 重试至多 **3 次**；全部失败由 600s 占位到期惰性覆盖与整桶 GC 兜底 |
+| `BeginBatchPut` | 前台热路径（源显存/内存仍被占用） | 生成 128 位随机 `batch_id`（大端序），`uint64_be(batch_id[8:16]) % n` 选 1 台健康 `READY` Server | **绝不重试**（固定单次尝试；无论超时、连接失败、过载或非 `READY` 立即失败返回，避免久占推理引擎内存/显存；连接故障或非 `READY` 触发本地临时排除供后续请求规避） |
+| `CommitBatchPut` | 后台写盘并满足可见性之后（前台已返回、Buffer 已释放） | **完全无状态**，从健康 `READY` 候选中均匀随机选 1 台 Server | **绝不换 Server 重试**（固定单次尝试；无论网络/节点故障、超时、结果未知或服务端错误均直接结束，不重新分配，也不凭超时撤销可能已发布的数据；连接故障或非 `READY` 仅触发本地临时排除供后续请求规避，未发布占位由 600s 过期与整桶 GC 兜底） |
+| `AbortBatchPut`（可选） | 前台 Buffer 暂存失败或后台写盘失败/超期后异步调用 | **完全无状态**，从健康 `READY` 候选中均匀随机选 1 台 Server | **Best-Effort，不重试**（固定单次尝试；失败或超时直接放弃，由 600s 占位到期惰性覆盖与整桶 GC 兜底） |
 
 ### 4.2 RPC 接口定义
 
@@ -189,7 +189,7 @@ enum class CommitStatus : uint8_t {
     BUCKET_NOT_WRITABLE = 4,   // 终态：桶已 CLEANING 或已删除（Client 须立即清写 fd 缓存）
     POSITION_OR_ORDER_MISMATCH = 5, // 终态：与 BucketMember 列表/顺序或正向偏移/长度不符
     KEY_SUPERSEDED = 6,        // 终态：某 key 已被其他分配 PENDING 接管或内容冲突
-    RETRYABLE_ERROR = 7        // 可重试：DB 瞬时冲突/超时或当前 Server 过载/非 READY
+    INTERNAL_ERROR = 7         // 服务端错误：DB 瞬时冲突/超时或当前 Server 过载/非 READY（Client 不换 Server 重试）
 };
 
 struct CommitBatchPutResponse {
@@ -214,7 +214,7 @@ struct AbortBatchPutRequest {
 };
 
 struct AbortBatchPutResponse {
-    ErrorCode status;               // OK / RETRYABLE_ERROR
+    ErrorCode status;               // OK / INTERNAL_ERROR
 };
 ```
 
@@ -334,17 +334,17 @@ sequenceDiagram
 
 #### 无状态 Commit 事务（对齐 [index-store.md](index-store.md) §4.2）
 
-Client 随机选择 1 台健康 `READY` Server 发送 `CommitBatchPut`（失败跨机重试 ≤ 3 次）。接收方在 Write Pool 单个 ACID 事务内执行：
+Client 随机选择 1 台健康 `READY` Server 发送 `CommitBatchPut`（**固定单次尝试，不换 Server 重试**）。接收方在 Write Pool 单个 ACID 事务内执行：
 
 1. 按请求中原分配的代际、桶号和子批起始偏移读取 `BucketMember(server_epoch, bucket_id, start_offset)`，核对提交列表的完整性与顺序（不符返回 `POSITION_OR_ORDER_MISMATCH`；缺失返回 `RESERVATION_MISSING`）。
-2. 读取并锁定复核 `BucketState(server_epoch, bucket_id)`（TiKV 防 SI 写偏序）：校验 `state ∈ {ACTIVE, SEALED}`；若已 `CLEANING` 或不存在返回 `BUCKET_NOT_WRITABLE`（**Client 收到后立即清理代际和桶号均匹配的本地写 fd 缓存并停止重试**）。
+2. 读取并锁定复核 `BucketState(server_epoch, bucket_id)`（TiKV 防 SI 写偏序）：校验 `state ∈ {ACTIVE, SEALED}`；若已 `CLEANING` 或不存在返回 `BUCKET_NOT_WRITABLE`（**Client 收到后立即清理代际和桶号均匹配的本地写 fd 缓存**）。
 3. 批量读取 `ObjectIndex(keys)` 并逐项核对：
    - **幂等已发布项**：若当前已是 `COMMITTED` 且 `(server_epoch, bucket_id, offset, object_size, crc32c)` 完全一致，视为幂等成功；
    - **其他位置已发布同内容**：若其他可读位置已有同长度有效 `COMMITTED`，保留原记录，同一事务发布其余匹配项；
    - **待发布匹配项**：须为 `PENDING`、`(server_epoch, bucket_id, offset, object_size)` 精确匹配且 `now_ms < expire_at_ms`；
    - 若任一项遇到其他分配的 `PENDING`、缺失、过期或长度/内容冲突，整子批不发布并返回对应终态错误。
 4. 原子将所有待发布匹配项更新为 `COMMITTED`（CRC-32C 替换 `expire_at_ms`）；若全项均已幂等发布则返回 `ALREADY_COMMITTED`。
-5. 若 Commit 事务返回**结果未知**：按原分配重查/幂等重试（不重新分配，也不凭一次超时撤销可能已发布的数据）。
+5. 若 Commit 事务返回**结果未知**或 RPC 超时/失败：Client **不换 Server 重试**，不重新分配，也不凭一次超时发起 Abort 撤销可能已发布的数据；若事务实际已落库则对象可读，若未落库则原 `PENDING` 占位在 600s 后自动过期并随整桶 GC 清理。
 
 #### 可选无状态 Abort 事务
 
@@ -448,9 +448,9 @@ flowchart TD
 | | 5 | 后台写队列满 / Client 正在关闭 | 有界队列满 / `shutting_down_` | 释放 Buffer，异步可选 Abort，前台返回失败 | 不 OOM、不阻塞前台 |
 | | 6 | Client 进程崩溃（`SIGKILL` / OOM） | 无显式通知 | 600s 占位到期后由下次 Put 惰性覆盖，或随整桶 GC 通过 `BucketMember` CAS 清理 | 半成品永不可读，守住 I1、I7 |
 | **网络与 etcd** | 7 | Client 轮询 etcd 失败或无健康候选（`candidates.empty()`） | 30s 轮询失败 / 空候选 | 轮询失败保留最近成功快照，结合本地健康状态选路；成功读空表则清空快照；无候选返 `NO_AVAILABLE_SERVER` | 写请求不等待 etcd |
-| | 8 | `BeginBatchPut` 连接失败 / 超时 / 响应丢包 | RPC 错误或超时 | **前台绝不重试**，立即返回失败；若服务端已提交，潜在占位按 600s 规则过期回收 | 保护前台延迟，守住 I2、I7 |
-| | 9 | `CommitBatchPut` 失败 / 超时 / 结果未知 | RPC 错误或 `RETRYABLE_ERROR` | 跨其他健康 Server 重试 ≤ 3 次；服务端按原位置幂等返回 `ALREADY_COMMITTED`（绝不重新分配或凭超时撤销） | 无状态容错，不丢已写盘数据 |
-| | 10 | 可选 `AbortBatchPut` 失败 / 超时 | RPC 错误 | 跨健康 Server 重试 ≤ 3 次；全失败由 600s 占位到期兜底 | 占位最终收敛 |
+| | 8 | `BeginBatchPut` 连接失败 / 超时 / 响应丢包 | RPC 错误或超时 | **前台绝不重试**，立即返回失败（连接故障/非 `READY` 触发本地临时排除供后续请求规避）；若服务端已提交，潜在占位按 600s 规则过期回收 | 保护前台延迟，守住 I2、I7 |
+| | 9 | `CommitBatchPut` 失败 / 超时 / 结果未知 | RPC 错误、超时或 `INTERNAL_ERROR` | **不换 Server 重试**（连接故障/非 `READY` 仅本地临时排除供后续请求规避）；不重新分配，也不凭超时发起 Abort 撤销可能已发布的数据；未发布占位由 600s 过期与整桶 GC 兜底 | 避免跨机重试放大，不破坏可能已提交数据，允许按 miss 重算 |
+| | 10 | 可选 `AbortBatchPut` 失败 / 超时 | RPC 错误或超时 | **不换 Server 重试**，直接放弃，由 600s 占位到期惰性覆盖与整桶 GC 兜底 | 占位最终收敛 |
 | | 11 | Client 与原 Begin Server 网络分区 | Commit 无状态随机选其他健康节点 | Commit/Abort 天然绕开分区节点完成发布/撤销 | 无单点依赖 |
 | **Server 与桶池** | 12 | 多 Server 并发抢写同一热点 key | Begin 事务 OCC 冲突 | `mem_tail` 不推进，重读 `ObjectIndex` 重规划重试 ≤ 2 次，落败方见 `IN_FLIGHT` 跳过 | 守住 I4，不浪费空间 |
 | | 13 | 切桶时单机共享预建池耗尽 | 预建池为空 | 退避期立即失败；否则唤醒补桶并有界等待；仍无桶前缀截断返 `FAILED_NO_BUCKET` | 守住 I5，不阻塞前台 |
@@ -464,7 +464,7 @@ flowchart TD
 | | 21 | DB 连续超时雪崩 | 连续超时计数达阈值 | 写熔断器 `OPEN` 冷却拒写，半开探测恢复 | 防止空跳耗尽整桶空间 |
 | | 22 | 大批触发事务或 FDB 单 Value 100 KB 限制 | 服务端规划切片 | 按 256 对象、256 KiB 事务预算及单 Value 上限切分子批 | 严格满足 FDB/TiKV 限制 |
 | | 23 | TiKV Snapshot Isolation 写偏序风险 | 适配器事务锁定复核 `BucketState` | 避免 GC 将桶置 `CLEANING` 清理完后仍有迟到 Begin/Commit 写入 | 守住 I8、G1 |
-| | 24 | Commit 时占位过 600s / 已撤销 / 桶已 `CLEANING` / key 已被 B 接管 | Commit 事务原子校验失败 | 返回终态错误，Client 停重试（`BUCKET_NOT_WRITABLE` 同步清本地写 fd 缓存）；因物理空间不复用，旧 I/O 绝不覆盖 B 数据 | 守住 I1、I2、I7、I8 |
+| | 24 | Commit 时占位过 600s / 已撤销 / 桶已 `CLEANING` / key 已被 B 接管 | Commit 事务原子校验失败 | 返回终态错误（`BUCKET_NOT_WRITABLE` 同步清本地写 fd 缓存）；因物理空间不复用，旧 I/O 绝不覆盖 B 数据 | 守住 I1、I2、I7、I8 |
 | | 25 | `COMMITTED` 同 key 写入不同长度 | Begin 预读/事务内长度比对 | 返回 `FAILED_CONTENT_CONFLICT`、高优告警并前缀截断 | 守住 I4、I5 |
 | | 26 | 节点间时钟轻微偏移 | NTP + `clock_skew_grace_ms` | 过期覆盖叠加时钟偏差保护；无法确认到期时暂不接管 | 安全性不受轻微偏移影响 |
 | **DFS 文件系统** | 27 | 桶文件 `open` 失败 / `ENOENT` / `ESTALE` | POSIX errno | 按代际和桶号清理本地写 fd 缓存；不可恢复时整子批失败并可选 Abort，**严禁 `O_CREAT` 新建孤儿文件** | 守住 I1、I6 |
@@ -495,8 +495,7 @@ flowchart TD
 | DB 保护 | `index_tx_timeout_ms` | `2000 ms` | 单次事务超时（低于 FDB 5s 硬限） |
 | DB 保护 | `db_timeout_circuit_breaker_threshold` | 连续 `3` 次超时 | 触发 Lane 写熔断，冷却期默认 `5000 ms` |
 | Client 写盘 | `direct_write_enabled` | `true` | 默认 `O_DIRECT`；置 `false` 时启用 Buffered + `fdatasync` |
-| Client fd 缓存 | `client_write_fd_cache_max_entries` / `idle_ttl_ms` | `512` / `120000 ms` | 按代际和本地桶号缓存写 fd，LRU + 空闲超时自动关闭 |
-| Client 重试 | `commit_abort_max_attempts` | `3` | 后台无状态 Commit/Abort 跨机尝试上限（Begin 固定 `1`，不重试） |
+| Client fd 缓存 | `client_write_fd_cache_max_entries` / `idle_ttl_ms` | `512` / `120000 ms` | 按代际和本地桶号缓存写 fd，LRU + 空闲超时自动关闭（Begin / Commit / Abort 均固定单次直发，不换 Server 重试） |
 
 ### 8.2 核心可观测性指标与基线验收
 

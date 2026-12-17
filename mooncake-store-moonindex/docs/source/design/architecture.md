@@ -57,7 +57,9 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 ### 2.2 服务发现与路由
 
 Mooncake Client 启动时直接查询 etcd，随后每 30 秒全量刷新成员列表。
-Client 结合本地连接健康状态选路，直连目标 Server。各 Server 继续通过
+Client 结合本地连接健康状态选路，直连目标 Server；单次读写 RPC 遇到
+Server 故障或超时均直接失败返回，**不换 Server 重试**（仅通过本地健康状态
+临时排除故障实例，供后续请求规避）。各 Server 继续通过
 Range + Watch 跟踪成员变化。模块架构和路由规则见
 [服务发现与请求路由](routing.md)。
 
