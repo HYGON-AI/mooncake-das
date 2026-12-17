@@ -159,7 +159,13 @@ setup_shca_env() {
     bash "${SETUP_DIR}/mlxtoshca.sh"
 
     # 验证安装
-    ibv_devinfo
+    # Build only needs the shca-tools headers/libs; it does not require a
+    # SHCA NIC on the host. Build-only pools such as hygon-build have no IB
+    # devices, so ibv_devinfo returns 255 there.
+    if [ ! -f /usr/include/infiniband/shca_17b_types.h ]; then
+        echo "SHCA driver header missing after setup" >&2
+        exit 1
+    fi
     echo "SHCA environment setup complete."
 }
 
