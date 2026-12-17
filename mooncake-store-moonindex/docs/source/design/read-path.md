@@ -53,7 +53,7 @@ Server Read Pool 在同一 MVCC 只读快照中读取 `obj:{key}` 与 `bucket_st
 | --- | --- | --- | --- | --- |
 | 不存在 | — | `NOT_FOUND` | `false` | 否 |
 | `RESERVED` | 任意 | `NOT_FOUND`（I1/R1：未发布不可读） | `false` | 否 |
-| `PUBLISHED` | `ACTIVE` / `SEALING` / `SEALED` | `HIT`（返回桶位置、CRC-32C 与读保护截止时间） | `true` | **是**（Get 与 Exist 均更新） |
+| `PUBLISHED` | `ACTIVE` / `SEALING` / `SEALED` | `HIT`（返回桶位置、CRC-32C 与读保护截止时间） | `true` | 仅 Get 命中更新，Exist 不更新 |
 | `PUBLISHED` | `RETIRING` / `DELETED` / 记录缺失 | `NOT_FOUND`（桶已退役，索引待 GC 清理） | `false` | 否 |
 | `PUBLISHED` | `CREATING` / `PRECREATED`（异常状态） | `NOT_FOUND`（记异常告警） | `false` | 否 |
 
@@ -158,7 +158,8 @@ struct BatchExistRequest {
 
 struct BatchExistResponse {
     ErrorCode status;                 // OK / INVALID_PARAMS / SERVER_BUSY / SERVER_NOT_READY / RETRYABLE_ERROR
-    std::vector<uint8_t> exists;      // 与请求 keys 一一对应：1 = 命中（同步计入桶热度），0 = 未命中
+    // 按请求顺序返回。1 表示命中，0 表示未命中。Exist 不更新桶热度。
+    std::vector<uint8_t> exists;
 };
 ```
 
@@ -235,7 +236,7 @@ sequenceDiagram
 | `BatchQuery(keys, ...)` / `BatchQueryReadOnly(keys, ...)` | 针对 DFS/MoonIndex 层调用 `BatchGetMeta`，将每个 `HIT` 封装为 `QueryResult`：`DistributedFSDescriptor{offset, object_size, aligned_size, bucket_id}`、`object_checksum = crc32c`、`lease_timeout = t_start + read_protection_window_ms`；`NOT_FOUND` 映射为 `ErrorCode::OBJECT_NOT_FOUND`。 |
 | `Get(key, slices)` / `BatchGet(keys, slices)` | 先经上述 `BatchQuery` 获取 `QueryResult`，再直接复用现有 `BatchGet(keys, query_results, slices)` 数据面路径执行 DFS 读取与校验。 |
 | `BatchGet(keys, query_results, batched_slices)` | 完全复用现有 `DistributedStorageBackend::BatchRead`、`VerifyObjectChecksum`、统一 Buffer 与 `RealClient` Prefetch/Session 逻辑；仅在进入 DFS 读取前检查 `read_lease_deadline`（若已超期跳过 I/O）并将 `FILE_NOT_FOUND` 缺失桶上报替换为异步限流 `ReportMissingBuckets`。 |
-| `IsExist(key)` / `BatchIsExist(keys, ...)` / `BatchIsExistByReplicaType(keys, ReplicaType::DFS)` | 针对 DFS/MoonIndex 层调用 `BatchExist`，逐 key 返回 `tl::expected<bool, ErrorCode>`（命中同时触发服务端桶热度更新），不触发任何 DFS 文件 I/O。 |
+| `IsExist(key)` / `BatchIsExist(keys, ...)` / `BatchIsExistByReplicaType(keys, ReplicaType::DFS)` | 针对 DFS/MoonIndex 层调用 `BatchExist`，逐 key 返回 `tl::expected<bool, ErrorCode>`，不更新桶热度，也不触发 DFS 文件 I/O。 |
 
 > **L3 + MoonIndex L4 混合读衔接**：当上层配置优先读 L3 内存、未命中回源 L4 时，L3 命中不访问 MoonIndex；仅对 L3 未命中或显式指定 DFS 读的 key 发起 MoonIndex `BatchGetMeta` / `BatchExist`。MoonIndex 读失败或超时仅使对应 key 视为缓存未命中，由推理引擎回源重算，不影响 L3 正常服务。
 
@@ -302,7 +303,8 @@ sequenceDiagram
 
 - 路由、故障转移、Server 端批内去重与同快照 2 轮批查逻辑与 `BatchGetMeta` 完全一致；
 - 响应仅返回每 key 的存在性布尔数组，Client **不打开或读取任何 DFS 文件**；
-- **任何 `Exist` 命中同样更新对应桶的本地热度表**（与 [architecture.md](architecture.md) §4 严格一致），确保高频探测的热桶不会在真正 `Get` 前被 GC 误淘汰。
+- **`Exist` 命中不更新桶热度**。仅有存在性查询的桶不会因此延后淘汰，
+  详见[整体架构设计](architecture.md) §4。
 
 ### 5.2 桶热度聚合与周期防复活写回
 
@@ -310,7 +312,7 @@ sequenceDiagram
 
 1. **分片内存聚合（零前台阻塞）**：
    - 内部采用固定分片（如 64 分片，按 `bucket_id % 64` 哈希）存储 `unordered_map<uint64_t, int64_t>`（`bucket_id -> max_access_ms`）；
-   - Read Pool 工作线程确认命中后，对涉及的去重 `bucket_id`（`ACTIVE`/`SEALING`/`SEALED` 均记录）更新 `entry = max(entry, now_ms)`，锁竞争极低且永不触发 I/O。
+   - Read Pool 工作线程仅在 `BatchGetMeta` 确认命中后，对涉及的去重 `bucket_id`（`ACTIVE`/`SEALING`/`SEALED` 均记录）更新 `entry = max(entry, now_ms)`，锁竞争极低且永不触发 I/O。
 2. **双缓冲周期换出**：
    - 后台 `BucketHeatFlusher` 每隔 `heat_flush_interval_ms`（默认 `5000 ms`）对各分片执行一次极短锁内的 `swap`，将本周期脏表整体换出，Read Pool 立即写入新空表，互不阻塞。
 3. **防复活条件取 Max 事务写回**：
@@ -363,7 +365,7 @@ flowchart LR
 
     Q_READ --> RW["Read Pool 工作线程池（去重 + 同快照 2 轮分片批查）"]
     RW --> SEM_R["DB 读并发信号量（read_db_concurrency_limit）"]
-    RW -.无锁/分片更新.-> HEAT["分片桶热度表（64 分片，双缓冲）"]
+    RW -.仅 Get 命中时更新.-> HEAT["分片桶热度表（64 分片，双缓冲）"]
 
     HEAT -.周期 swap.-> FLUSH["后台 Heat Flusher（防复活取 Max 写回）"]
     Q_ADMIN --> VERIFY["后台 MissingBucketVerifier（CheckDfsMount + stat）"]
@@ -404,7 +406,9 @@ flowchart LR
 - 服务端对超大请求按 `max_db_read_chunk_keys`（默认 `256`）切分并发批查时，若某 1 个分片报错或超时：
   - 立即取消同请求其余未完成分片，整次 `BatchGetMeta` / `BatchExist` 返回 `RETRYABLE_ERROR`；
   - 严禁返回长度短缺或半残结果（同时 Client 侧防御性校验 `response.items.size() == request.keys.size()`，不一致视作 `RPC_FAIL` 并触发 1 次故障转移）。
-- **热度更新顺序约束**：仅当全部 DB 分片均成功返回且准备应答 `OK` 前，才将本批确认命中的 `bucket_id` 写入本地分片热度表，避免失败请求重复污染热度。
+- **热度更新顺序约束**：仅对 `BatchGetMeta`，在全部 DB 分片成功返回后、
+  应答 `OK` 前，将命中的 `bucket_id` 写入本地分片热度表。
+  失败请求和 `BatchExist` 均跳过此步骤。
 
 ### 7.3 读保护边界与 GC 并发退役竞态
 
@@ -455,7 +459,7 @@ flowchart LR
 | | 8 | Client 正在关闭（`shutting_down_`） | 状态标志检查 | 拒绝新读请求、丢弃未发缺失桶上报、排空在途读 | 无析构期悬空引用 |
 | **Server Read Pool** | 9 | Read Pool 队列满 / 排队耗尽 RPC 剩余预算 | 入口队列深度 / 出队预算检查 | 立即返回 `SERVER_BUSY` 或超时，不访问 DB，由 Client 切另一节点重试 1 次 | 防止长尾积压拖垮单机 |
 | | 10 | Server 本机 etcd Lease 失活 / `MembershipManager` 非 `READY` | 入口状态检查 | 拒绝新读 RPC，返回 `SERVER_NOT_READY` | 孤立节点不提供陈旧服务 |
-| | 11 | 批内包含重复 key（`[k1, k2, k1]`） | Server 预去重映射表 | 仅查 DB 一次、计热度一次，结果按原下标扇出返回 | 节省 DB IOPS，守住 R4 |
+| | 11 | 批内包含重复 key（`[k1, k2, k1]`） | Server 预去重映射表 | 重复 key 只查一次，仅 Get 命中时计一次热度，结果按原下标扇出返回 | 节省 DB IOPS，守住 R4 |
 | | 12 | 写路径 Reserve 洪峰冲击同台 Server | Read/Write 独立线程池与 DB 并发配额 | 读请求走独立 Read Pool 与 `read_db_concurrency_limit`，不受写队列挤压 | 保障 20 ms 读延迟基线 |
 | **IndexStore 读与热度** | 13 | 大批量读分片中某 1 个分片 DB 超时或报错 | DB 读返回错误 / 超 `read_db_timeout_ms` | 取消同请求剩余分片，整次 RPC 返回 `RETRYABLE_ERROR`，由 Client 切节点重试 1 次 | 不返回半残数据 |
 | | 14 | FDB 只读快照临近 5s 限制 | `read_db_timeout_ms <= 1000 ms` 截断 | 超时即快速失败，远早于 FDB 5s 报错 | 兼容 FDB 与 TiKV 事务限制 |
@@ -506,7 +510,7 @@ flowchart LR
 
 指标命名统一使用 `moonindex_*` 前缀，并按 [baseline.md](baseline.md) 要求分开统计元数据 RPC、DB 访问、Client 直连 DFS I/O，以及正常运行与故障切换时段：
 
-- **读 RPC 与路由**：`moonindex_read_rpc_latency_us{method=get_meta|exist, phase=normal|failover}`（重点观测算术平均 ≤ 20 ms 及 P95/P99）、`moonindex_read_rpc_total{method, status}`、`moonindex_read_rpc_failover_total{reason}`、`moonindex_read_pool_queue_depth`。
+- **读 RPC 与路由**：`moonindex_read_rpc_latency_us{method=get_meta|exist, phase=normal|failover}`（正常时均值 ≤ 20 ms，记录 P95，重点检查 P99 和 P99.9）、`moonindex_read_rpc_total{method, status}`、`moonindex_read_rpc_failover_total{reason}`、`moonindex_read_pool_queue_depth`。
 - **IndexStore 读访问**：`moonindex_read_db_latency_us{stage=obj_batch|bucket_state_batch}`、`moonindex_read_db_chunks_per_req`、`moonindex_read_keys_total{method, outcome=hit|not_found}`。
 - **桶热度写回**：`moonindex_heat_flush_latency_us`、`moonindex_heat_flush_buckets_total{outcome=updated|skipped_newer|skipped_retired|failed}`、`moonindex_heat_dirty_buckets_gauge`、`moonindex_heat_dropped_buckets_total`。
 - **缺失桶复核与 Client 数据面**：`moonindex_missing_bucket_reports_total{result}`、`moonindex_client_read_lease_expired_before_io_total`、`moonindex_client_read_fd_cache_size`（其余 DFS 读带宽、IOPS、合并 run 数与 CRC 错误复用现有 `dfs_metric`）。
@@ -519,8 +523,13 @@ flowchart LR
 2. **纯时间窗口读保护与并发 GC（R3、R5）**：在 `BatchGetMeta` 返回后触发 GC 将冷桶置 `RETIRING` 并在宽限期内持续读取，验证 100% 读成功；注入超过宽限期的慢读，验证要么被读前 `steady_clock` 预检拦截，要么遇 `ENOENT` 安全失败，绝不返回脏数据。
 3. **元数据 RPC 故障转移 1 次**：向选中的 Server 1 注入连接断开、`DRAINING`、`SERVER_BUSY` 或 DB 读超时，验证 Client 自动切换至健康 Server 2 重试 1 次成功；两台均注入故障时验证最多尝试 2 次即快速失败，无重试风暴。
 4. **大批量分片读与部分 DB 失败**：发送 2,000 key（含 200 个批内重复 key）的 `BatchGet`/`BatchExist`，验证去重、分片并发查询及结果原序一致；对第 3 个 DB 分片注入超时，验证整次 RPC 返回 `RETRYABLE_ERROR` 并成功故障转移。
-5. **同桶多 Server 并发热度写回与防复活（R6）**：Server A（`t=10:01`）与 Server B（`t=10:03`）乱序写回同桶 `B7`，验证库中最终保持 `10:03`（含 `Exist` 命中）；在 GC 删除桶 `B2` 后触发延迟热度写回，验证不会复活 `bucket_atime:B2`。
+5. **同桶多 Server 并发热度写回与防复活（R6）**：Server A 和 B 的 Get 分别在
+   `10:01` 和 `10:00` 命中桶 `B7`。B 的 Exist 在 `10:03` 命中同桶。
+   先写回 A，再写回 B，验证 `bucket_atime:B7` 仍为 `10:01`。
+   GC 删除桶 `B2` 后触发延迟写回，验证不会重建 `bucket_atime:B2`。
 6. **缺失桶误报与真实丢失复核（R7）**：模拟单 Client 返回 `ENOENT` 但 Server 挂载健康且文件存在，验证返回 `STILL_EXISTS_ON_DFS`、桶保持可读；模拟 Server 自身挂载不健康，验证拒绝退役；真实删除某 `ACTIVE` 桶文件后触发上报，验证 Server 复核将其置 `RETIRING` 且原 Owner Lane 自动弃用并切入新桶。
 7. **CRC-32C 静默损坏拦截（R2、R4）**：篡改桶文件中 1 个对象的 1 字节，验证 `BatchGet` 中该对象返回 `CHECKSUM_MISMATCH`，同批其余健康对象正常返回 `OK`。
 8. **Client 对外接口与 fd 回收验证**：通过现有 `Client::BatchQuery` / `BatchGet` / `BatchIsExist` 回归套验证零 API 破坏；模拟冷桶被 GC `unlink` 后验证 Client 空闲 fd 按 `client_read_fd_idle_ttl_ms` / LRU 自动关闭释放空间。
-9. **20 ms 读延迟基线压测**：在模拟 4,000 Client 并发混合读写回填负载下，验证正常运行时读 RPC 算术平均延迟 ≤ 20 ms，且写队列打满或热度写回抖动不影响读延迟。
+9. **20 ms 读延迟基线压测**：在模拟 4,000 Client 并发混合读写回填负载下，验证正常运行时读 RPC 算术平均延迟 ≤ 20 ms，重点检查写队列打满或热度写回抖动时的 P99 和 P99.9。
+   按 RPC 方法分别报告均值、P99、P99.9、样本量和超时率，
+   切主、Server 故障及恢复时段单独统计。
