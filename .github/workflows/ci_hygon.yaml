@@ -135,8 +135,8 @@ jobs:
 
           pip install patchelf==0.14.5 ciupload
           case "${BUILD_VARIANT}" in
-            standard) bash scripts/variant_build.sh --hylink --etcd ;;
-            shca) bash scripts/variant_build.sh --shca --hylink --etcd ;;
+            standard) bash scripts/variant_build.sh --hip --etcd ;;
+            shca) bash scripts/variant_build.sh --shca --hip --etcd ;;
             *) echo "Unknown build variant: ${BUILD_VARIANT}" >&2; exit 1 ;;
           esac
 
