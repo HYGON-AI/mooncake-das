@@ -564,7 +564,11 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
 #ifdef USE_HIP
-        if (!multi_transports_->getTransport("hylink")) {
+        bool install_hip = !multi_transports_->getTransport("hylink");
+#ifdef ENABLE_MULTI_PROTOCOL
+        install_hip = install_hip && !options.disable_hip;
+#endif
+        if (install_hip) {
             Transport* hip_transport =
                 multi_transports_->installTransport("hip", nullptr);
             if (!hip_transport) {

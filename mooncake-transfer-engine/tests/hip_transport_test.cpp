@@ -43,6 +43,21 @@ void* allocOnDevice(size_t size, int device) {
 }
 }  // namespace
 
+#ifdef ENABLE_MULTI_PROTOCOL
+TEST(HipTransportTest, DisabledHipSkipsAutoInstallation) {
+    TransferEngineOptions options;
+    options.disable_hip = true;
+    TransferEngine engine(true);
+    const int rc =
+        engine.init(P2PHANDSHAKE, "127.0.0.1", "", 12345, "", "", options);
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(engine.getTransport("hip"), nullptr);
+    auto desc = engine.getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(desc->protocol.find("hip"), std::string::npos);
+}
+#endif
+
 TEST(HipTransportTest, RestoresActiveDeviceAfterTransfer) {
     int device_count = 0;
     ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);

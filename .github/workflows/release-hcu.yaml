@@ -6,21 +6,16 @@ name: Release HCU
 on:
   push:
     branches:
-      - v0.3.14_dev
+      - v0.3.14
   workflow_dispatch:
 
 jobs:
   publish:
     name: Publish ${{ matrix.build_variant }} wheel (dtk${{ matrix.dtk.version }}-py${{ matrix.dtk.py }})
-    runs-on: [self-hosted, Linux, X64, bw1100]
+    # K8s 编译池 (hygon-build)，不占卡；/opt/hyhal 由 job 模板只读挂载
+    runs-on: hygon-build
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk.version }}-ubuntu22.04-py${{ matrix.dtk.py }}
-      options: >-
-        --volume /opt/hyhal:/opt/hyhal:ro
-        --device /dev/kfd:/dev/kfd
-        --device /dev/dri:/dev/dri
-        --cap-add=SYS_PTRACE
-        --privileged
     permissions:
       contents: read
       checks: read
@@ -71,8 +66,8 @@ jobs:
           source /opt/dtk/env.sh
           pip install patchelf==0.14.5
           case "${BUILD_VARIANT}" in
-            standard) bash scripts/variant_build.sh --hylink --etcd ;;
-            shca) bash scripts/variant_build.sh --shca --hylink --etcd ;;
+            standard) bash scripts/variant_build.sh --hip --etcd ;;
+            shca) bash scripts/variant_build.sh --shca --hip --etcd ;;
             *) echo "Unknown build variant: ${BUILD_VARIANT}" >&2; exit 1 ;;
           esac
           pip install ciupload
