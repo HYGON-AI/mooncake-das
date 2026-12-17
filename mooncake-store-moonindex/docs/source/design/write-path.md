@@ -135,6 +135,8 @@ IndexStore 对下封装 TiKV 与 FoundationDB（FDB）的 ACID 事务能力，�
 
 1. **对读路径的契约**：
    - Get / Exist 读取 `obj:{key}` 时，仅当 `state == PUBLISHED` 且对应 `bucket_state:{bucket_id}.state ∈ {ACTIVE, SEALING, SEALED}` 才允许返回命中；
+   - 仅 Get 命中时按桶聚合最近访问时间并定期取最大值写回。
+     Exist 命中不更新 `bucket_atime`。
    - Get 需携带 `crc32c` 返回给 Client，Client 从 DFS 读取后校验，若校验失败视为读失败/未命中（不向引擎返回损坏数据）。
 2. **对 GC 路径的契约**：
    - 常规 LRU 淘汰中，GC 仅允许对 `state == SEALED` 的桶发起退役（`SEALED -> RETIRING`），绝不退役 `CREATING` / `PRECREATED` / `ACTIVE` / `SEALING` 桶（孤儿桶需先经由 §7.4 状态跃迁收敛）；唯一例外是物理文件异常丢失紧急退役：当读路径触发缺失桶上报且 Server 在健康挂载点复核确认 `stat == ENOENT` 时，允许将 `ACTIVE`/`SEALING`/`SEALED` 桶直接置为 `RETIRING`（立即通过 I8 围栏原 Owner Lane 切桶并交由 GC 清理残留索引与预留，仍严禁触碰 `CREATING`/`PRECREATED` 桶，详见 [read-path.md](read-path.md) §5.3）；
@@ -692,10 +694,19 @@ flowchart TD
 
 结合 [设计基线](baseline.md)（500 节点、4,000 Client、≤ 20 Server，正常运行时写 RPC 平均延迟上限 **≤ 100 ms**，写 RPC 延迟与 Client 异步写文件耗时分开统计），监控需独立采集以下指标：
 
-- **前台与预留**：`moonindex_reserve_latency_us`（均值 / P50 / P99）、`moonindex_reserve_keys_total{outcome=reserved|already_exists|in_flight|content_conflict|truncated|failed}`、`moonindex_reserve_sub_batches_per_req`、`moonindex_reserve_prefix_truncations_total{reason}`。
+- **前台与预留**：`moonindex_reserve_latency_us`（均值 / P50 / P99 / P99.9）、
+  `moonindex_reserve_keys_total`（按 `outcome` 区分 `reserved`、
+  `already_exists`、`in_flight`、`content_conflict`、`truncated`、`failed`）、
+  `moonindex_reserve_sub_batches_per_req`、
+  `moonindex_reserve_prefix_truncations_total{reason}`。
 - **桶池与切桶**：`moonindex_bucket_rollover_total`、`moonindex_bucket_pool_ready_count`、`moonindex_bucket_pool_exhausted_total`、`moonindex_bucket_pool_wait_latency_us`、`moonindex_bucket_seal_duration_ms`。
 - **DB 异常与熔断**：`moonindex_index_tx_latency_us{op=reserve|commit|abort|seal}`、`moonindex_index_tx_unknown_total`、`moonindex_index_hole_bytes_total`（因超时跳过产生的空洞字节）、`moonindex_write_circuit_breaker_open_total`。
-- **Client 异步写与发布**：`moonindex_client_staging_wait_us`、`moonindex_client_dfs_write_latency_us`、`moonindex_client_merged_runs_per_sub_batch`、`moonindex_commit_latency_us`、`moonindex_commit_total{status}`、`moonindex_abort_total{reason}`、`moonindex_reservation_expired_total`。
+- **Client 异步写与发布**：`moonindex_client_staging_wait_us`、
+  `moonindex_client_dfs_write_latency_us`、
+  `moonindex_client_merged_runs_per_sub_batch`、
+  `moonindex_commit_latency_us`（均值 / P99 / P99.9）、
+  `moonindex_commit_total{status}`、`moonindex_abort_total{reason}`、
+  `moonindex_reservation_expired_total`。
 
 ### 8.3 故障注入与验证矩阵
 
@@ -710,4 +721,7 @@ flowchart TD
 7. **僵尸 Server 脑裂围栏（I8）**：模拟 Server A 与 etcd 断连致 GC Leader 将其激活桶置为 `SEALING`，恢复其 DB 通路后发起 Reserve，验证 100% 被事务拦截。
 8. **热点同 key 并发去重（I4）**：多 Client 并发向不同 Server 写入完全相同的 prefix key 列表，验证仅 1 份数据写入并发布，其余在 Reserve 阶段命中 `IN_FLIGHT` 或 `ALREADY_EXISTS`；同 key 不同长度返回 `FAILED_CONTENT_CONFLICT`。
 9. **Client 崩溃与租约兜底**：在 Reserve 后强杀 Client，验证租约到期 + `clock_skew_grace_ms` 后，其他 Client 可重新写入同 key，A 迟到的 Commit 被拒绝且旧 I/O 绝不覆盖新数据，所在旧桶成功从 `SEALING` 跃迁为 `SEALED`。
-10. **基线性能验收（对齐 [baseline.md](baseline.md)）**：模拟多 Client 并发读写负载，分别验证 `BeginBatchPut` / `CommitBatchPut` 写 RPC 平均延迟 ≤ 100 ms（与异步写文件耗时分开统计），并单独记录 Server 故障/切主期间的延迟与超时率。
+10. **[基线性能验收](baseline.md)**。模拟多 Client 并发读写，分别验证
+    `BeginBatchPut` 和 `CommitBatchPut` 的平均延迟 ≤ 100 ms，
+    重点检查各方法的 P99 和 P99.9。Client 异步写文件耗时另计。
+    单独报告故障和切主期间的均值、P99、P99.9、样本量和超时率。
