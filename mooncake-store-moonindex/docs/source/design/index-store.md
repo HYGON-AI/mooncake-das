@@ -1,9 +1,10 @@
 # MoonIndex 数据库表与事务设计
 
 每个 MoonIndex 集群使用一个事务数据库集群，部署时选择 TiKV TxnKV 或
-FoundationDB（FDB）。所有 Server 共享三张逻辑表。Begin 在同一事务内写入
-正向占位和反向成员，Commit 成功后对象才可读。**占位有效期统一为 30 秒。**
-超时后，下次 Put 可以分配新位置覆盖占位。无人重写的记录随整桶清理回收。
+FoundationDB（FDB）。所有 Server 共享三张逻辑表。每个 Begin 或 Commit
+只路由一次。Server 进程内的 `IndexStore` 按桶边界、对象数和字节预算切分
+数据库事务，同一请求内串行执行。每笔 Begin 事务同时写正向占位和反向成员。
+对象在对应发布事务成功后可读。**占位满 30 秒即可惰性覆盖。**
 
 | 逻辑表 | 业务 Key | Value | 主要访问 |
 | --- | --- | --- | --- |
@@ -13,9 +14,9 @@ FoundationDB（FDB）。所有 Server 共享三张逻辑表。Begin 在同一事
 
 ![三张表如何处理同一个对象的超时重写](image/moonindex-index-layout.svg)
 
-图 1　两个 Server 都分配了本地 1 号桶。A 超时后在代际 10087 的桶中重新发布，
-B 仍指向代际 10086 的桶。GC 清理旧桶时分别核对代际和桶号，保留 A，
-删除 B。仅检查桶号会误删 A。
+图 1　U1 和 U2 代表两个不同的完整 UUID，两者的本地桶号都是 1。
+A 超时后在 U2 的桶中重新发布，B 仍指向 U1 的桶。
+GC 清理 U1 的桶时保留 A，删除 B。仅检查桶号会误删 A。
 
 ## 1. 数据库适配层
 
@@ -60,12 +61,13 @@ GC 清理完成后插入新成员。
 
 | KV 字段 | 编码 | 来源 |
 | --- | --- | --- |
-| `server_epoch` | uint64，8 B | 创建桶的 Server 注册键的 CreateRevision |
+| `server_epoch` | UUID v4，16 B | 创建桶的 Server 本次启动并成功注册的 UUID |
 | `bucket_id` | uint32，4 B | 该次注册内由各 Lane 和预建线程共享的本地自增序号 |
 
-`bucket_id` 只表示本地桶号（原称 `bucket_seq`）。不同注册代际可以使用
-相同桶号。三张表都将两个字段分别编码、分别解码，不将代际打包进桶号。
-数值字段采用大端序。适配层按表中列出的字段顺序编码物理 Key。
+三张表分别保存 `server_epoch` 和 `bucket_id`，允许不同 UUID 使用相同桶号。
+适配层按表列顺序编码，整数字段使用大端序，UUID 按规范文本从左至右解码为
+16 字节，比较时逐字节比较。UUID 只标识身份，不能按大小推断启动先后。
+下文 RPC 中 `ServerEpoch` 表示 `std::array<uint8_t, 16>`。
 
 [路由层](routing.md)用 IP:Port 定位当前服务。Begin、Get 和 Commit
 使用原分配桶的 `server_epoch`，与处理请求的 Server 当前代际无关。
@@ -74,26 +76,28 @@ GC 清理完成后插入新成员。
 
 MoonIndex 复用 `DistributedFSDescriptor`。Begin 分配结果和 Get 命中结果
 按相同规则填充副本字段。**`file_path` 只填创建桶的 `server_epoch`
-的十进制字符串，`shard_idx` 只填本地桶号。** 响应不携带文件名或挂载目录。
+的 UUID 文本，`shard_idx` 只填本地桶号。** 响应不携带文件名或挂载目录。
 
 | 数据库字段 | 副本字段 | 示例 |
 | --- | --- | --- |
-| `server_epoch` | `file_path` | `10086` → `"10086"` |
+| `server_epoch` | `file_path` | `"550e8400-e29b-41d4-a716-446655440000"` |
 | `bucket_id` | `shard_idx` | `1` → `1` |
 | `offset` | `offset` | `1048576` |
 | `object_size` | `object_size` | `4096` |
 
 现有 `shard_idx` 为有符号 32 位，限制桶号为 `1..INT32_MAX`，
-耗尽时停止取号，禁止截断或回绕。Client 只在 MoonIndex 模式下将
-`file_path` 解析为无符号十进制代际，拒绝空值、非数字及越界值。
+耗尽时停止取号，禁止截断或回绕。MoonIndex 统一使用小写、带连字符的
+36 字符 UUID v4 文本（8-4-4-4-12）。Client 校验格式、版本和变体，
+拒绝非规范输入。提交和缺失桶上报将文本解析为 16 字节。
 
 Client 打开文件时，按本地配置的 DFS 根目录和以下规则构造路径。
 预创建、缺失桶复核和 GC 删除文件使用同一命名规则。所有桶位于同一目录。
 
 ```text
-副本字段     file_path = "10086"    shard_idx = 1
-本地文件名   bucket_{server_epoch}_{bucket_id:06d}.data
-实际路径     /mnt/parastor/moonindex/bucket_10086_000001.data
+file_path = "550e8400-e29b-41d4-a716-446655440000"
+shard_idx = 1
+文件名模板   bucket_{server_epoch}_{bucket_id:06d}.data
+实际文件名   bucket_550e8400-e29b-41d4-a716-446655440000_000001.data
 ```
 
 FD 缓存、I/O 合并和副本比较都要同时核对两个字段。仅 `file_path` 相同
@@ -101,10 +105,13 @@ FD 缓存、I/O 合并和副本比较都要同时核对两个字段。仅 `file_
 缺失桶上报分别携带代际和桶号。现有 `DfsReplicaData` 转换会丢弃
 `file_path`，MoonIndex 路径须保留此字段。传统 DFS 模式沿用原有语义。
 
-**分配身份不可复用。** 桶文件排他创建。重启使用新的注册代际和新桶，
-不恢复旧桶的尾指针。若 etcd 回档或集群重建，须先隔离旧写入者，
-确认新代际与历史文件不会冲突，无法确认时启用隔离的新数据目录。
-元数据库回档也不得让旧进程按回滚后的视图继续分配。
+**分配身份不可复用。** 新进程使用新 UUID，不恢复旧桶尾指针。
+etcd 的双键查重仅覆盖在线进程。DFS 排他创建遇到同名文件时保留原文件，
+禁止截断、覆盖或删除，停用该 UUID 并退出。发现新桶与历史数据库记录冲突
+也按身份冲突处理。仅[写入路径](write-path.md) §7.1 所述本 Lane
+同一次激活结果未知时允许核对原记录继续。
+etcd 或数据库回档时先暂停分配和孤儿清理，隔离旧进程并核对目录与索引。
+UUID 不能证明恢复的元数据完整。
 
 ## 3. 三张逻辑表
 
@@ -116,13 +123,13 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 | 字段 | 编码 | PENDING | COMMITTED |
 | --- | --- | --- | --- |
 | `state` | uint8 | 0，`PENDING`（写入中） | 1，`COMMITTED`（已发布） |
-| `server_epoch` | uint64 | 创建桶的注册代际 | 保留原值 |
+| `server_epoch` | UUID v4，16 B | 创建桶的注册代际 | 保留原值 |
 | `bucket_id` | uint32 | 本地桶号 | 保留原值 |
 | `offset` | uint64 | 桶内字节偏移 | 同一偏移 |
 | `object_size` | uint64 | 原始长度，字节 | 同一长度 |
 | `put_start_time_ms` | uint64 | 占位开始时间，毫秒 | 省略 |
 | `crc32c` | uint32 | 省略 | 原始数据的 CRC-32C |
-| **Value 长度** | | **37 B** | **33 B** |
+| **Value 长度** | | **45 B** | **41 B** |
 
 `aligned_size` 根据集群固定对齐粒度向上取整，检查溢出和桶边界。
 `file_path`、Lane、访问时间均不逐 key 持久化；`ObjectIndex` 仅包含
@@ -130,12 +137,19 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 无 `ABORTED` 状态。校验一次分配时逐项比较 `server_epoch`、`bucket_id` 和
 `offset`，无需另存 `generation`。位置校验防止旧请求误发布，不能替代调用方身份认证。
 
-**30 秒统一超时与惰性覆盖。** Begin 使用服务端时间记录
-`put_start_time_ms = now_ms`，统一采用 **30 秒**占位期限（对齐代码库
-`DEFAULT_PUT_START_DISCARD_TIMEOUT = 30`）：超过 30 秒即使未被接管也拒绝
-旧 Commit；超过 `30 秒 + 时钟偏差` 后，下一次 Put 可在事务内分配新物理位置
-并惰性覆盖旧 `PENDING`（无法确认到期时暂不接管）。没有后续 Put 时由整桶
-GC 清理。不创建预留明细表、过期索引或定时删除任务。
+**占位期限。** RPC 和数据库的绝对时间统一使用 `uint64` Unix 毫秒时间戳。
+每笔 Begin 事务记录 `put_start_time_ms`。Server 在每笔事务内以当前时间
+复核，对同一位置使用以下互斥条件。
+
+| 占位年龄 | 原位置的 Commit | 新 Begin |
+| --- | --- | --- |
+| 不足 30,000 ms | 其他条件也满足时发布 | 占位仍在就跳过，不查原桶 |
+| 达到或超过 30,000 ms | 跳过，按成功处理 | 可分配新位置并覆盖旧占位 |
+
+先比较时间戳再做无符号减法。若 `now_ms < put_start_time_ms`，记录时钟异常，
+本次不据此接管，跳过时间无法确认的发布项。占位覆盖不额外等待时钟偏差。
+并发请求依靠同一正向记录的事务冲突检测和位置复核保护新分配。
+GC 的封桶保护期独立计算。无人重写的旧记录随整桶 GC 清理。
 
 ### 3.2 BucketMember 桶反向表
 
@@ -144,7 +158,7 @@ GC 清理。不创建预留明细表、过期索引或定时删除任务。
 
 | Key 字段 | 编码 | 含义 |
 | --- | --- | --- |
-| `server_epoch` | uint64，8 B | 创建桶的注册代际 |
+| `server_epoch` | UUID v4，16 B | 创建桶的注册代际 |
 | `bucket_id` | uint32，4 B | 本地桶号 |
 | `object_key` | bytes，变长 | 完整 `ObjectKey` 字节串 |
 
@@ -153,15 +167,15 @@ GC 清理。不创建预留明细表、过期索引或定时删除任务。
 重复项不写入。
 
 在 **Begin** 事务中与正向占位一起写入，保证 Client 崩溃时仍可找到 `PENDING`。
-`CommitBatchPut(COMMIT / ABORT)` 均不写反向表。反向表记录曾分配到该桶的
+`CommitBatchPut` 中两种动作均不写反向表。反向表记录曾分配到该桶的
 历史成员，同一 key 跨桶超时重写后会分别出现在多个桶的反向表中，不能据此
 判断对象当前是否命中。
 
 由于 Value 为空，反向表不再受后端单 Value 上限（如 FDB 100,000 B）约束，
 仅受单 Key 上限（[FDB 限制](https://apple.github.io/foundationdb/known-limitations.html)
-单个物理 Key 最多 10,000 B，适配器需计入前缀及 12 B 桶标识开销）与单事务
+单个物理 Key 最多 10,000 B，适配器需计入前缀及 20 B 桶标识开销）与单事务
 对象数/总字节预算约束（沿用最多 256 个对象、事务预算 256 KiB 的初始设置）。
-预计超事务预算前先拆子批；单个对象触发单 Key 上限时返回 `INVALID_PARAMS`，
+Server 在下一项将超出预算时先提交本次事务；单个对象触发单 Key 上限时返回 `INVALID_PARAMS`，
 不能截断 key。
 
 ### 3.3 BucketState 桶状态表
@@ -170,7 +184,7 @@ GC 清理。不创建预留明细表、过期索引或定时删除任务。
 
 | Key 字段 | 编码 | 含义 |
 | --- | --- | --- |
-| `server_epoch` | uint64 | 创建桶的注册代际 |
+| `server_epoch` | UUID v4，16 B | 创建桶的注册代际 |
 | `bucket_id` | uint32 | 本地桶号 |
 
 | Value 字段 | 编码 | 语义 |
@@ -180,7 +194,7 @@ GC 清理。不创建预留明细表、过期索引或定时删除任务。
 | `state_changed_ms` | uint64 | 进入当前状态的时间，热度刷新时保持不变 |
 | `allocated_bytes` | uint64 | 封桶时固化的已分配字节数（用于低利用率淘汰；`ACTIVE` 初值 0，未知时记 `UINT64_MAX`） |
 
-Key（12 B）和 Value（25 B）合计 37 B。桶容量和对齐粒度为集群固定配置，
+Key（20 B）和 Value（25 B）合计 45 B。桶容量和对齐粒度为集群固定配置，
 所有读写方须一致。Lane 只在内存维护尾指针，不随每次 Begin 更新 `allocated_bytes`；
 正常切桶或优雅下线置 `SEALED` 时将内存尾指针一次性固化写入 `allocated_bytes`，
 宕机孤儿 `ACTIVE` 桶被 GC 接管置 `SEALED` 时按 `stat().st_blocks * 512` 估算
@@ -200,75 +214,78 @@ Key（12 B）和 Value（25 B）合计 37 B。桶容量和对齐粒度为集群�
 
 ## 4. 请求与事务边界
 
-### 4.1 Begin 按子批占位
+### 4.1 Begin 整批接收，按事务占位
 
-Lane 先按输入顺序去重，结合内存尾指针规划不重叠区间。
-按下表逐 key 判定，在每个子批的写事务内复核。仅当目标桶仍为本次注册
-持有的 ACTIVE 桶时，才能同时为本次实际分配的每个 key 写入正向占位和
-对应的逐 key 反向记录 `BucketMember(server_epoch, bucket_id, object_key) = ""`。
+Lane 按输入顺序去重，结合内存尾指针规划不重叠区间。Server 的 IndexStore
+将分配计划切成一笔或多笔事务，上一笔明确提交后才继续下一笔。
+事务切分对 Client 透明，Server 汇总已确认的位置，一次性返回。
+每笔事务前检查[本地租约](routing.md)，事务内按下表逐 key 复核。
+仅在目标桶为本次注册持有的 ACTIVE 桶时写入正向占位和逐 key 反向记录
+`BucketMember(server_epoch, bucket_id, object_key) = ""`。
 
-| 正向记录及所在桶 | Begin 结果 |
-| --- | --- |
-| 缺失，或原桶已确认退役 | 分配新位置，写 `PENDING`（记录 `put_start_time_ms = now_ms`），返回 `OK` |
-| `PENDING` 且未过 30 秒 + 时钟偏差 | 返回 `REPLICA_IS_NOT_READY`，跳过该 key |
-| `PENDING` 已过 30 秒 + 时钟偏差 | 分配新位置，覆盖旧占位，返回 `OK` |
-| `COMMITTED` 且原桶可读（`ACTIVE` / `SEALED`） | 直接返回 `OBJECT_ALREADY_EXISTS`，保留原位置（同 key 同内容及长度由上层保证） |
-| 数据库查询失败 | 返回错误，不能当作 key 不存在 |
+| 正向记录 | Begin 排重时是否查询原桶 | Begin 结果 |
+| --- | --- | --- |
+| 缺失 | 否 | 分配新位置，写入 PENDING，返回 `OK` |
+| PENDING 未满 30 秒 | 否 | 返回 `REPLICA_IS_NOT_READY`，跳过该 key |
+| PENDING 已满 30 秒 | 否 | 分配新位置并覆盖旧占位，返回 `OK` |
+| COMMITTED | 是，原桶为 ACTIVE 或 SEALED | 保留原位置，返回 `OBJECT_ALREADY_EXISTS` |
+| COMMITTED | 是，原桶为 CLEANING 或确认不存在 | 分配新位置，写入 PENDING，返回 `OK` |
 
-例如输入 A、B、C 时，B 已存在。若 A、C 能放进同一子批，
+原桶退役不会缩短现存 PENDING 的期限。若 GC 或 ABORT 已删除占位，
+下一次 Begin 按缺失处理。上述规则仅用于排重，分配目标桶仍须通过
+ACTIVE 校验。任一必要查询失败都返回错误，不能视为记录缺失。
+
+例如输入 A、B、C 时，B 已存在。若 A、C 能放进同一事务，
 它们在桶内相邻，反向记录只含 A、C。三项全部跳过时无需推进尾指针。
-只有明确提交成功才向 Client 发放位置。若多个 Server 抢占同一 key，
+仅当事务明确提交成功且发放前租约仍有效，才向 Client 返回位置。若多个 Server 抢占同一 key，
 失败方重读后只能跳过仍有效的占位，不能直接沿用旧计划。
 
 | 事务结果 | Lane 的处理 |
 | --- | --- |
-| 成功 | 推进内存尾指针，返回位置、长度和开始时间 |
+| 成功 | 推进内存尾指针，租约有效时返回位置、长度和占位开始时间。失租时不发放位置 |
 | 明确回滚 | 不发放位置，允许重读后重新规划 |
 | 结果未知 | 跳过整个不确定区间，不回退、不发放，潜在占位按 30 秒规则处理 |
 
-以上事务不包含任何 DFS I/O。文件写入失败、主动放弃或占位超时都
-不会复用原空间。当本地暂存或 DFS 写盘失败时，Client 可通过
-`CommitBatchPut` 的 `ABORT` 分支按原始 key 和 `(server_epoch, bucket_id, offset)`
-条件删除匹配的 `PENDING`（绝不删除 `COMMITTED` 或其他新分配，无 `ABORTED`
-状态）；反向记录留待整桶回收。
+事务不包含 DFS I/O。写盘失败、放弃或超时的区间都不复用。
+反向成员保留到整桶 GC，正向占位按下一节的条件发布或删除。
 
-### 4.2 任意 Server 处理 Commit（含 ABORT 分支）
+### 4.2 整批 Commit 的逐项判定
 
-Client 写完并确认跨客户端可见后，带回原分配的完整位置、key、长度和
-CRC，通过 `CommitBatchPut(COMMIT)` 发布；若本地暂存或写盘失败，可通过
-`CommitBatchPut(ABORT)` 触发条件删除。接收方在同一事务内处理整个子批，
-**两条分支均不读写 `BucketMember`**。
+Client 将写盘结果和每个对象的原分配位置放入一次 `CommitBatchPut`。
+同一个请求可以涉及多个桶。每个对象的动作独立，成功写盘且满足可见性条件
+的项使用 COMMIT，确定放弃的项使用 ABORT。
 
-- **`COMMIT` 分支**：
-  1. Client 从原分配的 `file_path` 取得 `server_epoch`，从 `shard_idx`
-     取得 `bucket_id`，分别随 `CommitBatchPut(COMMIT)` 发送（不读取
-     `BucketMember`）。接收方读取并锁定复核 `BucketState(server_epoch, bucket_id)`，
-     确认桶处于 `ACTIVE` 或 `SEALED`。
-  2. 批读 `ObjectIndex(keys)`，逐项核对 `PENDING` 的代际、桶号、偏移、
-     长度及期限。仅在 `now_ms - put_start_time_ms < 30000` 时可发布；超过
-     30 秒即使未被接管也拒绝提交。缺失、超时或位置不符都不能覆盖现有记录。
-     其他可读位置已有有效 `COMMITTED` 时保留原记录，同一事务中发布其余匹配
-     项。遇到其他分配的 `PENDING`、缺失、超时或位置不符时，整个子批不发布。
-  3. 对匹配项一次性将 `PENDING` 改为 `COMMITTED`，用 CRC 替换 `put_start_time_ms`。
-     同代际、桶号、偏移、长度和 CRC 完全一致的已发布项视为幂等成功。结果未知
-     或 RPC 超时时，Client 不换 Server 重试，不重新分配，也不凭一次超时发起
-     `ABORT` 撤销可能已发布的数据；若事务未落库，原占位在 30 秒后到期并随整桶 GC 清理。
-- **`ABORT` 分支**：
-  1. 接收方按请求携带的 `server_epoch` 和 `bucket_id`，事务内批读 `ObjectIndex`，
-     **仅对 `state == PENDING && server_epoch == req.server_epoch && bucket_id == req.bucket_id && offset == item.offset`
-     的记录执行条件删除**（不写 `ABORTED` 状态，绝不删除 `COMMITTED` 或已接管
-     的新 `PENDING`），不删除 `BucketMember`。
+接收 Server 交给 IndexStore 按桶边界和事务预算串行处理。每笔事务读改写
+相应的正向记录，对待发布的项锁定复核桶状态或采用等效冲突保护。两种动作
+均不读写 `BucketMember`。下表中的位置指 UUID、桶号和偏移，按 key 查找。
 
-**同一个桶内的迟到提交。** 本例中 `server_epoch = 10086`、
+| 动作与事务内检查结果 | 对该 key 的处理 |
+| --- | --- |
+| COMMIT，桶为 ACTIVE 或 SEALED，当前为 PENDING，位置和长度匹配，未满 30 秒 | 改为 COMMITTED，用 CRC 替换占位时间 |
+| COMMIT，已发布且位置、长度和 CRC 一致 | 幂等成功，不重复写 |
+| COMMIT，已有其他已发布记录、已超时、缺失或位置不匹配 | 跳过并保留现状，绝不改写新分配 |
+| COMMIT，原桶为 CLEANING 或已确认不存在 | 跳过，将 UUID 和桶号加入去重后的退役桶列表 |
+| ABORT，仍为 PENDING 且位置匹配 | 条件删除该正向记录 |
+| ABORT，其他情况 | 跳过，不删除已发布项或已被接管的新占位 |
+
+所有业务条件不匹配都按成功处理，包括同一位置已发布但 CRC 不同的情况。
+发生校验值冲突时保留原记录并告警。跳过不影响同一事务或后续事务中的其他项。
+全部处理完成返回 `OK`，即使没有任何新发布的 key。发布是否可读由查询流程判断。
+
+例如 A、B、C 中 B 已有有效副本，A、C 仍符合条件，则发布 A、C 并保留 B。
+若数据库查询失败、事务失败或结果未知，不能当作条件不匹配。停止后续事务，
+返回系统错误，保留已完成事务。Client 不重试，也不对结果未知的项补发 ABORT。
+
+**同一个桶内的迟到提交。** 本例中 `server_epoch` 为图 1 的 U1，
 `bucket_id = 7` 始终不变。时间为服务端统一时间，偏移单位为字节。
 
 | 时间 | 事件 | 正向表 A |
 | --- | --- | --- |
 | 10:00:00 | 第一次 Begin（`put_start_time_ms = 10:00:00`） | PENDING，偏移 0 |
-| 10:00:30 | 满 30 秒到期，旧 Commit 不可再提交 | 旧行仍在，读取未命中 |
-| 10:00:35 | 超过 30 秒 + 时钟偏差，第二次 Begin 覆盖 | PENDING，偏移 1048576 |
-| 10:00:36 | 旧 Commit 到达，超时且偏移不符 | 拒绝，保持第二次占位 |
-| 10:00:37 | 第二次 Commit 成功 | COMMITTED，偏移 1048576 |
+| 10:00:29.999 | 占位未满 30 秒，新 Begin 跳过 | PENDING，偏移 0 |
+| 10:00:30.000 | 恰好满 30 秒，第二次 Begin 覆盖 | PENDING，偏移 1048576 |
+| 10:00:31 | 旧 Commit 到达，偏移不符 | 跳过并返回 OK，保持第二次占位 |
+| 10:00:32 | 第二次 Commit 发布 | COMMITTED，偏移 1048576 |
 
 ### 4.3 Get、Exist 与热度
 
@@ -284,7 +301,10 @@ CRC，通过 `CommitBatchPut(COMMIT)` 发布；若本地暂存或写盘失败，
 
 ### 4.4 按桶数触发 GC
 
-1. 定期扫描桶状态表。优先执行**低利用率桶淘汰**（独立于高水位，每轮限速，
+1. GC Leader 每轮先扫完 `BucketState`，再线性一致读取 etcd `epochs/`。
+   对离线 UUID 的 ACTIVE 桶，在事务中重查状态后封存，已确认文件缺失的桶直接退役。无法确认 UUID
+   集合时跳过孤儿处理。封存后仍受提交保护期约束。
+   优先执行**低利用率桶淘汰**（独立于高水位，每轮限速，
    筛选已过提交保护期且 `allocated_bytes != UINT64_MAX` 且
    `allocated_bytes / bucket_capacity < 5%` 的 `SEALED` 桶）；随后仅当
    `ACTIVE 桶数 + SEALED 桶数 > 高水位桶数` 时触发常规 LRU 淘汰。
@@ -293,7 +313,7 @@ CRC，通过 `CommitBatchPut(COMMIT)` 发布；若本地暂存或写盘失败，
 2. 仅对已过提交保护期的 SEALED 桶按 `last_access_ms` 从早到晚排序。
    封桶阻止新的 Begin。按统一 30 秒占位期限，从封桶起至少等待 30 秒并
    留出时钟偏差保护，再做低利用率或常规淘汰。若候选不足，继续等待，不能淘汰 ACTIVE。
-3. 条件更新为 CLEANING，记录状态变更时间。从此拒绝新读取和提交，并以此
+3. 条件更新为 CLEANING，记录状态变更时间。新读取未命中，迟到发布项跳过，并以此
    时间启动 30 秒读保护延迟计时。GC Leader 无需干等宽限期，当轮直接通过
    Server 间定向 RPC 将回收任务均匀分发给集群内所有健康 `READY` Server
    并行执行。
@@ -324,17 +344,18 @@ P99、P99.9、超时率，以及数据库带宽、IOPS 和事务重试次数。
 | --- | --- |
 | 同 key 跨 Server 并发 Begin | 同一有效期只有一份授权，回滚方不发放区间 |
 | 30 秒边界、同桶重新分配 | 旧 Commit 和 ABORT 都不能改变新位置 |
+| 跨桶整批提交 | 一次 RPC，Server 串行执行事务，失效项跳过不影响其他项 |
 | 切桶并发 Begin、Commit 与异常退役 | 拒绝旧桶新增分配，允许正常迟到发布，清理后无新增成员 |
 | 热度刷新与退役并发 | 旧刷新不能撤销退役或复活桶 |
 | GC 中断、旧 key 在新桶重填 | 故障后继续清理，保留新桶中的对象 |
-| 相同桶号、不同代际 | `file_path` 分别为 `"10086"` 和 `"10087"`，不共用 FD |
+| 相同桶号、不同代际 | `file_path` 分别为 U1 和 U2 的完整 UUID 文本，不共用 FD |
 | 相同代际、不同桶号 | `file_path` 相同，按 `shard_idx` 区分文件、上报和热度 |
 | 百亿级容量与持续回填 | 计入变长 key、过期占位和历史反向成员，实测放大与回收速度 |
 
 以容量估算为例。假设完整 key 固定为 64 B，没有未清理的旧分配。
-单个已发布对象的正向记录为 `64 + 33 = 97 B`，逐 key 空值反向记录为
-`12 + 64 = 76 B`（`12 B` 桶标识 + `key_len`，Value 为 `0 B`）。
-百亿对象的两类索引合计约为 **1.73 TB**（十进制单份逻辑量），另加每桶 37 B。
+单个已发布对象的正向记录为 `64 + 41 = 105 B`，逐 key 空值反向记录为
+`16 + 4 + 64 = 84 B`，两者合计 189 B。百亿对象的两类索引合计约为
+**1.89 TB**（十进制单份逻辑量），另加每桶 45 B。
 磁盘预算还要计算适配层编码、副本、历史版本、日志和后台压缩峰值。
 
 实现前需验证各后端的桶状态事务保护、跨节点时钟误差上界、在途文件

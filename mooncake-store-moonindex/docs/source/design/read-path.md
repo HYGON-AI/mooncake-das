@@ -103,9 +103,9 @@ Server Read Pool 在同一只读快照中读取 `ObjectIndex` 与 `BucketState`�
 
 | RPC 方法 | 调用时机 | 路由方式（`ServerRouter`） | 客户端故障处理策略 |
 | --- | --- | --- | --- |
-| `BatchGetMeta` | `Get` / `BatchGet` / `BatchQuery` / `BatchQueryReadOnly` | 从健康 `READY` 候选中**均匀随机**选 1 台 Server，整批直发 | **绝不重试**（固定单次尝试）；遇连接故障、`UNAVAILABLE_IN_CURRENT_STATUS`（队列满或非 `READY`）、`INTERNAL_ERROR` 或超时直接返回失败；连接故障或非 `READY` 同步触发 `ConnectionManager` 本地临时排除该实例，供后续请求规避 |
-| `BatchExist` | `IsExist` / `BatchIsExist` / `BatchIsExistByReplicaType` | 同上，均匀随机选 1 台健康 `READY` Server，整批直发 | 同上，**绝不重试** |
-| `ReportMissingBuckets` | Client 在读保护期内直读 DFS 遇 `ENOENT` 时异步触发 | 后台队列按代际和桶号去重限流，随机选 1 台健康 `READY` Server 异步发送 | **Best-Effort，不重试**（不阻塞前台，单次异步发送，失败仅打点告警） |
+| `BatchGetMeta` | `Get` / `BatchGet` / `BatchQuery` / `BatchQueryReadOnly` | 从本地 `READY` 候选中整批随机选路 | **绝不重试**（固定单次尝试）；遇连接故障、`UNAVAILABLE_IN_CURRENT_STATUS`（队列满或非 `READY`）、`INTERNAL_ERROR` 或超时直接返回失败；连接故障或非 `READY` 同步触发 `ConnectionManager` 本地临时排除该实例，供后续请求规避 |
+| `BatchExist` | `IsExist` / `BatchIsExist` / `BatchIsExistByReplicaType` | 同上，从本地 `READY` 候选中整批随机选路 | 同上，**绝不重试** |
+| `ReportMissingBuckets` | Client 在读保护期内直读 DFS 遇 `ENOENT` 时异步触发 | 后台队列按代际和桶号去重限流，随机选取候选实例 异步发送 | **Best-Effort，不重试**（不阻塞前台，单次异步发送，失败仅打点告警） |
 
 ### 4.2 RPC 接口定义
 
@@ -120,7 +120,7 @@ struct BatchGetMetaRequest {
 
 struct ReadObjectLocation {
     ErrorCode status;       // OK（COMMITTED 且桶 ACTIVE/SEALED）或 OBJECT_NOT_FOUND
-    std::string file_path;  // 仅返回代际字符串，如 "10086"
+    std::string file_path;  // 创建桶的 UUID v4 规范文本
     int32_t shard_idx;      // 本地桶号，1..INT32_MAX
     uint64_t offset;                  // 桶内对齐偏移
     uint64_t object_size;             // 原始有效字节数
@@ -130,8 +130,8 @@ struct ReadObjectLocation {
 
 struct BatchGetMetaResponse {
     ErrorCode status;                       // OK / INVALID_PARAMS / UNAVAILABLE_IN_CURRENT_STATUS / INTERNAL_ERROR
-    int64_t read_lease_deadline_ms;         // 服务端计算的读保护截止时间
-    int64_t read_protection_window_ms;      // 相对保护窗口时长（Client 结合本地 steady_clock 计算截止点，规避主客时钟偏差）
+    uint64_t read_lease_deadline_ms;     // 服务端 Unix 毫秒时间戳
+    uint64_t read_protection_window_ms;  // 相对时长，用于本地单调时钟计时
     std::vector<ReadObjectLocation> items;  // 与请求 keys 严格一一对应
 };
 ```
@@ -156,7 +156,7 @@ struct BatchExistResponse {
 
 ```cpp
 struct MissingBucketReport {
-    uint64_t server_epoch;
+    ServerEpoch server_epoch;  // 16 字节 UUID
     uint32_t bucket_id;
 };
 
@@ -221,9 +221,10 @@ sequenceDiagram
 
 ### 4.4 现有 Mooncake Client 对外接口兼容映射
 
-MoonIndex 副本的 `file_path` 只填创建桶的 `server_epoch` 十进制字符串，
-`shard_idx` 只填本地 `bucket_id`。例如 `file_path = "10086"`、
-`shard_idx = 1`，Client 打开时才生成 `bucket_10086_000001.data`。
+MoonIndex 副本的 `file_path` 只填创建桶的 UUID 文本，`shard_idx` 只填本地桶号。
+例如 `file_path = "550e8400-e29b-41d4-a716-446655440000"`、`shard_idx = 1`，
+Client 打开时才生成 `bucket_550e8400-e29b-41d4-a716-446655440000_000001.data`。
+即使创建者已下线，读路径也只根据数据库快照判断可读性，无需访问 etcd。
 缺失桶上报时分别传递解析后的代际和桶号，详见
 [数据库表与事务设计](index-store.md) §2.2。
 
@@ -250,11 +251,11 @@ sequenceDiagram
     participant DFS as ParaStor 桶文件
 
     Engine->>Client: BatchGet(keys, target_slices)
-    Note over Client: 记录 t_start，从 ServerRouter 均匀随机选 1 台健康 Server，整批直发
+    Note over Client: 记录 t_start，通过 ServerRouter 整批随机选路
     Client->>S1: BatchGetMeta(keys, rpc_timeout_ms)
 
     alt 正常路径（Server 健康）
-        Note over S1: RpcDispatcher 验 READY + Read Pool 队列入队，批内 key 去重
+        Note over S1: RpcDispatcher 验 READY 和本地租约 + Read Pool 队列入队，批内 key 去重
         S1->>DB: 同快照第 1 轮：按 256 key 分片并发批查 ObjectIndex
         DB-->>S1: 返回对象元数据
         S1->>DB: 同快照第 2 轮：批查去重后的 BucketState
@@ -306,7 +307,7 @@ flowchart TD
     EVICT --> CHK{"当前 steady_clock 仍在读保护窗口内？"}
     CHK -->|"否（已超读保护期，大概率正常 GC 淘汰）"| SKIP_C["不上报，仅记本地统计指标"]
     CHK -->|"是（保护期内异常缺失）"| DEDUP_C["Client 按代际和桶号冷却去重（30s）并入有界异步队列（满则丢弃）"]
-    DEDUP_C --> RPC["异步发送 ReportMissingBuckets(buckets[]) 至随机健康 Server"]
+    DEDUP_C --> RPC["异步发送 ReportMissingBuckets(buckets[]) 至随机选择的候选实例"]
 
     RPC --> DEDUP_S["Server 后台低优先级线程按代际和桶号单机冷却去重（10s）"]
     DEDUP_S --> MNT{"调用 CheckDfsMount 检查本机挂载健康？"}
@@ -326,7 +327,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    RPC["RPC I/O 线程（轻量校验 + 验本机 READY 状态）"] --> Q_READ["Read Pool 有界队列"]
+    RPC["RPC I/O 线程（轻量校验 + 验 READY 与本地租约）"] --> Q_READ["Read Pool 有界队列"]
     RPC --> Q_WRITE["Write Pool 队列（写路径独立隔离）"]
     RPC --> Q_ADMIN["低优先级后台队列（缺失桶复核）"]
 
@@ -346,7 +347,7 @@ flowchart LR
 
 采用简洁确定性的三道过载防线（不引入复杂服务端读熔断状态机）：
 1. **读写与后台物理隔离**：Read Pool、Write Pool 与后台任务（Heat Flusher / MissingBucketVerifier）拥有独立线程池、有界队列与 DB 并发配额。
-2. **入口准入与排队超期丢弃**：仅 `READY` 受理新请求；非 `READY` 或队列满立即返回 `UNAVAILABLE_IN_CURRENT_STATUS`；出队时剩余 `rpc_timeout_ms` 耗尽直接放弃访问 DB。
+2. **入口准入与排队超期丢弃**：入口和出队时检查注册租约安全截止点，仅租约有效的 `READY` 实例受理新请求；非 `READY` 或队列满立即返回 `UNAVAILABLE_IN_CURRENT_STATUS`；出队时剩余 `rpc_timeout_ms` 耗尽直接放弃访问 DB。
 3. **DB 读并发配额 + 单请求超时**：单次 DB 读受 `min(read_db_timeout_ms, remaining_rpc_budget)` 截断；当次 RPC 失败或超时由 Client 直接快速失败（不换 Server 重试），同时 `ConnectionManager` 本地临时排除故障/非 `READY` 实例，使后续请求自动绕过坏节点并彻底杜绝重试风暴。
 
 ---
@@ -364,15 +365,15 @@ flowchart LR
 | 分类 | # | 异常场景 | 检测手段 | 处理与恢复动作 | 最终状态与不变量保障 |
 | --- | --- | --- | --- | --- | --- |
 | **Client 路由与前台** | 1 | 非法入参（空批、空 key、超 `max_read_batch_keys`） | Client / Server 校验 | 立即返回 `INVALID_PARAMS`，不重试 | 防止异常大请求耗尽资源 |
-| | 2 | 本地路由快照未就绪或无健康 `READY` Server（`n == 0`） | `ServerRouter` 候选为空 | 立即返回 `DFS_SERVICE_UNAVAILABLE`（不阻塞等 etcd） | 保护前台延迟 |
-| | 3 | Client 轮询 etcd 失败 | `ServiceDiscovery` 30s 轮询 | 保留最近成功的成员快照，结合本地健康状态选路，下一轮再查 | 有健康候选时可继续读 |
+| | 2 | 本地路由快照未就绪或无可选 `READY` Server（`n == 0`） | `ServerRouter` 候选为空 | 立即返回 `DFS_SERVICE_UNAVAILABLE`（不阻塞等 etcd） | 保护前台延迟 |
+| | 3 | Client 轮询 etcd 失败 | `ServiceDiscovery` 30s 轮询 | 保留最近成功的成员快照，结合本地连接状态选路，下一轮再查 | 有候选实例时可继续读 |
 | | 4 | 目标 Server 建连失败 / 连接断开 / 进程宕机 | `ConnectionManager` 网络错 | 本地临时排除该 `(server_id, epoch)` 供后续请求规避；**当次请求直接返回失败，不换 Server 重试** | 快速失败（按 miss 重算），后续请求绕开故障节点 |
 | | 5 | Client 成员快照略陈旧，命中 `DRAINING` Server | Server 返回 `UNAVAILABLE_IN_CURRENT_STATUS` | 本地临时排除该实例供后续请求规避；**当次请求直接返回失败，不换 Server 重试** | 无需等下一轮 30s 轮询，后续请求立即绕开 |
 | | 6 | 服务端响应长度与请求 `keys.size()` 不一致 | Client 协议校验 | 判定 `RPC_FAIL`，**直接返回失败，不换 Server 重试** | 防止下标错位越界 |
 | | 7 | 读 RPC 超时或服务端返回错误 | RPC 超时 / 错误响应 | 立即返回失败（按 miss 重算），**不换 Server 重试** | 严守延迟预算，杜绝 4,000 Client 重试雪崩 |
 | | 8 | Client 正在关闭（`shutting_down_`） | 状态标志 | 拒绝新读、丢弃未发缺失桶上报、排空在途读 | 无析构期悬空引用 |
 | **Server Read Pool** | 9 | Read Pool 队列满 / 排队耗尽 RPC 剩余预算 | 入口队列深度 / 出队预算 | 立即返回 `UNAVAILABLE_IN_CURRENT_STATUS` 或超时，不访问 DB，Client 直接返回失败（不换 Server 重试） | 防止长尾积压 |
-| | 10 | Server 本机 etcd Lease 失活 / 非 `READY` | `MembershipManager` | 拒绝新读 RPC，返回 `UNAVAILABLE_IN_CURRENT_STATUS` | 孤立节点不提供陈旧服务 |
+| | 10 | 注册失效或超过本地安全期限 | 入口与出队时检查本机租约 | 拒绝新读并按[路由设计](routing.md) §4.4 退出 | Client 当次失败，L4 不可用时回退重算 |
 | | 11 | 批内包含重复 key（`[k1, k2, k1]`） | Server 预去重映射表 | 重复 key 只查一次，**仅 Get 命中时计一次热度**，按原下标扇出返回 | 节省 DB IOPS，守住 R4 |
 | | 12 | 写路径 Begin 洪峰冲击同台 Server | Read/Write 独立线程池与 DB 配额 | 读请求走独立 Read Pool 与 `read_db_concurrency_limit` | 保障 20 ms 均值与 P99/P99.9 |
 | **IndexStore 读与热度** | 13 | 大批量读分片中某 1 分片 DB 超时或报错 | DB 返回错误 / 超 `read_db_timeout_ms` | 取消同请求剩余分片，整次 RPC 返回 `INTERNAL_ERROR`，**不伪装为未命中**，Client 直接返回失败（不换 Server 重试） | 不返回半残数据 |

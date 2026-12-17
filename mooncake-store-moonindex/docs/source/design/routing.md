@@ -1,8 +1,8 @@
 # MoonIndex 服务发现与请求路由
 
 Mooncake Client 启动时从 etcd 获取 Server 列表，随后每 30 秒轮询一次。
-业务请求只读取本地成员快照和连接健康状态。
-**Begin、Get、Exist 和 Commit 均各自随机选择一台健康 Server。**
+业务请求只读本地成员快照和连接状态。
+**Begin、Commit、Get 和 Exist 各自整批随机选路。**
 各实例独立管理桶池，共享对象正向索引、桶反向索引和桶状态。
 分配空间和发布索引可以由不同实例完成。
 
@@ -27,7 +27,7 @@ Mooncake Client 用它们发起业务请求，MoonIndex Server 用它们发起
 | 模块 | Mooncake Client 内 | MoonIndex Server 内 |
 | --- | --- | --- |
 | Discovery（服务发现） | 每 30 秒全量拉取成员并发布快照 | 通过 Range + Watch 维护成员快照 |
-| Router（选路） | 结合快照和本地健康状态，为每次 RPC 选一台 | 按指定成员身份查找目标地址 |
+| Router（选路） | 结合快照和本地连接状态，为每次 RPC 选一台 | 按指定成员身份查找目标地址 |
 | Connection（RPC 连接） | 复用业务长连接，反馈可达性 | 按需建立和复用到其他 Server 的连接 |
 | EtcdConnection（etcd 连接） | 为 Discovery 提供访问 etcd 的客户端 | 供注册、续租和 Discovery 共用 |
 
@@ -39,9 +39,9 @@ Connection 将连接故障和恢复事件反馈给 Router，影响本进程后�
 
 | RPC | 如何选择目标 | Server 如何处理 |
 | --- | --- | --- |
-| Begin | 从当前健康候选中均匀随机选一台 | 一条 Lane 为整批分配空间 |
-| Get / Exist | 从当前健康候选中均匀随机选一台 | Read Pool 批查共享索引 |
-| Commit（含 ABORT 分支） | 提交/撤销时独立随机选一台健康实例 | Write Pool 校验信息并发布索引或条件删除 PENDING |
+| Begin | 整批从候选列表中均匀随机选取 | 一条 Lane 为整批分配空间 |
+| Get / Exist | 整批从候选列表中均匀随机选取 | Read Pool 批查共享索引 |
+| Commit（含 ABORT 分支） | 汇总各项动作后整批独立随机选取 | Write Pool 校验信息并发布索引或条件删除 PENDING |
 | Server 间 RPC | 调用方按目标身份（`server_id` + `epoch`）查本地成员表 | 按地址直连目标实例（如 GC Leader 分发 `ReclaimBucket`） |
 
 Commit 和查询共用随机选路逻辑。Commit 仍是写请求，由写线程池执行，
@@ -51,42 +51,88 @@ Commit 和查询共用随机选路逻辑。Commit 仍是写请求，由写线程
 
 ### 2.1 地址与实例身份
 
-`server_id` 使用对外提供 RPC 的固定 `IP:Port`。一个 Server 只注册一个
-地址，多网卡部署时由配置指定可达地址。同一地址重启后 ID 保持不变。
-用注册键的创建版本 `CreateRevision` 作为本次注册的 `epoch`。
-同一 etcd 集群内，删除再创建该键会产生新代际。
+`server_id` 是对外服务的 `IP:Port`，多网卡部署时只注册配置指定的地址。
+`server_epoch`（下文简称 `epoch`）是进程启动时生成的
+[UUID v4](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.4)。
+地址可以复用，同地址重启必须生成新 UUID。**一个进程只允许成功注册一次。**
 
-| 信息 | 示例 | 用途 |
+以下路径相对于 `/moonindex/{cluster}/`。示例用 U 代表完整 UUID，
+实际写入使用小写、带连字符的 36 字符文本。
+
+| etcd 键 | 值示例 | 用途 |
 | --- | --- | --- |
-| 注册键 | `/moonindex/prod/servers/10.0.0.2:50051` | 集群与地址 |
-| 注册值 | `{"state":"READY"}` | 控制新请求准入 |
-| 创建版本 | `105` | 区分同一地址的不同实例 |
+| `servers/10.0.0.2:50051` | `{"server_epoch":"U","state":"READY"}` | 按地址发现成员 |
+| `epochs/U` | `10.0.0.2:50051` | 在线 UUID 查重、GC 判断桶归属 |
+| `gc_leader` | 选主组件维护 | GC 选举使用独立租约 |
 
-`prod` 是示例集群名。成员发现只读取本集群的 `servers/` 前缀。
-GC 选举使用独立目录。注册值不包含负载、容量、桶数或周期性时间戳。
-Server 通过 Lease 续租维持注册，Client 只读成员目录。
+前两条记录绑定**同一个注册 Lease**。注册值不包含负载、桶数或容量。
+Client 只读 `servers/`，Server 订阅该目录。GC Leader 扫完桶状态后
+单独线性一致读取 `epochs/`（见[淘汰设计](eviction.md) §5.1）。
 
-### 2.2 Server 注册和下线
+### 2.2 原子注册与计划下线
 
-每台 Server 的 `MembershipManager` 管理本机注册状态和 Lease，
-并通过 Discovery 订阅其他成员。它把本机是否允许接收请求的状态提供给
-RPC 入口。Client 只查询成员，不注册自身。
+```mermaid
+flowchart TD
+    START["新进程生成 UUID v4，申请并续租 Lease"] --> TX{"原子注册地址与 UUID"}
+    TX -->|"地址已占用"| WAIT["退避等待"]
+    WAIT --> TX
+    TX -->|"仅 UUID 冲突"| NEW["重新生成候选 UUID"]
+    NEW --> TX
+    TX -->|"成功"| INIT["STARTING · 初始化新桶池"]
+    TX -->|"结果未知"| QUERY{"两键都属于本次租约？"}
+    QUERY -->|"确认"| INIT
+    QUERY -->|"无法确认"| STOP
+    INIT --> READY["READY · 接收请求"]
+    READY -->|"计划下线"| DRAIN["DRAINING · 排空并封桶"]
+    DRAIN --> OK["校验归属，注销双键并退出"]
+    INIT -->|"失租或同名文件冲突"| STOP
+    READY -->|"失租或同名文件冲突"| STOP
+    DRAIN -->|"失租"| STOP
+    STOP["停服退出，原进程不再注册"] --> NEXT["外部管理器退避拉起新进程"]
+    classDef normal fill:#ddf6ec,stroke:#60b597
+    classDef stopped fill:#fff3ce,stroke:#e4ac37
+    class READY,OK normal
+    class STOP,NEXT stopped
+```
 
-1. Server 申请 Lease 并启动续租。以注册键不存在为条件，原子创建
-   绑定 Lease 的 `STARTING` 记录。同地址已注册时等待，禁止直接覆盖。
-2. 记录本次注册的 `epoch`，完成 RPC、索引后端和新桶池的初始化。
-   在具备服务能力后，将记录改为 `READY`。
-3. 计划下线时，本机先停止接收新的业务 RPC，再发布 `DRAINING`。
-   保持续租，处理完已接收的 RPC 后注销并关闭连接。
-   Client 可在异步文件写入完成后，向其他健康实例提交有效预留。
+图中失租包括确认注册失效和超过本地安全截止点。短时断连的处理见 §4.4。
 
-状态更新和主动注销均须比较原注册键的创建版本，更新时保留原 Lease。
-这样旧进程的延迟注销不会删除同地址新进程的记录。
+`MembershipManager` 启动时生成 UUID，申请注册 Lease 并开始续租。
+通过一个 [etcd 事务](https://etcd.io/docs/v3.6/learning/api/#transaction)
+同时检查两个键，避免并发启动时发生先查后写的竞争。
+
+```text
+S = servers/{ip:port}
+E = epochs/{uuid}
+IF Version(S) == 0 AND Version(E) == 0
+THEN
+    Put(S, {server_epoch: uuid, state: STARTING}, lease)
+    Put(E, ip:port, lease)
+ELSE
+    Get(S), Get(E)
+```
+
+| 结果 | 动作 |
+| --- | --- |
+| 地址已占用 | 保持未注册，带抖动退避重试，绝不覆盖旧记录 |
+| 地址空闲、UUID 被占用 | 生成新 UUID，重新执行整个事务 |
+| 两键创建成功 | 固定本次 UUID，初始化 RPC、数据库连接和新桶池，再发布 READY |
+| 结果未知 | 线性一致回查两键及 Lease ID。仅两键均属本次尝试才继续。无法确认则停止启动并退出，交由新进程重试 |
+
+更新 `READY` 或 `DRAINING` 时，在同一事务内校验两键映射、预期状态和
+注册 Lease ID，仅更新地址记录并保留租约。在线查重不覆盖已离线的历史 UUID。
+若排他建桶遇到同名文件，保留原文件，停止使用本代际并退出，详见
+[写入路径](write-path.md) §6.2。
+
+计划下线时，先关闭入口并发布 `DRAINING`，释放 GC 领导权，保持续租。
+排空已接收请求，封存激活桶并清理本机未激活的预建文件。最后用相同的
+归属条件原子删除两键并撤销本次租约。若中途失租，立即转入 §4.4 的退出流程。
+其他实例可以提交原有的有效预留。
 
 | 注册状态 | Get / Exist / Begin / Commit 的选路行为 |
 | --- | --- |
 | STARTING | 保存成员信息，暂不选用 |
-| READY | 本地健康时加入候选数组 |
+| READY | 本地未排除时加入候选数组 |
 | DRAINING | 移出候选数组，已接收的请求继续执行 |
 | 注册记录消失 | 移除成员并清理该代际的连接 |
 
@@ -103,29 +149,28 @@ RPC 入口。Client 只查询成员，不注册自身。
    查询一次。每轮只发起一次逻辑 Range，无需向 3 个节点分别查询。
    上一轮尚未结束时跳过本次触发，避免并发刷新。
 3. 完整读取成功后，按 `(server_id, epoch)` 比较新旧成员，清理已下线
-   或代际变化的旧连接，原子替换快照。同代际保留本地健康状态。
+   或代际变化的旧连接，原子替换快照。同代际保留本地连接状态。
    成功读到空列表时发布空快照，禁止继续使用旧成员。
 4. 查询失败或超时则保留最近一次成功的快照，下一轮再查。首次成功前
-   或没有健康候选时，业务请求立即返回 `DFS_SERVICE_UNAVAILABLE`。
-   RPC 失败只触发本地健康处理，不额外查询 etcd。
+   或没有候选实例时，业务请求立即返回 `DFS_SERVICE_UNAVAILABLE`。
+   RPC 失败只触发本地连接状态更新，不额外查询 etcd。
 
 **Server 通过 Range + Watch 同步。**
 
 1. 启动时全量读取注册前缀，记录响应版本 R，从 R + 1 开始 Watch。
-   每进程只维护一个前缀订阅，按序应用新增、更新和删除事件。
+   每进程只订阅一个 `servers/` 前缀，按序应用新增、更新和删除事件。
 2. 同一响应内的事件可共享版本号，应用完整响应后再推进同步进度。
    Watch 中断时保留最近的成员快照，后台带随机抖动退避重连。
    若历史已压缩或无法确认事件连续，重新全量读取并订阅，
    忽略旧订阅的迟到回调。本机准入仍按第 4.4 节处理。
 
-**成员版本与实例代际分别保存。** Range 的响应版本代表整个快照，
-每条记录的 `CreateRevision` 标识对应实例。状态从 READY 变为 DRAINING 时，
-快照会更新，实例代际保持不变。即使两次轮询之间同地址完成注销和重建，
-Client 也能按创建版本识别新实例。
+**成员快照版本和进程身份分开保存。** Range 响应版本用于衔接 Watch，
+连接按 `(server_id, server_epoch)` 隔离，UUID 从 `servers/` 的值读取。
+状态变化保留 UUID，同地址重启更换 UUID。忽略旧连接的迟到回调。
 
-实现时需补齐 `mooncake-common/etcd/etcd_wrapper.go` 的字段传递。
-两端的 Range 结果都需要返回每条记录的 `CreateRevision`。
-Server 的 Watch 回调也须为 PUT 事件提供该字段。
+实现时复用 `mooncake-common/etcd/etcd_wrapper.go` 的多键条件写入能力。
+适配层还需支持回查冲突记录、比较租约、条件删除两键，并向
+`MembershipManager` 传递续租请求发出时间、Lease ID 和响应 TTL。
 
 ## 3. Client 端路由
 
@@ -133,15 +178,15 @@ Server 的 Watch 回调也须为 PUT 事件提供该字段。
 
 Discovery（`ServiceDiscovery`）保存成员地址、代际和注册状态。
 Connection（`ConnectionManager`）按 `(server_id, epoch)` 管理连接。
-Router（`ServerRouter`）在成员或健康状态变化时重建只读候选数组。
+Router（`ServerRouter`）在成员或连接状态变化时重建只读候选数组。
 
 - **候选数组。** 只包含 READY 且本地未判定为不可用的实例。
   统一地址表示后按 `server_id` 字节序升序排列，IPv6 地址使用方括号。
-  相同成员和健康视图产生相同顺序，不依赖 Range 返回记录的顺序。
+  相同成员和连接状态产生相同顺序，不依赖 Range 返回记录的顺序。
 - **连接管理。** 每个 Client 保存全部成员，按需异步建连并复用。
   可分批预热，避免 4,000 个进程启动时同时连接所有 Server。
   RPC 不可达时临时移出本地候选，后台探测恢复后再加入。
-  同地址出现新代际时，隔离旧连接和健康状态。
+  同地址出现新代际时，隔离旧连接和连接状态。
 
 每次选路只读一次快照，数组长度和下标访问使用同一版本。
 Client 在发起业务 RPC 时读取当前候选列表，包括异步任务发出的 Commit。
@@ -150,17 +195,17 @@ Client 在发起业务 RPC 时读取当前候选列表，包括异步任务发�
 ### 3.2 读写请求统一随机选路
 
 `Begin`、`Get`、`Exist` 和 `Commit` 共用同一套均匀随机选路逻辑：每次 RPC 从
-当前健康候选数组中等概率选择一个下标，整批发给对应实例。首版不查询 Server
+当前候选数组中等概率选择一个下标，整批发给对应实例。首版不查询 Server
 负载，不给实例设置权重。Get 和 Exist 由读线程池批查共享索引；Begin 与
 Commit 由写线程池处理，Commit 的接收实例可以与 Begin 相同，也可以不同。
 
 ### 3.3 Batch Put 与 Begin
 
 Mooncake Client 发起 Batch Put 时**无需生成或传递 `batch_id`**，直接按
-随机选路为整批选择一台健康 Server：
+随机选路为整批选择目标实例。
 
 ```text
-candidates = snapshot.healthy_servers
+candidates = snapshot.candidates
 n = size(candidates)
 if n == 0:
     return DFS_SERVICE_UNAVAILABLE
@@ -168,7 +213,7 @@ if n == 0:
 target = candidates[uniform_random(0, n - 1)]
 ```
 
-同一批内的 key 不参与选路，也不拆批，由目标 Server 内的一条 Allocation Lane
+Client 不按 key 选路或拆批，由目标 Server 内的一条 Allocation Lane
 统一分配连续空间，保持批量 I/O 局部性。随机选路有助于均衡批次数，单批大小
 差异仍可能导致字节数和 IOPS 不均。
 
@@ -177,18 +222,16 @@ target = candidates[uniform_random(0, n - 1)]
 
 ### 3.4 Commit 如何跨实例发布（含 ABORT 分支）
 
-1. Begin 的接收方在同一事务中写入 `PENDING`（记录 `put_start_time_ms`）和
-   逐 key 空值桶反向成员。Client 将位置、长度和开始时间交给后台任务。副本的
-   `file_path` 只传创建桶的 `server_epoch`（十进制字符串），`shard_idx` 传
-   本地桶号。
-2. 文件写入完成并满足跨客户端可见性要求后，Client 从健康候选中随机选一台
-   Server，发送 `CommitBatchPut(COMMIT)` 分别提交原 `server_epoch`、`bucket_id`、
-   偏移、长度和校验值（无需读取 `BucketMember`）；
-   若本地暂存或写盘失败，可异步随机选一台健康 Server 发送 `CommitBatchPut(ABORT)`
-   按 `(server_epoch, bucket_id, offset)` 条件删除对应的 `PENDING` 记录
-   （数据库无 `ABORTED` 状态）。
-3. 接收方核对桶状态和未过期（30 秒内）的正向占位，匹配后发布 `COMMITTED`。
-   处理 Commit/ABORT 不改变桶的分配权，也无需访问原分配者的内存。
+1. 整个 BatchPut 只向一个实例发起一次 Begin。接收 Server 的 IndexStore
+   按事务预算与桶边界串行处理，各笔事务同时写入正向占位和反向成员。
+   一次返回分配结果，每个对象的 `file_path` 只传创建者 UUID，
+   `shard_idx` 传本地桶号。Client 无需感知事务边界。
+2. Client 只为已分配项汇总写盘结果，整批重新随机选路一次，发送一个
+   `CommitBatchPut`。每项携带原位置及 COMMIT 或 ABORT 动作。
+   即使对象分布在不同桶中，也不分桶发送。没有获得任何分配则无需提交。
+3. 接收 Server 在进程内串行执行数据库事务，逐项复核。仅匹配且未满
+   30 秒的有效占位可以发布。条件不匹配时跳过并按成功处理，其他项继续。
+   整批完成后统一应答，Client 不重试。提交不改变桶的分配权。
 
 `server_epoch` 区分同一地址的注册代际。原桶的创建代际与处理 Commit
 的实例代际可以不同。跨实例校验和迟到提交规则见
@@ -218,7 +261,7 @@ RPC I/O 线程无需等待 etcd 查询、连接建立或数据库事务。
   负责，底层连接恢复后仍需确认事件版本连续。
 - **连接目标。** Router 查到目标后，ConnectionManager 直接连接
   目标 Server 的业务端口。etcd 不转发业务请求。某台 Server 的 RPC
-  连接失败时，仅更新本地健康状态，保留 etcd 订阅和本机续租。
+  连接失败时，仅更新本地连接状态，保留 etcd 订阅和本机续租。
 
 etcd 客户端由进程持有。路由层复用其接入能力，不为每台对端 Server
 或每次业务请求创建新的 etcd 客户端。续租可以使用独立的长连接，
@@ -229,7 +272,7 @@ etcd 客户端由进程持有。路由层复用其接入能力，不为每台对
 `RpcDispatcher` 位于每台 Server 的 RPC 入口，执行轻量校验和队列分发。
 Client 已经选好目标 Server，接收方不将业务请求转发给其他 Server。
 
-1. **检查准入。** 读取本机服务状态。只有 READY 实例接收新的业务 RPC。
+1. **检查准入。** 读取本机服务状态。只有注册租约有效的 READY 实例接收新的业务 RPC。
    即使 Client 的成员快照尚未更新，正在排空的实例也会拒绝新请求。
 2. **按方法分发。** Get 和 Exist 进入 Read Pool。Begin 和 Commit
    进入 Write Pool。只有 Begin 需要选择本机分配通道，Commit 由写线程
@@ -249,28 +292,65 @@ Client 已经选好目标 Server，接收方不将业务请求转发给其他 Se
 2. Router 按 `server_id` 查找目标，检查注册状态、本地可达性和指定的
    目标代际。若目标是本实例，按相同的准入条件调用本地处理逻辑。
 3. 对远端目标，Connection 按地址和代际复用连接，首次访问时异步建连。
-   同地址出现新代际时，清理旧连接，忽略旧代际的迟到健康事件。
+   同地址出现新代际时，清理旧连接，忽略旧代际的迟到连接事件。
 4. 若请求指定了代际，接收端执行前再次核对目标身份。
    目标缺失、不可用或代际不匹配时，向调用方返回原因，禁止随机改投。
 
 首版 Get、Exist、Begin 和 Commit 均由 Client 直接调用目标实例。
 各 Server 仅聚合 Get 命中的桶热度，定期写回数据库。GC Leader 扫描桶状态
 并将 `CLEANING` 桶立即通过上述定向调用（`ReclaimBucket`）分发给
-集群内所有健康 `READY` Server 并行回收（仅由 GC Leader 按需向各 Worker
+集群内所有可用 `READY` Server 并行回收（仅由 GC Leader 按需向各 Worker
 发起出站连接，普通读写无需建立 Server 间常驻全连接）。
 
-### 4.4 成员同步中断与本机租约失效
+### 4.4 租约监控与失效退出
 
-| 情况 | Server 的处理 |
+`MembershipManager` 内的 `LeaseWatchdog` 独立于业务线程监控注册 Lease。
+下表是建议默认值，GC 选主租约另行维护。仅失去 GC 领导权时，停止调度，
+注册仍有效的实例可以继续处理普通请求。
+
+| 配置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `server_lease_ttl` | 15 s | 申请的注册 TTL，以 etcd 实际确认值为准 |
+| `keepalive_interval` | 5 s | 续租间隔 |
+| `lease_safety_margin` | 3 s | 本地提前停服的安全余量 |
+| `lease_watchdog_interval` | 100 ms | 本地检查周期 |
+| `server_exit_timeout` | 2 s | 失效后允许进程收尾的最长时间 |
+
+首次获得租约时按本地单调时钟计算安全截止点，续租时按相同公式计算候选值。
+
+```text
+deadline = request_sent_at + confirmed_ttl - lease_safety_margin
+```
+
+只接受当前注册尝试、当前 Lease ID 的有效确认。按请求发出时间匹配响应，
+忽略乱序旧确认。无法匹配时不延长有效期。**先检查原截止点，后处理续租**，
+迟到响应不得恢复已过期的身份。例如最后一次确认对应的请求在第 0 秒发出，
+返回 TTL 为 15 秒，未再确认时第 12 秒起拒绝服务。入口和工作线程自己检查
+截止点，无需等下一次定时检查。续租间隔应小于本地有效期，
+检查周期与退出预算之和应小于安全余量。
+
+注册成功后，续租线程每轮通过一次只读事务复核本机两键映射和 Lease ID。
+确认归属异常立即退出，复核超时沿用原截止点。只有续租与归属复核均成功
+才延长本地有效期。Watch 发现本机地址被删除或替换时立即关闭准入。
+计划注销后停止监控，忽略注销产生的删除通知。
+
+| 事件 | 处理 |
 | --- | --- |
-| Watch 中断，本机 Lease 仍有效 | 后台恢复订阅，定向调用仍校验目标身份 |
-| 无法确认本机 Lease 仍有效 | 关闭新请求入口，停止新增分配 |
-| 本机注册被删除或代际改变 | 保持停止准入，禁止用旧身份覆盖新记录 |
-| 重新注册成功 | 以新代际初始化，具备服务能力后才发布 READY |
+| Watch 中断，注册租约仍有效 | 后台重建订阅。定向调用仍核对 UUID，GC 不能用旧快照判孤儿 |
+| 单个 etcd 节点断连或暂时收不到续租确认 | 切换端点并尝试恢复，最多沿用原安全截止点 |
+| 到达安全截止点、确认租约失效、发现已注册的任一键丢失或归属改变 | 立即关闭准入，停止分配和后台任务，退出进程 |
+| 进程长时间暂停后恢复 | 先检查本地截止点。超期走同一退出流程，拒绝迟到续租 |
 
-Watch 反映进程看到的集群成员，本机准入由自身注册和续租状态决定。
-注册失效无法撤销已发出的文件 I/O。预留能否发布由写模块在共享数据库中
-校验，其他实例可以处理有效预留的 Commit。
+失效时原子关闭本机准入，停止续租、Lane 分配、建桶与激活，停止 GC
+调度、回收和对账，不再发放位置。已发往数据库的事务可能完成，已发出的
+DFS I/O 无法撤销。未能返回的位置按占位超时处理，已发放的有效预留仍可
+由其他实例提交。不得用失效身份执行计划下线时的封桶、删文件或注销操作。
+
+进程以非零状态退出，收尾超过 2 秒则强制终止。由 systemd 或 Kubernetes
+退避拉起新进程。新进程生成新 UUID，若旧地址仍被占用则等待。原进程禁止重新注册。
+进程整体暂停期间内部监控也会暂停，因此 2 秒是进程可调度时的收尾预算。
+若 etcd 持续不可用，所有 Server 都可能退出。Client 不等待 etcd 恢复，
+L4 访问失败时由上层回退重算，L3 独立运行。
 
 ## 5. 成员变化与在途请求
 
@@ -282,14 +362,14 @@ Watch 反映进程看到的集群成员，本机准入由自身注册和续租�
 | 事件 | Client 路由表变化 | 已取得预留的批次 |
 | --- | --- | --- |
 | 扩容 | 轮询到 READY 后参与选路 | 新实例也可以接收 Commit |
-| 计划缩容 | 发现 DRAINING 或收到拒绝后排除该实例 | 提交时从剩余健康实例中随机选择 |
-| 本地连接故障 | 本地临时规避该实例 | 有效预留仍可向健康实例提交 |
+| 计划缩容 | 发现 DRAINING 或收到拒绝后排除该实例 | 提交时从剩余候选实例中随机选择 |
+| 本地连接故障 | 本地临时规避该实例 | 有效预留仍可向其他候选实例提交 |
 | Lease 过期 | 下次成功轮询发现记录消失后移除旧成员 | 成员删除本身不撤销有效预留 |
 | 同地址重启 | 轮询发现新代际后隔离旧连接，仅选用 READY 实例 | 新实例可接收 Commit |
 
 失去注册资格的实例停止新增分配。已发出的 RPC 不随成员表变化自动重发。
 若分配者在 Begin 成功后退出，只要预留仍有效，其他实例就可完成发布。
-若没有健康候选，路由层向调用方报告不可用，后续处理由读写模块决定。
+若没有候选，路由层向调用方报告不可用，后续处理由读写模块决定。
 
 **Server 之间不接管旧桶。** 各实例使用自己的桶池处理新增分配。
 重启实例新建桶池，放弃旧激活桶剩余空间。旧桶已发布的对象仍可查询。
@@ -309,6 +389,8 @@ Client 进程估算。集群最多 20 个 Server，etcd 为 3 节点，
 | Client 成员轮询 | 4,000 个进程，每 30 秒各查一次 | 稳态平均约 133 次 Range/秒 |
 | Client 到 etcd 的连接 | 假设每进程对每个地址各保持一条连接 | 约 12,000 条 |
 | Client 到 Server 的连接 | 全连接且每对复用一条 | 80,000 条 |
+| 注册归属复核 | 每个 Server 每 5 秒复核两键 | 20 台合计约 4 次只读事务/秒 |
+| GC 在线 UUID 查询 | 1 个 Leader 每 5 秒一次线性一致 Range | 稳态约 0.2 次/秒，另计对账复核 |
 | 单台 Server 的 Client 连接 | 每个 Client 各一条 | 4,000 条 |
 | Server 成员订阅 | 每进程一个前缀 Watch | 最多 20 个 |
 | Server 间连接 | 20 台全部按方向建连 | 380 条 |
@@ -327,9 +409,11 @@ Client 进程估算。集群最多 20 个 Server，etcd 为 3 节点，
 | 本机进入 DRAINING，Client 仍持旧快照 | 入口拒绝新 RPC，已接收请求继续执行 |
 | 指定实例重启后收到旧代际的定向调用 | 拒绝执行，不转发到其他实例 |
 | 写队列饱和 | 写请求返回繁忙，RPC I/O 线程仍能分发读请求 |
-| 下线、重启、旧连接延迟返回 | 旧连接事件不改变新代际的健康状态 |
+| 下线、重启、旧连接延迟返回 | 旧连接事件不改变新代际的连接状态 |
 | Client 轮询超时或返回空表 | 超时保留旧快照，成功空表清空候选，返回 `DFS_SERVICE_UNAVAILABLE` |
-| 两次轮询间同地址重启 | 按创建版本识别新实例，隔离旧连接和健康事件 |
+| 两次轮询间同地址重启 | 按 UUID 隔离连接，旧注销、续租回调不能影响新进程 |
+| 并发注册相同地址或 UUID | 只有一组双键成功，地址冲突等待，UUID 冲突换号，结果未知先回查 |
+| Watch 延迟、短暂断连与长期失联 | 短暂抖动可恢复，安全截止点后停服并退出，恢复进程使用新 UUID |
 | Client 周期轮询 | 核对 30 秒间隔和每秒请求峰值，确认业务失败不追加查询 |
 | Server Watch 中断、历史压缩 | 全量恢复后成员一致，续租和准入独立判断 |
 | 大小批次混合 | 按实例统计批次数、字节数、带宽、IOPS 及延迟 |

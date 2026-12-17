@@ -1,7 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg"
  viewBox="0 0 1260 725" role="img" aria-labelledby="title desc">
 <title id="title">MoonIndex 批量预留、异步文件写入与跨实例提交</title>
-<desc id="desc">Client 向 A 预留，写完文件后随机选中 B。A 和 B 通过 IndexStoreAdapter 访问数据库。</desc>
+<desc id="desc">Begin 和 Commit 各自按整批请求随机选路，两次可以选中同一实例。
+本例中 Client 选中 A 预留，写完文件后选中 B 提交。提交时仍使用 A 分配的 UUID 和桶号。
+A 和 B 通过 IndexStoreAdapter 访问数据库。</desc>
 <style>
 text {
   font: 600 20px "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -107,7 +109,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="416" y="151" class="green sm">
-① Begin · 整批取模选 A
+① Begin · 整批随机选 A
 </text>
 <path d="M536 211H947" fill="none" stroke="#08784e"
  stroke-width="2.5"
@@ -130,8 +132,10 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="416" y="293" class="green sm">
-③ 返回位置和期限
+③ 返回副本信息
 </text>
+<rect x="554" y="273" width="378" height="43" rx="9" class="write"/>
+<text x="743" y="301" class="green sm">file_path = 创建者 UUID · shard_idx = 桶号</text>
 <rect x="162" y="328" width="270" height="47"
  rx="10" class="read"/>
 <text x="297" y="359" class="blue">
@@ -173,7 +177,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="416" y="547" class="green sm">
-⑥ Commit · 随机选中 B
+⑥ Commit · 整批随机选 B
 </text>
 <path d="M743 606H947" fill="none" stroke="#08784e"
  stroke-width="2.5"

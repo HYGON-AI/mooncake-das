@@ -24,7 +24,8 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 ![MoonIndex 集群架构与数据库适配层](image/moonindex-cluster-overview.svg)
 
 图 1　① Mooncake Client 每 30 秒从 etcd 刷新成员列表。
-② Client 为每次 RPC 独立选择一台 Server 并直连。
+② Get、Exist、Begin 和 Commit 均按整批请求随机选路，直连所选实例。
+Begin 和 Commit 各选一次，可以选中相同或不同的实例。
 蓝色虚线表示查询，绿色实线表示写入流程，
 右侧粗线表示 Client 直连 ParaStor 读写文件。
 下方的 IndexStoreAdapter 连接 TiKV 或 FDB。三张逻辑表的字段与
@@ -32,7 +33,7 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 
 各 Server 向 etcd 注册并参与 GC 选举。图中以 **Server 1 当选 GC Leader**
 为例。它继续处理普通读写和热度写回，同时负责全局扫描、选桶置 `CLEANING`
-并将回收任务均匀分发给全集群健康 Server 并行执行。
+并将回收任务均匀分发给全集群可用 Server 并行执行。
 
 ### 2.1 组件与职责
 
@@ -40,6 +41,7 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 | --- | --- |
 | Mooncake Client | 在推理引擎内选路，管理 Buffer，直接读写桶文件 |
 | MoonIndex Server | 接收批量请求，隔离读写执行资源，访问共享索引 |
+| MembershipManager | 注册地址和进程 UUID，续租并由 LeaseWatchdog 监控失效退出 |
 | Read Pool | 批量查询可读位置，按桶聚合最近一次 Get 命中时间 |
 | Write Pool | 调度写批次，处理空间预留和元数据发布 |
 | Allocation Lane | 独占一个激活桶，切桶时从本机共享预建池取桶 |
@@ -47,7 +49,7 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 | IndexStore | 定义对象查询、索引发布和桶管理等业务操作 |
 | IndexStoreAdapter | 向 IndexStore 提供统一的批量读写、范围扫描和事务接口 |
 | TiKV 或 FoundationDB（FDB） | 持久化对象正向索引、桶反向索引和桶状态 |
-| etcd | 保存服务地址，协调 GC 选举 |
+| etcd | 保存地址与在线 UUID 映射，协调 GC 选举 |
 | DFS | 保存共享桶文件，供 Client 按偏移和长度访问 |
 
 图中的 **IndexStoreAdapter（数据库适配层）** 位于各 Server 进程内。
@@ -57,17 +59,25 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 
 ### 2.2 服务发现与路由
 
-Mooncake Client 启动时直接查询 etcd，随后每 30 秒全量刷新成员列表。
-Client 结合本地连接健康状态选路，直连目标 Server；单次读写 RPC 遇到
-Server 故障或超时均直接失败返回，**不换 Server 重试**（仅通过本地健康状态
-临时排除故障实例，供后续请求规避）。各 Server 继续通过
-Range + Watch 跟踪成员变化。模块架构和路由规则见
-[服务发现与请求路由](routing.md)。
+每次启动生成新的 UUID v4 作为 `server_epoch`。Server 在同一 etcd 事务中
+注册 `servers/{IP:Port}` 和 `epochs/{UUID}`，两键共用一个 Lease。
+地址冲突时等待，UUID 冲突时在注册成功前重新生成。注册成功后，进程
+终生使用该 UUID。若确认失租或超过本地续租安全期限，停止准入、分配、
+建桶和 GC，退出进程。外部管理器拉起新进程，新进程使用新 UUID 和新桶池。
 
-- **写入。** Client 发起 Batch Put 时，从健康候选中均匀随机选择一台
-  Server 执行 Begin。文件写完后，Client 随机选择一台健康 Server 处理
-  Commit。两次 RPC 可以由不同实例处理。
-- **读取。** 每批 Get 或 Exist 随机选择一台健康 Server。
+Mooncake Client 启动时直接查询 etcd，随后每 30 秒全量刷新成员列表。
+Client 从本地成员快照中筛选 `READY` 实例，排除本地已判定不可用的实例，
+再从候选列表中随机选路。该快照无法保证目标实例在请求到达时仍然可用。
+读写 RPC 遇到 Server 故障或超时直接返回失败，**不换 Server 重试**。
+各 Server 通过 Range + Watch 跟踪成员变化。若 etcd 持续不可用，
+所有 Server 都可能退出，L4 失败时上层回退重算，L3 独立运行。
+详见[服务发现与请求路由](routing.md)。
+
+- **写入。** Client 为整个 BatchPut 随机选择一个实例发起 Begin。
+  文件写入结束后重新选路，整批发送一次 Commit。跨桶也不拆 RPC。
+  两次请求可以选中不同实例。每次请求由接收 Server 的数据库访问层
+  独立切分事务，按顺序执行。
+- **读取。** 每批 Get 或 Exist 随机选择目标实例。
   各实例共享权威索引，无需将读请求转发给原分配者。
   首版直接批查数据库，Server 在读路径只缓存桶访问时间。
 - **维护。** 各 Server 通过 etcd 选出唯一的 GC Leader。
@@ -96,8 +106,8 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 
 图 2　步骤 ④ 确认 Mooncake Client 已接收数据，调用方可复用源缓冲区。
 Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文件后，
-随机选中 Server B，将匹配的正向记录更新为 COMMITTED。
-步骤 ⑦ 的发布事务成功后，其他 Client 才能查到新位置。
+随机选中 Server B，由其串行执行提交事务，将匹配的正向记录更新为 COMMITTED。
+步骤 ⑦ 中，每个对象在其所属事务成功发布后才对其他 Client 可见。
 
 ### 3.1 整批分配与切桶
 
@@ -114,24 +124,26 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
 
 ### 3.2 预留、异步写入与发布
 
-1. **批量预留。** Server 在同一事务内检查正向表，写入 PENDING 占位
-   和对应的桶反向成员。成功后才返回位置。未发布的对象不可读。
-   占位有效期为 30 秒，超时后由下次 Put 分配新位置惰性覆盖，无独立预留表。
+1. **批量预留。** Begin 进入同一条 Lane。Server 进程内的 IndexStore
+   按桶边界和事务预算串行执行多个事务，每个事务同时写入对应的正向
+   PENDING 与反向成员。Server 汇总已确认的副本信息后一次返回。
+   PENDING 不可读。Begin 对现存 PENDING 只判断占位时间，满 30 秒可换新位置。
+   仅 COMMITTED 项需要查询原桶状态。新分配仍须校验目标桶为 ACTIVE。
 2. **本地接收。** Client 将数据复制到自己的 Buffer，成功交给后台队列后，
    向引擎返回“已接收”。
 3. **异步写文件。** Client 后台按桶合并相邻的授权区间，直接写入 DFS。
    Client 保留文件 I/O 正在使用的 Buffer 区间，直至写入完成。
-4. **批量发布。** 数据写完并满足跨客户端可见性要求后，Client 随机选择
-   一台健康 Server，携带原分配位置和校验值提交。接收方核对桶状态、
-   正向占位的位置、长度和期限，将匹配项原子更新为 COMMITTED。
-   提交无需转发给分配者，也不改变桶的分配权。
+4. **批量发布。** Client 汇总文件写入结果，整批随机选路一次。Server
+   按数据库事务预算串行处理，逐项核对桶状态、占位、位置、长度和期限。
+   符合条件的项发布，不符合的项跳过并按成功处理。已提交事务的结果
+   独立生效，RPC 成功不保证全部 key 均已发布。
 
 ## 4. 读取与桶热度写回
 
-1. Client 随机选择一台健康 Server，发送整批 key。
+1. Client 随机选择目标实例，发送整批 key。
    Read Pool 批查 IndexStore，确认对象已发布且所在桶仍可读。
 2. 对于 Get，Server 返回位置、长度、校验值及读保护信息。
-   Begin 和 Get 的副本中，`file_path` 仅填 `server_epoch` 的十进制字符串，
+   Begin 和 Get 的副本中，`file_path` 仅填 `server_epoch` 的 UUID 文本，
    `shard_idx` 填本地 `bucket_id`。Client 打开文件时才按两者构造文件名。
    Client 合并同桶相邻区间，直接从 DFS 读取并校验，按原顺序返回。
    对于 Exist，Server 只返回存在性结果，Client 无需读取文件。
@@ -147,13 +159,17 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
 图 3　Server A 和 B 对桶 B7 的最后一次 Get 命中分别发生在
 10:01 和 10:00。B 在 10:03 的 Exist 命中不更新热度。
 即使 B 后写，数据库中 B7 的最近访问时间仍为 10:01。
-当计入水位的桶数超过高水位时，GC 优先淘汰符合条件且最久未访问的 B2。
+GC 先限速淘汰低利用率封存桶。若桶数仍超过高水位，
+再按 LRU 淘汰符合条件的冷桶，图中最久未访问的是 B2。
 
 ## 5. 全局容量与整桶淘汰
 
 ### 5.1 扫描与触发条件
 
-GC Leader 定期扫描桶状态表，按状态计数并读取最近访问时间与封桶已分配字节数。
+GC Leader 每轮先扫描完整的桶状态表，再向 etcd 线性一致读取 `epochs/`。
+创建者 UUID 已离线的 ACTIVE 桶经事务复核后置为 SEALED，仍允许有效提交。
+确认文件缺失时按异常退役处理。UUID 查询失败或结果不可信时跳过孤儿判定。
+
 常规淘汰采用**按桶数高水位触发**（`ACTIVE + SEALED > 高水位桶数`）；在此之前，
 每轮还独立于高水位限速执行**低利用率封存桶优先淘汰**（默认 `< 5%`），回收因
 宕机/重启或切桶产生的半空桶。预创建桶未入库，CLEANING 桶单独统计。
@@ -166,12 +182,13 @@ GC Leader 定期扫描桶状态表，按状态计数并读取最近访问时间�
 ### 5.2 回收顺序
 
 1. **低利用率优先与选择冷桶。** 优先淘汰已过提交保护期且封桶利用率低于阈值
-   （默认 5%）的 SEALED 桶（每轮限速，独立于高水位）；达高水位时，再按
+   （默认 5%）的 SEALED 桶（每轮限速，独立于高水位）。
+   若计入水位的桶数仍超过高水位，再按
    最近访问时间从早到晚选择已过提交保护期的 SEALED 桶。保护期覆盖 30 秒
    占位期限及跨节点时钟偏差。
 2. **整桶退役与全集群立即分发。** GC Leader 先在数据库中将目标桶原子置为
-   `CLEANING`，立即拒绝新读和迟到提交（一次淘汰影响该桶的全部 key），随后
-   直接通过 Server 间定向 RPC 将回收任务均匀分发给集群内所有健康 `READY`
+   `CLEANING`，阻止新读取并跳过该桶的迟到发布项，随后
+   直接通过 Server 间定向 RPC 将回收任务均匀分发给集群内所有可用 `READY`
    Server（含自身）并行执行。
 3. **立刻删元数据、同时延迟 30s 删文件、双完成后删桶状态。** 被分配的 Server
    收到任务后**立刻**按 `(server_epoch, bucket_id)` 前缀分页扫描逐 key 空值
