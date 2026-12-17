@@ -2,7 +2,7 @@
  role="img" aria-labelledby="title desc">
 <title id="title">MoonIndex 服务发现与路由层</title>
 <desc id="desc">
-Client 内的 Discovery 发现服务，Router 选路，Connection 直连所选实例。
+Client 的 Discovery 每 30 秒轮询 etcd，Router 整批随机选路，Connection 按地址与 UUID 隔离连接。
 </desc>
 <style>
 text {
@@ -39,15 +39,15 @@ text {
 <rect x="456" y="66" width="348" height="66"
  rx="16" class="node"/>
 <text x="630" y="94" class="">Discovery</text>
-<text x="630" y="119" class="cap">服务发现</text>
+<text x="630" y="119" class="cap">Range 读取 servers/</text>
 <rect x="456" y="165" width="348" height="66"
  rx="16" class="node"/>
 <text x="630" y="193" class="">Router</text>
-<text x="630" y="218" class="cap">请求选路</text>
+<text x="630" y="218" class="cap">从候选列表整批随机选</text>
 <rect x="456" y="264" width="348" height="66"
  rx="16" class="node"/>
 <text x="630" y="292" class="">Connection</text>
-<text x="630" y="317" class="cap">RPC 连接管理</text>
+<text x="630" y="317" class="cap">按地址和 UUID 复用连接</text>
 <path d="M630 133V162"
  class="edge" marker-end="url(#tip)"/>
 <path d="M630 232V261"
@@ -58,12 +58,12 @@ text {
  class="edge" marker-end="url(#tip)"/>
 <rect x="901" y="231" width="152" height="34"
  rx="17" class="frame"/>
-<text x="977" y="254" class="note">本地健康状态</text>
+<text x="977" y="254" class="note">本地连接状态</text>
 <path d="M456 99H56Q42 99 42 113V878Q42 890 54 890H106"
  class="edge dash" marker-end="url(#tip)"/>
 <rect x="117" y="82" width="176" height="34"
  rx="17" class="frame"/>
-<text x="205" y="105" class="note">Range + Watch</text>
+<text x="205" y="105" class="note">每 30 秒轮询一次</text>
 <path d="M535 331V369Q535 380 524 380H280Q268 380 268 392V464"
  class="edge" marker-end="url(#tip)"/>
 <path d="M630 331V464"
@@ -71,7 +71,7 @@ text {
 <path d="M725 331V369Q725 380 736 380H1028Q1040 380 1040 392V464"
  class="edge" marker-end="url(#tip)"/>
 <text x="449" y="442" class="group">MoonIndex Server 集群  ≤  20</text>
-<text x="845" y="442" class="cap">每次 RPC 直连一台</text>
+<text x="845" y="442" class="cap">整批直连同一实例</text>
 <rect x="92" y="464" width="364" height="236"
  rx="0" class="frame"/>
 <text x="274" y="497" class="group">Server 1</text>
@@ -160,10 +160,10 @@ text {
  a195 16 0 0 0 390 0V830Z"/>
 <ellipse cx="303" cy="830" rx="195" ry="16" class="db"/>
 <text x="303" y="876" class="">etcd × 3</text>
-<text x="303" y="904" class="cap">注册、成员发现与 GC 选举</text>
+<text x="303" y="904" class="cap">servers/ 与 epochs/ 共用注册租约</text>
 <path class="db" d="M754 830V918
  a199 16 0 0 0 398 0V830Z"/>
 <ellipse cx="953" cy="830" rx="199" ry="16" class="db"/>
 <text x="953" y="876" class="">TiKV / FDB</text>
-<text x="953" y="904" class="cap">共享索引、预留记录与桶状态</text>
+<text x="953" y="904" class="cap">对象正向索引、桶反向索引、桶状态</text>
 </svg>

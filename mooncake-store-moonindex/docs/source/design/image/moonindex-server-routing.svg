@@ -2,6 +2,7 @@
  role="img" aria-labelledby="title desc">
 <title id="title">MoonIndex Server 内部路由</title>
 <desc id="desc">
+注册时地址和 UUID 共用一个租约。LeaseWatchdog 在失租后触发停服退出。
 RPC 入口分发到读写池。成员管理与 Discovery 共用 etcd 接入，实例间 RPC 单独建连。
 </desc>
 <style>
@@ -49,7 +50,7 @@ text {
 <rect x="75" y="236" width="308" height="82"
  rx="16" class="node"/>
 <text x="229" y="272" class="">RpcDispatcher</text>
-<text x="229" y="297" class="cap">检查准入 · 按方法分发</text>
+<text x="229" y="297" class="cap">检查 READY 和本地租约</text>
 <path d="M118 70V233"
  class="edge" marker-end="url(#tip)"/>
 <rect x="51" y="410" width="169" height="101"
@@ -64,14 +65,15 @@ text {
  class="edge" marker-end="url(#tip)"/>
 <path d="M323 319V407"
  class="edge" marker-end="url(#tip)"/>
-<rect x="480" y="219" width="314" height="70"
+<rect x="480" y="211" width="314" height="106"
  rx="16" class="node"/>
-<text x="637" y="249" class="">MembershipManager</text>
-<text x="637" y="274" class="cap">注册 · 续租 · 注销</text>
+<text x="637" y="240">MembershipManager</text>
+<text x="637" y="269" class="cap">地址与 UUID 绑定同一租约</text>
+<text x="637" y="296" class="note">LeaseWatchdog · 失租退出</text>
 <rect x="480" y="329" width="314" height="70"
  rx="16" class="node"/>
 <text x="637" y="359" class="">Discovery</text>
-<text x="637" y="384" class="cap">订阅成员 · 更新本地快照</text>
+<text x="637" y="384" class="cap">订阅 servers/ · 更新成员快照</text>
 <rect x="480" y="470" width="314" height="74"
  rx="16" class="node"/>
 <text x="637" y="502" class="">EtcdConnection</text>
@@ -92,7 +94,7 @@ text {
 <rect x="880" y="236" width="296" height="82"
  rx="16" class="node"/>
 <text x="1028" y="272" class="">Router</text>
-<text x="1028" y="297" class="cap">按指定身份查找目标</text>
+<text x="1028" y="297" class="cap">按地址与 UUID 查找目标</text>
 <rect x="880" y="463" width="296" height="81"
  rx="16" class="node"/>
 <text x="1028" y="498" class="">Connection</text>
@@ -118,10 +120,10 @@ text {
  a181 16 0 0 0 362 0V647Z"/>
 <ellipse cx="229" cy="647" rx="181" ry="16" class="db"/>
 <text x="229" y="693" class="">TiKV / FDB</text>
-<text x="229" y="721" class="cap">索引、预留记录与桶状态</text>
+<text x="229" y="721" class="cap">对象正向索引、桶反向索引、桶状态</text>
 <path class="db" d="M465 647V732
  a172 16 0 0 0 344 0V647Z"/>
 <ellipse cx="637" cy="647" rx="172" ry="16" class="db"/>
 <text x="637" y="693" class="">etcd × 3</text>
-<text x="637" y="721" class="cap">服务注册与成员列表</text>
+<text x="637" y="721" class="cap">servers/ · epochs/ · GC 选举</text>
 </svg>

@@ -1,11 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-viewBox="0 0 1260 630" role="img" aria-labelledby="title desc">
+viewBox="0 0 1260 708" role="img" aria-labelledby="title desc">
 <title id="title">MoonIndex 集群架构</title>
 <desc id="desc">
-Mooncake Client 从 etcd 获取地址后直连所选 Server。
-各 Server 向 etcd 注册并参与选举。图中 Server 1 当选 GC Leader。
+Mooncake Client 启动时查询 etcd，随后每 30 秒刷新地址。
+Get、Exist、Begin 和 Commit 均按整批请求随机选路。
+各 Server 将地址与 UUID 绑定同一租约，失租后退出。图中 Server 1 当选 GC Leader。
 读线程池只聚合 Get 命中的桶热度。每条 Lane 独占一个激活桶，预建池在单机内共享。
-写线程池默认由两条独立通道并发分配，GC 定期扫描桶状态，按容量触发回收。
+写线程池默认由两条独立通道并发分配。GC 扫桶后查询在线 UUID，封存离线进程的桶。
+GC 优先淘汰低利用率封存桶，桶数仍超过高水位时按 LRU 淘汰。
+每台 Server 通过内置的 IndexStoreAdapter 访问 TiKV 或 FDB。
+数据库保存对象正向索引、桶反向索引和桶状态。
 </desc>
 <style>
 text {
@@ -17,6 +21,7 @@ rect { stroke-width: 1.4 }
 .panel { fill: #f6f9fb; stroke: #abc1cd }
 .read { fill: #e2efff; stroke: #94bcf4 }
 .write { fill: #ddf6ec; stroke: #85cfb0 }
+.adapter { fill: #e5f5f5; stroke: #42918d }
 .db { fill: #fff3ce; stroke: #e4ac37 }
 .group {
   fill: none;
@@ -59,7 +64,7 @@ markerUnits="userSpaceOnUse">
 <path d="M0 0L10 5L0 10Z" fill="#6849a5"/>
 </marker>
 </defs>
-<rect width="1260" height="630" fill="white"/>
+<rect width="1260" height="708" fill="white"/>
 <rect x="15" y="12" width="1230" height="116"
  rx="10" class="panel"/>
 <text x="126" y="52" class="bold">
@@ -72,17 +77,17 @@ Mooncake Client
 统一 Buffer
 </text>
 <text x="115" y="104" class="purple">
-① 获取服务列表
+① 每 30 秒轮询
 </text>
 <rect x="238" y="69" width="399" height="45"
  rx="10" class="read"/>
 <text x="437" y="98" class="blue">
-Get / Exist  ·  随机选健康实例
+Get / Exist · 整批随机选
 </text>
 <rect x="654" y="69" width="414" height="45"
  rx="10" class="write"/>
 <text x="861" y="98" class="green">
-Begin 低 64 位取模 · Commit 随机选
+Begin / Commit · 整批随机选
 </text>
 <path d="M115 129V238" fill="none" stroke="#6849a5"
 stroke-width="2.6" marker-end="url(#gc)"
@@ -94,19 +99,17 @@ stroke-dasharray="7 5"
 etcd
 </text>
 <text x="115" y="307" class="purple small">
-服务发现 · 选举
+服务发现 · GC 选举
 </text>
-<path d="M230 430H115V329" fill="none" stroke="#6849a5"
+<path d="M230 430H211V329" fill="none" stroke="#6849a5"
 stroke-width="2.6" marker-end="url(#gc)"
 stroke-dasharray="7 5"
 />
-<text x="115" y="461" class="purple">
-各 Server 注册
-</text>
-<text x="115" y="486" class="purple">
-并参与 GC 选举
-</text>
-<path d="M1153 130V548" fill="none" stroke="#35495d"
+<text x="115" y="371" class="purple small">IP:Port 和 UUID</text>
+<text x="115" y="397" class="purple small">同一租约 · 失租退出</text>
+<text x="115" y="461" class="purple small">GC 扫桶后查询</text>
+<text x="115" y="485" class="purple small">在线 UUID</text>
+<path d="M1153 130V626" fill="none" stroke="#35495d"
 stroke-width="5" marker-end="url(#io)"
 marker-start="url(#io)"
 />
@@ -125,7 +128,7 @@ I/O
 ② 直连所选 Server
 </text>
 <text x="797" y="180" class="small">
-每次 RPC 只选一台
+整批发往同一实例
 </text>
 <rect x="243" y="227" width="270" height="252"
  rx="10" class="leader"/>
@@ -281,25 +284,37 @@ stroke-width="2.6" marker-end="url(#gc)"
 stroke-dasharray="7 5"
 />
 <text x="144" y="533" class="purple small">
-定期扫描 · 高水位时淘汰
+低利用率优先 · 超水位 LRU
 </text>
 <text x="517" y="528" class="small">
-查询 / 预留 / 发布
+查索引 · 发布 · 更新桶
 </text>
 <text x="796" y="528" class="small">
 定期写回桶热度
 </text>
-<rect x="15" y="550" width="1066" height="65"
- rx="10" class="db"/>
-<text x="548" y="590">
-TiKV 或 FDB　·　对象索引、预留记录、桶状态与最近访问时间
+<rect x="15" y="550" width="1066" height="52"
+ rx="10" class="adapter"/>
+<text x="287" y="583" class="bold" style="fill:#155d5c">
+IndexStoreAdapter · 数据库适配层
 </text>
-<rect x="1094" y="550" width="151" height="65"
+<path d="M548 561V591" stroke="#80b9b5" stroke-width="1.5"/>
+<text x="814" y="583">各 Server 内置 · 统一批量读写与事务接口</text>
+<path d="M548 603V626" fill="none" stroke="#35495d"
+ stroke-width="2.4" marker-end="url(#io)"/>
+<rect x="15" y="628" width="1066" height="65"
  rx="10" class="db"/>
-<text x="1169" y="578" class="bold">
+<path d="M253 644V677M522 644V677M782 644V677"
+ stroke="#d9b466" stroke-width="1.4"/>
+<text x="134" y="668" class="bold">TiKV 或 FDB</text>
+<text x="387" y="668">对象正向索引</text>
+<text x="652" y="668">桶反向索引</text>
+<text x="931" y="668">桶状态（含最近访问时间）</text>
+<rect x="1094" y="628" width="151" height="65"
+ rx="10" class="db"/>
+<text x="1169" y="656" class="bold">
 ParaStor
 </text>
-<text x="1169" y="603" class="small">
+<text x="1169" y="681" class="small">
 Bucket 文件
 </text>
 </svg>
