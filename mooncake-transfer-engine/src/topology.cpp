@@ -741,7 +741,7 @@ static std::vector<TopologyEntry> discoverCudaTopology(
 #endif
 #if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
     const char *oam = std::getenv("MC_HIP_OAM");
-    const bool use_oam = oam && std::string_view(oam) == "1";
+    const bool use_oam = !oam || std::string_view(oam) == "1";
     std::map<std::string, hip_oam::Gpu> visible;
 #endif
     for (int i = 0; i < device_count; i++) {
