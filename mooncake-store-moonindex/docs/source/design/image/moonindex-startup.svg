@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 708"
+ role="img" aria-labelledby="start-title start-desc" id="startup-chart">
+<title id="start-title">服务依赖与 Server 启动流程</title>
+<desc id="start-desc">
+etcd 提供注册和服务发现，数据库保存索引，ParaStor 提供共享文件。
+基础服务全部就绪才启动 Server。每条 Lane 激活一个桶并备足共享预建桶后，
+Server 才发布 READY，随后才允许启动 Client。
+</desc>
+<style>
+text {
+  font: 600 23px "PingFang SC","Microsoft YaHei",sans-serif;
+  text-anchor: middle;
+  fill: #234354;
+}
+rect { stroke-width: 1.6 }
+.panel { fill: #f6f9fb; stroke: #aac2cf }
+.heading { font-size: 25px; font-weight: 700 }
+.label { font-size: 20px }
+.read { fill: #e5f1ff; stroke: #98bef0 }
+.write { fill: #ddf6ec; stroke: #82ceaf }
+.db { fill: #fff3ce; stroke: #e4ac37 }
+.blue { fill: #18579c }
+.green { fill: #08724e }
+.purple { fill: #65459f }
+
+#startup-chart .step { font-size: 21px; fill: #476175; font-weight: 500 }
+#startup-chart .line {
+  stroke: #55758b;
+  stroke-width: 2.7;
+  fill: none;
+  stroke-linejoin: round;
+  marker-end: url(#start-tip);
+}
+#startup-chart .section { font-weight: 700; font-size: 26px }
+#startup-chart .detail { font-size: 20px; font-weight: 500 }
+</style>
+<defs>
+  <marker id="start-tip" markerWidth="12" markerHeight="12"
+   refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0L12 6L0 12Z" fill="#55758b"/>
+  </marker>
+</defs>
+<rect width="1260" height="708" fill="white"/>
+<text x="15" y="43" class="section" style="text-anchor:start">服务启动顺序</text>
+<path d="M197 34H1245" stroke="#d1e0e9" stroke-width="2"/>
+<rect x="15" y="75" width="354" height="140" rx="14" class="panel"/>
+<text x="192" y="117" class="heading">基础服务全部就绪</text>
+<rect x="29" y="142" width="72" height="50" rx="8"
+ fill="#f4efff" stroke="#b5a1d8"/>
+<rect x="109" y="142" width="132" height="50" rx="8" class="db"/>
+<rect x="249" y="142" width="106" height="50" rx="8" class="db"/>
+<text x="65" y="174" class="purple label">etcd</text>
+<text x="175" y="174" class="label">TiKV / FDB</text>
+<text x="302" y="174" class="label">ParaStor</text>
+<path class="line" d="M370 145H455"/>
+<rect x="458" y="75" width="344" height="140" rx="14" class="write"/>
+<text x="630" y="131" class="heading green">MoonIndex Server</text>
+<text x="630" y="174" class="step">完成初始化并发布 READY</text>
+<path class="line" d="M803 145H888"/>
+<rect x="891" y="75" width="354" height="140" rx="14" class="read"/>
+<text x="1068" y="131" class="heading blue">Mooncake Client</text>
+<text x="1068" y="174" class="step">通过 etcd 发现 Server</text>
+
+<text x="15" y="292" class="section" style="text-anchor:start">
+Server 启动流程
+</text>
+<path d="M238 283H1245" stroke="#d1e0e9" stroke-width="2"/>
+<rect x="15" y="328" width="199" height="137" rx="13" class="panel"/>
+<text x="114" y="384">生成 UUID</text>
+<text x="114" y="425" class="detail">申请租约并续租</text>
+<path d="M215 395H249" class="line"/>
+<rect x="252" y="328" width="229" height="137" rx="13"
+ fill="#f5f0ff" stroke="#b5a1d8"/>
+<text x="366" y="384" class="purple">STARTING</text>
+<text x="366" y="425" class="detail">原子注册地址和 UUID</text>
+<path d="M482 395H516" class="line"/>
+<rect x="519" y="328" width="197" height="137" rx="13" class="panel"/>
+<text x="618" y="384">初始化服务</text>
+<text x="618" y="425" class="detail">RPC · 数据库连接</text>
+<path d="M717 395H751" class="line"/>
+<rect x="754" y="328" width="273" height="137" rx="13" class="db"/>
+<text x="890" y="368">准备桶池</text>
+<text x="890" y="404" class="detail">每条 Lane 激活 1 个桶</text>
+<text x="890" y="438" class="detail">备足共享预建桶</text>
+<path d="M1028 395H1062" class="line"/>
+<rect x="1065" y="328" width="180" height="137" rx="13" class="write"/>
+<text x="1155" y="384" class="heading green">READY</text>
+<text x="1155" y="425" class="detail">开放服务</text>
+<path class="line" d="M1155 466V510H948V552"/>
+<path class="line" d="M948 510H312V552"/>
+<circle cx="948" cy="510" r="4.2" fill="#55758b"/>
+<rect x="15" y="555" width="594" height="127" rx="14" class="read"/>
+<text x="312" y="606" class="heading blue">处理读写请求</text>
+<text x="312" y="648" class="step">读写线程池独立运行</text>
+<rect x="651" y="555" width="594" height="127" rx="14"
+ fill="#f5f0ff" stroke="#b5a1d8"/>
+<text x="948" y="606" class="heading purple">参与 GC 选举</text>
+<text x="948" y="648" class="step">Leader 完成成员同步后分发回收任务</text>
+</svg>

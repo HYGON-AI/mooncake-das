@@ -17,23 +17,19 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 - **缩短前台等待。** 隔离读写线程。写入方完成本地复制和入队即可返回，
   由后台写文件。其他 Client 只能读到已发布的对象。
 - **控制容量。** 在集群范围内按最近访问时间回收冷桶。
-  缓存丢失可以重算，未写完或已失效的数据不得作为命中返回。
+  元数据查询以正向记录为准。文件读完后，Client 还要核对长度和校验值。
 
 ## 2. 集群架构
 
-![MoonIndex 集群架构与数据库适配层](image/moonindex-cluster-overview.svg)
+![MoonIndex 集群架构](image/moonindex-cluster-overview.svg)
 
-图 1　① Mooncake Client 每 30 秒从 etcd 刷新成员列表。
-② Get、Exist、Begin 和 Commit 均按整批请求随机选路，直连所选实例。
-Begin 和 Commit 各选一次，可以选中相同或不同的实例。
-蓝色虚线表示查询，绿色实线表示写入流程，
-右侧粗线表示 Client 直连 ParaStor 读写文件。
-下方的 IndexStoreAdapter 连接 TiKV 或 FDB。三张逻辑表的字段与
-事务边界见[数据库表与事务设计](index-store.md)。
+图 1　推理引擎通过 CakeBox 使用 Mooncake Client。左侧是 DFS 路径，
+右侧是内存池和 Mooncake Master 路径。Client 自己做负载均衡，
+每次元数据 RPC 整批随机选择一个可用候选。文件数据直接读写 ParaStor。
 
-各 Server 向 etcd 注册并参与 GC 选举。图中以 **Server 1 当选 GC Leader**
-为例。它继续处理普通读写和热度写回，同时负责全局扫描、选桶置 `CLEANING`
-并将回收任务均匀分发给全集群可用 Server 并行执行。
+图中的 Server 2 兼任 GC Leader，负责调度。各 READY Server
+（含 Leader 自身）分担文件回收和索引清理，同时继续处理前台请求。
+数据库内的四张逻辑表见[数据库表与事务设计](index-store.md)。
 
 ### 2.1 组件与职责
 
@@ -48,14 +44,18 @@ Begin 和 Commit 各选一次，可以选中相同或不同的实例。
 | GC Leader | 当选的 Server 兼任，定期扫描桶状态、选桶置 CLEANING 并分发给全集群 Server 并行回收 |
 | IndexStore | 定义对象查询、索引发布和桶管理等业务操作 |
 | IndexStoreAdapter | 向 IndexStore 提供统一的批量读写、范围扫描和事务接口 |
-| TiKV 或 FoundationDB（FDB） | 持久化对象正向索引、桶反向索引和桶状态 |
+| FDB 或 TiKV | 共享正向索引、桶反向索引、桶状态和桶访问时间 |
 | etcd | 保存地址与在线 UUID 映射，协调 GC 选举 |
 | DFS | 保存共享桶文件，供 Client 按偏移和长度访问 |
 
-图中的 **IndexStoreAdapter（数据库适配层）** 位于各 Server 进程内。
-部署时按所选后端加载对应实现。三张逻辑表分别支持按 key 查找对象位置、
-按桶枚举分配过的 key，以及查询桶的状态、状态变更时间、最近访问时间和
-封桶已分配字节数。
+各 Server 内置 `IndexStoreAdapter`，按部署选择 FDB 或 TiKV。
+读写共享同一份正向索引，后台把 Get 命中时间合并到独立的桶访问时间表。
+
+![基础服务、Server 和 Client 的启动顺序](image/moonindex-startup.svg)
+
+图 2　etcd、所选数据库和 ParaStor 全部就绪后才启动 Server。
+注册成功先进入 STARTING。每条 Lane 激活一个桶、备足共享预建池后，
+Server 才发布 READY。此后允许启动 Client，读写无需等待 GC 选主。
 
 ### 2.2 服务发现与路由
 
@@ -95,7 +95,8 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 每台 Server 默认有 **2 条独立通道**，并发数可配置；
 每条通道独占 **1 个激活桶**，所有通道共享单机预创建桶池（目标数为
 `2 × 通道数`）。默认稳态下，每台 Server 共维护 2 个激活桶和 4 个预创建桶。
-预创建桶不入库，激活时创建 ACTIVE 记录。桶容量和对齐粒度全群固定。
+预建桶不入库。激活事务同时创建 `BucketState` 和 `BucketAccess`，
+初始访问时间为激活时间。桶容量和对齐粒度全群固定。
 
 每个 Begin 批次只进入一条通道。同一通道依次处理批次的空间分配，
 不同通道可并行。预留完成后即可分配下一批，无需等待 Client 写完文件。
@@ -104,7 +105,7 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 
 ![写入正反向索引、异步写文件与发布对象](image/moonindex-write-sequence.svg)
 
-图 2　步骤 ④ 确认 Mooncake Client 已接收数据，调用方可复用源缓冲区。
+图 3　步骤 ④ 确认 Mooncake Client 已接收数据，调用方可复用源缓冲区。
 Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文件后，
 随机选中 Server B，由其串行执行提交事务，将匹配的正向记录更新为 COMMITTED。
 步骤 ⑦ 中，每个对象在其所属事务成功发布后才对其他 Client 可见。
@@ -127,21 +128,26 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
 1. **批量预留。** Begin 进入同一条 Lane。Server 进程内的 IndexStore
    按桶边界和事务预算串行执行多个事务，每个事务同时写入对应的正向
    PENDING 与反向成员。Server 汇总已确认的副本信息后一次返回。
-   PENDING 不可读。Begin 对现存 PENDING 只判断占位时间，满 30 秒可换新位置。
-   仅 COMMITTED 项需要查询原桶状态。新分配仍须校验目标桶为 ACTIVE。
+   批内后续重复项由 Lane 跳过并返回 -703。仅向本代际的 ACTIVE 目标桶分配。
+   排重不查原桶。COMMITTED 和不满 30 秒的 PENDING
+   均返回 `OBJECT_ALREADY_EXISTS`（-705）。
+   占位满 30 秒后，新 Begin 可以替换占位，旧物理区间不再使用。
 2. **本地接收。** Client 将数据复制到自己的 Buffer，成功交给后台队列后，
    向引擎返回“已接收”。
 3. **异步写文件。** Client 后台按桶合并相邻的授权区间，直接写入 DFS。
    Client 保留文件 I/O 正在使用的 Buffer 区间，直至写入完成。
-4. **批量发布。** Client 汇总文件写入结果，整批随机选路一次。Server
-   按数据库事务预算串行处理，逐项核对桶状态、占位、位置、长度和期限。
-   符合条件的项发布，不符合的项跳过并按成功处理。已提交事务的结果
-   独立生效，RPC 成功不保证全部 key 均已发布。
+4. **批量发布。** 对已分配项，Client 汇总可见的成功写入和放弃项，
+   独立随机选路，至多发一次 Commit。Server 串行分事务，只访问正向表。
+   PENDING 且代际、桶号、偏移都匹配时，COMMIT 发布，ABORT 删除。
+   跳过项按成功处理。30 秒只约束覆盖，迟到提交仍可成功。
+   不复核桶状态、占位时间或对象长度。出错不重发，已提交事务保留。
+   写 fd 由 Client 按容量、空闲时间和 I/O 错误回收。
 
 ## 4. 读取与桶热度写回
 
 1. Client 随机选择目标实例，发送整批 key。
-   Read Pool 批查 IndexStore，确认对象已发布且所在桶仍可读。
+   Read Pool 在同一快照中批查 `ObjectIndex`，仅 COMMITTED 命中。
+   Get 和 Exist 都不查桶状态。正常清理期间，未删的已发布记录仍能命中。
 2. 对于 Get，Server 返回位置、长度、校验值及读保护信息。
    Begin 和 Get 的副本中，`file_path` 仅填 `server_epoch` 的 UUID 文本，
    `shard_idx` 填本地 `bucket_id`。Client 打开文件时才按两者构造文件名。
@@ -150,30 +156,27 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
 3. **只有 Get 命中才更新桶热度。** Exist 命中不更新访问时间。
    Server 在确认 Get 命中时记录时间，无需等待 Client 的文件读取结果。
    同一刷新周期内，同桶的多个 key 只保留最近一次访问时间。
-4. **各 Server 定期批量写回。** 每台 Server 将本地有变化的桶访问时间
-   通过 IndexStore 写入 TiKV 或 FDB。对同一个桶，持久化时取库中已有时间
-   与本次写入时间的较大值，避免较早的访问记录覆盖较新的记录。
+4. **各 Server 定期批量写回。** 默认每 5 秒仅访问 `BucketAccess`。
+   取本地和库中访问时间的最大值。行已删除时跳过，禁止补建。
 
 ![通过适配层写回桶热度与扫描桶状态](image/moonindex-bucket-eviction.svg)
 
-图 3　Server A 和 B 对桶 B7 的最后一次 Get 命中分别发生在
+图 4　Server A 和 B 对桶 B7 的最后一次 Get 命中分别发生在
 10:01 和 10:00。B 在 10:03 的 Exist 命中不更新热度。
 即使 B 后写，数据库中 B7 的最近访问时间仍为 10:01。
-GC 先限速淘汰低利用率封存桶。若桶数仍超过高水位，
+GC 先退役全部符合条件的低利用率封存桶。若桶数仍超过高水位，
 再按 LRU 淘汰符合条件的冷桶，图中最久未访问的是 B2。
 
 ## 5. 全局容量与整桶淘汰
 
 ### 5.1 扫描与触发条件
 
-GC Leader 每轮先扫描完整的桶状态表，再向 etcd 线性一致读取 `epochs/`。
-创建者 UUID 已离线的 ACTIVE 桶经事务复核后置为 SEALED，仍允许有效提交。
-确认文件缺失时按异常退役处理。UUID 查询失败或结果不可信时跳过孤儿判定。
+GC Leader 默认每 30 秒分页扫完 `BucketState`，再线性一致读取
+etcd `epochs/`。事务复核已离线代际的 ACTIVE 桶并封存。
+确认文件缺失时走异常退役。查询失败或结果不可信时跳过孤儿判定。
 
-常规淘汰采用**按桶数高水位触发**（`ACTIVE + SEALED > 高水位桶数`）；在此之前，
-每轮还独立于高水位限速执行**低利用率封存桶优先淘汰**（默认 `< 5%`），回收因
-宕机/重启或切桶产生的半空桶。预创建桶未入库，CLEANING 桶单独统计。
-无需遍历对象。详细协议见[淘汰与 GC 详细设计](eviction.md)。
+先处理所有合格的低利用率桶，再以剩余 ACTIVE 与 SEALED 桶数之和
+判断是否超过高水位。预建桶和 CLEANING 桶不计入水位。
 
 例如，高水位为 90,000 个桶，当前有 40 个 ACTIVE、91,960 个 SEALED
 和 500 个 CLEANING。计入水位的是 92,000 个桶，触发淘汰。
@@ -181,21 +184,20 @@ GC Leader 每轮先扫描完整的桶状态表，再向 etcd 线性一致读取 
 
 ### 5.2 回收顺序
 
-1. **低利用率优先与选择冷桶。** 优先淘汰已过提交保护期且封桶利用率低于阈值
-   （默认 5%）的 SEALED 桶（每轮限速，独立于高水位）。
-   若计入水位的桶数仍超过高水位，再按
-   最近访问时间从早到晚选择已过提交保护期的 SEALED 桶。保护期覆盖 30 秒
-   占位期限及跨节点时钟偏差。
-2. **整桶退役与全集群立即分发。** GC Leader 先在数据库中将目标桶原子置为
-   `CLEANING`，阻止新读取并跳过该桶的迟到发布项，随后
-   直接通过 Server 间定向 RPC 将回收任务均匀分发给集群内所有可用 `READY`
-   Server（含自身）并行执行。
-3. **立刻删元数据、同时延迟 30s 删文件、双完成后删桶状态。** 被分配的 Server
-   收到任务后**立刻**按 `(server_epoch, bucket_id)` 前缀分页扫描逐 key 空值
-   桶反向索引，CAS 删除代际和桶号均匹配的正向记录（含遗留 `PENDING`）及本批
-   反向行；**与此同时**，物理文件 `unlink` 延迟等满 **30 秒**读保护宽限期
-   （保护在途读）且校验挂载健康后再执行；只有当文件删除成功且反向索引已清空
-   后，才原子删除 `BucketState` 记录。
+1. **选桶。** 仅选封存保护期已满的 SEALED 桶，默认 33 秒。
+   先全部退役 `is_low_utilization` 为真的合格桶，判定方法待定。
+   若仍超过高水位，按剩余候选桶的代际、桶号批查 `BucketAccess`，
+   按 `last_access_s` 升序取超出数量的冷桶。候选不足时下轮重算。
+2. **退役与派发。** 同一事务复核状态、改为 CLEANING、更新
+   `state_changed_s` 并删除访问时间行。Leader 当轮向各 READY Server
+   派发任务。不同桶可并行回收，同一桶按下述顺序执行。
+3. **先清索引。** 按桶分页遍历 `BucketMember`。每批事务只删除
+   代际和桶号都匹配的正向记录（含 PENDING），并删除本批反向记录。
+4. **再等满 30 秒。** 确认全桶反向索引为空后开始本机单调计时。
+   等待时释放执行名额，到期后重新申请。Client 的 25 秒读保护窗口从发起查询算起。重派后重新确认清空并等足 30 秒。
+5. **删文件，再删状态。** 复核挂载和 CLEANING 后删除文件。
+   确认文件已不存在，最终事务复核 CLEANING 和反向索引为空后删除
+   `BucketState`。详见[整桶淘汰设计](eviction.md)。
 
 ## 6. 可行性与评审重点
 

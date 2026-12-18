@@ -1,9 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 393"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 514"
  role="img" aria-labelledby="title desc">
-<title id="title">正反向索引与桶状态</title>
+<title id="title">正反向索引、桶状态与访问时间</title>
 <desc id="desc">U1 和 U2 为两个 UUID 的简写。A 已在 U2 重写，B 仍属于 U1。
 反向表按代际、桶号和对象 key 逐行记录，值为空。GC 清空旧桶的反向记录，
-只删除正向表中仍指向旧桶的 B，保留 A。</desc>
+只删除正向表中仍指向旧桶的 B，保留 A。
+退役事务已删除 U1 旧桶对应的 BucketAccess 行。</desc>
 <style>
 text {
   font: 500 19px "PingFang SC","Microsoft YaHei",sans-serif;
@@ -25,7 +26,7 @@ rect { stroke-width: 1.5; rx: 10px }
 <path d="M0 0L9 4.5L0 9Z" fill="#507087"/>
 </marker>
 </defs>
-<rect x="5" y="5" width="1130" height="383"
+<rect x="5" y="5" width="1130" height="504"
  fill="white" stroke="#cddae2"/>
 <rect x="20" y="20" width="310" height="270"
  fill="#ddf6ec" stroke="#85cfb0"/>
@@ -38,7 +39,7 @@ rect { stroke-width: 1.5; rx: 10px }
 <text x="570" y="57" class="head index">ObjectIndex</text>
 <text x="570" y="87">正向表 · 当前位置</text>
 <text x="965" y="57" class="head bucket">BucketState</text>
-<text x="965" y="87">桶状态 · 能否读取</text>
+<text x="965" y="87">桶状态 · 分配与回收</text>
 <g class="row">
 <rect x="34" y="108" width="282" height="72"/>
 <rect x="34" y="200" width="282" height="72"/>
@@ -55,9 +56,9 @@ rect { stroke-width: 1.5; rx: 10px }
 <text x="570" y="229" class="index">A → U2 · 桶号 1</text>
 <text x="570" y="256">COMMITTED · 偏移 0</text>
 <text x="965" y="137" class="bucket">U1 · 桶号 1</text>
-<text x="965" y="164">CLEANING · 不可读</text>
+<text x="965" y="164">CLEANING · 清理中</text>
 <text x="965" y="229" class="bucket">U2 · 桶号 1</text>
-<text x="965" y="256">ACTIVE · 可读</text>
+<text x="965" y="256">ACTIVE · 可分配</text>
 <g class="edge" marker-end="url(#tip)">
 <path d="M317 133H418"/>
 <path d="M317 236H418"/>
@@ -67,8 +68,14 @@ rect { stroke-width: 1.5; rx: 10px }
 </g>
 <text x="368" y="123" class="caption">查 B</text>
 <text x="390" y="174" class="caption">查 A</text>
-<rect x="20" y="308" width="1100" height="63"
+<rect x="20" y="309" width="1100" height="104"
+ fill="#f4efff" stroke="#baa4df"/>
+<text x="175" y="354" class="head">BucketAccess</text>
+<text x="175" y="385">每桶最后访问时间</text>
+<text x="701" y="352">U1 · 桶号 1　退役时删除，后台刷新跳过</text>
+<text x="701" y="383">U2 · 桶号 1　仅合并 Get 命中时间的最大值</text>
+<rect x="20" y="435" width="1100" height="63"
  fill="#f6f9fb" stroke="#cddae2"/>
-<text x="570" y="334" class="caption">U1、U2 代表不同进程的完整 UUID，本地桶号均为 1。</text>
-<text x="570" y="358">清空 U1 旧桶的反向记录。正向表中仅删除 B，保留已指向 U2 的 A。</text>
+<text x="570" y="461" class="caption">U1、U2 代表不同进程的完整 UUID，本地桶号均为 1。</text>
+<text x="570" y="486">清空 U1 旧桶的反向记录。正向表中仅删除 B，保留已指向 U2 的 A。</text>
 </svg>

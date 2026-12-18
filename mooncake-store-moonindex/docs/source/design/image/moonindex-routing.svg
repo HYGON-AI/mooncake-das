@@ -164,6 +164,6 @@ text {
 <path class="db" d="M754 830V918
  a199 16 0 0 0 398 0V830Z"/>
 <ellipse cx="953" cy="830" rx="199" ry="16" class="db"/>
-<text x="953" y="876" class="">TiKV / FDB</text>
-<text x="953" y="904" class="cap">对象正向索引、桶反向索引、桶状态</text>
+<text x="953" y="876" class="">FDB / TiKV</text>
+<text x="953" y="904" class="cap">正向索引、反向索引、桶状态、访问时间</text>
 </svg>
