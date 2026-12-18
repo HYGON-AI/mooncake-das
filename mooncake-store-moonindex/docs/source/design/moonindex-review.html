@@ -543,8 +543,8 @@ Server 启动流程
  role="img" aria-labelledby="beg-name beg-desc">
 <title id="beg-name">Begin 单笔事务流程</title>
 <desc id="beg-desc">
-事务内逐项判断 key 是否存在。缺失时插入，失效时更新为新位置。
-有效记录返回 OBJECT_ALREADY_EXISTS（-705），其他 key 继续处理。
+key 缺失时插入。仅 PENDING 满 30 秒才允许覆盖并分配新位置。
+COMMITTED 或未满 30 秒的 PENDING 均返回 OBJECT_ALREADY_EXISTS（-705）。
 </desc>
 <defs>
   <marker id="write-arrow" markerWidth="11" markerHeight="11"
@@ -558,10 +558,10 @@ Server 启动流程
 <rect class="node" x="370" y="92" width="160" height="48"/>
 <text x="450" y="122">开始事务</text>
 <path class="walk" d="M450 140V181"/>
-<rect class="node" x="283" y="183" width="334" height="52"/>
-<text x="450" y="215">BucketState.state = ACTIVE？</text>
-<path class="walk" d="M617 209H711"/>
-<text class="branch" x="664" y="197">否</text>
+<rect class="node" x="253" y="183" width="394" height="52"/>
+<text x="450" y="215">目标桶 BucketState.state = ACTIVE？</text>
+<path class="walk" d="M647 209H711"/>
+<text class="branch" x="679" y="197">否</text>
 <rect class="node" x="713" y="185" width="140" height="48"/>
 <text x="783" y="215">回滚</text>
 <path class="walk" d="M450 235V276"/>
@@ -574,16 +574,22 @@ Server 启动流程
 <text x="450" y="423">key 是否存在？</text>
 <path class="walk" d="M338 417H190Q166 417 166 441V633"/>
 <text class="branch" x="253" y="405">否</text>
-<path class="walk" d="M450 442V484"/>
-<text class="branch" x="471" y="470">是</text>
-<rect class="node" x="338" y="486" width="458" height="94"/>
-<text x="567" y="514">检查 ObjectIndex.state</text>
-<text class="field" x="567" y="541">PENDING 未满 30 秒？</text>
-<text class="field" x="567" y="565">COMMITTED 原桶仍有效？</text>
-<path class="walk" d="M435 580V633"/>
-<text class="branch" x="468" y="613">失效</text>
-<path class="walk" d="M710 580V633"/>
-<text class="branch" x="743" y="613">有效</text>
+<path class="walk" d="M450 442V469"/>
+<text class="branch" x="471" y="462">是</text>
+<rect class="node" x="338" y="471" width="224" height="44"/>
+<text x="450" y="499">ObjectIndex.state</text>
+<path class="walk" d="M562 493H690Q710 493 710 513V633"/>
+<text class="branch" x="632" y="481">COMMITTED</text>
+<text class="branch" x="772" y="555">不可覆盖</text>
+<path class="walk" d="M450 515V555"/>
+<text class="branch" x="504" y="541">PENDING</text>
+<rect class="node" x="338" y="557" width="224" height="44"/>
+<text x="450" y="585">占位已满 30 秒？</text>
+<path class="walk" d="M562 579H705"/>
+<circle class="junction" cx="710" cy="579" r="3"/>
+<text class="branch" x="633" y="567">否</text>
+<path class="walk" d="M450 601V633"/>
+<text class="branch" x="499" y="623">是，覆盖</text>
 <rect class="node" x="68" y="635" width="196" height="56"/>
 <text x="166" y="669">插入新记录</text>
 <rect class="node" x="337" y="635" width="196" height="56"/>
@@ -610,14 +616,14 @@ Server 启动流程
       <figcaption class="notes">
         <h3>目标桶</h3>
         <p>仅向本代际的 ACTIVE 桶分配空间。事务冲突时，回滚并重新判断。</p>
-        <h3>记录是否有效？</h3>
+        <h3>何时允许覆盖？</h3>
         <p>所有时间戳均用 <code>uint64</code> 存储，表示自 Unix 纪元起的秒数。</p>
-        <p>PENDING 从 <code>put_start_time_s</code> 起算，满 30 秒失效。</p>
-        <p>Begin 对 COMMITTED 记录复核原桶。原桶为 ACTIVE 或 SEALED 时跳过。</p>
-        <p>原桶处于 CLEANING 或确认不存在时，可在其他激活桶重新分配。查询失败按错误处理。</p>
-        <h3>如何处理同一个 key？</h3>
-        <p>缺失才插入。失效时更新到新位置，旧位置不复用。</p>
-        <p>有效时沿用 Master 的错误码 -705，跳过当前 key，继续处理其余项。</p>
+        <p>从 <code>put_start_time_s</code> 起满 30 秒，新 Begin 可覆盖 PENDING。</p>
+        <p>未满 30 秒返回 -705。两种状态均不查询原桶。</p>
+        <h3>已发布的 key 如何处理？</h3>
+        <p>COMMITTED 不可覆盖，直接返回 -705。GC 删除该记录后，新 Put 才能重新分配。</p>
+        <h3>插入与更新</h3>
+        <p>仅当 key 缺失时插入。覆盖时分配新位置，旧位置不复用。</p>
         <h3>同一事务写两张表</h3>
         <p><code>ObjectIndex</code> 记录位置、<code>object_size</code> 和占位时间。</p>
         <p><code>BucketMember</code> 以桶标识和 <code>object_key</code>
@@ -696,12 +702,11 @@ Server 启动流程
         <p>COMMIT 将状态改为 COMMITTED，用 <code>crc32c</code> 替换占位时间。</p>
         <p>ABORT 删除记录</p>
         <h3>为何不查时间和桶状态？</h3>
-        <p>30 秒只限制 Begin 覆盖。占位仍匹配时，允许迟到提交。</p>
+        <p>30 秒只决定能否覆盖。原占位未被替换或删除，且位置匹配时，迟到提交仍可成功。</p>
         <p>Commit 只更新仍匹配的占位。GC 已删的记录不会被迟到的 Commit 重新创建。</p>
-        <h3>为什么跳过仍返回 OK？</h3>
-        <p>跳过不符合条件的项，避免误发布或误删，不影响其他 key 的处理。</p>
-        <p>返回失败会触发 Client 重试，因此即使全部跳过也返回 OK。</p>
-        <p>数据库出错则返回失败，停止后续事务，保留已提交结果。</p>
+        <h3>跳过与事务失败</h3>
+        <p>不匹配的项跳过并按成功处理，避免误发布或误删，不影响其他 key。</p>
+        <p>数据库出错时停止后续事务，保留已提交结果。RPC 返回失败，Client 不重试。</p>
       </figcaption>
     </figure>
   </section>
@@ -1073,7 +1078,7 @@ Begin 成功后即使分配者下线，其他 Server 仍可通过共享索引处
         <h3>Commit</h3>
         <p>Put 入队后已返回“已接收”。后台 Commit 失败不改变这个返回值。</p>
         <p>应答丢失时，可能未发布、部分发布或全部发布。已提交结果保留，不补发 ABORT。</p>
-        <p>仍为 PENDING 的对象查询不命中。满 30 秒只允许新 Begin 覆盖，不会自动发布。</p>
+        <p>仍为 PENDING 的对象查询不命中。满 30 秒后可被新 Begin 覆盖，不会自动发布。</p>
       </figcaption>
     </figure>
   </section>
@@ -1157,7 +1162,7 @@ Begin 成功后即使分配者下线，其他 Server 仍可通过共享索引处
   </header>
   <section id="schema-fields">
     <h2>四张表的 Key 与 Value</h2>
-    <p>Begin 校验 BucketState，热度只写 BucketAccess。时间戳用秒。</p>
+    <p>Begin 只校验目标桶状态，热度只写 BucketAccess。时间戳用秒。</p>
     <div class="hand-scroll" role="region" aria-label="字段明细" tabindex="0">
 <table aria-label="四张逻辑表的字段、类型、字节数与用途">
 <thead>
