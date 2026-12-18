@@ -643,7 +643,6 @@ static bool isSameNumaNode(const char *bus1, const char *bus2) {
 #if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
 namespace {
 // Hygon mkfd register-read ABI used by rocSHMEM's OAM discovery.
-// This is deliberately restricted to opt-in gfx936 hosts.
 struct MkfdRegs {
     uint32_t gpu_id;
     uint8_t read, pm_pg_lock, use_bank, use_ring;
@@ -655,7 +654,7 @@ static_assert(sizeof(MkfdRegs) == 44);
 void completeHipOamTopology(const std::map<std::string, hip_oam::Gpu> &visible,
                             std::vector<TopologyEntry> &topology) {
     if (visible.size() < 2) {
-        VLOG(1) << "HIP OAM: no visible gfx936 sibling";
+        VLOG(1) << "HIP OAM: fewer than two visible GPUs";
         return;
     }
     const std::string root = "/sys/devices/virtual/kfd/kfd/topology/nodes/";
@@ -687,7 +686,7 @@ void completeHipOamTopology(const std::map<std::string, hip_oam::Gpu> &visible,
         args.read = 1;
         args.reg = 0x5A08C;  // REG_SOCKET_ID
         if (ioctl(fd, _IOWR('M', 0x18, MkfdRegs), &args) < 0 ||
-            args.value >= 8 || !sockets.emplace(args.value, bdf).second) {
+            !sockets.emplace(args.value, bdf).second) {
             LOG(WARNING) << "HIP OAM: invalid or missing socket for " << bdf;
             close(fd);
             return;
@@ -801,13 +800,8 @@ static std::vector<TopologyEntry> discoverCudaTopology(
 
 #if defined(USE_HIP) && !defined(USE_CXI) && !defined(USE_EFA)
         if (use_oam) {
-            hipDeviceProp_t prop{};
-            if (hipGetDeviceProperties(&prop, i) == hipSuccess &&
-                std::string_view(prop.gcnArchName).substr(0, 6) == "gfx936" &&
-                (prop.gcnArchName[6] == ':' || prop.gcnArchName[6] == 0))
-                visible.emplace(
-                    pci_bus_id,
-                    hip_oam::Gpu{topology.size(), !same_numa_hca.empty()});
+            visible.emplace(pci_bus_id, hip_oam::Gpu{topology.size(),
+                                                     !same_numa_hca.empty()});
         }
 #endif
 
