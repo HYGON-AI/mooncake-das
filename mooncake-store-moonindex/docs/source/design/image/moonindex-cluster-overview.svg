@@ -1,320 +1,132 @@
-<svg xmlns="http://www.w3.org/2000/svg"
-viewBox="0 0 1260 708" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 930"
+ id="index-architecture" role="img" aria-labelledby="title desc">
 <title id="title">MoonIndex 集群架构</title>
 <desc id="desc">
-Mooncake Client 启动时查询 etcd，随后每 30 秒刷新地址。
-Get、Exist、Begin 和 Commit 均按整批请求随机选路。
-各 Server 将地址与 UUID 绑定同一租约，失租后退出。图中 Server 1 当选 GC Leader。
-读线程池只聚合 Get 命中的桶热度。每条 Lane 独占一个激活桶，预建池在单机内共享。
-写线程池默认由两条独立通道并发分配。GC 扫桶后查询在线 UUID，封存离线进程的桶。
-GC 优先淘汰低利用率封存桶，桶数仍超过高水位时按 LRU 淘汰。
-每台 Server 通过内置的 IndexStoreAdapter 访问 TiKV 或 FDB。
-数据库保存对象正向索引、桶反向索引和桶状态。
+推理引擎通过 CakeBox 调用 Mooncake Client。左侧展示 DFS 路径，客户端在
+MoonIndex Server 间均衡请求，直接读写 ParaStor。各 Server 各有两个写入通道，
+通过 etcd 注册和选主，共享 FDB / TiKV 中的元数据。图中 Server 2 兼任
+GC Leader，调度各实例回收文件。右侧展示内存池和 Mooncake Master。
 </desc>
 <style>
 text {
-  font: 600 20px "PingFang SC", "Microsoft YaHei", sans-serif;
+  font: 600 23px "PingFang SC","Microsoft YaHei",sans-serif;
   text-anchor: middle;
   fill: #234354;
 }
-rect { stroke-width: 1.4 }
-.panel { fill: #f6f9fb; stroke: #abc1cd }
-.read { fill: #e2efff; stroke: #94bcf4 }
-.write { fill: #ddf6ec; stroke: #85cfb0 }
-.adapter { fill: #e5f5f5; stroke: #42918d }
-.db { fill: #fff3ce; stroke: #e4ac37 }
-.group {
-  fill: none;
-  stroke: #a5b9c6;
-  stroke-width: 2;
-  stroke-dasharray: 9 6;
+rect { stroke-width: 1.6 }
+#index-architecture {
+  background: #fafaf9;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
 }
-.blue { fill: #18579c }
-.green { fill: #08724e }
-.leader { fill: #f4efff; stroke: #7047b2; stroke-width: 3 }
-.badge { fill: #6742a0 }
-.tag { fill: white; font-size: 18px }
-.etcd { fill: #f6f2fe; stroke: #aa91d5 }
-.purple { fill: #64469a }
-.bold { font-size: 22px; font-weight: 700 }
-.small { font-size: 18px }
-.detail { font-size: 17px; font-weight: 500 }
-.count { font-size: 16px; font-weight: 500 }
-.lane { fill: #fafffc; stroke: #95d5b8 }
+#index-architecture text { fill: #c36642; font-size: 20px }
+#index-architecture .part {
+  fill: #f5eae4;
+  stroke: #dcd2ce;
+  stroke-width: 1.4;
+}
+#index-architecture .wire {
+  fill: none;
+  stroke: #8a8a87;
+  stroke-width: 1.55;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+#index-architecture .to { marker-end: url(#index-tip) }
+#index-architecture .registry { stroke-dasharray: 4 4 }
+#index-architecture .route {
+  fill: #fafaf9;
+  stroke: #518aff;
+  stroke-width: 1.6;
+}
+#index-architecture .tag { font-size: 18px }
+#index-architecture .cluster-title { fill: #383838; font-weight: 500 }
+
 </style>
 <defs>
-<marker id="get" markerWidth="10" markerHeight="10"
-refX="9" refY="5" orient="auto-start-reverse"
-markerUnits="userSpaceOnUse">
-<path d="M0 0L10 5L0 10Z" fill="#2365ad"/>
-</marker>
-<marker id="put" markerWidth="10" markerHeight="10"
-refX="9" refY="5" orient="auto-start-reverse"
-markerUnits="userSpaceOnUse">
-<path d="M0 0L10 5L0 10Z" fill="#08784e"/>
-</marker>
-<marker id="io" markerWidth="10" markerHeight="10"
-refX="9" refY="5" orient="auto-start-reverse"
-markerUnits="userSpaceOnUse">
-<path d="M0 0L10 5L0 10Z" fill="#35495d"/>
-</marker>
-<marker id="gc" markerWidth="10" markerHeight="10"
-refX="9" refY="5" orient="auto-start-reverse"
-markerUnits="userSpaceOnUse">
-<path d="M0 0L10 5L0 10Z" fill="#6849a5"/>
-</marker>
+  <marker id="index-tip" markerWidth="12" markerHeight="12"
+   refX="9" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M4 1L9 6L4 11" fill="none" stroke="#8a8a87"
+     stroke-width="1.6" stroke-linejoin="round"/>
+  </marker>
 </defs>
-<rect width="1260" height="708" fill="white"/>
-<rect x="15" y="12" width="1230" height="116"
- rx="10" class="panel"/>
-<text x="126" y="52" class="bold">
-SGlang
-</text>
-<text x="643" y="52" class="bold">
-Mooncake Client
-</text>
-<text x="1153" y="52" class="bold">
-统一 Buffer
-</text>
-<text x="115" y="104" class="purple">
-① 每 30 秒轮询
-</text>
-<rect x="238" y="69" width="399" height="45"
- rx="10" class="read"/>
-<text x="437" y="98" class="blue">
-Get / Exist · 整批随机选
-</text>
-<rect x="654" y="69" width="414" height="45"
- rx="10" class="write"/>
-<text x="861" y="98" class="green">
-Begin / Commit · 整批随机选
-</text>
-<path d="M115 129V238" fill="none" stroke="#6849a5"
-stroke-width="2.6" marker-end="url(#gc)"
-stroke-dasharray="7 5"
-/>
-<rect x="15" y="239" width="200" height="89"
- rx="10" class="etcd"/>
-<text x="115" y="275" class="purple bold">
-etcd
-</text>
-<text x="115" y="307" class="purple small">
-服务发现 · GC 选举
-</text>
-<path d="M230 430H211V329" fill="none" stroke="#6849a5"
-stroke-width="2.6" marker-end="url(#gc)"
-stroke-dasharray="7 5"
-/>
-<text x="115" y="371" class="purple small">IP:Port 和 UUID</text>
-<text x="115" y="397" class="purple small">同一租约 · 失租退出</text>
-<text x="115" y="461" class="purple small">GC 扫桶后查询</text>
-<text x="115" y="485" class="purple small">在线 UUID</text>
-<path d="M1153 130V626" fill="none" stroke="#35495d"
-stroke-width="5" marker-end="url(#io)"
-marker-start="url(#io)"
-/>
-<text x="1199" y="269">
-直连
-</text>
-<text x="1199" y="299">
-文件
-</text>
-<text x="1199" y="329">
-I/O
-</text>
-<rect x="231" y="214" width="850" height="278"
- rx="10" class="group"/>
-<text x="514" y="180">
-② 直连所选 Server
-</text>
-<text x="797" y="180" class="small">
-整批发往同一实例
-</text>
-<rect x="243" y="227" width="270" height="252"
- rx="10" class="leader"/>
-<text x="308" y="263" class="bold">
-Server 1
-</text>
-<rect x="368" y="237" width="134" height="36"
- rx="10" class="badge"/>
-<text x="435" y="262" class="tag">
-GC Leader
-</text>
-<rect x="253" y="281" width="250" height="70"
- rx="10" class="read"/>
-<text x="378" y="309" class="blue">
-读线程池 · 批量查库
-</text>
-<text x="378" y="336" class="blue detail">
-仅聚合 Get 热度 · 定期写回
-</text>
-<rect x="253" y="360" width="250" height="108"
- rx="10" class="write"/>
-<text x="378" y="389" class="green">
-写池 · 共享 4 个预建桶
-</text>
-<rect x="262" y="399" width="112" height="60"
- rx="10" class="lane"/>
-<text x="318" y="423" class="green small">
-Lane 0
-</text>
-<text x="318" y="447" class="green count">
-激活桶 1 个
-</text>
-<rect x="382" y="399" width="112" height="60"
- rx="10" class="lane"/>
-<text x="438" y="423" class="green small">
-Lane 1
-</text>
-<text x="438" y="447" class="green count">
-激活桶 1 个
-</text>
-<path d="M351 129V226" fill="none" stroke="#2365ad"
-stroke-width="2.6" marker-end="url(#get)"
-stroke-dasharray="7 5"
-/>
-<path d="M351 480V549" fill="none" stroke="#2365ad"
-stroke-width="2.6" marker-end="url(#get)"
-stroke-dasharray="7 5"
-/>
-<path d="M405 129V226" fill="none" stroke="#08784e"
-stroke-width="2.6" marker-end="url(#put)"
-/>
-<path d="M405 480V549" fill="none" stroke="#08784e"
-stroke-width="2.6" marker-end="url(#put)"
-/>
-<rect x="521" y="227" width="270" height="252"
- rx="10" class="panel"/>
-<text x="656" y="263" class="bold">
-Server 2
-</text>
-<rect x="531" y="281" width="250" height="70"
- rx="10" class="read"/>
-<text x="656" y="309" class="blue">
-读线程池 · 批量查库
-</text>
-<text x="656" y="336" class="blue detail">
-仅聚合 Get 热度 · 定期写回
-</text>
-<rect x="531" y="360" width="250" height="108"
- rx="10" class="write"/>
-<text x="656" y="389" class="green">
-写池 · 共享 4 个预建桶
-</text>
-<rect x="540" y="399" width="112" height="60"
- rx="10" class="lane"/>
-<text x="596" y="423" class="green small">
-Lane 0
-</text>
-<text x="596" y="447" class="green count">
-激活桶 1 个
-</text>
-<rect x="660" y="399" width="112" height="60"
- rx="10" class="lane"/>
-<text x="716" y="423" class="green small">
-Lane 1
-</text>
-<text x="716" y="447" class="green count">
-激活桶 1 个
-</text>
-<path d="M629 129V226" fill="none" stroke="#2365ad"
-stroke-width="2.6" marker-end="url(#get)"
-stroke-dasharray="7 5"
-/>
-<path d="M629 480V549" fill="none" stroke="#2365ad"
-stroke-width="2.6" marker-end="url(#get)"
-stroke-dasharray="7 5"
-/>
-<path d="M683 129V226" fill="none" stroke="#08784e"
-stroke-width="2.6" marker-end="url(#put)"
-/>
-<path d="M683 480V549" fill="none" stroke="#08784e"
-stroke-width="2.6" marker-end="url(#put)"
-/>
-<rect x="799" y="227" width="270" height="252"
- rx="10" class="panel"/>
-<text x="934" y="263" class="bold">
-Server N
-</text>
-<rect x="809" y="281" width="250" height="70"
- rx="10" class="read"/>
-<text x="934" y="309" class="blue">
-读线程池 · 批量查库
-</text>
-<text x="934" y="336" class="blue detail">
-仅聚合 Get 热度 · 定期写回
-</text>
-<rect x="809" y="360" width="250" height="108"
- rx="10" class="write"/>
-<text x="934" y="389" class="green">
-写池 · 共享 4 个预建桶
-</text>
-<rect x="818" y="399" width="112" height="60"
- rx="10" class="lane"/>
-<text x="874" y="423" class="green small">
-Lane 0
-</text>
-<text x="874" y="447" class="green count">
-激活桶 1 个
-</text>
-<rect x="938" y="399" width="112" height="60"
- rx="10" class="lane"/>
-<text x="994" y="423" class="green small">
-Lane 1
-</text>
-<text x="994" y="447" class="green count">
-激活桶 1 个
-</text>
-<path d="M907 129V226" fill="none" stroke="#2365ad"
-stroke-width="2.6" marker-end="url(#get)"
-stroke-dasharray="7 5"
-/>
-<path d="M907 480V549" fill="none" stroke="#2365ad"
-stroke-width="2.6" marker-end="url(#get)"
-stroke-dasharray="7 5"
-/>
-<path d="M961 129V226" fill="none" stroke="#08784e"
-stroke-width="2.6" marker-end="url(#put)"
-/>
-<path d="M961 480V549" fill="none" stroke="#08784e"
-stroke-width="2.6" marker-end="url(#put)"
-/>
-<path d="M271 480V549" fill="none" stroke="#6849a5"
-stroke-width="2.6" marker-end="url(#gc)"
-stroke-dasharray="7 5"
-/>
-<text x="144" y="533" class="purple small">
-低利用率优先 · 超水位 LRU
-</text>
-<text x="517" y="528" class="small">
-查索引 · 发布 · 更新桶
-</text>
-<text x="796" y="528" class="small">
-定期写回桶热度
-</text>
-<rect x="15" y="550" width="1066" height="52"
- rx="10" class="adapter"/>
-<text x="287" y="583" class="bold" style="fill:#155d5c">
-IndexStoreAdapter · 数据库适配层
-</text>
-<path d="M548 561V591" stroke="#80b9b5" stroke-width="1.5"/>
-<text x="814" y="583">各 Server 内置 · 统一批量读写与事务接口</text>
-<path d="M548 603V626" fill="none" stroke="#35495d"
- stroke-width="2.4" marker-end="url(#io)"/>
-<rect x="15" y="628" width="1066" height="65"
- rx="10" class="db"/>
-<path d="M253 644V677M522 644V677M782 644V677"
- stroke="#d9b466" stroke-width="1.4"/>
-<text x="134" y="668" class="bold">TiKV 或 FDB</text>
-<text x="387" y="668">对象正向索引</text>
-<text x="652" y="668">桶反向索引</text>
-<text x="931" y="668">桶状态（含最近访问时间）</text>
-<rect x="1094" y="628" width="151" height="65"
- rx="10" class="db"/>
-<text x="1169" y="656" class="bold">
-ParaStor
-</text>
-<text x="1169" y="681" class="small">
-Bucket 文件
-</text>
+<rect width="1280" height="930" fill="#fafaf9"/>
+<rect x="20" y="409" width="741" height="244"
+ fill="none" stroke="#e5e5e2"/>
+<text class="cluster-title" x="258" y="437">MoonIndex 集群</text>
+<g class="wire">
+  <path class="to" d="M326 73V101"/>
+  <path class="to" d="M293 171V207"/>
+  <path class="to" d="M359 171V179Q359 190 370 190H976Q987 190 987 201V207"/>
+  <path class="to" d="M216 277V379Q216 391 204 391H148Q136 391 136 403V451"/>
+  <path class="to" d="M264 277V312Q264 324 276 324H369Q381 324 381 336V451"/>
+  <path class="to" d="M320 277V295Q320 307 332 307H614Q626 307 626 319V451"/>
+  <path class="to" d="M929 277V351"/>
+  <path class="to" d="M1045 277V295Q1045 307 1057 307H1130
+   Q1142 307 1142 319V351"/>
+  <path class="to" d="M380 277V280Q380 290 390 290H851Q863 290 863 302
+   V801Q863 815 849 815H844Q834 815 834 825V833"/>
+  <path class="registry to" d="M101 537V739"/>
+  <path class="registry to" d="M346 537V655Q346 667 334 667H162
+   Q150 667 150 679V739"/>
+  <path class="registry to" d="M553 537V670Q553 682 541 682H211
+   Q199 682 199 694V739"/>
+  <path class="to" d="M171 537V661M171 673V709Q171 721 183 721H493
+   Q505 721 505 733V739"/>
+  <path class="to" d="M416 537V676M416 688V692Q416 704 428 704H542
+   Q554 704 554 716V739"/>
+  <path class="to" d="M603 537V739"/>
+  <path d="M675 537V573"/>
+  <path class="to" d="M652 633V739"/>
+  <path class="to" d="M705 633V656Q705 668 717 668H760Q772 668 772 680V833"/>
+</g>
+<g class="part">
+  <rect x="232" y="13" width="188" height="60" rx="19"/>
+  <rect x="232" y="111" width="188" height="60" rx="19"/>
+  <rect x="165" y="217" width="256" height="60" rx="19"/>
+  <rect x="859" y="217" width="256" height="60" rx="19"/>
+  <rect x="1015" y="361" width="254" height="74" rx="20"/>
+  <rect x="41" y="461" width="190" height="76" rx="20"/>
+  <rect x="286" y="461" width="190" height="76" rx="20"/>
+  <rect x="531" y="461" width="190" height="76" rx="20"/>
+  <rect x="614" y="573" width="130" height="60" rx="18"/>
+  <path d="M880 374V428A49 13 0 0 0 978 428V374"/>
+  <ellipse cx="929" cy="374" rx="49" ry="13"/>
+  <path d="M31 766V840A119 17 0 0 0 269 840V766"/>
+  <ellipse cx="150" cy="766" rx="119" ry="17"/>
+  <path d="M475 766V840A104 17 0 0 0 683 840V766"/>
+  <ellipse cx="579" cy="766" rx="104" ry="17"/>
+  <path d="M710 857V906A93 14 0 0 0 896 906V857"/>
+  <ellipse cx="803" cy="857" rx="93" ry="14"/>
+</g>
+<text x="326" y="50">推理引擎</text>
+<text x="326" y="148">CakeBox</text>
+<text x="293" y="254">Mooncake Client</text>
+<text x="987" y="254">Mooncake Client</text>
+<text x="929" y="418">内存池</text>
+<text x="1142" y="405">Mooncake Master</text>
+<g class="route">
+  <rect x="158" y="337" width="116" height="36" rx="18"/>
+  <rect x="323" y="337" width="116" height="36" rx="18"/>
+  <rect x="568" y="337" width="116" height="36" rx="18"/>
+  <rect x="796" y="525" width="134" height="36" rx="18"/>
+  <rect x="716" y="752" width="112" height="36" rx="18"/>
+</g>
+<text class="tag" x="216" y="361">负载均衡</text>
+<text class="tag" x="381" y="361">负载均衡</text>
+<text class="tag" x="626" y="361">负载均衡</text>
+<text class="tag" x="863" y="549">数据直读写</text>
+<text class="tag" x="772" y="776">文件回收</text>
+<text x="136" y="492">Server 1</text>
+<text class="tag" x="136" y="519">Lane 0、Lane 1</text>
+<text x="381" y="492">Server 3</text>
+<text class="tag" x="381" y="519">Lane 0、Lane 1</text>
+<text x="626" y="492">Server 2</text>
+<text class="tag" x="626" y="519">Lane 0、Lane 1</text>
+<text class="tag" x="679" y="609">GC Leader</text>
+<text x="150" y="809">etcd</text>
+<text class="tag" x="150" y="835">服务发现与 GC 选举</text>
+<text x="579" y="809">FDB / TiKV</text>
+<text class="tag" x="579" y="835">全量权威元数据</text>
+<text class="tag" x="803" y="900">DFS / ParaStor</text>
 </svg>

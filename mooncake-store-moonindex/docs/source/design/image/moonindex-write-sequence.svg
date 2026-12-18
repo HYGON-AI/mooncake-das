@@ -3,7 +3,8 @@
 <title id="title">MoonIndex 批量预留、异步文件写入与跨实例提交</title>
 <desc id="desc">Begin 和 Commit 各自按整批请求随机选路，两次可以选中同一实例。
 本例中 Client 选中 A 预留，写完文件后选中 B 提交。提交时仍使用 A 分配的 UUID 和桶号。
-A 和 B 通过 IndexStoreAdapter 访问数据库。</desc>
+A 校验目标桶，不查原桶。B 只更新 PENDING 且位置匹配的正向记录。
+两者通过 IndexStoreAdapter 访问共享索引。</desc>
 <style>
 text {
   font: 600 20px "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -87,7 +88,7 @@ Server B
 <rect x="845" y="18" width="204" height="64"
  rx="10" fill="#e5f5f5" stroke="#42918d"/>
 <text x="947" y="44" class="sm" style="fill:#155d5c">IndexStoreAdapter</text>
-<text x="947" y="68" class="sm muted">TiKV 或 FDB</text>
+<text x="947" y="68" class="sm muted">FDB / TiKV</text>
 <path d="M947 83V699" stroke="#99adbc"
  stroke-width="1.4" stroke-dasharray="6 6"/>
 <rect x="1074" y="24" width="158" height="52"
@@ -116,7 +117,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="640" y="200" class="green sm">
-② 写占位和反向成员
+② 校验目标桶，写占位和反向成员
 </text>
 <path d="M947 259H536" fill="none" stroke="#08784e"
  stroke-width="2.5"
@@ -170,7 +171,7 @@ Batch Put
  marker-end="url(#dfs)"
 />
 <text x="840" y="498" class="gold sm">
-文件写入完成
+写入完成且跨 Client 可见
 </text>
 <path d="M297 558H743" fill="none" stroke="#08784e"
  stroke-width="2.5"
@@ -184,7 +185,7 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="845" y="595" class="green sm">
-⑦ 置为 COMMITTED
+⑦ 匹配才发布
 </text>
 <path d="M947 653H743" fill="none" stroke="#08784e"
  stroke-width="2.5"

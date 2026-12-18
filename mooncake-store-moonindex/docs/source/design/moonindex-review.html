@@ -268,6 +268,45 @@ figcaption::before {
   }
 }
 </style>
+<style>
+/* 章节时序图 */
+.sequence { margin: 1.5em 0 .6em; break-inside: avoid }
+.sequence .timeline { overflow-x: auto }
+.sequence .timeline svg { min-width: 910px; max-width: none }
+.sequence svg text {
+  font-size: 20px;
+  font-weight: 400;
+  text-anchor: middle;
+  fill: #16151a;
+}
+.sequence .actors rect {
+  fill: #ececff;
+  stroke: #9370db;
+  stroke-width: 1.2;
+}
+.sequence .lifelines { stroke: #9370db; stroke-width: 2.2 }
+.sequence .messages path {
+  fill: none;
+  stroke: #333;
+  stroke-width: 1.65;
+}
+.sequence .reply { stroke-dasharray: 4 4 }
+.sequence .messages text {
+  fill: #333;
+  stroke: white;
+  stroke-width: 6;
+  stroke-linejoin: round;
+  paint-order: stroke;
+}
+.sequence figcaption { font-size: .9em; min-height: 0; margin-top: .6em }
+@media print {
+  .sequence { margin: 1mm 0 }
+  .sequence .timeline { overflow: visible }
+  .sequence .timeline svg { min-width: 0; margin: auto; width: 222mm }
+  .sequence figcaption { padding: 1mm 0; font-size: 10pt }
+  #write-begin { break-before: page }
+}
+</style>
 </head>
 <body>
 <main>
@@ -532,8 +571,90 @@ Server 启动流程
     <div class="project"><b>MoonIndex</b>DFS 元数据扩展方案评审</div>
   </header>
   <p class="intro">
-    Begin 分配位置，Client 写文件，Commit 发布结果。两次 RPC 分别整批选路。
+    Begin 分配位置，Client 写文件，Commit 发布结果。
   </p>
+  <figure class="sequence" id="write-sequence">
+    <div class="timeline" tabindex="0" role="region"
+      aria-label="从推理引擎发起 BatchPut 到对象发布">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 942"
+ role="img" aria-labelledby="write-seq-name write-seq-desc">
+<title id="write-seq-name">从推理引擎发起 BatchPut 到对象发布</title>
+<desc id="write-seq-desc">
+推理引擎向 Mooncake Client 发起 BatchPut。Server 完成占位并返回副本信息。
+Client 将数据复制入队，向引擎返回已接收。后台直写 ParaStor，
+再由 Server 处理 Commit。只有成功发布的对象可读。
+</desc>
+<defs>
+  <marker id="write-seq-arrow" markerWidth="13" markerHeight="12"
+    refX="12" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0L12 6L0 12Z" fill="#333"/>
+  </marker>
+</defs>
+<g class="lifelines">
+  <path d="M105 80V862"/>
+  <path d="M385 80V862"/>
+  <path d="M685 80V862"/>
+  <path d="M1035 80V862"/>
+  <path d="M1335 80V862"/>
+</g>
+<g class="actors" id="write-participants">
+  <rect x="14" y="8" width="182" height="72" rx="3"/>
+  <text x="105" y="51">推理引擎</text>
+  <rect x="294" y="8" width="182" height="72" rx="3"/>
+  <text x="385" y="51">Mooncake Client</text>
+  <rect x="594" y="8" width="182" height="72" rx="3"/>
+  <text x="685" y="51">Server</text>
+  <rect x="944" y="8" width="182" height="72" rx="3"/>
+  <text x="1035" y="51">FDB / TiKV</text>
+  <rect x="1244" y="8" width="182" height="72" rx="3"/>
+  <text x="1335" y="51">ParaStor</text>
+</g>
+<g class="actors" aria-hidden="true">
+  <rect x="14" y="862" width="182" height="72" rx="3"/>
+  <text x="105" y="905">推理引擎</text>
+  <rect x="294" y="862" width="182" height="72" rx="3"/>
+  <text x="385" y="905">Mooncake Client</text>
+  <rect x="594" y="862" width="182" height="72" rx="3"/>
+  <text x="685" y="905">Server</text>
+  <rect x="944" y="862" width="182" height="72" rx="3"/>
+  <text x="1035" y="905">FDB / TiKV</text>
+  <rect x="1244" y="862" width="182" height="72" rx="3"/>
+  <text x="1335" y="905">ParaStor</text>
+</g>
+<g class="messages" marker-end="url(#write-seq-arrow)">
+  <text x="245" y="114">BatchPut</text>
+  <path d="M105 130H385"/>
+  <text x="535" y="164">Begin</text>
+  <path d="M385 180H685"/>
+  <text x="685" y="214">选择一条 Lane，规划空间</text>
+  <path d="M685 230c74 -6 74 34 0 28"/>
+  <text x="860" y="292">校验目标桶，写占位和反向索引</text>
+  <path d="M685 308H1035"/>
+  <text x="860" y="342">事务提交成功</text>
+  <path class="reply" d="M1035 358H685"/>
+  <text x="535" y="392">返回副本信息</text>
+  <path class="reply" d="M685 408H385"/>
+  <text x="385" y="442">复制到 Buffer 并入队</text>
+  <path d="M385 458c74 -6 74 34 0 28"/>
+  <text x="245" y="520">已接收</text>
+  <path class="reply" d="M385 536H105"/>
+  <text x="860" y="570">异步写入桶文件</text>
+  <path d="M385 586H1335"/>
+  <text x="860" y="620">返回写入结果</text>
+  <path class="reply" d="M1335 636H385"/>
+  <text x="535" y="670">Commit</text>
+  <path d="M385 686H685"/>
+  <text x="860" y="720">核对占位与位置，发布或撤销</text>
+  <path d="M685 736H1035"/>
+  <text x="860" y="770">事务结果</text>
+  <path class="reply" d="M1035 786H685"/>
+  <text x="535" y="820">返回处理状态</text>
+  <path class="reply" d="M685 836H385"/>
+</g>
+</svg>
+    </div>
+    <figcaption>Client 暂存入队后返回“已接收”。对象在发布事务提交成功后可读。</figcaption>
+  </figure>
   <section id="write-begin">
     <h2><span>3.1</span>Begin 如何分配空间</h2>
     <p>整批进入同一条 Lane，Server 按桶和事务预算串行分批。</p>
