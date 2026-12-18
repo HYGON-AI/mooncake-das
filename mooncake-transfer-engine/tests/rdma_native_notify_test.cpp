@@ -354,7 +354,7 @@ TEST_F(NativeNotifyTest, RetirementWakesSenderWaitingForSlot) {
     EXPECT_EQ(blocked.get(), ERR_ENDPOINT);
 }
 
-TEST_F(NativeNotifyTest, DefaultSettingsEnableNativeNotifications) {
+TEST_F(NativeNotifyTest, DefaultSettingsUseTcp) {
     sender_.reset();
     receiver_.reset();
     unsetenv("MC_RDMA_NOTIFY_ENABLED");
@@ -367,17 +367,15 @@ TEST_F(NativeNotifyTest, DefaultSettingsEnableNativeNotifications) {
     receiver_ = makeEngine("127.0.0.1:0");
     ASSERT_NE(sender_, nullptr);
     ASSERT_NE(receiver_, nullptr);
-    ASSERT_TRUE(RdmaNotificationTestPeer::hasNativeService(*sender_));
-    ASSERT_TRUE(RdmaNotificationTestPeer::hasNativeService(*receiver_));
-    // Disable fallback for this send so a TCP success cannot mask bad routing.
-    globalConfig().rdma_notify_oob_fallback = false;
+    ASSERT_FALSE(RdmaNotificationTestPeer::hasNativeService(*sender_));
+    ASSERT_FALSE(RdmaNotificationTestPeer::hasNativeService(*receiver_));
     ASSERT_EQ(sender_->sendNotifyByName(receiver_->getLocalIpAndPort(),
-                                        {"default", "rdma"}),
+                                        {"default", "tcp"}),
               0);
     std::vector<Notify> got;
     ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
     ASSERT_EQ(got.size(), 1u);
-    EXPECT_EQ(got[0].notify_msg, "rdma");
+    EXPECT_EQ(got[0].notify_msg, "tcp");
 }
 
 TEST_F(NativeNotifyTest, SharedSwitchDisablesNativeServiceAndUsesTcp) {
