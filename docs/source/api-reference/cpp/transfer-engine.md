@@ -503,8 +503,9 @@ TransferEngine can send and receive lightweight notifications across segments to
 
 Notifications are sent only when requested through the APIs below. For classic TE:
 
-- `MC_RDMA_NOTIFY_ENABLED=1` (default) enables RDMA notifications for both `rdma` and
-  `rdma_twosided`; set it to `0` before initialization to use TCP.
+- Both `rdma` and `rdma_twosided` send notifications over TCP by default
+  (`MC_RDMA_NOTIFY_ENABLED=0`). Set `MC_RDMA_NOTIFY_ENABLED=1` before initialization
+  to enable RDMA notifications. This setting does not change the data transport.
 - Ordinary `rdma` supports up to 65528 combined bytes of `name` and `msg`. Unsupported
   peers or larger messages fall back to TCP when `MC_RDMA_NOTIFY_OOB_FALLBACK=1`
   (default); set it to `0` to return an error instead.
