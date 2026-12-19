@@ -24,9 +24,9 @@ P99.9、样本量和超时率。下表的上限只适用于均值。
 
 | 指标 | 正常运行时的平均延迟上限 |
 | --- | --- |
-| 读 RPC | 20 ms |
-| 写入分配（`BeginBatchPut`） | 100 ms |
-| 写入提交（`CommitBatchPut`） | 100 ms |
+| 读 RPC（`BatchGetReplicaList`、`BatchExistKey`） | 20 ms |
+| 写入分配（`BatchPutStart`） | 100 ms |
+| 写入结果汇报（`BatchPutEnd`） | 100 ms |
 
 切主、Server 故障及恢复期间，允许平均延迟适当放宽。
 单独统计这些时段的均值、P99、P99.9 和超时率，恢复正常后重新按表中目标验收。
@@ -38,9 +38,9 @@ P99.9、样本量和超时率。下表的上限只适用于均值。
 
 ## 评审约定
 
-- Begin、Commit、Get、Exist 各自整批随机选路，失败不重发本次 RPC。
+- `BatchPutStart`、`BatchPutEnd`、`BatchGetReplicaList`、`BatchExistKey` 各自整批随机选路，失败不重发本次 RPC。
 - 绝对时间戳使用 `uint64` Unix 秒。超时预算和延迟指标按各自标明的单位计量。
-- 占位满 30 秒允许新 Begin 覆盖，封存保护期默认 33 秒。
+- 占位满 30 秒允许新 `BatchPutStart` 覆盖，封存保护期默认 33 秒。
 - Client 默认每 30 秒轮询，Server 默认每 5 秒刷新热度，GC 默认每 30 秒扫描。
 - GC 在索引清空后等待 30 秒才删文件，覆盖默认 25 秒的在途读保护窗口。
 

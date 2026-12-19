@@ -1,9 +1,9 @@
 # MoonIndex 数据库表与事务设计
 
 每个 MoonIndex 集群使用一个事务数据库集群，部署时选择 TiKV TxnKV 或
-FoundationDB（FDB）。所有 Server 共享四张逻辑表。每个 Begin 或 Commit
+FoundationDB（FDB）。所有 Server 共享四张逻辑表。每个 `BatchPutStart` 或 `BatchPutEnd`
 只路由一次。Server 进程内的 `IndexStore` 按桶边界、对象数和字节预算切分
-数据库事务，同一请求内串行执行。每笔 Begin 事务同时写正向占位和反向成员。
+数据库事务，同一请求内串行执行。每笔 `BatchPutStart` 事务同时写正向占位和反向成员。
 对象在对应发布事务成功后可读。**占位满 30 秒即可惰性覆盖。**
 
 | 逻辑表 | 业务 Key | Value | 主要访问 |
@@ -21,7 +21,7 @@ GC 清理 U1 的桶时保留 A，删除 B。仅检查桶号会误删 A。
 
 ## 1. 数据库适配层
 
-`IndexStore` 定义 Begin、Commit、查询和回收的事务边界。
+`IndexStore` 定义 `BatchPutStart`、`BatchPutEnd`、查询和回收的事务边界。
 每台 Server 内置的 `IndexStoreAdapter` 负责表名映射、编解码、
 数据库连接、冲突检测和提交结果转换。同一事务可读写多张逻辑表。
 
@@ -41,8 +41,8 @@ FDB 适配器使用同一数据库下的四个
 
 **并发校验。** 两个 Server 同时抢占同一个 key 时，双方必须在各自的
 读写事务中先查再写同一条正向记录。冲突方明确回滚后重读并重新规划。
-Begin 须保护目标桶的 ACTIVE 检查与分配写入，防止封桶后追加成员。
-Commit、ABORT、覆盖和 GC 在同一正向键上做条件更新或删除。
+`BatchPutStart` 须保护目标桶的 ACTIVE 检查与分配写入，防止封桶后追加成员。
+`END`、`REVOKE`、占位覆盖和 GC 在同一正向键上做条件更新或删除。
 热度刷新只改已有访问时间行，桶退役在同一事务删除该行。
 
 - [TiKV TxnKV 的快照隔离](https://tikv.org/docs/dev/concepts/explore-tikv-features/distributed-transaction/)
@@ -71,12 +71,12 @@ Commit、ABORT、覆盖和 GC 在同一正向键上做条件更新或删除。
 16 字节，比较时逐字节比较。UUID 只标识身份，不能按大小推断启动先后。
 下文 RPC 中 `ServerEpoch` 表示 `std::array<uint8_t, 16>`。
 
-[路由层](routing.md)用 IP:Port 定位当前服务。Begin、Get 和 Commit
+[路由层](routing.md)用 IP:Port 定位当前服务。`BatchPutStart`、`BatchGetReplicaList` 和 `BatchPutEnd`
 使用原分配桶的 `server_epoch`，与处理请求的 Server 当前代际无关。
 
 ### 2.2 副本返回与文件定位
 
-MoonIndex 复用 `DistributedFSDescriptor`。Begin 分配结果和 Get 命中结果
+MoonIndex 复用 `DistributedFSDescriptor`。`BatchPutStart` 分配结果和 Get 命中结果
 按相同规则填充副本字段。**`file_path` 只填创建桶的 `server_epoch`
 的 UUID 文本，`shard_idx` 只填本地桶号。** 响应不携带文件名或挂载目录。
 
@@ -136,13 +136,13 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 `aligned_size` 根据集群固定对齐粒度向上取整，检查溢出和桶边界。
 `file_path`、Lane、访问时间均不逐 key 持久化；`ObjectIndex` 仅包含
 `PENDING`（0）和 `COMMITTED`（1）两种状态（对齐代码库 `BucketEntryState`），
-无 `ABORTED` 状态。校验一次分配时逐项比较 `server_epoch`、`bucket_id` 和
+`REVOKE` 直接删除匹配的占位。校验一次分配时逐项比较 `server_epoch`、`bucket_id` 和
 `offset`，无需另存 `generation`。位置校验防止旧请求误发布，不能替代调用方身份认证。
 
 **占位与覆盖。** RPC 和数据库的绝对时间统一编码为 `uint64` Unix 秒。
-超时预算和经过时长按参数指定的单位计算。每笔 Begin 记录 `put_start_time_s`。
+超时预算和经过时长按参数指定的单位计算。每笔 `BatchPutStart` 记录 `put_start_time_s`。
 
-| 当前正向记录 | 新 Begin | 原 Commit 或 ABORT |
+| 当前正向记录 | 新 `BatchPutStart` | 原分配的 `END` 或 `REVOKE` |
 | --- | --- | --- |
 | PENDING 未满 30 秒 | 跳过 | 位置匹配才执行 |
 | PENDING 已满 30 秒 | 允许换新位置 | 原占位仍在且位置匹配就执行 |
@@ -151,8 +151,8 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 
 先判断 `now_s >= put_start_time_s` 再做无符号减法。时钟回退时不覆盖。
 30 秒按秒级时间戳之差判断，边界受取整和时钟偏差影响，不依赖自动过期。
-并发覆盖和迟到发布由同键事务冲突与位置复核决定。若旧 Commit 先发布，
-新 Begin 复核到 COMMITTED 必须跳过。若新 Begin 先覆盖，旧请求不得改动新位置。
+并发覆盖和迟到发布由同键事务冲突与位置复核决定。若旧 `BatchPutEnd` 先发布，
+新 `BatchPutStart` 复核到 COMMITTED 必须跳过。若新 `BatchPutStart` 先覆盖，旧请求不得改动新位置。
 
 ### 3.2 BucketMember 桶反向表
 
@@ -169,8 +169,8 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 时自动覆盖同一行（天然去重，不产生同桶重复成员）。已存在、在途跳过和批内
 重复项不写入。
 
-在 **Begin** 事务中与正向占位一起写入，保证 Client 崩溃时仍可找到 `PENDING`。
-`CommitBatchPut` 中两种动作均不写反向表。反向表记录曾分配到该桶的
+在 **`BatchPutStart`** 事务中与正向占位一起写入，保证 Client 崩溃时仍可找到 `PENDING`。
+`BatchPutEnd` 中两种动作均不写反向表。反向表记录曾分配到该桶的
 历史成员，同一 key 跨桶超时重写后会分别出现在多个桶的反向表中，不能据此
 判断对象当前是否命中。
 
@@ -207,7 +207,7 @@ Key 20 B，Value 10 B，共 30 B。每条 Lane 只在内存维护尾指针。
 | CLEANING | 否 | 否 | 已删除 |
 
 正常切桶或原进程下线时封存旧桶。确认文件缺失可直接退役。
-状态表控制分配和回收。Get、Exist 和 Commit 均不查该表。
+状态表控制分配和回收。Get、Exist 和 `BatchPutEnd` 均不查该表。
 直到索引被清理，CLEANING 桶内仍可能存在可命中的 COMMITTED 记录。
 
 ### 3.4 BucketAccess 桶访问时间表
@@ -219,13 +219,13 @@ Key 20 B，Value 10 B，共 30 B。每条 Lane 只在内存维护尾指针。
 | Value | `last_access_s` | uint64，8 B | 初值为激活时间，合并 Get 命中时间的最大值 |
 
 每行 28 B。桶激活时，同一事务创建状态行与访问时间行。热度刷新
-只更新已有的访问时间行，常规 Begin 不访问该表。封存保留访问时间。
+只更新已有的访问时间行，常规 `BatchPutStart` 不访问该表。封存保留访问时间。
 进入 CLEANING 时，在修改状态的同一事务内删除访问时间行。
 冲突后重读，行已消失就跳过。迟到的刷新不能重建记录。
 
 ## 4. 请求与事务边界
 
-### 4.1 Begin 整批接收，按事务占位
+### 4.1 `BatchPutStart` 整批接收，按事务占位
 
 Lane 按输入顺序去重，仅首次出现的项进入数据库排重。批内后续重复项
 返回 `REPLICA_IS_NOT_READY`（-703）。对首次出现的项，Lane 结合内存
@@ -236,7 +236,7 @@ Lane 按输入顺序去重，仅首次出现的项进入数据库排重。批内
 仅在目标桶为本次注册持有的 ACTIVE 桶时写入正向占位和逐 key 反向记录
 `BucketMember(server_epoch, bucket_id, object_key) = ""`。
 
-| 正向记录 | Begin 结果 |
+| 正向记录 | `BatchPutStart` 结果 |
 | --- | --- |
 | 缺失 | 分配新位置并插入 PENDING，返回 `OK` |
 | PENDING 未满 30 秒 | 返回 `OBJECT_ALREADY_EXISTS`（-705） |
@@ -260,43 +260,43 @@ Lane 按输入顺序去重，仅首次出现的项进入数据库排重。批内
 事务不包含 DFS I/O。写盘失败、放弃或超时的区间都不复用。
 反向成员保留到整桶 GC，正向占位按下一节的条件发布或删除。
 
-### 4.2 整批 Commit 的逐项判定
+### 4.2 整批 `BatchPutEnd` 的逐项判定
 
-Client 将写盘结果和每个对象的原分配位置放入一次 `CommitBatchPut`。
+Client 将写盘结果和每个对象的原分配位置放入一次 `BatchPutEnd`。
 同一个请求可以涉及多个桶。每个对象的动作独立，成功写盘且满足可见性条件
-的项使用 COMMIT，确定放弃的项使用 ABORT。
+的项使用 `END`，确定放弃的项使用 `REVOKE`。
 
 接收实例按桶边界和事务预算串行处理，每笔事务只读写 `ObjectIndex`。
 逐 key 比对旧占位的 `server_epoch`、`bucket_id` 和 `offset`。
 仅当状态仍为 PENDING 且三项都一致时执行动作。
-请求不传对象长度。沿用 Begin 写入的长度，不校验时间或桶状态。
+请求不传对象长度。沿用 `BatchPutStart` 写入的长度，不校验时间或桶状态。
 
 | 动作与条件 | 对当前 key 的处理 |
 | --- | --- |
-| COMMIT 匹配 | 将状态改为 COMMITTED，以 `crc32c` 替换占位时间 |
-| ABORT 匹配 | 删除正向占位，旧区间不复用 |
+| `END` 匹配 | 将状态改为 COMMITTED，将 `object_checksum` 写入 `crc32c`，替换占位时间 |
+| `REVOKE` 匹配 | 删除正向占位，旧区间不复用 |
 | 行缺失、非 PENDING 或位置不符 | 保持现状，跳过并按成功处理 |
 
 两种动作都不改变反向成员。跳过项不阻断其余项，全部跳过也返回 `OK`。
 响应只返回处理状态。Client 按容量、空闲 TTL 和 I/O 错误清理写文件句柄。
-GC 已删的记录不能由迟到的 Commit 重新创建。
+GC 已删的记录不能由迟到的 `BatchPutEnd` 重新创建。
 
 例如 A、B、C 中 B 已有有效副本，A、C 仍符合条件，则发布 A、C 并保留 B。
 若数据库查询失败、事务失败或结果未知，不能当作条件不匹配。停止后续事务，
-返回系统错误，保留已完成事务。Client 不重试，也不对结果未知的项补发 ABORT。
+返回系统错误，保留已完成事务。Client 不重试，也不对结果未知的项补发 `REVOKE`。
 
 **同一个桶内的迟到提交。** 本例中 `server_epoch` 为图 1 的 U1，
 `bucket_id = 7` 始终不变。时间为服务端统一时间，偏移单位为字节。
 
 | 时间 | 事件 | 正向表 A |
 | --- | --- | --- |
-| 1700000000 | 第一次 Begin | PENDING，偏移 0 |
-| 1700000029 | 占位未满 30 秒，新 Begin 返回 -705 | PENDING，偏移 0 |
-| 1700000030 | 第二次 Begin 覆盖 | PENDING，偏移 1048576 |
-| 1700000031 | 旧 Commit 偏移不符，跳过 | 保持第二次占位 |
-| 1700000032 | 第二次 Commit 发布 | COMMITTED，偏移 1048576 |
+| 1700000000 | 第一次 `BatchPutStart` | PENDING，偏移 0 |
+| 1700000029 | 占位未满 30 秒，新 `BatchPutStart` 返回 -705 | PENDING，偏移 0 |
+| 1700000030 | 第二次 `BatchPutStart` 覆盖 | PENDING，偏移 1048576 |
+| 1700000031 | 旧 `BatchPutEnd` 偏移不符，跳过 | 保持第二次占位 |
+| 1700000032 | 第二次 `BatchPutEnd` 发布 | COMMITTED，偏移 1048576 |
 
-### 4.3 Get、Exist 与热度
+### 4.3 `BatchGetReplicaList`、`BatchExistKey` 与热度
 
 同一只读快照中按去重后的 key 批查 `ObjectIndex`。只有 COMMITTED 命中。
 大批次可分片并发，仍为一轮。Get 返回位置、长度、校验值和读保护信息。
@@ -333,10 +333,10 @@ P99、P99.9、超时率，以及数据库带宽、IOPS 和事务重试次数。
 
 | 场景 | 验收要点 |
 | --- | --- |
-| 同 key 跨 Server 并发 Begin | 仅一个当前位置，回滚方不发放区间 |
-| 30 秒边界、同桶重新分配 | 旧 Commit 和 ABORT 都不能改变新位置 |
+| 同 key 跨 Server 并发 `BatchPutStart` | 仅一个当前位置，回滚方不发放区间 |
+| 30 秒边界、同桶重新分配 | 旧分配的 `END` 和 `REVOKE` 都不能改变新位置 |
 | 跨桶整批提交 | 一次 RPC，Server 串行分事务，跳过不匹配的项 |
-| 切桶并发 Begin、Commit 与异常退役 | 拒绝旧桶新增分配，允许正常迟到发布，清理后无新增成员 |
+| 切桶并发 `BatchPutStart`、`BatchPutEnd` 与异常退役 | 拒绝旧桶新增分配，允许正常迟到发布，清理后无新增成员 |
 | 热度刷新与退役并发 | 旧刷新不能撤销退役或复活桶 |
 | GC 中断、旧 key 在新桶重填 | 故障后继续清理，保留新桶中的对象 |
 | 相同桶号、不同代际 | `file_path` 分别为 U1 和 U2 的完整 UUID 文本，不共用 FD |

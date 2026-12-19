@@ -48,6 +48,15 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 | etcd | 保存地址与在线 UUID 映射，协调 GC 选举 |
 | DFS | 保存共享桶文件，供 Client 按偏移和长度访问 |
 
+下表区分 Client 对外接口和 MoonIndex RPC。文中用 Get 和 Exist 分别指查询副本和检查存在性。
+
+| Client 对外接口 | MoonIndex RPC | 职责 |
+| --- | --- | --- |
+| `BatchPut` | `BatchPutStart` | 为可写项预留位置并写入 PENDING |
+| `BatchPut` 后台写入完成 | `BatchPutEnd` | 一次汇报已分配项，逐项执行 `END` 发布或 `REVOKE` 撤回 |
+| `BatchQuery`、`BatchGet` | `BatchGetReplicaList` | 返回已发布副本的位置、校验值和读保护信息 |
+| `BatchIsExist` | `BatchExistKey` | 只判断是否存在，不读文件、不计热度 |
+
 各 Server 内置 `IndexStoreAdapter`，按部署选择 FDB 或 TiKV。
 读写共享同一份正向索引，后台把 Get 命中时间合并到独立的桶访问时间表。
 
@@ -73,8 +82,8 @@ Client 从本地成员快照中筛选 `READY` 实例，排除本地已判定不�
 所有 Server 都可能退出，L4 失败时上层回退重算，L3 独立运行。
 详见[服务发现与请求路由](routing.md)。
 
-- **写入。** Client 为整个 BatchPut 随机选择一个实例发起 Begin。
-  文件写入结束后重新选路，整批发送一次 Commit。跨桶也不拆 RPC。
+- **写入。** Client 为整个 BatchPut 随机选择一个实例发起 `BatchPutStart`。
+  文件写入结束后重新选路，整批至多发送一次 `BatchPutEnd`。跨桶也不拆 RPC。
   两次请求可以选中不同实例。每次请求由接收 Server 的数据库访问层
   独立切分事务，按顺序执行。
 - **读取。** 每批 Get 或 Exist 随机选择目标实例。
@@ -98,7 +107,7 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 预建桶不入库。激活事务同时创建 `BucketState` 和 `BucketAccess`，
 初始访问时间为激活时间。桶容量和对齐粒度全群固定。
 
-每个 Begin 批次只进入一条通道。同一通道依次处理批次的空间分配，
+每个 `BatchPutStart` 批次只进入一条通道。同一通道依次处理批次的空间分配，
 不同通道可并行。预留完成后即可分配下一批，无需等待 Client 写完文件。
 
 ## 3. 写入路径
@@ -106,8 +115,9 @@ Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
 ![写入正反向索引、异步写文件与发布对象](image/moonindex-write-sequence.svg)
 
 图 3　步骤 ④ 确认 Mooncake Client 已接收数据，调用方可复用源缓冲区。
-Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文件后，
-随机选中 Server B，由其串行执行提交事务，将匹配的正向记录更新为 COMMITTED。
+Server A 在 `BatchPutStart` 事务中写入正向占位和反向成员。Client 写完文件后，
+向随机选中的 Server B 发送 `BatchPutEnd`，由其串行执行事务。
+对仍匹配的占位，`END` 将状态改为 COMMITTED，`REVOKE` 删除占位。
 步骤 ⑦ 中，每个对象在其所属事务成功发布后才对其他 Client 可见。
 
 ### 3.1 整批分配与切桶
@@ -125,20 +135,20 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
 
 ### 3.2 预留、异步写入与发布
 
-1. **批量预留。** Begin 进入同一条 Lane。Server 进程内的 IndexStore
+1. **批量预留。** `BatchPutStart` 进入同一条 Lane。Server 进程内的 IndexStore
    按桶边界和事务预算串行执行多个事务，每个事务同时写入对应的正向
    PENDING 与反向成员。Server 汇总已确认的副本信息后一次返回。
    批内后续重复项由 Lane 跳过并返回 -703。仅向本代际的 ACTIVE 目标桶分配。
    排重不查原桶。COMMITTED 和不满 30 秒的 PENDING
    均返回 `OBJECT_ALREADY_EXISTS`（-705）。
-   占位满 30 秒后，新 Begin 可以替换占位，旧物理区间不再使用。
+   占位满 30 秒后，新 `BatchPutStart` 可以替换占位，旧物理区间不再使用。
 2. **本地接收。** Client 将数据复制到自己的 Buffer，成功交给后台队列后，
    向引擎返回“已接收”。
 3. **异步写文件。** Client 后台按桶合并相邻的授权区间，直接写入 DFS。
    Client 保留文件 I/O 正在使用的 Buffer 区间，直至写入完成。
 4. **批量发布。** 对已分配项，Client 汇总可见的成功写入和放弃项，
-   独立随机选路，至多发一次 Commit。Server 串行分事务，只访问正向表。
-   PENDING 且代际、桶号、偏移都匹配时，COMMIT 发布，ABORT 删除。
+   独立随机选路，至多发一次 `BatchPutEnd`。Server 串行分事务，只访问正向表。
+   PENDING 且代际、桶号、偏移都匹配时，`END` 发布，`REVOKE` 删除。
    跳过项按成功处理。30 秒只约束覆盖，迟到提交仍可成功。
    不复核桶状态、占位时间或对象长度。出错不重发，已提交事务保留。
    写 fd 由 Client 按容量、空闲时间和 I/O 错误回收。
@@ -149,7 +159,7 @@ Server A 在 Begin 事务中写入正向占位和反向成员。Client 写完文
    Read Pool 在同一快照中批查 `ObjectIndex`，仅 COMMITTED 命中。
    Get 和 Exist 都不查桶状态。正常清理期间，未删的已发布记录仍能命中。
 2. 对于 Get，Server 返回位置、长度、校验值及读保护信息。
-   Begin 和 Get 的副本中，`file_path` 仅填 `server_epoch` 的 UUID 文本，
+   `BatchPutStart` 和 `BatchGetReplicaList` 返回的副本中，`file_path` 仅填 `server_epoch` 的 UUID 文本，
    `shard_idx` 填本地 `bucket_id`。Client 打开文件时才按两者构造文件名。
    Client 合并同桶相邻区间，直接从 DFS 读取并校验，按原顺序返回。
    对于 Exist，Server 只返回存在性结果，Client 无需读取文件。

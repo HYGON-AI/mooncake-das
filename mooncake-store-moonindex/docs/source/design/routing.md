@@ -2,7 +2,7 @@
 
 Mooncake Client 启动时从 etcd 获取 Server 列表，随后每 30 秒轮询一次。
 业务请求只读本地成员快照和连接状态。
-**Begin、Commit、Get 和 Exist 各自整批随机选路。**
+**`BatchPutStart`、`BatchPutEnd`、`BatchGetReplicaList` 和 `BatchExistKey` 各自整批随机选路。**
 各实例独立管理桶池，共享对象正向索引、桶反向索引和桶状态。
 分配空间和发布索引可以由不同实例完成。
 
@@ -39,12 +39,12 @@ Connection 将连接故障和恢复事件反馈给 Router，影响本进程后�
 
 | RPC | 如何选择目标 | Server 如何处理 |
 | --- | --- | --- |
-| Begin | 整批从候选列表中均匀随机选取 | 一条 Lane 为整批分配空间 |
-| Get / Exist | 整批从候选列表中均匀随机选取 | Read Pool 批查共享索引 |
-| Commit（含 ABORT 分支） | 汇总各项动作后整批独立随机选取 | Write Pool 校验信息并发布索引或条件删除 PENDING |
+| `BatchPutStart` | 整批从候选列表中均匀随机选取 | 一条 Lane 为整批分配空间 |
+| `BatchGetReplicaList` / `BatchExistKey` | 整批从候选列表中均匀随机选取 | Read Pool 批查共享索引 |
+| `BatchPutEnd`（含 `REVOKE` 分支） | 汇总各项动作后整批独立随机选取 | Write Pool 校验信息并发布索引或条件删除 PENDING |
 | Server 间 RPC | 调用方按目标身份（`server_id` + `epoch`）查本地成员表 | 按地址直连目标实例（如 GC Leader 分发 `ReclaimBucket`） |
 
-Commit 和查询共用随机选路逻辑。Commit 仍是写请求，由写线程池执行，
+`BatchPutEnd` 和查询共用随机选路逻辑。接收方在写线程池执行 `BatchPutEnd`，
 无需转发给分配空间的 Server。
 
 ## 2. 服务注册与成员同步
@@ -131,7 +131,7 @@ ELSE
 归属条件原子删除两键并撤销本次租约。若中途失租，立即转入 §4.4 的退出流程。
 其他实例可以提交原有的有效预留。
 
-| 注册状态 | Get / Exist / Begin / Commit 的选路行为 |
+| 注册状态 | 四类读写 RPC 的选路行为 |
 | --- | --- |
 | STARTING | 保存成员信息，暂不选用 |
 | READY | 本地未排除时加入候选数组 |
@@ -192,19 +192,18 @@ Router（`ServerRouter`）在成员或连接状态变化时重建只读候选数
   同地址出现新代际时，隔离旧连接和连接状态。
 
 每次选路只读一次快照，数组长度和下标访问使用同一版本。
-Client 在发起业务 RPC 时读取当前候选列表，包括异步任务发出的 Commit。
+Client 在发起业务 RPC 时读取当前候选列表，包括异步任务发出的 `BatchPutEnd`。
 候选数为零时立即返回 `DFS_SERVICE_UNAVAILABLE`（无可用 Server），避免越界或同步等待 etcd。
 
 ### 3.2 读写请求统一随机选路
 
-`Begin`、`Get`、`Exist` 和 `Commit` 共用同一套均匀随机选路逻辑：每次 RPC 从
+`BatchPutStart`、`BatchGetReplicaList`、`BatchExistKey` 和 `BatchPutEnd` 共用同一套均匀随机选路逻辑：每次 RPC 从
 当前候选数组中等概率选择一个下标，整批发给对应实例。首版不查询 Server
-负载，不给实例设置权重。Get 和 Exist 由读线程池批查共享索引；Begin 与
-Commit 由写线程池处理，Commit 的接收实例可以与 Begin 相同，也可以不同。
+负载，不给实例设置权重。读线程池批查共享索引。写线程池处理 `BatchPutStart` 和 `BatchPutEnd`，两次请求可以由不同实例接收。
 
-### 3.3 Batch Put 与 Begin
+### 3.3 `BatchPut` 与 `BatchPutStart`
 
-Mooncake Client 发起 Batch Put 时**无需生成或传递 `batch_id`**，直接按
+Mooncake Client 发起 BatchPut 时**无需生成或传递 `batch_id`**，直接按
 随机选路为整批选择目标实例。
 
 ```text
@@ -223,21 +222,21 @@ Client 不按 key 选路或拆批，由目标 Server 内的一条 Allocation Lan
 不同 Client 并发写入相同 key 时，请求可能到达不同 Server。重复 key 的互斥
 由共享数据库事务保证（见 [数据库表与事务设计](index-store.md)）。
 
-### 3.4 Commit 如何跨实例发布（含 ABORT 分支）
+### 3.4 `BatchPutEnd` 如何跨实例发布（含 `REVOKE` 分支）
 
-1. 整个 BatchPut 只向一个实例发起一次 Begin。接收 Server 的 IndexStore
+1. 整个 BatchPut 只向一个实例发起一次 `BatchPutStart`。接收 Server 的 IndexStore
    按事务预算与桶边界串行处理，各笔事务同时写入正向占位和反向成员。
    一次返回分配结果，每个对象的 `file_path` 只传创建者 UUID，
    `shard_idx` 传本地桶号。Client 无需感知事务边界。
 2. Client 只为已分配项汇总写盘结果，整批重新随机选路一次，发送一个
-   `CommitBatchPut`。每项携带原位置及 COMMIT 或 ABORT 动作。
+   `BatchPutEnd`。每项携带原位置及 `END` 或 `REVOKE` 动作。
    即使对象分布在不同桶中，也不分桶发送。没有获得任何分配则无需提交。
 3. 接收 Server 串行分事务，只核对正向记录的 PENDING 状态以及原位置
    （创建代际、桶号、偏移）。不查桶状态、长度或时间。满 30 秒仅允许
-   新 Begin 覆盖。原占位仍匹配即可提交，不匹配的项跳过并按成功处理。
+   新 `BatchPutStart` 覆盖。原占位仍匹配即可提交，不匹配的项跳过并按成功处理。
    Client 不重试。提交不改变桶的分配权。
 
-`server_epoch` 区分同一地址的注册代际。原桶的创建代际与处理 Commit
+`server_epoch` 区分同一地址的注册代际。原桶的创建代际与处理 `BatchPutEnd`
 的实例代际可以不同。跨实例校验和迟到提交规则见
 [数据库表与事务设计](index-store.md)。
 
@@ -278,8 +277,8 @@ Client 已经选好目标 Server，接收方不将业务请求转发给其他 Se
 
 1. **检查准入。** 读取本机服务状态。只有注册租约有效的 READY 实例接收新的业务 RPC。
    即使 Client 的成员快照尚未更新，正在排空的实例也会拒绝新请求。
-2. **按方法分发。** Get 和 Exist 进入 Read Pool。Begin 和 Commit
-   进入 Write Pool。只有 Begin 需要选择本机分配通道，Commit 由写线程
+2. **按方法分发。** `BatchGetReplicaList` 和 `BatchExistKey` 进入 Read Pool。`BatchPutStart` 和 `BatchPutEnd`
+   进入 Write Pool。只有 `BatchPutStart` 需要选择本机分配通道，`BatchPutEnd` 由写线程
    校验提交信息并执行发布事务。
 3. **有界排队。** 队列已满时，入口立即向调用方返回繁忙状态，
    不在 RPC I/O 线程等待空位。读写队列分别限制容量。
@@ -300,7 +299,7 @@ Client 已经选好目标 Server，接收方不将业务请求转发给其他 Se
 4. 若请求指定了代际，接收端执行前再次核对目标身份。
    目标缺失、不可用或代际不匹配时，向调用方返回原因，禁止随机改投。
 
-首版 Get、Exist、Begin 和 Commit 均由 Client 直接调用目标实例。
+首版四类读写 RPC 均由 Client 直接调用目标实例。
 各 Server 仅聚合 Get 命中的桶热度，定期写回数据库。GC Leader 扫描桶状态
 并将 `CLEANING` 桶立即通过上述定向调用（`ReclaimBucket`）分发给
 集群内所有可用 `READY` Server 并行回收（仅由 GC Leader 按需向各 Worker
@@ -367,23 +366,23 @@ L4 访问失败时由上层回退重算，L3 独立运行。
 
 | 事件 | Client 路由表变化 | 已取得预留的批次 |
 | --- | --- | --- |
-| 扩容 | 轮询到 READY 后参与选路 | 新实例也可以接收 Commit |
+| 扩容 | 轮询到 READY 后参与选路 | 新实例也可以接收 `BatchPutEnd` |
 | 计划缩容 | 发现 DRAINING 或收到拒绝后排除该实例 | 提交时从剩余候选实例中随机选择 |
 | 本地连接故障 | 本地临时规避该实例 | 有效预留仍可向其他候选实例提交 |
 | Lease 过期 | 下次成功轮询发现记录消失后移除旧成员 | 成员删除本身不撤销有效预留 |
-| 同地址重启 | 轮询发现新代际后隔离旧连接，仅选用 READY 实例 | 新实例可接收 Commit |
+| 同地址重启 | 轮询发现新代际后隔离旧连接，仅选用 READY 实例 | 新实例可接收 `BatchPutEnd` |
 
 若候选含 20 台且仅 1 台已宕机，摘除前单次随机选中该实例的概率为 5%。
 RPC 无响应时等到调用超时，具体值待定。已取得位置的 Client 直读写 DFS，
-不依赖分配实例在线。Commit 应答丢失时可能已有部分事务成功，不补发 ABORT。
+不依赖分配实例在线。`BatchPutEnd` 应答丢失时可能已有部分事务成功，不补发 `REVOKE`。
 
 失去注册资格的实例停止新增分配。已发出的 RPC 不随成员表变化自动重发。
-若分配者在 Begin 成功后退出，只要预留仍有效，其他实例就可完成发布。
+若分配者在 `BatchPutStart` 成功后退出，只要预留仍有效，其他实例就可完成发布。
 若没有候选，路由层向调用方报告不可用，后续处理由读写模块决定。
 
 **Server 之间不接管旧桶。** 各实例使用自己的桶池处理新增分配。
 重启实例新建桶池，放弃旧激活桶剩余空间。旧桶已发布的对象仍可查询。
-旧桶封存后停止追加。即使桶已进入 CLEANING，Commit 也只核对正向占位。
+旧桶封存后停止追加。即使桶已进入 CLEANING，`BatchPutEnd` 也只核对正向占位。
 GC 清空索引后，迟到提交不能重建记录。
 扩缩容无需迁移历史 key 或桶文件。
 
@@ -414,8 +413,8 @@ Client 进程估算。集群最多 20 个 Server，etcd 为 3 节点，
 | 验证场景 | 检查项 |
 | --- | --- |
 | 4,000 个进程集中启动或重连 | 建连峰值、文件描述符、etcd 负载、同步耗时 |
-| Begin 与 Commit 分别命中两台实例 | 无需转发，发布后任一实例均可查到 |
-| Begin 成功后分配者下线 | 其他实例可发布有效预留，不能继续分配旧桶 |
+| `BatchPutStart` 与 `BatchPutEnd` 分别命中两台实例 | 无需转发，发布后任一实例均可查到 |
+| `BatchPutStart` 成功后分配者下线 | 其他实例可发布有效预留，不能继续分配旧桶 |
 | 本机进入 DRAINING，Client 仍持旧快照 | 入口拒绝新 RPC，已接收请求继续执行 |
 | 指定实例重启后收到旧代际的定向调用 | 拒绝执行，不转发到其他实例 |
 | 写队列饱和 | 写请求返回繁忙，RPC I/O 线程仍能分发读请求 |

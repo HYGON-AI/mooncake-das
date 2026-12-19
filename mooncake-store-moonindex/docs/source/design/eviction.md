@@ -162,7 +162,7 @@ flowchart TD
 `now_s >= state_changed_s`，两者之差达到封存保护期。
 默认 33 秒包含占位覆盖阈值 30 秒和 3 秒时钟偏差余量。
 比较前将毫秒配置向上取整到秒，避免与 Unix 秒直接混算。
-遇到时钟回退跳过该桶。此保护期不限制 Commit。
+遇到时钟回退跳过该桶。此保护期不限制 `BatchPutEnd`。
 
 本轮先选出所有 `is_low_utilization == true` 的合格桶。
 低利用率退役独立于高水位。每次退役成功后更新本轮计数，
@@ -185,8 +185,8 @@ flowchart TD
 `BucketState.state = CLEANING`、`state_changed_s = now_s`，
 同时删除对应 `BucketAccess` 行。异常退役允许从 ACTIVE 或 SEALED
 进入 CLEANING，同样删除访问时间行。冲突后重读，已退役则不重复扣数。
-热度刷新只更新已有行。Commit 只改仍匹配的正向占位。
-新 Begin 仍须检查目标桶，不能向旧桶追加。
+热度刷新只更新已有行。`BatchPutEnd` 只改仍匹配的正向占位。
+新 `BatchPutStart` 仍须检查目标桶，不能向旧桶追加。
 
 **选桶量与执行并发独立。** 不设单轮退役数量上限。已退役的桶不再计入水位，
 但文件仍占用物理空间。单独监控待清理桶数、实际释放速度和 DFS 剩余空间。
@@ -258,7 +258,7 @@ flowchart TD
 均匹配时才删除，包括 COMMITTED 和 PENDING。已换桶则保留新位置。
 无论正向记录是否匹配，都在同一事务删除本批旧桶反向行。
 结果未知不得推进游标，重新读取该批。确认已清空须检查整个桶前缀。
-正向写入和反向成员在 Begin 中原子创建，清理时禁止向该桶新增成员。
+正向写入和反向成员在 `BatchPutStart` 中原子创建，清理时禁止向该桶新增成员。
 
 **第二步，等足 30 秒再删文件。** 清理期间仍可能查询到最后一条旧位置。
 确认反向前缀为空后，才以本机单调时钟计时，进入延迟队列。
@@ -358,7 +358,7 @@ flowchart TD
 | | 9 | 候选不足 | 超高水位 | 下轮重算并告警 | 不淘汰 ACTIVE |
 | | 10 | 写入快于回收 | 监控积压和磁盘余量 | 告警，ENOSPC 时按写入路径退避 | 区分退役与释放 |
 | | 11 | 退役与热度写回冲突 | 访问时间行变化 | 重读，行消失后跳过 | 不重建 |
-| | 12 | Begin 与封桶并发 | 保护目标桶的 ACTIVE 检查 | 禁止封存后新增成员 | G1 |
+| | 12 | `BatchPutStart` 与封桶并发 | 保护目标桶的 ACTIVE 检查 | 禁止封存后新增成员 | G1 |
 | **索引与文件回收** | 13 | 超大 `CLEANING` 桶清理触发事务大小/超时上限 | 按 `(server_epoch, bucket_id)` 前缀分页（`limit = 256` 行/批） | 严格低于 FDB 10 MB / 5s 硬限；超限自动缩减单批行数重试 | 绝不触发大事务失败 |
 | | 14 | 清理事务返回 `COMMIT_RESULT_UNKNOWN` | 适配器返回结果未知 | 不推进游标，从本批起点重扫重做（幂等） | 守住 G6，绝不漏删正向/反向索引 |
 | | 15 | CAS 删 `ObjectIndex` 时同 key 已被新桶 `B2` 接管 | 正向记录的代际或桶号与 B1 不同 | 跳过删除 `ObjectIndex`，仅删除已处理的 `BucketMember` 行 | 守住 G5，零误删新对象 |
@@ -384,7 +384,7 @@ flowchart TD
 | 选主 | `gc_leader_lease_ttl_ms` / `renew_ms` | `15000 ms` / `5000 ms` | etcd 选主租约 TTL 与续租周期 |
 | 扫描与水位 | `high_watermark_buckets` | 按集群配额与单桶容量配置（如 `floor(0.90 * quota / bucket_capacity)`） | `ACTIVE + SEALED > high_watermark_buckets` 触发常规 LRU 淘汰 |
 | 扫描与水位 | `eviction_check_interval_ms` | 30000 ms | 扫桶周期 30 秒 |
-| 保护期 | `pending_ttl_ms` | 30000 ms | Begin 覆盖阈值 |
+| 保护期 | `pending_ttl_ms` | 30000 ms | `BatchPutStart` 覆盖阈值 |
 | 保护期 | `clock_skew_grace_ms` | `3000 ms` | 跨节点时钟偏移保护窗 |
 | 保护期 | `submission_protection_ms` | `>= pending_ttl_ms + clock_skew_grace_ms`（默认 `33000 ms`） | `SEALED` 桶进入低利用率/常规 LRU 淘汰前的最小封存提交保护期 |
 | 保护期 | `gc_retire_grace_period_ms` | 30000 ms | 索引清空后等待，覆盖读窗口和安全余量 |

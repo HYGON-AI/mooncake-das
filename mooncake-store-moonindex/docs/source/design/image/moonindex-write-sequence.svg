@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg"
  viewBox="0 0 1260 725" role="img" aria-labelledby="title desc">
 <title id="title">MoonIndex 批量预留、异步文件写入与跨实例提交</title>
-<desc id="desc">Begin 和 Commit 各自按整批请求随机选路，两次可以选中同一实例。
+<desc id="desc">BatchPutStart 和 BatchPutEnd 各自按整批请求随机选路，两次可以选中同一实例。
 本例中 Client 选中 A 预留，写完文件后选中 B 提交。提交时仍使用 A 分配的 UUID 和桶号。
-A 校验目标桶，不查原桶。B 只更新 PENDING 且位置匹配的正向记录。
+A 校验目标桶，不查原桶。B 只对位置匹配的 PENDING 记录执行 END 或 REVOKE。
 两者通过 IndexStoreAdapter 访问共享索引。</desc>
 <style>
 text {
@@ -103,14 +103,14 @@ DFS 桶文件
  marker-end="url(#get)"
 />
 <text x="192" y="104" class="blue sm">
-Batch Put
+BatchPut
 </text>
 <path d="M297 162H536" fill="none" stroke="#08784e"
  stroke-width="2.5"
  marker-end="url(#put)"
 />
 <text x="416" y="151" class="green sm">
-① Begin · 整批随机选 A
+① BatchPutStart · 选 A
 </text>
 <path d="M536 211H947" fill="none" stroke="#08784e"
  stroke-width="2.5"
@@ -178,14 +178,14 @@ Batch Put
  marker-end="url(#put)"
 />
 <text x="416" y="547" class="green sm">
-⑥ Commit · 整批随机选 B
+⑥ BatchPutEnd · 选 B
 </text>
 <path d="M743 606H947" fill="none" stroke="#08784e"
  stroke-width="2.5"
  marker-end="url(#put)"
 />
 <text x="845" y="595" class="green sm">
-⑦ 匹配才发布
+⑦ 匹配后发布或撤回
 </text>
 <path d="M947 653H743" fill="none" stroke="#08784e"
  stroke-width="2.5"

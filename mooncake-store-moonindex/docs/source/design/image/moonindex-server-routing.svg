@@ -55,12 +55,14 @@ text {
  class="edge" marker-end="url(#tip)"/>
 <rect x="51" y="410" width="169" height="101"
  rx="16" class="write"/>
-<text x="135" y="455" class="">Write Pool</text>
-<text x="135" y="480" class="cap">Begin / Commit</text>
+<text x="135" y="440" class="">Write Pool</text>
+<text x="135" y="468" class="cap">BatchPutStart</text>
+<text x="135" y="493" class="cap">BatchPutEnd</text>
 <rect x="239" y="410" width="168" height="101"
  rx="16" class="read"/>
-<text x="323" y="455" class="">Read Pool</text>
-<text x="323" y="480" class="cap">Get / Exist</text>
+<text x="323" y="440" class="">Read Pool</text>
+<text x="323" y="468" class="cap" style="font-size:15px">BatchGetReplicaList</text>
+<text x="323" y="493" class="cap" style="font-size:15px">BatchExistKey</text>
 <path d="M135 319V407"
  class="edge" marker-end="url(#tip)"/>
 <path d="M323 319V407"
