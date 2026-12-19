@@ -126,7 +126,10 @@ MoonIndex 将两类结果合并到一次 `BatchPutEnd`，每项用 `PutAction`
 以下结构属于 MoonIndex 协议。`object_checksum` 为 32 位 CRC-32C，
 对应 `ObjectIndex.crc32c`。`REVOKE` 忽略该字段。
 
-所有状态码与错误码统一复用现有代码库 `mooncake::ErrorCode`（见 `mooncake-store/include/types.h`）与 `BucketEntryState`（`PENDING` / `COMMITTED`）。
+MoonIndex 的 RPC 使用独立的 `mooncake::moonindex::ErrorCode`（`int32_t`），
+仅定义 Server 协议需要的错误码，保留 Store 中对应的名称、数值和语义。
+Client 在接口边界按约定映射错误码。对象状态使用
+[`mooncake::moonindex::BucketEntryState`](index-store.md)，只含 `PENDING` 和 `COMMITTED`。
 
 #### 4.2.1 `BatchPutStart`（批量占位）
 
@@ -142,7 +145,7 @@ struct BatchPutStartRequest {
     uint32_t rpc_timeout_ms;   // 前台剩余超时预算，约束服务端等待
 };
 
-// key_status 直接使用 mooncake::ErrorCode：
+// key_status 使用 MoonIndex 的 ErrorCode：
 //   OK                            : 已分配位置并写入 PENDING，Client 需写 DFS 并调用 BatchPutEnd
 //   OBJECT_ALREADY_EXISTS (-705)   : COMMITTED 或未满 30 秒的 PENDING
 //   REPLICA_IS_NOT_READY (-703)    : 同一请求中后续重复项
@@ -390,7 +393,7 @@ flowchart LR
 注册 STARTING 后先初始化 RPC、数据库及桶池。每条 Lane 激活一个桶，
 再备足共享预建桶（默认 4 个），全部完成后才发布 READY。
 预建文件在激活前没有桶状态行或访问时间行。
-复用现有 `ImmutableBucketAllocator` 的后台预创建桶池机制并扩展为单机多 Lane 共享：
+参考 Store 的 `ImmutableBucketAllocator` 后台预建机制，MoonIndex 独立实现单机多 Lane 共享桶池。
 
 1. **本地排他预建（不入库）**：
    - 目标预建数 `ready_bucket_target = 2 × num_lanes`（默认 `4` 个），并发度 `2`；

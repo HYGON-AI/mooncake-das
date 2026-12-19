@@ -24,9 +24,9 @@
 
 ### 1.2 现有代码复用边界
 
-| 能力 | 复用现有 `mooncake-store` 组件 | 说明 |
+| 能力 | Store 参考实现 | MoonIndex Server 的实现要求 |
 | --- | --- | --- |
-| GC Leader 选举与租约监控 | `EtcdLeaderCoordinator`（`ha/leadership/backends/etcd/`） | 使用独立 etcd 选举目录 `/moonindex/{cluster}/gc_leader`，复用 Lease 续租与失主回调 |
+| GC Leader 选举与租约监控 | `EtcdLeaderCoordinator` | 使用独立 etcd 选举目录 `/moonindex/{cluster}/gc_leader`，沿用 Lease 续租与失主回调机制 |
 | 回收任务选路 | `ServiceDiscovery` | Range + Watch 跟踪 `servers/`，仅用于选择 READY Worker |
 | 孤儿判定 | `EtcdConnection` | 每轮扫桶后线性一致读取 `epochs/`，保留全部已注册 UUID |
 | 挂载点健康检查 | `CheckDfsMount`（`dfs_mount_health.h`） | 每次 `unlink`、孤儿桶 `stat` 与双向对账前实时检查 `/proc/mounts` 与 `/proc/storage` |
@@ -89,7 +89,7 @@ CLEANING 禁止追加。清理进度由反向记录和文件是否存在体现�
 
 ### 4.1 选主、初始化、失主与全集群分工
 
-1. **选举机制**：集群内全部 `READY` Server（≤ 20 台）复用 `EtcdLeaderCoordinator`，在独立 etcd 目录 `/moonindex/{cluster}/gc_leader` 上竞争唯一 Leader 锁（租约 TTL 默认 `15s`，每 `5s` 续租）。
+1. **选举机制**：集群内全部 `READY` Server（≤ 20 台）在独立 etcd 目录 `/moonindex/{cluster}/gc_leader` 上竞争唯一 Leader 锁（租约 TTL 默认 `15s`，每 `5s` 续租）。
 2. **职责解耦（Leader 调度 + 全 Server 执行）**：
    - **GC Leader（1 台）**。扫描桶状态，封存离线代际的 ACTIVE 桶，
      退役低利用率桶并按水位执行 LRU 淘汰。维护在途任务并处理退避与重派。

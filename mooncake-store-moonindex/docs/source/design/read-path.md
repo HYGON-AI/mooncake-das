@@ -28,7 +28,7 @@
 | **Client 对外 API** | 完整保持 `Get`、`BatchGet`、`BatchQuery`、`BatchQueryReadOnly`、`IsExist`、`BatchIsExist`、`BatchIsExistByReplicaType` 等签名与返回语义 | 内部适配 MoonIndex 读客户端，将 `BatchGetReplicaListResponse` 映射为现有 `QueryResult`（**保留 `file_path` 和 `shard_idx`**、`offset`、`object_size`、`aligned_size`、`object_checksum`、`lease_timeout`） |
 | **Client 路由与 RPC** | 复用进程内 `ServerRouter` / `ConnectionManager`（30 秒轮询 etcd，见 [routing.md](routing.md)） | `BatchGetReplicaList` / `BatchExistKey` 均匀随机选路（**单次直发，不换 Server 重试**）；沿用 `BatchInvalidateDfsBuckets` 名称，改为**异步限流**上报（分别携带 `server_epoch` 和 `bucket_id`，同样不重试） |
 | **Client DFS 数据面** | 完整复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、按对齐长度读取、同桶相邻区间合并、`AcquireInflightReadUntil` 在途准入与 `DfsBatchGetTimeoutMs` 超时保护）、`VerifyObjectChecksum`（CRC-32C）、`RealClient` 统一 Buffer/Prefetch 机制 | FD 缓存与打开按代际和桶号定位（配置 LRU + 空闲 TTL 自动关闭）；进入 DFS 读前预检 `read_protection_window_ms`；遇 `ENOENT`/`ESTALE` 失效本地 fd 并按保护期条件触发异步缺失桶上报 |
-| MoonIndex Server | 复用 `CheckDfsMount` | 读池单轮批查、分片热度聚合、缺失桶复核 |
+| MoonIndex Server | 参考 `CheckDfsMount` 的挂载检查逻辑 | 读池单轮批查、分片热度聚合、缺失桶复核 |
 
 ---
 
@@ -108,6 +108,7 @@ Exist 只判断元数据，不发起文件 I/O。任一批查出错，整个 RPC
 
 下文的 Get 指 `BatchGetReplicaList`，Exist 指 `BatchExistKey`。
 下列结构使用 MoonIndex 自己的命名空间和编码。同名的原 Master RPC 结构保持原样。
+响应中的 `ErrorCode` 指 [MoonIndex 的协议错误码](write-path.md)，由 Client 映射到原有接口。
 每个命中项只返回一个 DFS 位置，
 `object_checksum` 是 32 位 CRC-32C，适配到 Client 的 `QueryResult.object_checksum`
 时扩展为 64 位。`DfsMissingBucketReport` 同时标识创建代际和桶号。

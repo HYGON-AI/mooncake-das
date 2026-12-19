@@ -76,7 +76,8 @@ FDB 适配器使用同一数据库下的四个
 
 ### 2.2 副本返回与文件定位
 
-MoonIndex 复用 `DistributedFSDescriptor`。`BatchPutStart` 分配结果和 Get 命中结果
+MoonIndex 沿用 `DistributedFSDescriptor` 的位置字段设计，独立定义 RPC 结构。
+`BatchPutStart` 分配结果和 Get 命中结果
 按相同规则填充副本字段。**`file_path` 只填创建桶的 `server_epoch`
 的 UUID 文本，`shard_idx` 只填本地桶号。** 响应不携带文件名或挂载目录。
 
@@ -135,7 +136,8 @@ Value 首字节区分两种编码，末尾字段随状态变化。
 
 `aligned_size` 根据集群固定对齐粒度向上取整，检查溢出和桶边界。
 `file_path`、Lane、访问时间均不逐 key 持久化；`ObjectIndex` 仅包含
-`PENDING`（0）和 `COMMITTED`（1）两种状态（对齐代码库 `BucketEntryState`），
+`PENDING`（0）和 `COMMITTED`（1）两种状态。MoonIndex 将这两个值定义在
+自己的 `BucketEntryState`（`uint8_t`）中，与 Store 同名状态的数值一致。
 `REVOKE` 直接删除匹配的占位。校验一次分配时逐项比较 `server_epoch`、`bucket_id` 和
 `offset`，无需另存 `generation`。位置校验防止旧请求误发布，不能替代调用方身份认证。
 

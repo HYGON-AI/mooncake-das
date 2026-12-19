@@ -8,6 +8,11 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 本文描述各组件的职责和正常请求路径。异常恢复与并发保护协议
 在各模块的详细设计中展开。
 
+**与 Mooncake Store 的复用边界。** MoonIndex Server 沿用 Store 的字段设计、
+错误码数值和处理逻辑，在 `mooncake::moonindex` 命名空间内独立定义协议和类型。
+文中提到的 Store 类和函数供实现时参考。Server 构建不依赖 `mooncake-store/`
+目录中的头文件、源码或库。Client 在适配层将 MoonIndex 报文映射到已有接口。
+
 ## 1. 设计目标
 
 - **扩展索引容量。** 面向百亿级存活 key，将全量索引放入事务数据库，
