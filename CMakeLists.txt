@@ -18,6 +18,7 @@ endif()
 
 option(WITH_TE "build mooncake transfer engine and sample code" ON)
 option(WITH_STORE "build mooncake store library and sample code" ON)
+option(WITH_MOONINDEX "Build the MoonIndex server" OFF)
 option(WITH_STORE_GO "build Go bindings for mooncake store" OFF)
 option(WITH_CONDUCTOR "build mooncake conductor service" OFF)
 option(WITH_P2P_STORE "build p2p store library and sample code" OFF)
@@ -149,6 +150,10 @@ endif()
 include_directories(mooncake-common/etcd)
 include_directories(mooncake-common/k8s-lease)
 include_directories(mooncake-common/include)
+
+if(WITH_MOONINDEX)
+  add_subdirectory(mooncake-store-moonindex)
+endif()
 
 if(WITH_TE)
   add_subdirectory(mooncake-transfer-engine)
