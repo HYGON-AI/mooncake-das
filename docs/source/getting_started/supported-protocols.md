@@ -18,7 +18,7 @@ Mooncake Transfer Engine supports multiple communication protocols for data tran
 | **cxl** | CXL-capable hardware | Memory pooling and sharing | ⚠️ Advanced |
 | **shm** | None (POSIX shm, same host) | Same-host DRAM copies without NIC loopback | ⚠️ Advanced |
 | **ascend** | Huawei Ascend NPU | Ascend NPU communication | ⚠️ Advanced |
-| **hylink** | Hygon DCU + DTK | Hygon DCU HSL fabric communication | ⚠️ Advanced |
+| **hylink** | Hygon HCU + DTK | Hygon HCU HSL fabric communication | ⚠️ Advanced |
 | **tpu** | Google TPU (PJRT) | TPU KV-cache transfer via host-DRAM staging | 🧪 Experimental (TENT) |
 | **xpu** | Intel GPU + oneAPI SYCL | Host staging and same-node XPU P2P/IPC; TCP/RDMA between nodes | ⚠️ Advanced (TENT) |
 | **mpcomm** | RDMA-capable NIC(s) | Multi-NIC memory pooling with NIC/QP load balancing | ⚠️ Advanced (TENT) |
@@ -428,8 +428,8 @@ export MC_INTRANODE_NVLINK=true
 
 ### Hylink Transport (hylink)
 
-**Description:** Transfer Engine transport for Hygon DCU memory over HSL
-(Hygon Scale-up Link). HSL connects DCUs directly, including across machines,
+**Description:** Transfer Engine transport for Hygon HCU memory over HSL
+(Hygon Scale-up Link). HSL connects HCUs directly, including across machines,
 and does not use an IB/RoCE NIC. Peers exchange a DTK VMM fabric handle
 (`hipMemAllocationHandleType` `0x8`, 512 bytes). The same handle works on one
 machine and across machines. An imported fabric address can be granted access
@@ -445,7 +445,7 @@ TENT selects it with `transports.hylink.enable=true` or
 that switch is set, so a DTK build keeps using RDMA/TCP by default.
 
 **Use When:**
-- DCU copies on one machine or across machines should use HSL instead of a
+- HCU copies on one machine or across machines should use HSL instead of a
   NIC path. The exporter must register VMM memory (`hipMemCreate`)
 - TENT only: set `MC_HYLINK_USE_VMM=0` in environments that do not support
   VMM. That path uses same-machine `hipMalloc` buffers and a HIP IPC
@@ -691,7 +691,7 @@ export MOONCAKE_LOCAL_HOSTNAME="node1"
 | Cambricon MLU Clusters | rdma | Build with `-DUSE_MLU=ON`; MLU uses the normal RDMA protocol |
 | Intel XPU Clusters | tcp or rdma (TENT) | Build with `-DUSE_XPU=ON -DUSE_TENT=ON` and set `MC_USE_TENT=1`; RDMA uses dma-buf when available, otherwise host staging; same-node XPUs copy over P2P/IPC |
 | Ascend NPU Clusters | rdma + ascend | Use Ascend for NPU-specific operations |
-| Hygon DCU Clusters | rdma + hylink | Build with `-DUSE_HYLINK=ON`; use hylink for HSL fabric communication |
+| Hygon HCU Clusters | rdma + hylink | Build with `-DUSE_HYLINK=ON`; use hylink for HSL fabric communication |
 | Multi-vendor or cross-vendor clusters | flagcx | Build with `-DUSE_FLAGCX=ON`; transfers use the FlagCX P2P Engine over RDMA-capable NICs |
 
 ## Troubleshooting

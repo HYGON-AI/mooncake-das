@@ -384,7 +384,7 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
                                     const char* device_name,
                                     const char* metadata_type) {
     if (protocol != nullptr && strcmp(protocol, "xgmi") == 0) {
-        LOG(ERROR) << "Protocol 'xgmi' is not exposed in the Python API. "
+        LOG(ERROR) << "This protocol is not exposed in the Python API. "
                    << "Use 'hip' instead.";
         return -1;
     }

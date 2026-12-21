@@ -79,13 +79,12 @@ static void runBench(const char* label, void* dst, const void* src,
 int main(int argc, char** argv) {
     int gpu_count = 0;
     CHECK_HIP(hipGetDeviceCount(&gpu_count));
-    printf("Detected %d AMD GPU(s)\n", gpu_count);
+    printf("Detected %d HIP device(s)\n", gpu_count);
 
     for (int g = 0; g < gpu_count; g++) {
         hipDeviceProp_t prop;
         CHECK_HIP(hipGetDeviceProperties(&prop, g));
-        printf("  GPU %d: %s  VRAM %.0f GiB  PCIe %04x:%02x:%02x.0\n", g,
-               prop.name,
+        printf("  GPU %d: VRAM %.0f GiB  PCIe %04x:%02x:%02x.0\n", g,
                (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0),
                prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
     }

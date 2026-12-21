@@ -1143,7 +1143,7 @@ TEST(TransportSelectorTest, HylinkAvailableSameMachine) {
 
     auto result = selector.select(ctx, transports);
     EXPECT_EQ(result.transport, HYLINK)
-        << "HYLINK should carry same-machine DCU traffic over HIP IPC";
+        << "HYLINK should carry same-machine HCU traffic over HIP IPC";
 }
 
 TEST(TransportSelectorTest, HylinkAvailableCrossMachine) {
