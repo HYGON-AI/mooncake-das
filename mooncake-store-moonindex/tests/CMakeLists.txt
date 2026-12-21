@@ -4,6 +4,11 @@ target_link_libraries(
                                gtest_main)
 add_test(NAME moonindex_types_test COMMAND moonindex_types_test)
 
+add_executable(moonindex_bucket_pool_test moonindex_bucket_pool_test.cpp)
+target_link_libraries(moonindex_bucket_pool_test PRIVATE moonindex_bucket_pool
+                                                         gtest_main)
+add_test(NAME moonindex_bucket_pool_test COMMAND moonindex_bucket_pool_test)
+
 add_test(NAME moonindex_check COMMAND moonindex_server --check)
 
 add_test(NAME moonindex_start_unavailable COMMAND moonindex_server)
