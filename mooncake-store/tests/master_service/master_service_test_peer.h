@@ -450,6 +450,12 @@ class MasterServiceTestPeer {
         return service.local_ssd_manager_;
     }
 
+    static std::unique_ptr<MasterService> CreateWithMetadataStripeCount(
+        const MasterServiceConfig& config, size_t stripe_count) {
+        return std::unique_ptr<MasterService>(
+            new MasterService(config, stripe_count));
+    }
+
     // One namespace per tenant id written to, owning that tenant's object
     // route and its group index.
     static auto& Namespaces(MasterService& service) {

@@ -44,7 +44,6 @@
 #include "config/master_metadata_config.h"
 #include "environ.h"
 #include "environment_variables.h"
-#include "integer_parser.h"
 #include "segment.h"
 #include "segment/region_driver.h"
 // nof_runtime.h is compiled unconditionally (returns a null initiator in
@@ -510,30 +509,14 @@ struct MasterService::KvcsDfsEviction {
     eviction::Evictor evictor;
 };
 
-size_t MasterService::ResolveMetadataStripeCount(const Environ& env) {
-    using route::ObjectRoute;
-    constexpr auto variable =
-        DistributedStorageEnvironmentVariables::MOONCAKE_DFS_HASH_STRIPE_COUNT;
-    const auto raw = env.GetTyped(variable);
-    if (!raw) return ObjectRoute::kDefaultStripeCount;
-
-    const auto count = TryParseInteger<size_t>(*raw);
-    if (count && raw->front() != '0' &&
-        ObjectRoute::IsValidStripeCount(*count)) {
-        return *count;
-    }
-    LOG(WARNING) << "Invalid " << variable.name << "='" << *raw
-                 << "': expected a power of two from "
-                 << ObjectRoute::kMinStripeCount << " to "
-                 << ObjectRoute::kMaxStripeCount << "; using default "
-                 << ObjectRoute::kFallbackStripeCount;
-    return ObjectRoute::kFallbackStripeCount;
-}
-
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : metadata_stripe_count_(ResolveMetadataStripeCount(Environ::Process())),
+    : MasterService(config, route::ObjectRoute::kDefaultStripeCount) {}
+
+MasterService::MasterService(const MasterServiceConfig& config,
+                             size_t metadata_stripe_count)
+    : metadata_stripe_count_(metadata_stripe_count),
       graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
               auto result =

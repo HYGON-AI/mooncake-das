@@ -232,7 +232,7 @@ build_variant() {
 
     echo "==> Building ${package_name} (${nic_description}, ${gpu_description})"
     echo "==> Wheel output: ${FINAL_DIST_DIR}"
-    echo "==> Master metadata hash stripe count default: ${DFS_HASH_COUNT}"
+    echo "==> Master metadata hash stripe count: ${DFS_HASH_COUNT}"
     run_cmd mkdir -p "${REPO_ROOT}/${BUILD_DIR}" "${FINAL_DIST_DIR}"
     unset VERBOSE || true
     run_cmd cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/${BUILD_DIR}" \

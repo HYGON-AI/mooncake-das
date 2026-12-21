@@ -433,7 +433,6 @@ class ObjectRoute {
 #endif
     static constexpr size_t kMinStripeCount = 2;
     static constexpr size_t kMaxStripeCount = 524288;
-    static constexpr size_t kFallbackStripeCount = 1024;
     static constexpr size_t kDefaultStripeCount =
         MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT;
     [[nodiscard]] static constexpr bool IsValidStripeCount(size_t count) {

@@ -1122,7 +1122,6 @@ is required.
 | `MOONCAKE_DFS_ROOT_DIR` | Master and clients | `/mnt/3fs/mooncake` | Absolute shared DFS root. Bucket mode allows different mount paths to the same directory; shard mode requires the same path string. Falls back to `MOONCAKE_DISTRIBUTED_ROOT_DIR`. |
 | `MOONCAKE_DFS_FS_ADAPTER` | Master and clients | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. Falls back to `MOONCAKE_DISTRIBUTED_FS_TYPE`. |
 | `MOONCAKE_DFS_SHARD_COUNT` | Master and clients | `64` | Initial shard count. The master also discovers existing contiguous shard files at startup; running clients open added shards on demand. |
-| `MOONCAKE_DFS_HASH_STRIPE_COUNT` | Master | Compiled default (`1024` normally) | Number of hash stripes per tenant for the shared L3 memory and L4 DFS object metadata route. Accepts decimal powers of two from `2` through `524288`. |
 | `MOONCAKE_DFS_SHARD_CAPACITY` | Master and clients | `4294967296` (4 GiB) | Logical file capacity of each shard in bytes. Each object is allocated wholly within one shard. |
 | `MOONCAKE_DFS_ALIGNMENT` | Master and clients | `4096` | Allocation alignment in bytes; must be a power of two and divide the shard capacity. POSIX bucket DIO requires at least `4096`. |
 | `MOONCAKE_DFS_DIRECT_WRITE_ENABLED` | Clients | `true` | POSIX bucket `O_DIRECT` writes, enabled by default. Non-POSIX adapters such as hf3fs keep their native path. If POSIX DIO is unsupported, writes fail; set this to `false` and restart the client to use page-cache buffered writes. |
@@ -1134,15 +1133,15 @@ is required.
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
 | `MOONCAKE_DFS_EVICTION_CONCURRENCY` | Master | `8` | Number of worker threads for parallel per-key validation and metadata erasure during DFS bucket eviction (set to `0` or `1` to run inline on the eviction thread). |
 
-Set the compiled metadata stripe count with CMake
+Set the number of hash stripes per tenant for the shared L3 memory and L4 DFS
+metadata route at build time with CMake
 `-DMOONCAKE_DFS_HASH_STRIPE_COUNT=N` or
-`bash scripts/variant_build.sh --dfs-hash-count N`. The wheel script uses
-`1024` when this option is omitted. With the environment variable unset, the
-master uses its compiled default. A valid environment value overrides it at
-startup. An invalid value at build time or startup logs a warning and uses
-`1024`. Restart the master to apply an environment change. Each tenant
-allocates its full stripe table when its namespace is created, so larger
-counts increase the master's memory use.
+`bash scripts/variant_build.sh --dfs-hash-count N`. The default is `1024`.
+The build accepts decimal powers of two from `2` through `524288` and warns
+and uses `1024` for an invalid value. To change the count, build a new master
+binary and restart the master with it. Each tenant allocates its full stripe
+table when its namespace is created, so larger counts increase the master's
+memory use.
 `MOONCAKE_DFS_SHARD_COUNT` configures physical shard files for the shard
 allocator separately.
 
