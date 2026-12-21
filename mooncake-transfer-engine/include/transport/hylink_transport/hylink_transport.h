@@ -47,8 +47,8 @@ using DtkFabricHandle = std::array<unsigned char, kDtkFabricHandleBytes>;
 bool isDtkDeviceMemory(void* addr);
 bool localSegmentHasHylink(const std::shared_ptr<TransferMetadata>& metadata);
 
-// Hylink transport for Hygon DCU memory over HSL (Hygon Scale-up Link).
-// HSL connects DCUs directly, including across machines, and does not use
+// Hylink transport for Hygon HCU memory over HSL (Hygon Scale-up Link).
+// HSL connects HCUs directly, including across machines, and does not use
 // an IB/RoCE NIC. Peers exchange a DTK VMM fabric handle (handle type
 // 0x8, kDtkFabricHandleBytes).
 class HylinkTransport : public Transport {
