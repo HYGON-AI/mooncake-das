@@ -38,6 +38,7 @@ namespace test {
 class DfsBucketClientTest;
 }
 
+class StoreMetadataClient;
 class PutOperation;
 class DistributedStorageBackend;
 
@@ -1241,6 +1242,21 @@ class Client {
         bool group_by_target);
 
     friend class test::DfsBucketClientTest;
+    friend class StoreMetadataClient;
+
+    tl::expected<void, ErrorCode> PutImpl(const ObjectKey& key,
+                                          std::vector<Slice>& slices,
+                                          const ReplicateConfig& config);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutImpl(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithPolicyImpl(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
 
     /**
      * @brief Internal helper functions for initialization and data transfer
@@ -1527,6 +1543,7 @@ class Client {
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
     MasterClient master_client_;
+    std::unique_ptr<StoreMetadataClient> metadata_client_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;

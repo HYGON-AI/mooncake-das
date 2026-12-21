@@ -44,7 +44,7 @@ struct ObjectIndex {
         uint64_t put_start_time_s;
     };
     struct Committed {
-        uint32_t crc32c;
+        std::optional<uint32_t> crc32c;
     };
 
     ObjectKey key;

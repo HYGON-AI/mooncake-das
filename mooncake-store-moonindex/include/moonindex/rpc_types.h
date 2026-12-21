@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,8 @@ struct BatchPutEndItem {
     uint32_t bucket_id = 0;
     uint64_t offset = 0;
     PutAction action = PutAction::REVOKE;
-    uint32_t object_checksum = 0;  // CRC-32C, ignored for REVOKE.
+    // Absent if disabled or revoked. Zero is a valid CRC-32C.
+    std::optional<uint32_t> object_checksum;
 };
 
 struct BatchPutEndRequest {
@@ -75,7 +77,7 @@ struct GetReplicaListResponse {
     uint64_t offset = 0;
     uint64_t object_size = 0;
     uint64_t aligned_size = 0;
-    uint32_t object_checksum = 0;
+    std::optional<uint32_t> object_checksum;
 };
 
 struct BatchGetReplicaListResponse {

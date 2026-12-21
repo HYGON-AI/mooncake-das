@@ -72,6 +72,12 @@ struct DfsReadRequest {
     // value_offset. Otherwise slices must cover the whole object.
     uint64_t value_offset = 0;
     bool range_read = false;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point read_deadline = Clock::time_point::max();
+    bool Expired() const {
+        return read_deadline != Clock::time_point::max() &&
+               Clock::now() >= read_deadline;
+    }
 };
 
 /**
@@ -299,6 +305,10 @@ class DistributedStorageBackend
         bool direct_write = false;
         std::shared_ptr<OpenFileHandle> keepalive;
     };
+
+    friend class MoonIndexClient;
+    std::function<tl::expected<ResolvedTarget, ErrorCode>(
+        const DistributedFSDescriptor&, bool, bool)> bucket_resolver_;
 
     // Both batch entry points validate a single epoch before resolving keys.
     // Only failed RPCs are shared. Every new fd needs its own post-open check.
