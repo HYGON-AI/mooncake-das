@@ -34,8 +34,8 @@
 namespace mooncake {
 namespace tent {
 
-// TENT hylink transport for Hygon DCU memory over HSL (Hygon Scale-up
-// Link). HSL connects DCUs directly, including across machines, and does
+// TENT hylink transport for Hygon HCU memory over HSL (Hygon Scale-up
+// Link). HSL connects HCUs directly, including across machines, and does
 // not use an IB/RoCE NIC. By default peers exchange a DTK VMM fabric
 // handle (handle type 0x8, 512-byte blob). Set MC_HYLINK_USE_VMM=0 on
 // both sides to use HIP IPC instead. IPC cannot cross machines.

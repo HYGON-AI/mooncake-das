@@ -76,7 +76,7 @@ if need readelf; then
         [ -f "$EXT_DIR/$lib" ] || continue
         machine=$(readelf -h "$EXT_DIR/$lib" | sed -n 's/.*Machine: *//p')
         case "$machine" in
-            *X86-64*|*x86-64*) say_ok "$lib: $machine" ;;
+            *X86-64*|*x86-64*) say_ok "$lib: X86-64" ;;
             *) say_fail "$lib 架构异常: ${machine:-unknown}" ;;
         esac
     done

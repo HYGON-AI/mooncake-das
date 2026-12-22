@@ -287,7 +287,7 @@ sudo make install
 ```
 :::
 
-:::{tab-item} Hygon DCU
+:::{tab-item} Hygon HCU
 **Prerequisites**
 
 - Python 3.10 or later.

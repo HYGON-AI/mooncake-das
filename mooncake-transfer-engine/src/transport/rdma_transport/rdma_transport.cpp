@@ -1034,7 +1034,7 @@ bool RdmaTransport::acquireKfdPinAnchor(void *addr, const DmabufExport &exp) {
             const int err = errno;
             if (state.exchange(kKfdPinNoAnchor) == kKfdPinAnchor)
                 LOG(WARNING)
-                    << "amdgpu peer-memory pin unavailable (" << strerror(err)
+                    << "GPU peer-memory pin unavailable (" << strerror(err)
                     << "); KFD will count registered GPU memory "
                        "twice in its free VRAM";
             kfd_pin_anchors_.erase(base);
