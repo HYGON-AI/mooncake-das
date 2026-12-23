@@ -169,3 +169,13 @@ def test_topology_cli_runs_from_the_canonical_source_tree() -> None:
 
     assert "Dump device topology" in result.stdout
     assert "--custom-topo-json" in result.stdout
+
+
+def test_bundled_topology_cli() -> None:
+    result = subprocess.run(
+        [sys.executable, str(PACKAGE_ROOT / "cli_topo.py"), "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "calibrate" in result.stdout

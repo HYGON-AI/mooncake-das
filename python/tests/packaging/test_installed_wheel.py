@@ -103,12 +103,14 @@ cli_modules = (
     "mooncake.cli",
     "mooncake.cli_client",
     "mooncake.cli_bench",
+    "mooncake.cli_topo",
     "mooncake.transfer_engine_topology_dump",
 )
 assert all(module not in sys.modules for module in cli_modules)
 
 import mooncake.cli
 import mooncake.cli_bench
+import mooncake.cli_topo
 import mooncake.cli_client
 import mooncake.transfer_engine_topology_dump
 
@@ -157,6 +159,7 @@ expected_entry_points = {{
     "mooncake_master": "mooncake.cli:main",
     "mooncake_client": "mooncake.cli_client:main",
     "transfer_engine_bench": "mooncake.cli_bench:main",
+    "mooncake_topo": "mooncake.cli_topo:main",
     "transfer_engine_topology_dump": "mooncake.transfer_engine_topology_dump:main",
 }}
 if {project_file == "pyproject.toml"!r}:
@@ -344,6 +347,7 @@ for name, module in tuple(sys.modules.items()):
 
     def check_help():
         for module in (
+            "mooncake.cli_topo",
             "mooncake.mooncake_ssd_register",
             "mooncake.mooncake_ssd_unregister",
             "mooncake.spdk_tgt_create",

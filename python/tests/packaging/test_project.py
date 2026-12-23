@@ -17,12 +17,15 @@ CLI_MODULES = (
     "cli.py",
     "cli_client.py",
     "cli_bench.py",
+    "cli_topo.py",
+    "mooncake_topo.pyz",
     "transfer_engine_topology_dump.py",
 )
 CLI_ENTRY_POINTS = {
     "mooncake_master": "mooncake.cli:main",
     "mooncake_client": "mooncake.cli_client:main",
     "transfer_engine_bench": "mooncake.cli_bench:main",
+    "mooncake_topo": "mooncake.cli_topo:main",
     "transfer_engine_topology_dump": "mooncake.transfer_engine_topology_dump:main",
 }
 STORE_RS_CLI_ENTRY_POINTS = {
@@ -361,12 +364,13 @@ def test_cli_build_inputs_use_the_canonical_sources() -> None:
     integration_cmake = (
         REPOSITORY_ROOT / "mooncake-integration" / "CMakeLists.txt"
     ).read_text()
-    for module in (
-        "cli.py",
-        "cli_client.py",
-        "cli_bench.py",
-        "transfer_engine_topology_dump.py",
-    ):
+    legacy = tomllib.loads(
+        (REPOSITORY_ROOT / "mooncake-wheel" / "pyproject.toml").read_text()
+    )
+    assert (
+        "mooncake_topo.pyz" in legacy["tool"]["setuptools"]["package-data"]["mooncake"]
+    )
+    for module in CLI_MODULES:
         assert f"../python/mooncake/{module}" in integration_cmake
         assert f"../mooncake-wheel/mooncake/{module}" not in integration_cmake
 
