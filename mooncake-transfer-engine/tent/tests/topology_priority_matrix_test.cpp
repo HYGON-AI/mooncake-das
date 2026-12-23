@@ -109,13 +109,15 @@ TEST(TopologyPriorityMatrixTest, RejectsMalformedMatrixEntries) {
         topology.parsePriorityMatrix(R"({"cpu:0": [[1], ["mlx5_1"]]})").ok());
 }
 
-TEST(TopologyPriorityMatrixTest, AmdGpuLocationUsesHipPrefixAndRocmAlias) {
+TEST(TopologyPriorityMatrixTest, GpuLocationUsesHipPrefixAndRocmAlias) {
     EXPECT_EQ(memTypeFromLocation("hip:0"), Topology::MEM_ROCM);
     EXPECT_EQ(memTypeFromLocation("rocm:3"), Topology::MEM_ROCM);
-    EXPECT_EQ(makeAmdGpuLocation(2), "hip:2");
-    EXPECT_TRUE(isAmdGpuLocationType("hip"));
-    EXPECT_TRUE(isAmdGpuLocationType("rocm"));
-    EXPECT_FALSE(isAmdGpuLocationType("cuda"));
+    const auto location = makeAmdGpuLocation(2);
+    EXPECT_EQ(location, "hip:2");
+    const auto isHipLocation = isAmdGpuLocationType;
+    EXPECT_TRUE(isHipLocation("hip"));
+    EXPECT_TRUE(isHipLocation("rocm"));
+    EXPECT_FALSE(isHipLocation("cuda"));
     EXPECT_EQ(canonicalizeLocation("rocm:1"), "hip:1");
     EXPECT_EQ(canonicalizeLocation("hip:1"), "hip:1");
     EXPECT_EQ(canonicalizeLocation("cpu:0"), "cpu:0");

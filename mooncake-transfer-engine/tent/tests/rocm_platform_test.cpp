@@ -28,7 +28,7 @@ namespace mooncake {
 namespace tent {
 namespace {
 
-// Helper: returns the number of visible AMD GPUs (0 if ROCm not available).
+// Helper: returns the number of visible HIP devices (0 if ROCm not available).
 static int getHipDeviceCount() {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess) return 0;
@@ -40,7 +40,7 @@ static int getHipDeviceCount() {
 // ---------------------------------------------------------------------------
 
 TEST(HIPStreamPoolTest, AcquireAndRelease) {
-    if (getHipDeviceCount() == 0) GTEST_SKIP() << "No AMD GPU available";
+    if (getHipDeviceCount() == 0) GTEST_SKIP() << "No HIP device available";
 
     HIPStreamPool pool;
     HIPStreamHandle handle;
@@ -51,7 +51,7 @@ TEST(HIPStreamPoolTest, AcquireAndRelease) {
 }
 
 TEST(HIPStreamPoolTest, AcquireMultipleStreams) {
-    if (getHipDeviceCount() == 0) GTEST_SKIP() << "No AMD GPU available";
+    if (getHipDeviceCount() == 0) GTEST_SKIP() << "No HIP device available";
 
     HIPStreamPool pool;
     constexpr int kStreams = 4;
@@ -64,7 +64,7 @@ TEST(HIPStreamPoolTest, AcquireMultipleStreams) {
 }
 
 TEST(HIPStreamPoolTest, AcquireByExplicitDeviceId) {
-    if (getHipDeviceCount() == 0) GTEST_SKIP() << "No AMD GPU available";
+    if (getHipDeviceCount() == 0) GTEST_SKIP() << "No HIP device available";
 
     HIPStreamPool pool;
     HIPStreamHandle handle;
@@ -89,7 +89,7 @@ class RocmPlatformTest : public ::testing::Test {
    protected:
     void SetUp() override {
         if (getHipDeviceCount() == 0) {
-            GTEST_SKIP() << "No AMD GPU available";
+            GTEST_SKIP() << "No HIP device available";
         }
         auto conf = std::make_shared<Config>();
         platform_ = std::make_shared<RocmPlatform>(conf);
@@ -98,9 +98,7 @@ class RocmPlatformTest : public ::testing::Test {
     std::shared_ptr<RocmPlatform> platform_;
 };
 
-TEST_F(RocmPlatformTest, TypeString) {
-    EXPECT_EQ(platform_->type(), kAmdGpuLocationType);
-}
+TEST_F(RocmPlatformTest, TypeString) { EXPECT_EQ(platform_->type(), "hip"); }
 
 TEST_F(RocmPlatformTest, ProbeDiscoversMems) {
     std::vector<Topology::NicEntry> nics;
@@ -244,7 +242,7 @@ TEST_F(RocmPlatformTest, GetMemoryTypeUnknownPointer) {
 // ---------------------------------------------------------------------------
 
 TEST_F(RocmPlatformTest, AllocateOnSecondGpu) {
-    if (getHipDeviceCount() < 2) GTEST_SKIP() << "Requires >= 2 AMD GPUs";
+    if (getHipDeviceCount() < 2) GTEST_SKIP() << "Requires >= 2 HIP devices";
 
     MemoryOptions opts;
     opts.location = "hip:1";

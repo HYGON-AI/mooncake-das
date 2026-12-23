@@ -223,7 +223,7 @@ bool isKernelDmabufSupported() {
                 << "Kernel lacks CONFIG_PCI_P2PDMA / CONFIG_DMABUF_MOVE_NOTIFY "
                 << "(p2pdma=" << found[0] << " move_notify=" << found[1]
                 << "), HIP dmabuf MR registration disabled, falling back to "
-                << "ibv_reg_mr() (which requires an amdgpu peermem driver). "
+                << "ibv_reg_mr() (requires a GPU peer-memory driver). "
                 << "Rebuild kernel with both options for GPU-direct RDMA.";
         }
         return ok;
