@@ -80,6 +80,8 @@ echo "Verifying mooncake_http_metadata_server entry point..."
 which mooncake_http_metadata_server || { echo "ERROR: mooncake_http_metadata_server entry point not found!"; exit 1; }
 mooncake_http_metadata_server --help >/dev/null
 echo "Success: mooncake_http_metadata_server entry point found"
+mooncake_topo --version
+
 echo "Verifying transfer_engine_topology_dump entry point..."
 transfer_engine_topology_dump --help >/dev/null
 python -m mooncake.transfer_engine_topology_dump --help >/dev/null

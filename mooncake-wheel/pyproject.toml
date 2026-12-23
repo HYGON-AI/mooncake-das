@@ -56,6 +56,7 @@ mooncake_client = "mooncake.cli_client:main"
 transfer_engine_bench = "mooncake.cli_bench:main"
 mooncake_http_metadata_server = "mooncake.http_metadata_server:main"
 mc_store_rest_server = "mooncake.mooncake_store_service:sync_main"
+mooncake_topo = "mooncake.cli_topo:main"
 transfer_engine_topology_dump = "mooncake.transfer_engine_topology_dump:main"
 
 [tool.setuptools]
@@ -67,4 +68,4 @@ where = ["."]
 include = ["mooncake*"]
 
 [tool.setuptools.package-data]
-mooncake = ["*.so", "*.pyi", "py.typed", "mooncake_master", "mooncake_client", "transfer_engine_bench", "_pg_jit/*.cpp", "_pg_jit/*.h"]
+mooncake = ["*.so", "mooncake_topo.pyz", "*.pyi", "py.typed", "mooncake_master", "mooncake_client", "transfer_engine_bench", "_pg_jit/*.cpp", "_pg_jit/*.h"]

@@ -249,6 +249,8 @@ MIGRATED_PYTHON_MODULES=(
     _launcher.py
     cli.py
     cli_bench.py
+    cli_topo.py
+    mooncake_topo.pyz
     cli_client.py
     transfer_engine_topology_dump.py
     buffer_pool.py

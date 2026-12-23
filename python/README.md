@@ -69,3 +69,15 @@ These APIs do not change native completion semantics. They require a
 synchronous Store `get_into_ranges` implementation and retain current owners
 through its return. No asynchronous lifetime or performance guarantee is
 inferred from the Python contract tests.
+
+## RDMA topology inspection and calibration
+
+Use `mooncake_topo` to inspect hardware and calibrate Classic TE RDMA routes.
+For two-host calibration, run `serve` on a trusted network and copy the
+printed command to the source host.
+
+```bash
+mooncake_topo show --hardware --verbose
+mooncake_topo calibrate --mode cross --scope cpu --dry-run
+mooncake_topo serve --help
+```
