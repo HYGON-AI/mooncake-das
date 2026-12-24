@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 312"
+ role="img" aria-labelledby="read-flow-name read-flow-desc">
+<title id="read-flow-name">主节点离线后，原备节点如何直接服务</title>
+<desc id="read-flow-desc">
+B 离线后，Client 刷新成员，C 排名第一。C 查本地同一份索引，返回 B 创建的桶位置。
+
+</desc>
+<style>
+svg text {
+  fill: #243a4a;
+  text-anchor: middle;
+  font: 19px "PingFang SC","Microsoft YaHei",sans-serif;
+}
+svg .main { font-size: 21px; font-weight: 600 }
+svg .sub { font-size: 17px; fill: #4d6575 }
+svg .em { font-size: 18px; font-weight: 600; fill: #09735b }
+svg .line { fill: none; stroke: #464151; stroke-width: 1.65 }
+svg .dash { stroke-dasharray: 5 5 }
+svg .label {
+  paint-order: stroke;
+  stroke: white;
+  stroke-width: 7;
+  stroke-linejoin: round;
+}
+svg .violet { fill: #f3f0ff; stroke: #9979dc }
+svg .green { fill: #eaf8f3; stroke: #59b497 }
+svg .gold { fill: #fff9e5; stroke: #d5af54 }
+svg .paper { fill: #f7fafc; stroke: #afc6d4 }
+svg rect { stroke-width: 1.4 }
+svg .lifeline { stroke: #9370db; stroke-width: 2 }
+svg .actor { fill: #ececff; stroke: #9370db; stroke-width: 1.15 }
+</style>
+<defs>
+  <marker id="read-flow-arrow" markerWidth="11" markerHeight="10"
+    refX="10" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0L11 5L0 10Z" fill="#464151"/>
+  </marker>
+</defs>
+<rect x="8" y="8" width="279" height="79" rx="8" class="paper"/>
+<text x="147" y="42" class="main">Mooncake Client</text>
+<text x="147" y="69" class="sub">K1 窗口  ·  查询 K3</text>
+<rect x="421" y="8" width="293" height="79" rx="8" class="gold"/>
+<text x="567" y="42" class="main">B 已离线</text>
+<text x="567" y="69" class="sub">刷新后由 C 排第一</text>
+<rect x="421" y="139" width="293" height="84" rx="8" class="green"/>
+<text x="567" y="176" class="main">C 的统一正向索引</text>
+<text x="567" y="203" class="sub">K3 → B 的旧 UUID / 9 / 偏移</text>
+<rect x="828" y="139" width="283" height="84" rx="8" class="violet"/>
+<text x="969" y="176" class="main">C 的桶反向索引</text>
+<text x="969" y="203" class="sub">B 的旧 UUID / 9 → K3…</text>
+<rect x="8" y="244" width="279" height="61" rx="8" class="gold"/>
+<text x="147" y="281" class="main">读取 B 的桶文件</text>
+<path class="line dash" d="M287 48H421"/>
+<text x="350" y="36" class="sub">成员变化</text>
+<path class="line" d="M177 87V164H421" marker-end="url(#read-flow-arrow)"/>
+<text x="300" y="150" class="sub">直接查 C</text>
+<path class="line dash" d="M421 202H111V87"
+marker-end="url(#read-flow-arrow)"/>
+<text x="287" y="224" class="sub">返回原位置和长度</text>
+<path class="line" d="M54 87V244" marker-end="url(#read-flow-arrow)"/>
+<path class="line" d="M714 181H828"/>
+<text x="770" y="165" class="sub">同一记录</text>
+<path class="line dash" d="M568 223V274H828"
+marker-end="url(#read-flow-arrow)"/>
+<rect x="828" y="244" width="283" height="61" rx="8" class="paper"/>
+<text x="969" y="281" class="main">上报原桶热度</text>
+</svg>

@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include "moonindex/types.h"
+
+namespace mooncake::moonindex {
+
+std::optional<std::string> BucketFileName(const BucketKey& key);
+
+// Only the creator may remove a file, and only before handing it to a Lane.
+struct BucketFile {
+    BucketKey key;
+    uint64_t device;
+    uint64_t inode;
+};
+
+struct BucketCreation {
+    int error;  // errno, with EEXIST reserved for an exclusive-open collision.
+    // A failed resize or close can leave an owned file to clean up.
+    std::optional<BucketFile> owned;
+};
+
+class BucketFiles {
+   public:
+    virtual ~BucketFiles() = default;
+    virtual BucketCreation Create(const BucketKey& key, uint64_t capacity) = 0;
+    virtual int Remove(const BucketFile& file,
+                       const std::function<bool()>& can_remove) = 0;
+};
+
+#ifndef _WIN32
+class PosixBucketFiles final : public BucketFiles {
+   public:
+    explicit PosixBucketFiles(std::string root) : root_(std::move(root)) {}
+    BucketCreation Create(const BucketKey& key, uint64_t capacity) override;
+    int Remove(const BucketFile& file,
+               const std::function<bool()>& can_remove) override;
+
+   private:
+    const std::string root_;
+};
+#endif
+
+}  // namespace mooncake::moonindex

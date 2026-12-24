@@ -1,0 +1,146 @@
+#pragma once
+
+#include "client_service.h"
+
+namespace mooncake {
+
+struct DfsReadRequest;
+struct DfsWriteRequest;
+
+// Per-client data-path interface. The default implementation forwards to
+// MasterClient. Mount, HA and administrative RPCs remain on MasterClient.
+class StoreMetadataClient {
+   public:
+    using Keys = std::vector<std::string>;
+    using Buffers = std::vector<std::vector<Slice>>;
+    using Replicas = std::vector<Replica::Descriptor>;
+    using Locations = std::vector<DistributedFSDescriptor>;
+    using Checksums = std::vector<std::optional<uint64_t>>;
+    template <class T>
+    using Result = tl::expected<T, ErrorCode>;
+    template <class T>
+    using Results = std::vector<Result<T>>;
+
+    explicit StoreMetadataClient(Client& client);
+    virtual ~StoreMetadataClient() = default;
+    static std::unique_ptr<StoreMetadataClient> Create(
+        Client& client, const ClientOptions& options);
+
+    virtual Result<GetReplicaListResponse> GetReplicaList(
+        const std::string& key);
+    virtual Results<GetReplicaListResponse> BatchGetReplicaList(
+        const Keys& keys, const std::string& tenant, ReadSourcePolicy policy);
+    virtual Result<bool> ExistKey(const std::string& key);
+    virtual Results<bool> BatchExistKey(const Keys& keys,
+                                        ReadSourcePolicy policy);
+    virtual Results<bool> BatchExistKeyByReplicaType(const Keys& keys,
+                                                     ReplicaType type);
+    virtual Results<Replicas> BatchPutStart(
+        const Keys& keys, const std::vector<std::vector<uint64_t>>& lengths,
+        const ReplicateConfig& config);
+
+    virtual Result<void> Get(const std::string& key, const QueryResult& query,
+                             std::vector<Slice>& slices);
+    virtual Result<void> Put(const std::string& key,
+                             std::vector<Slice>& slices,
+                             const ReplicateConfig& config);
+    virtual Results<void> BatchPut(const Keys& keys, Buffers& slices,
+                                   const ReplicateConfig& config,
+                                   const Client::WriteBufferStager& stager,
+                                   bool group, bool explicit_policy);
+    virtual void ReportMissing(const std::vector<DfsReadRequest>& requests,
+                               const Results<void>& results);
+    virtual Result<void> VerifyRead(const DfsReadRequest& request,
+                                    std::optional<uint64_t> expected);
+    virtual void ChecksumWrites(const std::vector<DfsWriteRequest>&,
+                                Checksums&) {}
+
+    // One writer per allocation batch. A provider can defer the per-group
+    // response until Finish, without retrying partially published work.
+    class Completion {
+       public:
+        virtual ~Completion() = default;
+        virtual std::optional<Results<void>> BatchPutEndV2(
+            const std::vector<ObjectMetaV2>& metas, ReplicaType type,
+            const UUID& epoch) = 0;
+        virtual std::optional<Results<void>> BatchPutRevokeV2(
+            const std::vector<RevokeObjectMetaV2>& metas, ReplicaType type,
+            const UUID& epoch) = 0;
+        virtual void Finish(size_t&, size_t&, size_t&, size_t&) {}
+    };
+    virtual std::unique_ptr<Completion> BeginCompletion(
+        const Keys& keys, const Locations& locations);
+
+    // Same-node transfers only accept memory replicas. Decide once per
+    // batch whether the DFS path must handle any part of the read.
+    struct ReadPlan {
+        bool ready;
+        bool same_node;
+        bool enforce_lease = false;
+        std::optional<std::chrono::steady_clock::time_point> Deadline(
+            const QueryResult& query) const {
+            if (!enforce_lease) {
+                return std::chrono::steady_clock::time_point::max();
+            }
+            if (query.IsLeaseExpired()) return std::nullopt;
+            return query.lease_timeout;
+        }
+    };
+    virtual ReadPlan PlanRead(const std::vector<QueryResult>&, bool same_node,
+                              bool has_submitter) const {
+        return {has_submitter, same_node};
+    }
+
+    struct DfsPolicy {
+        bool master_managed = true;
+        bool retry_stale_reads = true;
+        bool split_writes = true;
+        bool foreground_checksum = true;
+        bool range_reads = true;
+
+        bool MasterOwnsWrite(const ReplicateConfig& config) const {
+            return master_managed || !config.dfs_replica_num;
+        }
+    };
+    const DfsPolicy& dfs() const { return policy_; }
+
+   protected:
+    DfsPolicy policy_;
+    Client& client_;
+    MasterClient& master_;
+    bool WriteReady() const;
+    bool ForceDfs() const;
+    ThreadPool& Workers();
+    Results<void> SubmitDfsOnly(const Keys& keys, const Buffers& slices,
+                                const ReplicateConfig& config);
+    virtual void Revoke(Keys, Locations) {}
+    bool ChecksumEnabled() const;
+
+   private:
+    static std::unique_ptr<StoreMetadataClient> MakeMoonIndex(
+        Client& client, const MoonIndexOptions& options);
+    // PutOperation is private to client_service.cpp. Only staged entries
+    // belong to the async worker. Revoke the remaining allocations here.
+    template <class Operations>
+    void FinishStaging(Operations& ops) {
+        Keys failed;
+        std::vector<DistributedFSDescriptor> locations;
+        for (auto& op : ops) {
+            if (op.replicas.empty()) continue;
+            if (op.transfer_summary.dfs_completion_deferred) {
+                op.SetSuccess();
+                continue;
+            }
+            failed.push_back(op.key);
+            locations.push_back(op.replicas.front().get_dfs_descriptor());
+            auto error = op.transfer_summary.first_error;
+            if (error == ErrorCode::OK) error = ErrorCode::TRANSFER_FAIL;
+            op.SetError(error, "DFS staging failed");
+        }
+        if (!failed.empty()) {
+            Revoke(std::move(failed), std::move(locations));
+        }
+    }
+};
+
+}  // namespace mooncake

@@ -30,6 +30,9 @@
 #include <ylt/struct_json/json_writer.h>
 
 #include "real_client.h"
+#ifdef MOONCAKE_WITH_MOONINDEX
+#include "moonindex/client.h"
+#endif
 #include "scatter_utils.h"
 #include "registered_pinned_memory.h"
 #include "client_buffer.h"
@@ -147,6 +150,9 @@ bool SameReplicaForSessionCache(const Replica::Descriptor &lhs,
     if (lhs.is_dfs_replica() && rhs.is_dfs_replica()) {
         const auto &left = lhs.get_dfs_descriptor();
         const auto &right = rhs.get_dfs_descriptor();
+#ifdef MOONCAKE_WITH_MOONINDEX
+        if (!MoonIndexClient::SameBucketCreator(left, right)) return false;
+#endif
         return left.offset == right.offset &&
                left.object_size == right.object_size &&
                left.aligned_size == right.aligned_size &&

@@ -187,6 +187,7 @@ DistributedStorageBackend::~DistributedStorageBackend() {
         bucket_id_direct_cache_.clear();
         bucket_id_read_cache_.clear();
     }
+    bucket_resolver_ = {};
     if (fs_adapter_) fs_adapter_->Shutdown();
 }
 
@@ -278,6 +279,9 @@ DistributedStorageBackend::ResolveTarget(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    if (bucket_resolver_) {
+        return bucket_resolver_(descriptor, for_read, prefer_direct);
+    }
     // Read and write each have a dedicated handle type. Direct (O_DIRECT) reads
     // are always their own fd. Buffered reads share the write handle unless the
     // POSIX write context is on, because that mode stamps the write fd with an
@@ -1036,7 +1040,10 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     uint64_t total_bytes = 0;
     uint64_t inflight_bytes = 0;
     bool all_buffers_owned = true;
+    constexpr auto unlimited = DfsReadRequest::Clock::time_point::max();
+    auto read_deadline = unlimited;
     for (const auto& request : requests) {
+        read_deadline = std::min(read_deadline, request.read_deadline);
         if (!request.range_read) {
             SaturatingAddBytes(request.descriptor.object_size, &total_bytes);
         }
@@ -1069,12 +1076,27 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     const auto timeout_ms = DfsBatchGetTimeoutMs(
         base_timeout_ms, total_bytes,
         batch_timeout_fixed_ms_.load(std::memory_order_acquire));
-    const auto admission_deadline =
-        base_timeout_ms == 0
-            ? std::chrono::steady_clock::time_point::max()
-            : DfsIoDeadlineFromNow(timeout_ms);
+    // A caller's lease also bounds admission. Lease expiry must not set
+    // the backend-wide timeout latch.
+    auto deadline_from_now = [&] {
+        return base_timeout_ms == 0
+                   ? read_deadline
+                   : std::min(read_deadline, DfsIoDeadlineFromNow(timeout_ms));
+    };
+    auto expired = [&] {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            requests.size(),
+            tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED));
+    };
     const ErrorCode admission_result =
-        AcquireInflightReadUntil(inflight_bytes, admission_deadline);
+        AcquireInflightReadUntil(inflight_bytes, deadline_from_now());
+    if (read_deadline != unlimited &&
+        DfsReadRequest::Clock::now() >= read_deadline) {
+        if (admission_result == ErrorCode::OK) {
+            ReleaseInflightRead(inflight_bytes);
+        }
+        return expired();
+    }
     if (admission_result != ErrorCode::OK) {
         LOG_EVERY_N(WARNING, 64)
             << "DFS BatchGet admission rejected: reason="
@@ -1090,7 +1112,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             requests.size(), tl::make_unexpected(admission_result));
     }
 
-    if (base_timeout_ms == 0 || !all_buffers_owned) {
+    const bool timed = base_timeout_ms || read_deadline != unlimited;
+    if (!timed || !all_buffers_owned) {
         if (base_timeout_ms != 0 && !all_buffers_owned) {
             LOG_EVERY_N(WARNING, 64)
                 << "DFS BatchGet destination has no lifetime owner; using "
@@ -1109,7 +1132,7 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     // Admission waiting and DFS I/O have different failure semantics. Start
     // the I/O deadline only after capacity has been acquired so queueing behind
     // healthy reads can never set the backend-wide DFS timeout latch.
-    const auto deadline = DfsIoDeadlineFromNow(timeout_ms);
+    const auto deadline = deadline_from_now();
     struct TimedReadContext {
         std::mutex mutex;
         std::condition_variable cv;
@@ -1170,6 +1193,7 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     }
 
     if (std::chrono::steady_clock::now() >= deadline) {
+        if (deadline == read_deadline) return expired();
         SetDfsReadTimedOut(true);
         const auto elapsed_ms = std::chrono::duration_cast<
             std::chrono::milliseconds>(std::chrono::steady_clock::now() -
@@ -1230,6 +1254,7 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         lock, deadline, [&context] { return context->done; });
     const auto finished_at = std::chrono::steady_clock::now();
     if (!completed_before_deadline || context->completed_at > deadline) {
+        if (deadline == read_deadline) return expired();
         SetDfsReadTimedOut(true);
         const auto elapsed_ms = std::chrono::duration_cast<
             std::chrono::milliseconds>(finished_at - request_start)

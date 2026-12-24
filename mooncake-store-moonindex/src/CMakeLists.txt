@@ -1,0 +1,14 @@
+add_library(moonindex_types STATIC types.cpp config.cpp)
+target_include_directories(moonindex_types
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+
+find_package(Threads REQUIRED)
+add_library(moonindex_bucket_pool STATIC bucket_file.cpp bucket_pool.cpp)
+target_link_libraries(
+  moonindex_bucket_pool
+  PUBLIC moonindex_types Threads::Threads
+  PRIVATE glog::glog)
+
+add_executable(moonindex_server server.cpp)
+target_link_libraries(moonindex_server PRIVATE moonindex_types gflags::gflags
+                                               glog::glog)

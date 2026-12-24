@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "store_metadata.h"
 #include "storage/distributed/dfs_log_limiter.h"
 
 #include <boost/algorithm/string.hpp>
@@ -449,6 +450,10 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                 context->slices[i]});
         }
         try {
+            if (object_checksum_enabled_) {
+                metadata_client_->ChecksumWrites(requests,
+                                                 context->object_checksums);
+            }
             results = context->backend->BatchWrite(requests, &backend_timings);
         } catch (const std::exception& e) {
             LOG(ERROR) << "Async DFS BatchWrite failed: " << e.what();
@@ -600,6 +605,10 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
     context->slices.clear();
     context->ReleaseStagingBuffer();
 
+    auto writer = context->is_upsert
+                      ? nullptr
+                      : metadata_client_->BeginCompletion(
+                            context->keys, context->descriptors);
     // Completing a write used to cost one synchronous RPC per key on the same
     // worker that performed the I/O. Send bounded batches instead, so a worker
     // waits on a few round trips rather than hundreds. The batch APIs still
@@ -684,10 +693,12 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
             }
 
             const auto rpc_started = std::chrono::steady_clock::now();
-            auto results = revoke ? master_client_.BatchPutRevokeV2(
-                                        revoke_metas, ReplicaType::DFS, epoch)
-                                  : master_client_.BatchPutEndV2(
-                                        end_metas, ReplicaType::DFS, epoch);
+            auto reply = revoke ? writer->BatchPutRevokeV2(
+                                      revoke_metas, ReplicaType::DFS, epoch)
+                                : writer->BatchPutEndV2(
+                                      end_metas, ReplicaType::DFS, epoch);
+            if (!reply) return;
+            auto& results = *reply;
             const auto rpc_elapsed =
                 std::chrono::steady_clock::now() - rpc_started;
             if (rpc_elapsed > std::chrono::seconds(1)) {
@@ -834,6 +845,9 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
         }
     }
 
+    if (writer) {
+        writer->Finish(end_ok, revoke_ok, end_exhausted, revoke_exhausted);
+    }
     if (emit_timing) {
         const auto completion_us = elapsed_us_since(completion_started);
         const auto total_us = elapsed_us_since(context->submission_started);

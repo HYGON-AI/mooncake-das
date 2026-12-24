@@ -1391,6 +1391,10 @@ DistributedStorageBackend::PrepareReadTasks(
     BucketOpenBatch batch{requests.front().descriptor.MasterEpoch()};
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
+        if (request.Expired()) {
+            results[i] = tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
+            continue;
+        }
         auto target = ResolveTarget(
             request.descriptor, request.key, batch, /*for_read=*/true,
             /*prefer_direct=*/!IsBucketMode() ||
@@ -1528,6 +1532,10 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
     }
 
     while (done < read_size && index < iovs.size()) {
+        if (request.Expired()) {
+            error = ErrorCode::BATCH_GET_LEASE_EXPIRED;
+            break;
+        }
         std::vector<iovec> pending;
         pending.push_back({static_cast<char*>(iovs[index].iov_base) + consumed,
                            iovs[index].iov_len - consumed});
@@ -1608,6 +1616,11 @@ void DistributedStorageBackend::ExecuteReadTasks(
         const auto& task = tasks[task_index];
         if (task.entries.empty()) continue;
         const auto& request = requests[task.entries.front().request_index];
+        if (request.Expired()) {
+            results[task.entries.front().request_index] =
+                tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
+            continue;
+        }
         auto& iovs = iov_storage[task_index];
         uint64_t collected = 0;
         iovs.reserve(request.slices.size() + 1);
