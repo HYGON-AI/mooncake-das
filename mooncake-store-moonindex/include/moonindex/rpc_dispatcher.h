@@ -1,0 +1,181 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "moonindex/config.h"
+#include "moonindex/error_code.h"
+#include "moonindex/rpc_metrics.h"
+#include "moonindex/rpc_types.h"
+#include "moonindex/types.h"
+
+namespace mooncake::moonindex {
+
+enum class ServingState : uint8_t {
+    STOPPED = 0,
+    READY = 1,
+    DRAINING = 2,
+};
+
+struct RpcCallContext {
+    using Clock = std::chrono::steady_clock;
+
+    Clock::time_point received_at{};
+    Clock::time_point deadline = Clock::time_point::max();
+    uint32_t lane_index = 0;
+
+    bool HasDeadline() const { return deadline != Clock::time_point::max(); }
+    bool IsExpired(Clock::time_point now) const {
+        return HasDeadline() && now >= deadline;
+    }
+};
+
+struct RpcRuntimeHooks {
+    // Nonblocking local 12s lease safety-deadline check.
+    std::function<bool()> lease_valid;
+    // Nonblocking dual-metric 95% hard memory reject check (PutStart only).
+    std::function<bool()> hard_memory_rejected;
+};
+
+struct RpcServiceHandlers {
+    std::function<BatchPutStartResponse(const RpcCallContext&,
+                                        const BatchPutStartRequest&)>
+        batch_put_start;
+    std::function<BatchPutEndResponse(const RpcCallContext&,
+                                      const BatchPutEndRequest&)>
+        batch_put_end;
+    std::function<BatchGetReplicaListResponse(
+        const RpcCallContext&, const BatchGetReplicaListRequest&)>
+        batch_get_replica_list;
+    std::function<BatchExistKeyResponse(const RpcCallContext&,
+                                        const BatchExistKeyRequest&)>
+        batch_exist_key;
+    std::function<BatchInvalidateDfsBucketsResponse(
+        const RpcCallContext&, const BatchInvalidateDfsBucketsRequest&)>
+        batch_invalidate_dfs_buckets;
+    std::function<ReportBucketSummaryResponse(
+        const RpcCallContext&, const ReportBucketSummaryRequest&)>
+        report_bucket_summary;
+    std::function<EvictBucketsResponse(const RpcCallContext&,
+                                       const EvictBucketsRequest&)>
+        evict_buckets;
+};
+
+class BoundedWorkerPool {
+   public:
+    struct Task {
+        std::function<void()> run;
+        // Called for queued tasks that never started when Stop() is invoked.
+        std::function<void()> cancel;
+    };
+
+    BoundedWorkerPool(uint32_t thread_count, uint32_t queue_capacity);
+    ~BoundedWorkerPool();
+
+    BoundedWorkerPool(const BoundedWorkerPool&) = delete;
+    BoundedWorkerPool& operator=(const BoundedWorkerPool&) = delete;
+
+    bool Start();
+    // Nonblocking; leaves task untouched if returning false.
+    bool TryEnqueue(Task&& task);
+    void Stop();
+
+    uint64_t QueueDepth() const {
+        return queue_depth_.load(std::memory_order_relaxed);
+    }
+    uint64_t InFlight() const {
+        return in_flight_.load(std::memory_order_relaxed);
+    }
+    uint64_t PendingLoad() const { return QueueDepth() + InFlight(); }
+
+   private:
+    void WorkerLoop();
+
+    const uint32_t thread_count_;
+    const uint32_t queue_capacity_;
+
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool started_ = false;
+    bool stopping_ = false;
+    std::deque<Task> queue_;
+    std::vector<std::thread> workers_;
+    std::atomic<uint64_t> queue_depth_{0};
+    std::atomic<uint64_t> in_flight_{0};
+};
+
+// Nonblocking admission and isolated bounded-queue dispatch for MoonIndex RPCs.
+class RpcDispatcher {
+   public:
+    using Clock = RpcCallContext::Clock;
+
+    template <typename Response>
+    using ReplyCallback = std::function<void(Response)>;
+
+    RpcDispatcher(const ServerConfig& config, const ServerEpoch& local_epoch,
+                  RpcServiceHandlers handlers = {}, RpcRuntimeHooks hooks = {});
+    ~RpcDispatcher();
+
+    RpcDispatcher(const RpcDispatcher&) = delete;
+    RpcDispatcher& operator=(const RpcDispatcher&) = delete;
+
+    ErrorCode Start();
+    void Stop();
+
+    void SetServingState(ServingState state);
+    ServingState GetServingState() const;
+
+    void DispatchPing(PingRequest request, ReplyCallback<PingResponse> reply);
+    void DispatchBatchPutStart(BatchPutStartRequest request,
+                               ReplyCallback<BatchPutStartResponse> reply);
+    void DispatchBatchPutEnd(BatchPutEndRequest request,
+                             ReplyCallback<BatchPutEndResponse> reply);
+    void DispatchBatchGetReplicaList(
+        BatchGetReplicaListRequest request,
+        ReplyCallback<BatchGetReplicaListResponse> reply);
+    void DispatchBatchExistKey(BatchExistKeyRequest request,
+                               ReplyCallback<BatchExistKeyResponse> reply);
+    void DispatchBatchInvalidateDfsBuckets(
+        BatchInvalidateDfsBucketsRequest request,
+        ReplyCallback<BatchInvalidateDfsBucketsResponse> reply);
+    void DispatchReportBucketSummary(
+        ReportBucketSummaryRequest request,
+        ReplyCallback<ReportBucketSummaryResponse> reply);
+    void DispatchEvictBuckets(EvictBucketsRequest request,
+                              ReplyCallback<EvictBucketsResponse> reply);
+
+    RpcMetricsSnapshot MetricsSnapshot() const;
+
+   private:
+    bool LeaseValid() const;
+    bool HardMemoryRejected() const;
+    bool AdmitState(bool allow_draining) const;
+
+    const ServerConfig config_;
+    const ServerEpoch local_epoch_;
+    const RpcServiceHandlers handlers_;
+    const RpcRuntimeHooks hooks_;
+
+    std::atomic<ServingState> serving_state_{ServingState::STOPPED};
+    std::atomic<uint64_t> lane_rr_cursor_{0};
+
+    mutable std::mutex lifecycle_mutex_;
+    bool started_ = false;
+
+    std::unique_ptr<BoundedWorkerPool> read_pool_;
+    std::vector<std::unique_ptr<BoundedWorkerPool>> write_lanes_;
+    std::unique_ptr<BoundedWorkerPool> write_end_pool_;
+    std::unique_ptr<BoundedWorkerPool> invalidate_pool_;
+    std::unique_ptr<BoundedWorkerPool> control_pool_;
+    RpcMetrics metrics_;
+};
+
+}  // namespace mooncake::moonindex

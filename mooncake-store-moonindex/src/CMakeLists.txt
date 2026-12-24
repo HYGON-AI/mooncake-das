@@ -9,6 +9,14 @@ target_link_libraries(
   PUBLIC moonindex_types Threads::Threads
   PRIVATE glog::glog)
 
+add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp
+                                 rpc_server.cpp)
+target_link_libraries(
+  moonindex_rpc
+  PUBLIC moonindex_types asio_shared yalantinglibs::yalantinglibs
+         Threads::Threads
+  PRIVATE glog::glog)
+
 add_executable(moonindex_server server.cpp)
-target_link_libraries(moonindex_server PRIVATE moonindex_types gflags::gflags
+target_link_libraries(moonindex_server PRIVATE moonindex_rpc gflags::gflags
                                                glog::glog)

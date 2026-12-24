@@ -1,0 +1,190 @@
+#include "moonindex/rpc_server.h"
+
+#include <chrono>
+#include <exception>
+#include <utility>
+
+#include <glog/logging.h>
+#include <ylt/util/utils.hpp>
+
+#include "moonindex/rpc_contract.h"
+
+namespace mooncake::moonindex {
+namespace {
+
+template <typename Response>
+RpcDispatcher::ReplyCallback<Response> MakeReply(
+    coro_rpc::context<Response> ctx) {
+    return [ctx = std::move(ctx)](Response response) mutable {
+        ctx.response_msg(std::move(response));
+    };
+}
+
+}  // namespace
+
+RpcServer::RpcServer(const ServerConfig& config, const ServerEpoch& local_epoch,
+                     RpcServerOptions options, RpcServiceHandlers handlers,
+                     RpcRuntimeHooks hooks)
+    : config_(config),
+      local_epoch_(local_epoch),
+      options_(std::move(options)),
+      dispatcher_(config_, local_epoch_, std::move(handlers),
+                  std::move(hooks)) {}
+
+RpcServer::~RpcServer() { Stop(); }
+
+ErrorCode RpcServer::Start(bool mark_ready) {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (started_) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (!config_.Validate() || !FormatServerEpoch(local_epoch_) ||
+        options_.listen_address.empty()) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    const ErrorCode dispatch_rc = dispatcher_.Start();
+    if (dispatch_rc != ErrorCode::OK) {
+        return dispatch_rc;
+    }
+
+    try {
+        server_ = std::make_unique<coro_rpc::coro_rpc_server>(
+            config_.rpc_io_threads, options_.listen_port,
+            options_.listen_address, std::chrono::seconds(0),
+            /*is_enable_tcp_no_delay=*/true);
+
+        server_->register_handler<&RpcServer::HandlePing>(
+            this, coro_rpc::func_id<&MoonIndexRpcContract::Ping>());
+        server_->register_handler<&RpcServer::HandleBatchPutStart>(
+            this, coro_rpc::func_id<&MoonIndexRpcContract::BatchPutStart>());
+        server_->register_handler<&RpcServer::HandleBatchPutEnd>(
+            this, coro_rpc::func_id<&MoonIndexRpcContract::BatchPutEnd>());
+        server_->register_handler<&RpcServer::HandleBatchGetReplicaList>(
+            this,
+            coro_rpc::func_id<&MoonIndexRpcContract::BatchGetReplicaList>());
+        server_->register_handler<&RpcServer::HandleBatchExistKey>(
+            this, coro_rpc::func_id<&MoonIndexRpcContract::BatchExistKey>());
+        server_->register_handler<&RpcServer::HandleBatchInvalidateDfsBuckets>(
+            this, coro_rpc::func_id<
+                      &MoonIndexRpcContract::BatchInvalidateDfsBuckets>());
+        server_->register_handler<&RpcServer::HandleReportBucketSummary>(
+            this,
+            coro_rpc::func_id<&MoonIndexRpcContract::ReportBucketSummary>());
+        server_->register_handler<&RpcServer::HandleEvictBuckets>(
+            this, coro_rpc::func_id<&MoonIndexRpcContract::EvictBuckets>());
+
+        if (mark_ready) {
+            dispatcher_.SetServingState(ServingState::READY);
+        }
+
+        auto start_future = server_->async_start();
+        if (start_future.hasResult() || server_->get_errc()) {
+            const auto ec = server_->get_errc();
+            LOG(ERROR) << "Failed to listen MoonIndex RPC server on "
+                       << options_.listen_address << ":" << options_.listen_port
+                       << ": " << ec.message();
+            dispatcher_.SetServingState(ServingState::STOPPED);
+            dispatcher_.Stop();
+            server_->stop();
+            server_.reset();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+
+        bound_port_.store(server_->port(), std::memory_order_release);
+        started_ = true;
+        return ErrorCode::OK;
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Exception starting MoonIndex RPC server: " << e.what();
+    } catch (...) {
+        LOG(ERROR) << "Unknown exception starting MoonIndex RPC server";
+    }
+
+    dispatcher_.SetServingState(ServingState::STOPPED);
+    dispatcher_.Stop();
+    if (server_) {
+        server_->stop();
+        server_.reset();
+    }
+    return ErrorCode::INTERNAL_ERROR;
+}
+
+void RpcServer::Stop() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    dispatcher_.SetServingState(ServingState::STOPPED);
+    // Drain/stop all worker pools while coro_rpc_server IO threads remain alive
+    // so every in-flight coro_rpc::context replies and releases safely.
+    dispatcher_.Stop();
+    if (server_) {
+        server_->stop();
+        server_.reset();
+    }
+    bound_port_.store(0, std::memory_order_release);
+    started_ = false;
+}
+
+void RpcServer::SetServingState(ServingState state) {
+    dispatcher_.SetServingState(state);
+}
+
+ServingState RpcServer::GetServingState() const {
+    return dispatcher_.GetServingState();
+}
+
+RpcMetricsSnapshot RpcServer::MetricsSnapshot() const {
+    return dispatcher_.MetricsSnapshot();
+}
+
+void RpcServer::HandlePing(coro_rpc::context<PingResponse> ctx,
+                           PingRequest request) {
+    dispatcher_.DispatchPing(std::move(request), MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleBatchPutStart(
+    coro_rpc::context<BatchPutStartResponse> ctx,
+    BatchPutStartRequest request) {
+    dispatcher_.DispatchBatchPutStart(std::move(request),
+                                      MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleBatchPutEnd(coro_rpc::context<BatchPutEndResponse> ctx,
+                                  BatchPutEndRequest request) {
+    dispatcher_.DispatchBatchPutEnd(std::move(request),
+                                    MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleBatchGetReplicaList(
+    coro_rpc::context<BatchGetReplicaListResponse> ctx,
+    BatchGetReplicaListRequest request) {
+    dispatcher_.DispatchBatchGetReplicaList(std::move(request),
+                                            MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleBatchExistKey(
+    coro_rpc::context<BatchExistKeyResponse> ctx,
+    BatchExistKeyRequest request) {
+    dispatcher_.DispatchBatchExistKey(std::move(request),
+                                      MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleBatchInvalidateDfsBuckets(
+    coro_rpc::context<BatchInvalidateDfsBucketsResponse> ctx,
+    BatchInvalidateDfsBucketsRequest request) {
+    dispatcher_.DispatchBatchInvalidateDfsBuckets(std::move(request),
+                                                  MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleReportBucketSummary(
+    coro_rpc::context<ReportBucketSummaryResponse> ctx,
+    ReportBucketSummaryRequest request) {
+    dispatcher_.DispatchReportBucketSummary(std::move(request),
+                                            MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleEvictBuckets(coro_rpc::context<EvictBucketsResponse> ctx,
+                                   EvictBucketsRequest request) {
+    dispatcher_.DispatchEvictBuckets(std::move(request),
+                                     MakeReply(std::move(ctx)));
+}
+
+}  // namespace mooncake::moonindex
