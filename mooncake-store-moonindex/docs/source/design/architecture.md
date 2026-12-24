@@ -1,237 +1,166 @@
-# MoonIndex 整体架构设计
+# MoonIndex 单副本 · 整体架构设计
 
-MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
-每台 Server 独立管理自己的桶池，Mooncake Client 直接读写共享文件。
-一个桶（Bucket）对应一份文件，可容纳多个不可变对象。
-**写入按批次分配，查询按 key 定位，淘汰按桶执行。**
+[返回文档目录](../../README.md)
 
-本文描述各组件的职责和正常请求路径。异常恢复与并发保护协议
-在各模块的详细设计中展开。
+MoonIndex 为推理引擎提供跨节点共享的 DFS 层 KV Cache。
+每台 MoonIndex Server 在本机内存中独占管理自己创建桶的正反向索引，
+Mooncake Client 直接读写共享 DFS 桶文件。
+**对象按前缀窗口单点选址，索引由属主本机独占维护，空间按桶本机闭环回收。**
 
-**与 Mooncake Store 的复用边界。** MoonIndex Server 沿用 Store 的字段设计、
-错误码数值和处理逻辑，在 `mooncake::moonindex` 命名空间内独立定义协议和类型。
-文中提到的 Store 类和函数供实现时参考。Server 构建不依赖 `mooncake-store/`
-目录中的头文件、源码或库。Client 在适配层将 MoonIndex 报文映射到已有接口。
+本文描述各组件职责、启动顺序与正常请求路径。具体参数基线见
+[设计基线](baseline.md)，协议细节与异常恢复在各模块详设中展开。
 
-## 1. 设计目标
+**与 Mooncake Store 的复用边界。** MoonIndex Server 沿用 Store 的字段语义与错误码数值，
+在 `mooncake::moonindex` 命名空间内独立定义协议与类型，
+不链接 `mooncake-store/` 目录中的头文件、源码或库。
+Client 在适配层将 MoonIndex 报文映射到既有对外接口，
+复用统一 Buffer、批量文件 I/O 与副本描述符；L4 故障与限流均不阻塞或回滚 L3 内存副本。
 
-- **扩展索引容量。** 面向百亿级存活 key，将全量索引放入事务数据库，
-  使 DFS 容量增长与 Mooncake Master 的内存用量解耦。
-- **保留批量 I/O 的局部性。** 一个批次由一台 Server 的一条通道分配，
-  尽量让相邻对象在文件中连续，便于 Client 合并读写。
-- **缩短前台等待。** 隔离读写线程。写入方完成本地复制和入队即可返回，
-  由后台写文件。其他 Client 只能读到已发布的对象。
-- **控制容量。** 在集群范围内按最近访问时间回收冷桶。
-  元数据查询以正向记录为准。文件读完后，Client 始终核对长度。
-  仅在开启 `MOONCAKE_STORE_CHECKSUM` 且对象带有校验值时验证 CRC32C。
+## 1. 系统边界与设计目标
+
+- **去外部数据库，单机内存自治。** 去掉 FDB/TiKV，面向百亿级存活 key，
+  每台 Server 仅持有本进程当前 UUID 创建的桶及单份正反向索引。
+  集群内不存在跨进程共享桶引用、异步复制或恢复窗口。
+- **保留前缀窗口的 I/O 局部性。** 同一前缀窗口（默认 `W = 8`）路由至唯一目标节点，
+  由单条 Allocation Lane 顺序追加到 4 GiB 桶的连续对齐区间，减少网络扇出与磁盘随机小 I/O。
+- **缩短前台等待与单跳查询。** 隔离读写与后台资源。写入方完成本地 Buffer 拷贝与入队即返回；
+  读取与存在性查询单跳查本机内存，未命中直接返回 `MISS`，无二次跳查放大。
+- **可控容量与单机自保。** GC Leader 汇总各端轻量封存桶摘要并下发全局 LRU 淘汰指令，
+  同时每台 Server 具备独立的两档本地内存防线，避免热点偏斜或切主期间触发 OOM。
+- **适用语义。** 面向同一命名空间下不可变、可重算的 KV Cache。
+  单台故障仅丢失该机负责的约 `1/N` 窗口命中，由上层推理引擎重算回填。
 
 ## 2. 集群架构
 
-![MoonIndex 集群架构](image/moonindex-cluster-overview.svg)
+```mermaid
+flowchart TB
+    E["推理引擎 / CakeBox"] --> L3["Mooncake L3 内存池"]
+    E --> C["Mooncake Client (窗口 HRW · 扁平合批 · 本地熔断)"]
+    C -->|"扁平写入 / 单跳查询 / 缺失反馈"| S1["Server 1 (独占 UUID1 桶索引 · Lane · 本机回收)"]
+    C -->|"其他窗口直达"| S2["Server 2 (独占 UUID2 桶索引 · Lane · 本机回收)"]
+    C -->|"其他窗口直达"| S3["Server 3 (兼任 GC Leader · 亦服务本机窗口)"]
+    C ==>|"直接读写授权区间"| DFS[("ParaStor (root/epoch_UUID/bucket_ID.data)")]
+    S1 -.->|"5s 封存桶摘要"| S3
+    S2 -.->|"5s 封存桶摘要"| S3
+    S3 -->|"EvictBuckets(term, ids[])"| S1
+    S3 -->|"EvictBuckets(term, ids[])"| S2
+    S1 -->|"属主排空等满 30s unlink"| DFS
+    S2 -->|"属主排空等满 30s unlink"| DFS
+    S3 -->|"30s 离线 epoch 目录清理 · 30min 在线全量对账"| DFS
+    ETCD[("etcd (仅成员租约与 GC 选主)")] -.->|"Watch + 30s 兜底 (仅 servers/)"| C
+    ETCD -.->|"epochs/ + servers/ 注册租约"| S1
+    ETCD -.->|"epochs/ + servers/ 注册租约"| S2
+    ETCD -.->|"注册租约 + gc_leader 选主"| S3
+```
 
-图 1　推理引擎通过 CakeBox 使用 Mooncake Client。左侧是 DFS 路径，
-右侧是内存池和 Mooncake Master 路径。Client 自己做负载均衡，
-每次元数据 RPC 整批随机选择一个可用候选。文件数据直接读写 ParaStor。
-
-图中的 Server 2 兼任 GC Leader，负责调度。各 READY Server
-（含 Leader 自身）分担文件回收和索引清理，同时继续处理前台请求。
-数据库内的四张逻辑表见[数据库表与事务设计](index-store.md)。
+图中 Server 3 兼任 GC Leader，同时继续处理前台读写与本机桶回收；任意 `READY` Server 均可当选。
+etcd 彻底退出数据面与淘汰状态机，常态零业务事务写入。
+Client 仅订阅 `servers/`，完全不感知或发现 `gc_leader`。
 
 ### 2.1 组件与职责
 
-| 名称 | 职责 |
+| 组件 | 职责 |
 | --- | --- |
-| Mooncake Client | 在推理引擎内选路，管理 Buffer，直接读写桶文件 |
-| MoonIndex Server | 接收批量请求，隔离读写执行资源，访问共享索引 |
-| MembershipManager | 注册地址和进程 UUID，续租并由 LeaseWatchdog 监控失效退出 |
-| Read Pool | 批量查询可读位置，按桶聚合最近一次 Get 命中时间 |
-| Write Pool | 调度写批次，处理空间预留和元数据发布 |
-| Allocation Lane | 独占一个激活桶，切桶时从本机共享预建池取桶 |
-| GC Leader | 当选的 Server 兼任，定期扫描桶状态、选桶置 CLEANING 并分发给全集群 Server 并行回收 |
-| IndexStore | 定义对象查询、索引发布和桶管理等业务操作 |
-| IndexStoreAdapter | 向 IndexStore 提供统一的批量读写、范围扫描和事务接口 |
-| FDB 或 TiKV | 共享正向索引、桶反向索引、桶状态和桶访问时间 |
-| etcd | 保存地址与在线 UUID 映射，协调 GC 选举 |
-| DFS | 保存共享桶文件，供 Client 按偏移和长度访问 |
+| Mooncake Client | Watch + 30 秒兜底刷新 `READY` 成员，按前缀窗口算无权 HRW 第一名并扁平合批，管理统一 Buffer 与 fd 缓存，直读写 DFS |
+| MembershipManager | 两步原子注册 `epochs/{uuid}` 与 `servers/{ip:port}=READY`，维持 15 秒租约与 12 秒本地自停监控，处理 `DRAINING` 优雅撤租约 |
+| Read Pool | 批查本机 `ObjectIndex`，原子刷新本机桶 `last_hit_sec`，单跳返回位置或 `MISS` |
+| Write Pool | 按 Allocation Lane 分配 4 GiB 桶连续对齐区间并写本机 `PENDING`；独立保底池处理本代 `BatchPutEnd`（`END`/`REVOKE`） |
+| Local Reclaim Executor | 接收 Leader 下发的 `EvictBuckets` 或本地内存自保触发，本机桶锁置 `RETIRING`、并行执行异步扫 `BucketArena` 清表与等满 30 秒 `unlink` |
+| GC Leader | 一台 `READY` Server 兼任；接收 5 秒封存桶摘要、每 30 秒全局 LRU 选桶并单点下发属主；每 30 秒巡检离线 `epoch_*` 顶层目录，每 30 分钟执行在线桶全量对账 |
+| etcd | 保存 `epochs/{uuid}`、`servers/{ip:port}` 注册租约及 `gc_leader` 选主租约，不存位图或淘汰任务 |
+| ParaStor（DFS） | 按 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 存储共享不可变桶文件 |
 
-下表区分 Client 对外接口和 MoonIndex RPC。文中用 Get 和 Exist 分别指查询副本和检查存在性。
+下表区分 Client 对外接口与 MoonIndex 内部 RPC：
 
-| Client 对外接口 | MoonIndex RPC | 职责 |
+| Client 对外接口 / 内部动作 | MoonIndex RPC | 目标与职责 |
 | --- | --- | --- |
-| `BatchPut` | `BatchPutStart` | 为可写项预留位置并写入 PENDING |
-| `BatchPut` 后台写入完成 | `BatchPutEnd` | 一次汇报已分配项，逐项执行 `END` 发布或 `REVOKE` 撤回 |
-| `BatchQuery`、`BatchGet` | `BatchGetReplicaList` | 返回已发布副本的位置、可选校验值和读保护信息 |
-| `BatchIsExist` | `BatchExistKey` | 只判断是否存在，不读文件、不计热度 |
+| `BatchPut` 前台占位 | `BatchPutStart` | 发往 HRW 第一名，扁平 key 列表分配位置并写入本机 `PENDING` |
+| `BatchPut` 后台写盘完成 | `BatchPutEnd` | 固定发回原分配进程（核对同代 UUID），逐项执行 `END` 发布或 `REVOKE` 撤回 |
+| `BatchQuery`、`BatchGet` | `BatchGetReplicaList` | 发往 HRW 第一名，单跳返回已发布位置与可选校验值，命中计热 |
+| `BatchIsExist` | `BatchExistKey` | 发往 HRW 第一名，仅判断存在性，不读文件、不计热 |
+| 读保护期内遇 `ENOENT`/`ESTALE` | `BatchInvalidateDfsBuckets` | 异步定向发回原返回位置的属主 Server，核验挂载与 `stat==ENOENT` 后本机置 `RETIRING` |
+| GC 全局选桶下发 | `EvictBuckets` | GC Leader 定向发往桶属主（携带 `term` 与本地 `bucket_id` 列表） |
 
-各 Server 内置 `IndexStoreAdapter`，按部署选择 FDB 或 TiKV。
-读写共享同一份正向索引，后台把 Get 命中时间合并到独立的桶访问时间表。
+### 2.2 单机并发模型与两档内存防线
 
-![基础服务、Server 和 Client 的启动顺序](image/moonindex-startup.svg)
+- **线程与队列隔离。** RPC I/O 线程只做轻量参数、目标 UUID 与本地租约校验及队列分发，不等待锁竞争、后台清表或文件 I/O。Read Pool、Write Pool（`BatchPutStart` Lane 与独立保底的 `BatchPutEnd` 队列）、摘要上报与本地回收 Executor 使用独立线程池与有界队列，队列饱和直接快速失败。
+- **Lane 与共享预建桶池。** 每台 Server 默认配备 2 条 Allocation Lane（可配置），每条 Lane 独占 1 个 4 GiB `ACTIVE` 桶，共享单机预建桶池（默认 `2 × Lane = 4` 个预建桶）。每个目标子批进入一条 Lane 串行推进内存尾指针，不同 Lane 并行并通过 key 条带锁协调同 key 互斥。
+- **两档本地内存自保防线。** 因任意桶无跨机外部引用，单台 Server 在热点偏斜或 Leader 切主期间可独立保护进程内存：
+  1. **高水位异步自保（默认 85%，即 170 GB）**：触线后自主按本地 LRU 挑选 `SEALED ≥ 33 s` 冷桶置 `RETIRING`，复用同一套本机回收执行器释放内存与磁盘；
+  2. **硬上限拒写保护（默认 95%，即 190 GB）**：若写入速率持续高于清表速度导致逼近硬线，立即拒绝新 `BatchPutStart` 快速失败防 OOM，但继续放行在途 `BatchPutEnd`、读请求与后台清表，待内存回落后自动恢复。
 
-图 2　etcd、所选数据库和 ParaStor 全部就绪后才启动 Server。
-注册成功先进入 STARTING。每条 Lane 激活一个桶、备足共享预建池后，
-Server 才发布 READY。此后允许启动 Client，读写无需等待 GC 选主。
+### 2.3 启动顺序与身份注册
 
-### 2.2 服务发现与路由
+```mermaid
+flowchart LR
+    INFRA["1. 基础服务就绪 (etcd 连通 · ParaStor 挂载校验)"] --> EPOCH["2. 生成 UUID v4 · 申请 15s Lease · 原子写 epochs/UUID"]
+    EPOCH --> POOL["3. 创建 root/epoch_UUID/ · 各 Lane 激活 1 桶 + 4 预建桶"]
+    POOL --> READY["4. 原子写 servers/IP:Port = READY (无 STARTING 态)"]
+    READY --> CLIENT["5. Client 通过 Watch + 30s 兜底发现并开始路由"]
+```
 
-每次启动生成新的 UUID v4 作为 `server_epoch`。Server 在同一 etcd 事务中
-注册 `servers/{IP:Port}` 和 `epochs/{UUID}`，两键共用一个 Lease。
-地址冲突时等待，UUID 冲突时在注册成功前重新生成。注册成功后，进程
-终生使用该 UUID。若确认失租或超过本地续租安全期限，停止准入、分配、
-建桶和 GC，退出进程。外部管理器拉起新进程，新进程使用新 UUID 和新桶池。
+- **两步注册、无 `STARTING` 态。** Server 启动先申请 etcd Lease 并原子写入 `epochs/{uuid}`，使 GC Leader 的 30 秒顶层目录巡检立即识别该目录为在线代际，杜绝启动建桶较慢时被误判为离线孤儿。本地建好 `root/epoch_{uuid}/`、激活各 Lane 首桶并备齐共享预建桶池后，再原子写入 `servers/{ip:port} = {"server_epoch": uuid, "state": "READY"}` 对外放流。Client 只看 `servers/`，视图中不存在 `STARTING` 态。
+- **优雅下线与租约自停。** 计划下线时先发布 `DRAINING` 关闭新入口、释放 GC 领导权并排空短时在途请求，随后主动注销双键并撤销 Lease，使 Client Watch 秒级切流。运行期本机单调时钟距上次成功确认续租满 12 秒（提前 3 秒安全余量）即停服退出，重启强制生成新 UUID 与新目录，永不接管旧桶尾指针。
 
-Mooncake Client 启动时直接查询 etcd，随后每 30 秒全量刷新成员列表。
-Client 从本地成员快照中筛选 `READY` 实例，排除本地已判定不可用的实例，
-再从候选列表中随机选路。该快照无法保证目标实例在请求到达时仍然可用。
-读写 RPC 遇到 Server 故障或超时直接返回失败，**不换 Server 重试**。
-各 Server 通过 Range + Watch 跟踪成员变化。若 etcd 持续不可用，
-所有 Server 都可能退出，L4 失败时上层回退重算，L3 独立运行。
-详见[服务发现与请求路由](routing.md)。
+### 2.4 服务发现与前缀窗口路由
 
-- **写入。** Client 为整个 BatchPut 随机选择一个实例发起 `BatchPutStart`。
-  文件写入结束后重新选路，整批至多发送一次 `BatchPutEnd`。跨桶也不拆 RPC。
-  两次请求可以选中不同实例。每次请求由接收 Server 的数据库访问层
-  独立切分事务，按顺序执行。
-- **读取。** 每批 Get 或 Exist 随机选择目标实例。
-  各实例共享权威索引，无需将读请求转发给原分配者。
-  首版直接批查数据库，Server 在读路径只缓存桶访问时间。
-- **维护。** 各 Server 通过 etcd 选出唯一的 GC Leader。
-  各实例独立刷新桶热度，GC Leader 从数据库读取桶状态。
-  前台请求无需等待热度写回或 GC 扫描。
+Client 订阅 etcd `servers/` 前缀 Watch，并保留 30 秒全量轮询兜底；连接断开或收到拒绝时立即做本地快速熔断摘除，将故障感知压缩至秒级。
 
-### 2.3 单台 Server 的并发模型
-
-RPC I/O 线程只做轻量校验和分发，不等待数据库事务或文件操作。
-Read Pool 和 Write Pool 分别使用独立工作线程和有界队列。
-建议分别限制读写数据库请求的并发数，并给提交操作保留额度，
-防止新预留积压导致已写完的对象迟迟无法发布。
-
-写线程池按分配通道（Allocation Lane）组织写并发。
-每台 Server 默认有 **2 条独立通道**，并发数可配置；
-每条通道独占 **1 个激活桶**，所有通道共享单机预创建桶池（目标数为
-`2 × 通道数`）。默认稳态下，每台 Server 共维护 2 个激活桶和 4 个预创建桶。
-预建桶不入库。激活事务同时创建 `BucketState` 和 `BucketAccess`，
-初始访问时间为激活时间。桶容量和对齐粒度全群固定。
-
-每个 `BatchPutStart` 批次只进入一条通道。同一通道依次处理批次的空间分配，
-不同通道可并行。预留完成后即可分配下一批，无需等待 Client 写完文件。
+推理引擎从前缀链 root 起按固定窗口（默认 `W = 8`）提供窗口首 key；缺失首 key 的段仅对该段退化为逐 key 选址，其余段继续按窗口选址。Client 在单次调用内固定同一份 `READY` 快照，用 `XXH3_64` 无权 Rendezvous 哈希（HRW，首版不引入权重）对 `server_id`（规范化 `IP:Port`）打分，仅取第一名作为唯一目标，并将落到同一 Server 的多个窗口拍平为扁平 key 列表一次发出。业务 RPC 失败或超时均直接返回错误，不换节点重试。详见 [服务发现与请求路由](routing.md)。
 
 ## 3. 写入路径
 
-![写入正反向索引、异步写文件与发布对象](image/moonindex-write-sequence.svg)
+```mermaid
+sequenceDiagram
+    participant E as 推理引擎
+    participant C as Mooncake Client
+    participant S as 目标属主 Server
+    participant F as ParaStor
+    E->>C: BatchPut (对象与窗口首 key)
+    C->>S: BatchPutStart (按 HRW 第一名扁平合批)
+    S->>S: Lane 查重 · 4 GiB ACTIVE 桶追加偏移 · 写入本机 PENDING
+    S-->>C: 返回 (server_epoch, bucket_id, offset, aligned_size)
+    C->>C: 拷贝至统一 Buffer 并入本地异步写盘队列
+    C-->>E: 返回已接收 (不阻塞推理主线程)
+    C->>F: 25s 窗口内按同桶连续区间合并直写 root/epoch_UUID/bucket_ID.data
+    F-->>C: 返回写盘与跨客户端可见结果
+    C->>S: BatchPutEnd (定向原分配进程 · 核对同代 UUID · END/REVOKE)
+    S->>S: 条带锁内核对占位与桶状态 · 置 COMMITTED 或撤回
+    S-->>C: 返回完成 (本机立即可查 · 写链路完结)
+```
 
-图 3　步骤 ④ 确认 Mooncake Client 已接收数据，调用方可复用源缓冲区。
-Server A 在 `BatchPutStart` 事务中写入正向占位和反向成员。Client 写完文件后，
-向随机选中的 Server B 发送 `BatchPutEnd`，由其串行执行事务。
-对仍匹配的占位，`END` 将状态改为 COMMITTED，`REVOKE` 删除占位。
-步骤 ⑦ 中，每个对象在其所属事务成功发布后才对其他 Client 可见。
+1. **扁平占位与切桶。** 一个目标子批进入一条 Lane，按输入顺序为新对象分配对齐区间并写入本机 `PENDING` 与 `BucketArena` 反向记录。当前 4 GiB 桶放不下下一个完整对象时，将旧桶封存为 `SEALED` 并从共享预建池切换新桶；单个对象不跨桶，预留失败或写盘放弃的区间不回退尾指针。
+2. **本地暂存与异步写盘。** Client 仅暂存获得分配的项，入队后即向推理引擎返回已接收。后台在自 `BatchPutStart` 前起算的 25 秒写盘窗口内，按 `(server_epoch, bucket_id)` 合并同桶连续区间直写 DFS，开启 `MOONCAKE_STORE_CHECKSUM` 时仅对有效字节计算 CRC-32C。
+3. **原进程发布即完结。** Client 按原分配进程汇总本批结果（成功项 `END`、失败或超期项 `REVOKE`），定向发送一次 `BatchPutEnd`。接收端核对本进程当前 `UUID`、完整 key、原 `(bucket_id, offset)` 及桶未进入 `RETIRING` 后，将 `PENDING` 翻转为 `COMMITTED` 或删除匹配占位。发布完成即立即可查，无后台异步复制。详见 [写入路径详细设计](write-path.md) 与 [内存索引与桶状态设计](index-store.md)。
 
-### 3.1 整批分配与切桶
+## 4. 单跳读取与本机热度
 
-通道按输入顺序为新对象分配区间，按对齐后的长度推进内存尾指针。
-尾指针不入库。分配事务结果未知时跳过对应区间，不能回退重用。
-当前桶放不下下一个完整对象时，停止向旧桶分配，
-从本机共享池取出一个预创建桶并激活，继续分配余下对象，后台异步补桶。
-旧桶进入 SEALED 后停止新分配，已发出的有效分配仍可提交。
-**单个 key 的数据不跨桶**，因此单个对象的上限受桶容量限制。
+1. **单跳查本机内存。** Client 按同一窗口 HRW 规则向目标 Server 发出扁平化的 `BatchGetReplicaList` 或 `BatchExistKey`。Server 在 Read Pool 中按完整 key 查询本机 `ObjectIndex`：仅当记录为 `COMMITTED` 且对应本机桶处于 `ACTIVE` 或 `SEALED` 时命中；缺失、`PENDING` 或桶已进入 `RETIRING` 均直接返回未命中（`MISS`），永不向其他节点二次跳查。
+2. **本机直接计热。** 只有 `BatchGetReplicaList` 命中时，Server 原子刷新本机桶表中该桶的 `last_hit_sec`；`BatchExistKey` 不计热、不读文件。无需跨机热度写回或数据库事务。
+3. **直读 DFS 与缺失反馈。** Client 收到 `file_path`（属主 UUID 文本）与 `shard_idx`（本地 `bucket_id`）后，在自首次查询前起算的 25 秒读保护窗口内，按 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 合并同桶连续区间直读 ParaStor，校验读取长度与可选 CRC-32C，按原下标还原顺序返回。若保护期内遇 `ENOENT`/`ESTALE`，清理本地 fd 缓存后异步限流定向反馈给原属主 Server 复核。详见 [读路径详细设计](read-path.md)。
 
-例如，激活桶还剩 6 MiB，三个对象对齐后依次占 2、3、4 MiB。
-前两个对象连续占用 5 MiB。余下 1 MiB 放不下第三个对象，
-第三个对象从下一个桶的起始位置分配。整个批次仍由同一条通道处理。
+## 5. 全局容量控制、本机闭环回收与双层对账
 
-### 3.2 预留、异步写入与发布
+```mermaid
+flowchart TD
+    REP["各 Server 每 5s 上报本机封存桶摘要 (全群 < 1 MB/s)"] --> LDR["GC Leader (一台 Server 兼任)"]
+    LDR -->|"每 30s 精确全局 LRU (先低利用率, 再按最老访问时间)"| CMD["按属主单点下发 EvictBuckets(term, ids[])"]
+    SELF["单机内存触及 85% 高水位 (独立本地 LRU)"] --> RET
+    CMD --> RET["属主本机桶锁内置 RETIRING (一步关闭读写准入, 排空微秒级查表)"]
+    RET --> PA["路径 A: 异步顺序扫 BucketArena 摘除仍指向本桶的正向索引"]
+    RET --> PB["路径 B: 本机单调时钟等满 30s 复核挂载后直接 unlink 桶文件"]
+    PB -->|"删盘失败"| CLEAN["转入本机 CLEANING 退避队列重试"]
+    LDR -->|"每 30s 低成本扫顶层 epoch_* 目录"| OFF["离线 UUID 首次确认失租满 30s 整批删目录"]
+    LDR -->|"每 30min 低频调度"| REC["在线桶文件全量对账 (补删残留 · 拦截缺失异常)"]
+```
 
-1. **批量预留。** `BatchPutStart` 进入同一条 Lane。Server 进程内的 IndexStore
-   按桶边界和事务预算串行执行多个事务，每个事务同时写入对应的正向
-   PENDING 与反向成员。Server 汇总已确认的副本信息后一次返回。
-   批内后续重复项由 Lane 跳过并返回 -703。仅向本代际的 ACTIVE 目标桶分配。
-   排重不查原桶。COMMITTED 和不满 30 秒的 PENDING
-   均返回 `OBJECT_ALREADY_EXISTS`（-705）。
-   占位满 30 秒后，新 `BatchPutStart` 可以替换占位，旧物理区间不再使用。
-2. **本地接收。** Client 将数据复制到自己的 Buffer，成功交给后台队列后，
-   向引擎返回“已接收”。
-3. **异步写文件。** Client 后台按桶合并相邻的授权区间，直接写入 DFS。
-   Client 保留文件 I/O 正在使用的 Buffer 区间，直至写入完成。
-4. **批量发布。** 对已分配项，Client 汇总可见的成功写入和放弃项，
-   独立随机选路，至多发一次 `BatchPutEnd`。Server 串行分事务，只访问正向表。
-   PENDING 且代际、桶号、偏移都匹配时，`END` 发布，`REVOKE` 删除。
-   跳过项按成功处理。30 秒只约束覆盖，迟到提交仍可成功。
-   不复核桶状态、占位时间或对象长度。出错不重发，已提交事务保留。
-   写 fd 由 Client 按容量、空闲时间和 I/O 错误回收。
+- **轻量摘要上报与精准选桶。** 百亿对象均摊至 20 台后，每台仅持有约 1.53 万个本机桶。各 Server 每 5 秒上报本机封存桶摘要（全群 < 1.0 MB/s，无需跨机取 `max` 合并）。GC Leader 每 30 秒筛选封存满 33 秒的 `SEALED` 桶，先退役全部合格低利用率桶，再按全局最老访问时间补足高水位差额，并按属主分组下发 `EvictBuckets(term, ids[])`。
+- **一步逻辑失效与双路并行回收。** 因集群内无其他节点引用该桶，属主在本机桶锁内将桶置为 `RETIRING` 并等待微秒级在途查表退出即完成全群逻辑失效，无需两级位图或全员 ACK。随后两条本地路径并行推进：异步扫 `BucketArena` 清理仍指向 `(本桶, 原偏移)` 的正向记录（保护退役后重写到新桶的同名 key），以及自排空时刻起按本机单调时钟等满 30 秒直接 `unlink` 文件（覆盖已发出的 25 秒读窗口）。删盘失败留在本机 `CLEANING` 退避队列幂等重试。
+- **双层目录对账。** 依托 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 分层布局：每 30 秒随 GC 周期低成本扫描顶层 `epoch_*` 目录并线性一致核对 etcd `epochs/`，确认离线 UUID 满本机单调时钟 30 秒（叠加旧进程提前 3 秒自停）后整批删除目录；在线桶文件的残留与缺失核对独立按低频周期（默认 30 分钟，可配置）执行，并设挂载健康校验、根目录身份校验与差异熔断保护。详见 [淘汰与 GC 详细设计](eviction.md)。
 
-## 4. 读取与桶热度写回
+## 6. 评审边界
 
-1. Client 随机选择目标实例，发送整批 key。
-   Read Pool 在同一快照中批查 `ObjectIndex`，仅 COMMITTED 命中。
-   Get 和 Exist 都不查桶状态。正常清理期间，未删的已发布记录仍能命中。
-2. 对于 Get，Server 返回位置、长度、可选校验值及读保护信息。
-   `BatchPutStart` 和 `BatchGetReplicaList` 返回的副本中，`file_path` 仅填 `server_epoch` 的 UUID 文本，
-   `shard_idx` 填本地 `bucket_id`。Client 打开文件时才按两者构造文件名。
-   Client 合并同桶相邻区间，直接从 DFS 读取并校验，按原顺序返回。
-   对于 Exist，Server 只返回存在性结果，Client 无需读取文件。
-3. **只有 Get 命中才更新桶热度。** Exist 命中不更新访问时间。
-   Server 在确认 Get 命中时记录时间，无需等待 Client 的文件读取结果。
-   同一刷新周期内，同桶的多个 key 只保留最近一次访问时间。
-4. **各 Server 定期批量写回。** 默认每 5 秒仅访问 `BucketAccess`。
-   取本地和库中访问时间的最大值。行已删除时跳过，禁止补建。
-
-![通过适配层写回桶热度与扫描桶状态](image/moonindex-bucket-eviction.svg)
-
-图 4　Server A 和 B 对桶 B7 的最后一次 Get 命中分别发生在
-10:01 和 10:00。B 在 10:03 的 Exist 命中不更新热度。
-即使 B 后写，数据库中 B7 的最近访问时间仍为 10:01。
-GC 先退役全部符合条件的低利用率封存桶。若桶数仍超过高水位，
-再按 LRU 淘汰符合条件的冷桶，图中最久未访问的是 B2。
-
-## 5. 全局容量与整桶淘汰
-
-### 5.1 扫描与触发条件
-
-GC Leader 默认每 30 秒分页扫完 `BucketState`，再线性一致读取
-etcd `epochs/`。事务复核已离线代际的 ACTIVE 桶并封存。
-确认文件缺失时走异常退役。查询失败或结果不可信时跳过孤儿判定。
-
-先处理所有合格的低利用率桶，再以剩余 ACTIVE 与 SEALED 桶数之和
-判断是否超过高水位。预建桶和 CLEANING 桶不计入水位。
-
-例如，高水位为 90,000 个桶，当前有 40 个 ACTIVE、91,960 个 SEALED
-和 500 个 CLEANING。计入水位的是 92,000 个桶，触发淘汰。
-待清理文件仍可能占用 DFS 空间，需单独观察清理积压和实际剩余空间。
-
-### 5.2 回收顺序
-
-1. **选桶。** 仅选封存保护期已满的 SEALED 桶，默认 33 秒。
-   先全部退役 `is_low_utilization` 为真的合格桶，判定方法待定。
-   若仍超过高水位，按剩余候选桶的代际、桶号批查 `BucketAccess`，
-   按 `last_access_s` 升序取超出数量的冷桶。候选不足时下轮重算。
-2. **退役与派发。** 同一事务复核状态、改为 CLEANING、更新
-   `state_changed_s` 并删除访问时间行。Leader 当轮向各 READY Server
-   派发任务。不同桶可并行回收，同一桶按下述顺序执行。
-3. **先清索引。** 按桶分页遍历 `BucketMember`。每批事务只删除
-   代际和桶号都匹配的正向记录（含 PENDING），并删除本批反向记录。
-4. **再等满 30 秒。** 确认全桶反向索引为空后开始本机单调计时。
-   等待时释放执行名额，到期后重新申请。Client 的 25 秒读保护窗口从发起查询算起。重派后重新确认清空并等足 30 秒。
-5. **删文件，再删状态。** 复核挂载和 CLEANING 后删除文件。
-   确认文件已不存在，最终事务复核 CLEANING 和反向索引为空后删除
-   `BucketState`。详见[整桶淘汰设计](eviction.md)。
-
-## 6. 可行性与评审重点
-
-该架构适合允许丢失回填、可以重新计算的共享缓存。
-对象位置能从共享数据库按 key 查询，因此写入可以按批选择分配者，
-提交和读取可以独立选路。分配通道在预留成功后即可处理下一批，
-多个 Client 的文件写入可以同时进行。
-
-下面三项需要用真实负载验证，才能判断是否达到设计目标。
-
-| 设计取舍 | 建议验证的问题 |
-| --- | --- |
-| 批内连续分配 | 切桶频率多高？每批能合并为几次文件 I/O？ |
-| 查询直接访问数据库 | 正常回填高峰时，读 RPC 平均延迟能否保持在 20 ms 以内？P99 和 P99.9 如何变化？ |
-| 定期写回与全桶扫描 | 峰值下，一轮扫描耗时多久？热度最多滞后多久？ |
-
-Server 写回和 GC 扫描各自按周期运行，尚未写回的访问不会出现在本轮扫描中。
-评审时需同时考虑热度延迟、全桶扫描开销和前台请求延迟。
-
-评审时对照 Get 命中率、实际文件读取量和单位时间回收的字节数。
-单独观察只有 Exist 命中的桶，验证存在性查询不会推迟淘汰。
+- **两个写入可见性时点。** `BatchPut` 返回“已接收”（数据拷贝入 Client 统一 Buffer）与属主完成 `BatchPutEnd`（对其他 Client 可查）是两个不同时点；不存在备索引复制滞后窗口。
+- **单副本故障取舍。** 单台宕机或重启直接丢失该机内存索引（约 5.0% 窗口），其余 95.0% 窗口无影响；成员视图短时不一致时允许不同节点重复回填同一不可变 key，旧记录按原位置清理或随冷桶自然淘汰。
+- **逻辑失效与物理释放分离。** 桶置 `RETIRING` 立即停止发放旧位置，但内存归还依赖异步清表、磁盘释放需等满 30 秒保护期；系统须分别监控待清内存、待删桶积压与实际磁盘释放速率。
+- **关键实测验证项。** 单节点（含最热节点）故障下的真实连续前缀截断与 TTFT P99 影响、单机 96 B 紧凑布局的实测 RSS 与碎片率、热点偏斜下 85%/95% 两档内存自保的收敛表现，以及 ParaStor 慢 I/O 下 `3 秒提前停服 + 30 秒删盘保护期` 的安全余量。
