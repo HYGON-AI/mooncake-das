@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 #include <unordered_set>
 
 #include "environ.h"
@@ -1802,7 +1803,8 @@ DistributedStorageBackend::InitBucketModeLocked() {
     }
     const auto& dfe = mooncake::ext::DfeProvider::Instance();
     LOG(INFO) << "DFS private data-plane extension: state=" << dfe.state()
-              << " detail=" << dfe.detail();
+              << " detail=" << dfe.detail()
+              << " role=client pid=" << ::getpid();
     initialized_.store(true, std::memory_order_release);
     LOG(INFO) << "DistributedStorageBackend initialized in bucket mode, "
                  "fsdir="

@@ -4,6 +4,7 @@
 // child: the parent never touches the provider, and every child starts from an
 // unloaded state with its own environment.
 
+#include <glog/logging.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -151,7 +152,13 @@ void InvalidConfigurationScenario() {
 void EnvironmentForwardedScenario() {
     PrepareEnv();
     ::setenv("FAKE_DFE_PROBE", "forwarded-value", 1);
+    FLAGS_minloglevel = google::GLOG_INFO;
+    ::testing::internal::CaptureStderr();
     const DfeProvider& provider = DfeProvider::Instance();
+    const auto logs = ::testing::internal::GetCapturedStderr();
+    CHILD_CHECK(logs.find("[private-ext] fake provider initialized pid=" +
+                          std::to_string(::getpid()) + "\n") !=
+                std::string::npos);
     CHILD_CHECK(provider.available());
     CHILD_CHECK(provider.state() == "loaded");
 }

@@ -5880,6 +5880,13 @@ CreateStorageBackend(const FileStorageConfig& config,
             auto backend = std::make_shared<DistributedStorageBackend>(
                 config, distributed_config, std::move(fs_adapter),
                 std::move(object_storage_adapter), dfs_root_identity);
+            if (!distributed_config.UsesObjectStorage() ||
+                distributed_config.UsesKvcs()) {
+                LOG(INFO) << "DFS client configuration resolved, config={"
+                          << distributed_config.FormatForLog(
+                                 DistributedStorageConfig::LogScope::kClient)
+                          << "}";
+            }
             return backend;
         }
         default: {

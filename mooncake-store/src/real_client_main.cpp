@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <thread>
 #include <utility>
+#include <unistd.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "allocator_status.h"
@@ -140,7 +141,7 @@ int main(int argc, char *argv[]) {
     mooncake::InstallAllocatorStatsCollector();
 
     LOG(INFO) << "Mooncake real client version: "
-              << mooncake::MOONCAKE_DISPLAY_VERSION;
+              << mooncake::MOONCAKE_DISPLAY_VERSION << " pid=" << ::getpid();
 
     size_t global_segment_size = string_to_byte_size(FLAGS_global_segment_size);
     size_t local_buffer_size = string_to_byte_size(FLAGS_local_buffer_size);

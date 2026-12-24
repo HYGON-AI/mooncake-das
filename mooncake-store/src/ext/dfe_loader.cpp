@@ -1,6 +1,7 @@
 #include "ext/dfe_loader.h"
 
 #include <glog/logging.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <mutex>
@@ -35,11 +36,11 @@ const char* PublicGetEnv(void*, const char* name) {
 void PublicLog(void*, uint32_t level, const char* message) {
     if (message == nullptr) return;
     if (level >= MOONCAKE_EXT_LOG_ERROR) {
-        LOG(ERROR) << "[private-ext] " << message;
+        LOG(ERROR) << "[private-ext] " << message << " pid=" << ::getpid();
     } else if (level == MOONCAKE_EXT_LOG_WARNING) {
-        LOG(WARNING) << "[private-ext] " << message;
+        LOG(WARNING) << "[private-ext] " << message << " pid=" << ::getpid();
     } else {
-        LOG(INFO) << "[private-ext] " << message;
+        LOG(INFO) << "[private-ext] " << message << " pid=" << ::getpid();
     }
 }
 

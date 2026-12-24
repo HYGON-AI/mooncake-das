@@ -639,7 +639,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             config.fsdir != root) {
             LOG(ERROR) << "DFS configuration changed during root recovery, "
                           "root="
-                       << root << ", config={" << config.FormatStr() << "}";
+                       << root << " role=master pid=" << ::getpid()
+                       << ", config={" << config.FormatStr() << "}";
             return false;
         }
         replacement_allocator =

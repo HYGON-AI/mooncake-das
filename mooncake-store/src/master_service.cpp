@@ -959,7 +959,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     const MasterServiceConfig& config) {
     dfs_restore_from_bucket_metadata_ =
         !config.enable_ha;
-    const auto dfs_config = DistributedStorageConfig::FromEnvironment();
+    auto dfs_config = DistributedStorageConfig::FromEnvironment();
     const bool dfs_enabled = DfsEnablementConfig::FromEnvironment().enabled ||
                              dfs_config.UsesKvcs();
     if (!dfs_enabled) {
@@ -1034,7 +1034,9 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
                                 "is disabled";
                 LOG(INFO) << "KVCS distributed object storage initialized "
                              "without DFS extent allocator, config={"
-                          << dfs_config.FormatStr() << "}";
+                          << dfs_config.FormatForLog(
+                                 DistributedStorageConfig::LogScope::kMaster)
+                          << "}";
                 return DfsInitResult::kInitialized;
             }
             LOG(ERROR) << "Failed to create KVCS capacity provider: "
@@ -1051,7 +1053,9 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         InitKvcsDfsEviction();
         LOG(INFO) << "KVCS distributed object storage initialized without "
                      "DFS extent allocator, config={"
-                  << dfs_config.FormatStr() << "}";
+                  << dfs_config.FormatForLog(
+                         DistributedStorageConfig::LogScope::kMaster)
+                  << "}";
         return DfsInitResult::kInitialized;
     }
 
@@ -1082,7 +1086,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         static DfsLogLimiter init_log_limiter;
         if (auto suppressed = init_log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to initialize DFS allocator, error="
-                       << init_result.error() << ", config={"
+                       << init_result.error()
+                       << " role=master pid=" << ::getpid() << ", config={"
                        << dfs_config.FormatStr()
                        << "}, suppressed=" << *suppressed;
         }
@@ -1128,13 +1133,20 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         }
         dfs_eviction_worker_pool_.Start(
             static_cast<size_t>(dfs_eviction_concurrency_));
+        // With no pool workers, eviction runs inline.
+        dfs_config.eviction_concurrency = std::max(
+            1, static_cast<int>(dfs_eviction_worker_pool_.WorkerCount()));
+    } else {
+        dfs_config.shard_count = shard_allocator->GetShardCount();
     }
     enable_dfs_.store(true, std::memory_order_release);
     dfs_retry_needed_.store(false, std::memory_order_release);
 
     LOG(INFO) << "DFS allocator initialized, type="
               << ToString(dfs_config.allocator_type) << ", config={"
-              << dfs_config.FormatStr() << "}";
+              << dfs_config.FormatForLog(
+                     DistributedStorageConfig::LogScope::kMaster)
+              << "}";
     RefreshDfsMetrics();
     return DfsInitResult::kInitialized;
 }
