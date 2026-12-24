@@ -1,24 +1,64 @@
 #include "moonindex/config.h"
 
 #include <bit>
+#include <limits>
 
 namespace mooncake::moonindex {
 
 bool ServerConfig::Validate() const {
     if (alignment < 4096 || !std::has_single_bit(alignment) ||
-        bucket_capacity < alignment || bucket_capacity % alignment != 0) {
+        bucket_capacity < alignment ||
+        bucket_capacity >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+        bucket_capacity % alignment != 0) {
         return false;
     }
     if (write_lanes_per_server == 0 || bucket_create_concurrency == 0 ||
-        bucket_rollover_wait_ms == 0 || max_tx_keys_per_sub_batch == 0 ||
-        max_tx_metadata_bytes == 0 || pending_ttl_ms == 0 ||
-        max_read_batch_keys == 0 || max_db_read_chunk_keys == 0) {
+        bucket_rollover_wait_ms == 0 ||
+        ReadyBucketTarget() + write_lanes_per_server >
+            static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         return false;
     }
-    // Widen before adding so large budgets cannot wrap into a valid window.
-    return read_protection_window_ms > 0 &&
-           gc_retire_grace_period_ms >=
-               uint64_t{read_protection_window_ms} + clock_skew_grace_ms;
+    if (rpc_io_threads == 0 || read_pool_threads == 0 ||
+        read_pool_queue_size == 0 || write_lane_queue_size == 0 ||
+        write_end_pool_threads == 0 || write_end_queue_size == 0 ||
+        invalidate_queue_size == 0 || max_read_batch_keys == 0) {
+        return false;
+    }
+    if (server_lease_ttl_ms == 0 || keepalive_interval_ms == 0 ||
+        lease_safety_margin_ms == 0 || lease_watchdog_interval_ms == 0 ||
+        server_exit_timeout_ms == 0 ||
+        server_lease_ttl_ms <= lease_safety_margin_ms ||
+        keepalive_interval_ms >= server_lease_ttl_ms - lease_safety_margin_ms) {
+        return false;
+    }
+    if (pending_ttl_ms == 0 || read_protection_window_ms == 0) {
+        return false;
+    }
+    // Widen before adding so large durations cannot wrap into a valid window.
+    if (submission_protection_ms <
+            uint64_t{pending_ttl_ms} + lease_safety_margin_ms ||
+        gc_retire_grace_period_ms <
+            uint64_t{read_protection_window_ms} + lease_safety_margin_ms ||
+        offline_epoch_grace_period_ms < read_protection_window_ms) {
+        return false;
+    }
+    if (memory_budget_bytes == 0 || local_mem_low_watermark_pct == 0 ||
+        local_mem_low_watermark_pct >= local_mem_evict_watermark_pct ||
+        local_mem_evict_watermark_pct >= local_mem_hard_reject_watermark_pct ||
+        local_mem_hard_reject_watermark_pct > 100) {
+        return false;
+    }
+    if (summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
+        worker_reclaim_concurrency == 0 || cleaning_retry_min_ms == 0 ||
+        cleaning_retry_max_ms < cleaning_retry_min_ms ||
+        online_reconcile_interval_ms == 0 ||
+        online_reconcile_max_actions_per_round == 0 ||
+        online_reconcile_orphan_cooldown_ms == 0 ||
+        server_missing_bucket_cooldown_ms == 0) {
+        return false;
+    }
+    return true;
 }
 
 }  // namespace mooncake::moonindex

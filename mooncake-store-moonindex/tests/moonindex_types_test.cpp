@@ -1,7 +1,13 @@
 #include <gtest/gtest.h>
 #include <ylt/struct_pack.hpp>
+#include <ylt/util/utils.hpp>
+
+#include <cstdint>
+#include <limits>
+#include <set>
 
 #include "moonindex/config.h"
+#include "moonindex/rpc_contract.h"
 #include "moonindex/rpc_types.h"
 
 namespace mooncake::moonindex {
@@ -30,12 +36,29 @@ TEST(MoonIndexTypes, CanonicalUuidOnly) {
         EXPECT_FALSE(ParseServerEpoch(invalid)) << invalid;
     }
     EXPECT_FALSE(FormatServerEpoch(ServerEpoch{}));
+
+    const auto first = GenerateServerEpoch();
+    const auto second = GenerateServerEpoch();
+    const auto formatted = FormatServerEpoch(first);
+    ASSERT_TRUE(formatted);
+    EXPECT_EQ(ParseServerEpoch(*formatted), first);
+    EXPECT_TRUE(FormatServerEpoch(second));
+    EXPECT_NE(first, second);
 }
 
-TEST(MoonIndexTypes, AllocationIdentityAndObjectStates) {
+TEST(MoonIndexTypes, AllocationIdentityAndStates) {
     static_assert(sizeof(BucketEntryState) == 1);
     static_assert(static_cast<uint8_t>(BucketEntryState::PENDING) == 0);
     static_assert(static_cast<uint8_t>(BucketEntryState::COMMITTED) == 1);
+    static_assert(sizeof(LocalBucketState) == 1);
+    static_assert(static_cast<uint8_t>(LocalBucketState::PRECREATED) == 0);
+    static_assert(static_cast<uint8_t>(LocalBucketState::ACTIVE) == 1);
+    static_assert(static_cast<uint8_t>(LocalBucketState::SEALED) == 2);
+    static_assert(static_cast<uint8_t>(LocalBucketState::RETIRING) == 3);
+    static_assert(static_cast<uint8_t>(LocalBucketState::CLEANING) == 4);
+    static_assert(kMaxObjectKeyLength == 65535);
+    static_assert(kMaxObjectSize == (1ULL << 32) - 1);
+
     EXPECT_FALSE(IsValidBucketId(0));
     EXPECT_TRUE(IsValidBucketId(1));
     EXPECT_TRUE(IsValidBucketId(INT32_MAX));
@@ -51,27 +74,23 @@ TEST(MoonIndexTypes, AllocationIdentityAndObjectStates) {
     other = location;
     other.offset += 4096;
     EXPECT_NE(other, location);
-
-    ObjectIndex object{"key", location, 42, ObjectIndex::Pending{kTimestamp}};
-    EXPECT_EQ(object.state(), BucketEntryState::PENDING);
-    object.value = ObjectIndex::Committed{kChecksum};
-    EXPECT_EQ(object.state(), BucketEntryState::COMMITTED);
-    EXPECT_EQ(object.location, location);
 }
 
 TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     ServerConfig config;
     EXPECT_FALSE(config.Validate());
-    config.bucket_capacity = 64ULL << 30;
+    config.bucket_capacity = 4ULL << 30;
     EXPECT_TRUE(config.Validate());
     EXPECT_EQ(config.ReadyBucketTarget(), 4u);
     config.write_lanes_per_server = 3;
     EXPECT_EQ(config.ReadyBucketTarget(), 6u);
     config.write_lanes_per_server = 0;
     EXPECT_FALSE(config.Validate());
+    config.write_lanes_per_server = INT32_MAX;
+    EXPECT_FALSE(config.Validate());
 }
 
-TEST(MoonIndexConfig, RejectInvalidLayoutAndBudgets) {
+TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
     ServerConfig config{.bucket_capacity = 8192};
     for (uint64_t alignment : {0, 2048, 4097, 16384}) {
         config.alignment = alignment;
@@ -80,22 +99,94 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndBudgets) {
     config.alignment = 4096;
     config.bucket_capacity = 8193;
     EXPECT_FALSE(config.Validate());
+    config.bucket_capacity = uint64_t{1} << 63;
+    EXPECT_FALSE(config.Validate());
+
     config.bucket_capacity = 8192;
-    config.max_tx_keys_per_sub_batch = 0;
-    EXPECT_FALSE(config.Validate());
-    config.max_tx_keys_per_sub_batch = 1;
-    config.max_tx_metadata_bytes = 0;
-    EXPECT_FALSE(config.Validate());
+    EXPECT_TRUE(config.Validate());
+
+    auto bad = config;
+    bad.rpc_io_threads = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.read_pool_threads = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.read_pool_queue_size = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.write_lane_queue_size = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.write_end_pool_threads = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.write_end_queue_size = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.invalidate_queue_size = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.max_read_batch_keys = 0;
+    EXPECT_FALSE(bad.Validate());
 }
 
-TEST(MoonIndexConfig, ReadWindowIncludesClockSkew) {
-    ServerConfig config{.bucket_capacity = 4096};
-    config.gc_retire_grace_period_ms = 28000;
-    EXPECT_TRUE(config.Validate());
-    config.gc_retire_grace_period_ms--;
-    EXPECT_FALSE(config.Validate());
-    config.read_protection_window_ms = UINT32_MAX;
-    EXPECT_FALSE(config.Validate());
+TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
+    const ServerConfig base{.bucket_capacity = 4096};
+    ASSERT_TRUE(base.Validate());
+
+    // Lease TTL, safety margin, and keepalive cadence.
+    auto cfg = base;
+    cfg.server_lease_ttl_ms = cfg.lease_safety_margin_ms;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.keepalive_interval_ms =
+        cfg.server_lease_ttl_ms - cfg.lease_safety_margin_ms;
+    EXPECT_FALSE(cfg.Validate());
+
+    // Protection windows and overflow checks.
+    cfg = base;
+    cfg.submission_protection_ms = 32999;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.gc_retire_grace_period_ms = 28000;
+    EXPECT_TRUE(cfg.Validate());
+    cfg.gc_retire_grace_period_ms--;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.read_protection_window_ms = std::numeric_limits<uint32_t>::max();
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.offline_epoch_grace_period_ms = cfg.read_protection_window_ms - 1;
+    EXPECT_FALSE(cfg.Validate());
+
+    // Two-tier local memory watermarks: 0 < low < evict < hard <= 100.
+    cfg = base;
+    cfg.memory_budget_bytes = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.local_mem_low_watermark_pct = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.local_mem_low_watermark_pct = cfg.local_mem_evict_watermark_pct;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.local_mem_evict_watermark_pct = cfg.local_mem_hard_reject_watermark_pct;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.local_mem_hard_reject_watermark_pct = 101;
+    EXPECT_FALSE(cfg.Validate());
+
+    // GC cleaning retry and reconcile bounds.
+    cfg = base;
+    cfg.cleaning_retry_max_ms = cfg.cleaning_retry_min_ms - 1;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.worker_reclaim_concurrency = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.online_reconcile_max_actions_per_round = 0;
+    EXPECT_FALSE(cfg.Validate());
 }
 
 TEST(MoonIndexRpc, PutStartPartialSuccess) {
@@ -229,6 +320,102 @@ TEST(MoonIndexRpc, MissingBucketIncludesOriginalEpoch) {
         RoundTrip(BatchInvalidateDfsBucketsResponse{ErrorCode::OK, statuses});
     ASSERT_TRUE(response);
     EXPECT_EQ(response->results, statuses);
+}
+
+TEST(MoonIndexRpc, PingRoundTrip) {
+    auto request = RoundTrip(PingRequest{"client-probe"});
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->client_id, "client-probe");
+
+    auto response = RoundTrip(PingResponse{ErrorCode::OK, kEpoch});
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, ErrorCode::OK);
+    EXPECT_EQ(response->server_epoch, kEpoch);
+}
+
+TEST(MoonIndexRpc, ReportBucketSummaryAndCompactPacking) {
+    static_assert(sizeof(SealedBucketSummary) == 12);
+    const uint32_t normal_packed = PackSealedAgeAndFlags(45, false);
+    EXPECT_EQ(UnpackSealedAgeSeconds(normal_packed), 45u);
+    EXPECT_FALSE(IsSealedSummaryLowUtilization(normal_packed));
+
+    const uint32_t low_util_packed = PackSealedAgeAndFlags(120, true);
+    EXPECT_EQ(UnpackSealedAgeSeconds(low_util_packed), 120u);
+    EXPECT_TRUE(IsSealedSummaryLowUtilization(low_util_packed));
+
+    const uint32_t saturated =
+        PackSealedAgeAndFlags(std::numeric_limits<uint32_t>::max(), true);
+    EXPECT_EQ(UnpackSealedAgeSeconds(saturated), kSealedSummaryMaxAgeSeconds);
+    EXPECT_TRUE(IsSealedSummaryLowUtilization(saturated));
+
+    auto request = RoundTrip(ReportBucketSummaryRequest{
+        7,
+        "10.0.0.2:50051",
+        kEpoch,
+        42,
+        kTimestamp,
+        2,
+        4,
+        1,
+        {{10, 15, normal_packed}, {11, 300, low_util_packed}},
+    });
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->leader_term, 7u);
+    EXPECT_EQ(request->server_id, "10.0.0.2:50051");
+    EXPECT_EQ(request->server_epoch, kEpoch);
+    EXPECT_EQ(request->report_seq, 42u);
+    EXPECT_EQ(request->report_time_s, kTimestamp);
+    EXPECT_EQ(request->active_buckets, 2u);
+    EXPECT_EQ(request->precreated_buckets, 4u);
+    EXPECT_EQ(request->cleaning_backlog, 1u);
+    ASSERT_EQ(request->sealed_buckets.size(), 2u);
+    EXPECT_EQ(request->sealed_buckets[0].bucket_id, 10u);
+    EXPECT_EQ(request->sealed_buckets[0].last_hit_offset_s, 15u);
+    EXPECT_EQ(UnpackSealedAgeSeconds(
+                  request->sealed_buckets[0].sealed_age_and_flags),
+              45u);
+    EXPECT_FALSE(IsSealedSummaryLowUtilization(
+        request->sealed_buckets[0].sealed_age_and_flags));
+    EXPECT_EQ(request->sealed_buckets[1].bucket_id, 11u);
+    EXPECT_TRUE(IsSealedSummaryLowUtilization(
+        request->sealed_buckets[1].sealed_age_and_flags));
+
+    auto response = RoundTrip(ReportBucketSummaryResponse{ErrorCode::OK, 7});
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, ErrorCode::OK);
+    EXPECT_EQ(response->leader_term, 7u);
+}
+
+TEST(MoonIndexRpc, EvictBucketsRoundTrip) {
+    auto request = RoundTrip(EvictBucketsRequest{9, kEpoch, {3, 7, 19}});
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->leader_term, 9u);
+    EXPECT_EQ(request->target_epoch, kEpoch);
+    EXPECT_EQ(request->bucket_ids, (std::vector<uint32_t>{3, 7, 19}));
+
+    auto response = RoundTrip(EvictBucketsResponse{ErrorCode::OK, 2, 1});
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, ErrorCode::OK);
+    EXPECT_EQ(response->accepted_count, 2u);
+    EXPECT_EQ(response->skipped_count, 1u);
+}
+
+TEST(MoonIndexRpc, ContractFuncIdsAreDistinct) {
+    constexpr std::array<uint32_t, 8> ids{
+        coro_rpc::func_id<&MoonIndexRpcContract::Ping>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::BatchPutStart>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::BatchPutEnd>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::BatchGetReplicaList>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::BatchExistKey>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::BatchInvalidateDfsBuckets>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::ReportBucketSummary>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::EvictBuckets>(),
+    };
+    std::set<uint32_t> unique_ids(ids.begin(), ids.end());
+    EXPECT_EQ(unique_ids.size(), ids.size());
+    for (uint32_t id : ids) {
+        EXPECT_NE(id, 0u);
+    }
 }
 
 }  // namespace
