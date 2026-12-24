@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 557"
+ role="img" aria-labelledby="overview-name overview-desc">
+<title id="overview-name">前缀路由、索引复制与全局 GC</title>
+<desc id="overview-desc">
+Client 直连 DFS，找不到文件时通知 Leader。Server 上报桶清单和热度。
+
+Leader 并发调用各端，按桶核对响应或原租约失效后延迟删除。etcd 负责成员、选主和驱逐协调。
+
+</desc>
+<style>
+svg text {
+  fill: #243a4a;
+  text-anchor: middle;
+  font: 19px "PingFang SC","Microsoft YaHei",sans-serif;
+}
+svg .main { font-size: 21px; font-weight: 600 }
+svg .sub { font-size: 17px; fill: #4d6575 }
+svg .em { font-size: 18px; font-weight: 600; fill: #09735b }
+svg .line { fill: none; stroke: #464151; stroke-width: 1.65 }
+svg .dash { stroke-dasharray: 5 5 }
+svg .label {
+  paint-order: stroke;
+  stroke: white;
+  stroke-width: 7;
+  stroke-linejoin: round;
+}
+svg .violet { fill: #f3f0ff; stroke: #9979dc }
+svg .green { fill: #eaf8f3; stroke: #59b497 }
+svg .gold { fill: #fff9e5; stroke: #d5af54 }
+svg .paper { fill: #f7fafc; stroke: #afc6d4 }
+svg rect { stroke-width: 1.4 }
+svg .lifeline { stroke: #9370db; stroke-width: 2 }
+svg .actor { fill: #ececff; stroke: #9370db; stroke-width: 1.15 }
+</style>
+<defs>
+  <marker id="overview-arrow" markerWidth="11" markerHeight="10"
+    refX="10" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0L11 5L0 10Z" fill="#464151"/>
+  </marker>
+</defs>
+<rect x="8" y="8" width="1104" height="68" rx="8" class="paper"/>
+<text x="560" y="37" class="main">推理引擎  /  CakeBox      →      Mooncake
+Client</text>
+<text x="560" y="64" class="sub">按窗口选主备  ·  缺首 key 时逐项选址  ·  按目标合批</text>
+<path class="line dash" d="M32 76V481" marker-end="url(#overview-arrow)"/>
+<text x="62" y="394" class="label sub">发现</text>
+<text x="62" y="418" class="label sub">成员</text>
+<path class="line" d="M171 76V169" marker-end="url(#overview-arrow)"/>
+<text x="171" y="123" class="label">写入 / 查询</text>
+<path class="line dash" d="M515 76V169" marker-end="url(#overview-arrow)"/>
+<text x="515" y="123" class="label">故障后选址</text>
+<path class="line dash" d="M824 76V169" marker-end="url(#overview-arrow)"/>
+<text x="824" y="123" class="label">Get 文件缺失反馈</text>
+<path class="line" d="M1053 76V481" marker-end="url(#overview-arrow)"/>
+<text x="1053" y="212" class="label">数据</text>
+<text x="1053" y="249" class="label">直读写</text>
+<rect x="83" y="169" width="260" height="155" rx="8" class="paper"/>
+<text x="213" y="203" class="main">Server 1</text>
+<text x="213" y="233" class="em">本窗口主索引</text>
+<rect x="93" y="246" width="240" height="64" rx="8" class="violet"/>
+<text x="213" y="271" class="sub">主备共用正反向索引</text>
+<text x="213" y="298" class="sub">Lane 0  ·  Lane 1</text>
+<rect x="390" y="169" width="260" height="155" rx="8" class="paper"/>
+<text x="520" y="203" class="main">Server 2</text>
+<text x="520" y="233" class="em">本窗口备索引</text>
+<rect x="400" y="246" width="240" height="64" rx="8" class="violet"/>
+<text x="520" y="271" class="sub">主备共用正反向索引</text>
+<text x="520" y="298" class="sub">Lane 0  ·  Lane 1</text>
+<rect x="697" y="169" width="260" height="155" rx="8" class="paper"/>
+<text x="827" y="203" class="main">Server 3</text>
+<text x="827" y="233" class="em">兼任 GC Leader</text>
+<rect x="707" y="246" width="240" height="64" rx="8" class="violet"/>
+<text x="827" y="271" class="sub">主备共用正反向索引</text>
+<text x="827" y="298" class="sub">Lane 0  ·  Lane 1</text>
+<path class="line dash" d="M282 169V132H448V169"
+marker-end="url(#overview-arrow)"/>
+<text x="365" y="117" class="sub">异步复制</text>
+<path class="line" d="M741 324V361H155V324" marker-end="url(#overview-arrow)"/>
+<path class="line" d="M442 361V324" marker-end="url(#overview-arrow)"/>
+<text x="303" y="367" class="label sub">并发退役 RPC</text>
+<path class="line dash" d="M216 324V410H803V324"
+marker-end="url(#overview-arrow)"/>
+<path class="line dash" d="M517 324V410"/>
+<text x="380" y="416" class="label sub">退役响应  /  桶 ID 位图与时间戳</text>
+<path class="line" d="M880 324V481" marker-end="url(#overview-arrow)"/>
+<text x="880" y="451" class="label sub">选主与驱逐</text>
+<path class="line" d="M930 324V378H990V481" marker-end="url(#overview-arrow)"/>
+<text x="990" y="408" class="label sub">对账</text>
+<text x="990" y="433" class="label sub">延迟删除</text>
+<rect x="8" y="481" width="914" height="68" rx="8" class="gold"/>
+<text x="465" y="510" class="main">etcd  ·  注册与发现、GC 选主、按 UUID 下发退出指令</text>
+<text x="465" y="537" class="sub">目标进程监听退出指令，续租时再次检查  ·  GC 任务仅驻内存</text>
+<rect x="941" y="481" width="171" height="68" rx="8" class="gold"/>
+<text x="1026" y="510" class="main">ParaStor</text>
+<text x="1026" y="537" class="sub">DFS 桶文件</text>
+</svg>

@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 308"
+ role="img" aria-labelledby="gc-tombstone-name gc-tombstone-desc">
+<title id="gc-tombstone-name">B / 9 的两种操作顺序</title>
+<desc id="gc-tombstone-desc">
+GC 先拿到锁，后续复制在锁内读到 TOMBSTONE 后跳过。复制先取得锁，
+在同一次加锁期间查桶并安装索引。随后 GC 封住入口并异步清理这些索引。
+</desc>
+<style>
+svg text {
+  fill: #243a4a;
+  text-anchor: middle;
+  font: 19px "PingFang SC","Microsoft YaHei",sans-serif;
+}
+svg .main { font-size: 21px; font-weight: 600 }
+svg .sub { font-size: 17px; fill: #4d6575 }
+svg .em { font-size: 18px; font-weight: 600; fill: #09735b }
+svg .line { fill: none; stroke: #464151; stroke-width: 1.65 }
+svg .dash { stroke-dasharray: 5 5 }
+svg .label {
+  paint-order: stroke;
+  stroke: white;
+  stroke-width: 7;
+  stroke-linejoin: round;
+}
+svg .violet { fill: #f3f0ff; stroke: #9979dc }
+svg .green { fill: #eaf8f3; stroke: #59b497 }
+svg .gold { fill: #fff9e5; stroke: #d5af54 }
+svg .paper { fill: #f7fafc; stroke: #afc6d4 }
+svg rect { stroke-width: 1.4 }
+svg .lifeline { stroke: #9370db; stroke-width: 2 }
+svg .actor { fill: #ececff; stroke: #9370db; stroke-width: 1.15 }
+</style>
+<defs>
+  <marker id="gc-tombstone-arrow" markerWidth="11" markerHeight="10"
+    refX="10" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0L11 5L0 10Z" fill="#464151"/>
+  </marker>
+</defs>
+<text x="89" y="102" class="main">GC 先拿锁</text>
+<rect x="178" y="48" width="275" height="94" rx="8" class="violet"/>
+<text x="315" y="90" class="main">写入 TOMBSTONE</text>
+<text x="315" y="117" class="sub">没有桶记录也写入墓碑</text>
+<path class="line" d="M453 95H503" marker-end="url(#gc-tombstone-arrow)"/>
+<rect x="503" y="48" width="275" height="94" rx="8" class="paper"/>
+<text x="640" y="90" class="main">复制或恢复查桶</text>
+<text x="640" y="117" class="sub">发现 TOMBSTONE</text>
+<path class="line" d="M778 95H828" marker-end="url(#gc-tombstone-arrow)"/>
+<rect x="828" y="48" width="283" height="94" rx="8" class="green"/>
+<text x="969" y="90" class="main">丢弃旧位置</text>
+<text x="969" y="117" class="sub">不创建只读桶</text>
+<text x="89" y="235" class="main">复制先拿锁</text>
+<rect x="178" y="181" width="275" height="94" rx="8" class="violet"/>
+<text x="315" y="223" class="main">查桶并安装索引</text>
+<text x="315" y="250" class="sub">检查和写入之间不释放锁</text>
+<path class="line" d="M453 228H503" marker-end="url(#gc-tombstone-arrow)"/>
+<rect x="503" y="181" width="275" height="94" rx="8" class="paper"/>
+<text x="640" y="223" class="main">GC 写入墓碑</text>
+<text x="640" y="250" class="sub">阻止继续发放位置</text>
+<path class="line" d="M778 228H828" marker-end="url(#gc-tombstone-arrow)"/>
+<rect x="828" y="181" width="283" height="94" rx="8" class="green"/>
+<text x="969" y="223" class="main">异步清理旧索引</text>
+<text x="969" y="250" class="sub">保留已指向新桶的 key</text>
+<text x="316" y="27" class="sub">第一次持锁</text>
+<text x="641" y="27" class="sub">第二次持锁</text>
+<text x="970" y="27" class="sub">处理结果</text>
+</svg>
