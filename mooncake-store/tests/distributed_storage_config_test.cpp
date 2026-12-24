@@ -135,6 +135,7 @@ TEST_F(DistributedStorageConfigTest, LogFieldsBelongToTheReportingProcess) {
     auto config = ValidConfig();
     config.allocator_type = DfsAllocatorType::BUCKET;
     config.direct_read_enabled = false;
+    config.batch_timeout_fixed_ms = 12345;
     const auto pid = std::to_string(::getpid());
     const auto master = config.FormatForLog(Scope::kMaster);
     const auto client = config.FormatForLog(Scope::kClient);
@@ -149,12 +150,14 @@ TEST_F(DistributedStorageConfigTest, LogFieldsBelongToTheReportingProcess) {
     EXPECT_NE(master.find("allocator_type=bucket"), std::string::npos);
     EXPECT_EQ(client.find("max_bucket_count="), std::string::npos);
     EXPECT_EQ(master.find("deferred_free_seconds="), std::string::npos);
-    EXPECT_EQ(master.find("batch_timeout_fixed_ms="), std::string::npos);
+    EXPECT_NE(master.find("batch_timeout_fixed_ms=12345"), std::string::npos);
+    EXPECT_NE(client.find("batch_timeout_fixed_ms=12345"), std::string::npos);
 
     config.allocator_type = DfsAllocatorType::SHARD;
     const auto shard = config.FormatForLog(Scope::kMaster);
     EXPECT_NE(shard.find("deferred_free_seconds=12"), std::string::npos);
     EXPECT_EQ(shard.find("bucket_capacity="), std::string::npos);
+    EXPECT_EQ(shard.find("batch_timeout_fixed_ms="), std::string::npos);
 }
 
 TEST_F(DistributedStorageConfigTest, Hf3fsOmitsPosixFlagsOnlyInStartupLog) {
@@ -181,6 +184,7 @@ TEST_F(DistributedStorageConfigTest,
     EXPECT_NE(master.find("eviction_high_watermark=0.85"), std::string::npos);
     EXPECT_EQ(master.find("allocator_type="), std::string::npos);
     EXPECT_EQ(master.find("shard_capacity="), std::string::npos);
+    EXPECT_EQ(master.find("batch_timeout_fixed_ms="), std::string::npos);
     EXPECT_EQ(master.find("enable_health_check="), std::string::npos);
     EXPECT_NE(client.find("enable_health_check="), std::string::npos);
     EXPECT_EQ(client.find("direct_read_enabled="), std::string::npos);

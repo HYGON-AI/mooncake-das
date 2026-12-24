@@ -340,9 +340,11 @@ std::string DistributedStorageConfig::FormatForLog(LogScope scope) const {
         oss << ", direct_read_enabled=" << direct_read_enabled
             << ", direct_write_enabled=" << direct_write_enabled;
     }
+    if (include_client || allocator_type == DfsAllocatorType::BUCKET) {
+        oss << ", batch_timeout_fixed_ms=" << batch_timeout_fixed_ms;
+    }
     if (include_client) {
         oss << ", batch_get_timeout_ms=" << batch_get_timeout_ms
-            << ", batch_timeout_fixed_ms=" << batch_timeout_fixed_ms
             << ", batch_get_max_inflight_batches="
             << batch_get_max_inflight_batches
             << ", batch_get_max_inflight_bytes="

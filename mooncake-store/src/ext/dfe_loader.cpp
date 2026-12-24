@@ -70,21 +70,23 @@ void Load() {
     if (!ExtensionsEnabled()) {
         state.state = "disabled";
         state.detail = "MOONCAKE_ENABLE_EXT=0";
-        LOG(INFO) << "dfe_provider=disabled reason=not_enabled";
+        LOG(INFO) << "dfe_provider=disabled reason=not_enabled pid="
+                  << ::getpid();
         return;
     }
     const std::string path = ResolveProviderPath(kDfeFileName);
     if (path.empty()) {
         state.state = "absent";
         state.detail = kDfeFileName;
-        LOG(INFO) << "dfe_provider=absent file=" << kDfeFileName;
+        LOG(INFO) << "dfe_provider=absent file=" << kDfeFileName
+                  << " pid=" << ::getpid();
         return;
     }
     if (!state.library.Open(path)) {
         state.state = "load_failed";
         state.detail = state.library.error();
         LOG(WARNING) << "dfe_provider=disabled reason=load_failed path=" << path
-                     << " detail=" << state.detail;
+                     << " detail=" << state.detail << " pid=" << ::getpid();
         return;
     }
 
@@ -95,7 +97,7 @@ void Load() {
         state.state = "symbol_not_found";
         state.detail = kDfeSymbol;
         LOG(WARNING) << "dfe_provider=disabled reason=symbol_not_found path="
-                     << path;
+                     << path << " pid=" << ::getpid();
         return;
     }
 
@@ -112,7 +114,8 @@ void Load() {
                            ? "missing_required_callback"
                            : StatusName(rc);
         LOG(WARNING) << "dfe_provider=disabled reason=abi_mismatch path="
-                     << path << " status=" << state.detail;
+                     << path << " status=" << state.detail
+                     << " pid=" << ::getpid();
         return;
     }
 
@@ -123,14 +126,14 @@ void Load() {
         state.detail = StatusName(init_rc);
         LOG(WARNING)
             << "dfe_provider=disabled reason=invalid_configuration path="
-            << path << " status=" << state.detail;
+            << path << " status=" << state.detail << " pid=" << ::getpid();
         return;
     }
 
     state.loaded = true;
     state.state = "loaded";
     state.detail = path;
-    LOG(INFO) << "dfe_provider=loaded path=" << path;
+    LOG(INFO) << "dfe_provider=loaded path=" << path << " pid=" << ::getpid();
 }
 
 }  // namespace

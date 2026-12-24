@@ -640,7 +640,7 @@ MasterService::MasterService(const MasterServiceConfig& config,
               << "s";
     LOG(INFO) << "DFS batch timeout fixed budget initialized to "
               << dfs_batch_timeout_fixed_ms_.load(std::memory_order_acquire)
-              << "ms";
+              << "ms role=master pid=" << ::getpid();
 
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
@@ -1136,6 +1136,9 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         // With no pool workers, eviction runs inline.
         dfs_config.eviction_concurrency = std::max(
             1, static_cast<int>(dfs_eviction_worker_pool_.WorkerCount()));
+        // A retry can follow an admin update to the budget sent in snapshots.
+        dfs_config.batch_timeout_fixed_ms =
+            dfs_batch_timeout_fixed_ms_.load(std::memory_order_acquire);
     } else {
         dfs_config.shard_count = shard_allocator->GetShardCount();
     }
