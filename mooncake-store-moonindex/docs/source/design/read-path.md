@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | **Client 对外 API** | 完整保持 `Get`、`BatchGet`、`BatchQuery`、`BatchQueryReadOnly`、`IsExist`、`BatchIsExist`、`BatchIsExistByReplicaType` 等签名与返回语义 | 内部适配 MoonIndex 读客户端，将 `BatchGetReplicaListResponse` 映射为现有 `QueryResult`（**保留 `file_path` 和 `shard_idx`**、`offset`、`object_size`、`aligned_size`、`object_checksum`、`lease_timeout`） |
 | **Client 路由与 RPC** | 复用进程内 `ServerRouter` / `ConnectionManager`（30 秒轮询 etcd，见 [routing.md](routing.md)） | `BatchGetReplicaList` / `BatchExistKey` 均匀随机选路（**单次直发，不换 Server 重试**）；沿用 `BatchInvalidateDfsBuckets` 名称，改为**异步限流**上报（分别携带 `server_epoch` 和 `bucket_id`，同样不重试） |
-| **Client DFS 数据面** | 完整复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、按对齐长度读取、同桶相邻区间合并、`AcquireInflightReadUntil` 在途准入与 `DfsBatchGetTimeoutMs` 超时保护）、`VerifyObjectChecksum`（CRC-32C）、`RealClient` 统一 Buffer/Prefetch 机制 | FD 缓存与打开按代际和桶号定位（配置 LRU + 空闲 TTL 自动关闭）；进入 DFS 读前预检 `read_protection_window_ms`；遇 `ENOENT`/`ESTALE` 失效本地 fd 并按保护期条件触发异步缺失桶上报 |
+| **Client DFS 数据面** | 完整复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、按对齐长度读取、同桶相邻区间合并、`AcquireInflightReadUntil` 在途准入与 `DfsBatchGetTimeoutMs` 超时保护）、MoonIndex 的 `VerifyRead`（CRC32C）、`RealClient` 统一 Buffer/Prefetch 机制 | FD 缓存与打开按代际和桶号定位（配置 LRU + 空闲 TTL 自动关闭）；进入 DFS 读前预检 `read_protection_window_ms`；遇 `ENOENT`/`ESTALE` 失效本地 fd 并按保护期条件触发异步缺失桶上报 |
 | MoonIndex Server | 参考 `CheckDfsMount` 的挂载检查逻辑 | 读池单轮批查、分片热度聚合、缺失桶复核 |
 
 ---
@@ -39,7 +39,7 @@
 | 编号 | 不变量 | 含义与保障手段 |
 | --- | --- | --- |
 | **R1** | 发布可见性 | 仅正向表中 COMMITTED 命中，包括清理中尚未删除的记录 |
-| **R2** | 绝不返回损坏或截断数据 | `BatchGet` 读取 DFS 字节后必须通过 CRC-32C 校验才返回成功；短读、I/O 错误或校验不匹配严格 Fail-Closed，绝不向上层推理引擎暴露脏 KV Cache。 |
+| **R2** | 检查完整读取和可选校验值 | 短读和 I/O 错误始终失败。读端开启校验且对象带校验值时，CRC32C 不匹配也返回失败。 |
 | **R3** | 桶不可变与完整文件身份防串读 | 桶文件 append-only 不可变且同一代际内的本地桶号永不复用。Client 同时核对 `file_path` 和 `shard_idx` 来定位文件和复用 fd，即便极端慢读越过 GC 宽限期，最坏仅遇 `ENOENT`/`ESTALE` 安全失败。 |
 | **R4** | 逐 Key 独立返回且保持输入顺序 | `BatchGet` 与 `BatchIsExist` 按输入下标逐 key 独立返回结果；单个 key 未命中、单桶缺失或单对象 CRC 失败仅影响对应 key，不截断同批其他 key。 |
 | **R5** | 在途读保护 | 索引清空后等待 30 秒，覆盖从查询开始的 25 秒读保护窗口 |
@@ -110,8 +110,11 @@ Exist 只判断元数据，不发起文件 I/O。任一批查出错，整个 RPC
 下列结构使用 MoonIndex 自己的命名空间和编码。同名的原 Master RPC 结构保持原样。
 响应中的 `ErrorCode` 指 [MoonIndex 的协议错误码](write-path.md)，由 Client 映射到原有接口。
 每个命中项只返回一个 DFS 位置，
-`object_checksum` 是 32 位 CRC-32C，适配到 Client 的 `QueryResult.object_checksum`
-时扩展为 64 位。`DfsMissingBucketReport` 同时标识创建代际和桶号。
+`object_checksum` 为可选 CRC32C，扩展为 64 位存入 Store 的 `QueryResult`。
+读端沿用 `MOONCAKE_STORE_CHECKSUM`，默认关闭。设置为 `1` 且对象带校验值时
+才计算并比对 CRC32C。未携带校验值时跳过比对，校验值为 0 时照常比对。
+关闭校验或没有校验值时，长度检查无法检测等长的内容损坏。
+`DfsMissingBucketReport` 同时标识创建代际和桶号。
 
 #### 4.2.1 `BatchGetReplicaList`（批量查询可读位置与读保护信息）
 
@@ -129,7 +132,7 @@ struct GetReplicaListResponse {
     uint64_t offset;                  // 桶内对齐偏移
     uint64_t object_size;             // 原始有效字节数
     uint64_t aligned_size;            // 按集群固定对齐粒度向上取整后的字节数（供 O_DIRECT 读取）
-    uint32_t object_checksum;  // 对应 ObjectIndex.crc32c
+    std::optional<uint32_t> object_checksum;  // 可能缺省
 };
 
 struct BatchGetReplicaListResponse {
@@ -200,7 +203,7 @@ sequenceDiagram
     W->>DB: 分批清索引，复核反向表已空
     par 已取得位置的读取
         C->>F: 在查询开始后 25 秒窗口内读取
-        F-->>C: 返回数据，Client 校验长度和 CRC
+        F-->>C: 返回数据，Client 核对长度，按需验证 CRC
     and 删文件等待
         W->>W: 释放名额，从确认清空起等足 30 秒
     end
@@ -238,7 +241,8 @@ Client 打开时才生成 `bucket_550e8400-e29b-41d4-a716-446655440000_000001.da
 MoonIndex 的拟议映射。只读查询能否用于后续读文件、是否计入桶热度，需要单独确认。
 
 带查询结果的 `BatchGet` 复用 `DistributedStorageBackend::BatchRead`、
-`VerifyObjectChecksum`、统一 Buffer 和 `RealClient` 的 Prefetch/Session。
+统一 Buffer 和 `RealClient` 的 Prefetch/Session。
+MoonIndex 使用 `VerifyRead` 比对 CRC32C，原 Store 的 CRC64 校验流程保持不变。
 文件句柄按代际和桶号索引。遇到 `FILE_NOT_FOUND` 时异步限流上报
 `BatchInvalidateDfsBuckets`。
 
@@ -266,7 +270,7 @@ sequenceDiagram
         S->>S: 仅聚合 COMMITTED 命中桶
         S-->>C: 逐项返回位置或未命中
         C->>F: 检查保护窗口，合并同桶相邻区间
-        F-->>C: 校验长度与 CRC
+        F-->>C: 核对长度，按需验证 CRC
     end
     Note over S,DB: 后台每 5 秒批量更新已有 BucketAccess 行
 ```
@@ -350,7 +354,7 @@ flowchart LR
 - **读保护边界。** 在清理期间查到的旧位置同样受保护。
   发起 I/O 前超期则停止读取。遇 `ENOENT` 或 `ESTALE` 失效本地 fd，
   仅在保护窗口内上报缺失桶。
-- **Client 数据面复用与 fd 回收**：沿用 `O_DIRECT` 遇 `EFAULT` 自动回退 Buffered、`AcquireInflightReadUntil` 在途限流与 `shared_ptr<BufferHandle>` 持有防超时 UAF、`VerifyObjectChecksum` 逐 key Fail-Closed；本地只读 fd 缓存按代际和桶号索引并配 LRU 上限（512）+ 空闲 TTL（120s）自动关闭，确保已 `unlink` 桶及时释放物理块。
+- **Client 数据面复用与 fd 回收**：沿用 `O_DIRECT` 遇 `EFAULT` 自动回退 Buffered、`AcquireInflightReadUntil` 在途限流与 `shared_ptr<BufferHandle>` 持有防超时 UAF、开启校验时由 `VerifyRead` 逐 key 校验；本地只读 fd 缓存按代际和桶号索引并配 LRU 上限（512）+ 空闲 TTL（120s）自动关闭，确保已 `unlink` 桶及时释放物理块。
 
 ### 7.2 全量异常场景汇总矩阵
 
@@ -384,7 +388,7 @@ flowchart LR
 | **DFS 数据面（复用层）** | 26 | 相同 `bucket_id`（`shard_idx`）、不同 `server_epoch` 的桶共存 | 按代际和桶号区分 FD 缓存与上报 | 彻底区分不同注册代际的桶文件 | 守住 R3，绝不串桶 |
 | | 27 | `O_DIRECT` 读遇 `EFAULT` 或不支持 | `DirectReadAt` 返回 `FILE_INVALID_BUFFER`/`NOT_SUPPORTED` | 自动回退 Buffered 句柄重读（复用 `DistributedStorageBackend`） | 兼容异构内存布局 |
 | | 28 | `preadv` 返回 `EIO` 或异常短读 | POSIX 读结果校验 | 仅对应 key 返回 `FILE_READ_FAIL`，不影响同批其他 key | 守住 R2、R4 |
-| | 29 | 读回数据 CRC-32C 校验不匹配 | `VerifyObjectChecksum` 失败 | 仅对应 key 返回 `CHECKSUM_MISMATCH` 并计数，绝不交付脏数据 | 守住 R2、R4 |
+| | 29 | 读回数据 CRC32C 校验不匹配 | `VerifyRead` 失败 | 仅对应 key 返回 `CHECKSUM_MISMATCH` 并计数，绝不交付脏数据 | 守住 R2、R4 |
 | | 30 | 慢盘导致 `BatchGet` 超时 / Client 长期持有已 `unlink` 桶 fd | 在途准入 + `shared_ptr<BufferHandle>` + fd LRU/TTL | 超时防 UAF；LRU（512）+ 空闲 TTL（120s）自动关冷桶 fd 释放空间 | 内存安全与空间及时回收 |
 
 ---
@@ -435,6 +439,6 @@ flowchart LR
    退役后迟到写回不能重建访问时间行。
 6. **缺失文件（R7）**。模拟单机挂载错误、文件仍在与确认缺失。
    只有复核通过时才更新状态并删除访问时间，同一事务完成。
-7. **同序号跨代际隔离与 CRC-32C 拦截（R2、R3、R4）**：验证不同 `server_epoch` 拥有相同 `bucket_id`（`shard_idx`）时 FD 缓存与缺失上报不串桶；篡改桶文件中 1 个对象的 1 字节，验证仅该对象返回 `CHECKSUM_MISMATCH`，同批其余健康对象返回 `OK`。
+7. **同序号跨代际隔离与 CRC32C 拦截（R2、R3、R4）**：验证不同 `server_epoch` 拥有相同 `bucket_id`（`shard_idx`）时 FD 缓存与缺失上报不串桶；读写两端开启校验，篡改桶文件中 1 个对象的 1 字节，验证仅该对象返回 `CHECKSUM_MISMATCH`，同批其余健康对象返回 `OK`。
 8. **Client 对外接口与 fd 回收验证**：通过现有 `Client::BatchQuery` / `BatchGet` / `BatchIsExist` 回归套验证零 API 破坏；模拟冷桶被 GC `unlink` 后验证 Client 空闲 fd 按 `client_read_fd_idle_ttl_ms` / LRU 自动关闭。
 9. **20 ms 读延迟基线压测**：在模拟 4,000 Client 并发混合读写回填负载下，验证正常运行时读 RPC 算术平均延迟 ≤ 20 ms，重点检查写队列打满或热度写回抖动时的 P99 和 P99.9；按 RPC 方法分别报告均值、P99、P99.9、样本量和超时率，切主、Server 故障及恢复时段单独统计。

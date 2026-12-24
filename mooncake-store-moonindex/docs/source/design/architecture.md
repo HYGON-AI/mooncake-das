@@ -22,7 +22,8 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 - **缩短前台等待。** 隔离读写线程。写入方完成本地复制和入队即可返回，
   由后台写文件。其他 Client 只能读到已发布的对象。
 - **控制容量。** 在集群范围内按最近访问时间回收冷桶。
-  元数据查询以正向记录为准。文件读完后，Client 还要核对长度和校验值。
+  元数据查询以正向记录为准。文件读完后，Client 始终核对长度。
+  仅在开启 `MOONCAKE_STORE_CHECKSUM` 且对象带有校验值时验证 CRC32C。
 
 ## 2. 集群架构
 
@@ -59,7 +60,7 @@ MoonIndex 为推理引擎提供跨实例共享的 DFS 层 KV Cache。
 | --- | --- | --- |
 | `BatchPut` | `BatchPutStart` | 为可写项预留位置并写入 PENDING |
 | `BatchPut` 后台写入完成 | `BatchPutEnd` | 一次汇报已分配项，逐项执行 `END` 发布或 `REVOKE` 撤回 |
-| `BatchQuery`、`BatchGet` | `BatchGetReplicaList` | 返回已发布副本的位置、校验值和读保护信息 |
+| `BatchQuery`、`BatchGet` | `BatchGetReplicaList` | 返回已发布副本的位置、可选校验值和读保护信息 |
 | `BatchIsExist` | `BatchExistKey` | 只判断是否存在，不读文件、不计热度 |
 
 各 Server 内置 `IndexStoreAdapter`，按部署选择 FDB 或 TiKV。
@@ -163,7 +164,7 @@ Server A 在 `BatchPutStart` 事务中写入正向占位和反向成员。Client
 1. Client 随机选择目标实例，发送整批 key。
    Read Pool 在同一快照中批查 `ObjectIndex`，仅 COMMITTED 命中。
    Get 和 Exist 都不查桶状态。正常清理期间，未删的已发布记录仍能命中。
-2. 对于 Get，Server 返回位置、长度、校验值及读保护信息。
+2. 对于 Get，Server 返回位置、长度、可选校验值及读保护信息。
    `BatchPutStart` 和 `BatchGetReplicaList` 返回的副本中，`file_path` 仅填 `server_epoch` 的 UUID 文本，
    `shard_idx` 填本地 `bucket_id`。Client 打开文件时才按两者构造文件名。
    Client 合并同桶相邻区间，直接从 DFS 读取并校验，按原顺序返回。

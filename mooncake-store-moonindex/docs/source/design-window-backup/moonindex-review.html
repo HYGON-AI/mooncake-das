@@ -1,0 +1,1335 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</title>
+<style>
+* { box-sizing: border-box }
+:root {
+  --paper: #fafaf8;
+  --ink: #332f2c;
+  --muted: #675f59;
+  --rule: #e3deda;
+  --clay: #b5532b;
+  --node: #f5eae3;
+  --blue: #5485e4;
+}
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--paper);
+  font: 17px/1.65 "PingFang SC","Microsoft YaHei",sans-serif;
+}
+nav {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 3;
+  border-bottom: 1px solid var(--rule);
+  background: #fffefcf7;
+}
+nav div, main { margin: auto; width: min(1120px,92%) }
+nav div {
+  display: flex;
+  align-items: center;
+  gap: 21px;
+  min-height: 62px;
+  white-space: nowrap;
+  overflow-x: auto;
+  font-size: 15px;
+}
+nav b { font-size: 20px; color: var(--clay); margin-right: auto }
+a { color: inherit; text-decoration: none }
+a:hover, a:focus { color: var(--clay); text-decoration: underline }
+section {
+  padding: 41px 0 44px;
+  border-bottom: 1px solid var(--rule);
+  scroll-margin-top: 64px;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  color: var(--clay);
+  font-size: 16px;
+  letter-spacing: .04em;
+}
+header small { color: var(--muted); letter-spacing: .02em }
+header span { margin-right: 12px; font-variant-numeric: tabular-nums }
+h1, h2, p, figure { margin: 0 }
+h1, h2 {
+  margin: 9px 0 6px;
+  font-size: clamp(24px,3.1vw,32px);
+  font-weight: 650;
+  line-height: 1.4;
+}
+.lead { font-size: 18px; color: var(--muted) }
+strong { font-weight: 600; color: var(--clay) }
+figure { margin: 22px 0 20px }
+.scroll { overflow-x: auto }
+svg { display: block; width: 100%; min-width: 835px; height: auto }
+svg text {
+  text-anchor: middle;
+  font-size: 19px;
+  fill: var(--ink);
+}
+.n { stroke: #dacfc8; stroke-width: 1.6; fill: var(--node) }
+.p { fill: var(--paper); stroke: var(--blue); stroke-width: 1.7 }
+.t { font-weight: 600; fill: #bd592e; font-size: 21px }
+.cap { font-weight: 600; fill: var(--clay); font-size: 17px }
+.sub { fill: var(--muted); font-size: 17px }
+.frame { fill: none; stroke: var(--rule); stroke-width: 1.6 }
+.wire {
+  fill: none;
+  stroke: #969491;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+.dash { stroke-dasharray: 5 5 }
+.rule { stroke: var(--rule); stroke-width: 1.4 }
+.qa {
+  display: grid;
+  grid-template-columns: repeat(var(--cols),1fr);
+  column-gap: 35px;
+  margin-top: 16px;
+}
+.qa div { border-top: 1px solid var(--rule); padding-top: 13px }
+.qa h3 { font-size: 17px; font-weight: 620; margin: 0 0 4px }
+.qa p, td, th { font-size: 16px }
+.qa p { color: var(--muted) }
+table {
+  border-collapse: collapse;
+  margin: 4px 0;
+  width: 100%;
+  min-width: 690px;
+}
+th, td {
+  text-align: left;
+  padding: 11px 15px;
+  border-bottom: 1px solid var(--rule);
+  vertical-align: top;
+}
+th { font-weight: 600; color: #964c2c; background: var(--node) }
+td:first-child { width: 22%; font-weight: 600 }
+td:nth-child(2) { width: 36% }
+td:last-child { width: auto }
+.caption {
+  margin-top: 13px;
+  font-size: 15px;
+  color: var(--muted);
+}
+.life { stroke: #c6b8ae; stroke-width: 1.6; fill: none }
+svg .msg {
+  font-size: 18px;
+  fill: #433a35;
+  paint-order: stroke;
+  stroke: var(--paper);
+  stroke-linejoin: round;
+  stroke-width: 6;
+}
+#gc-flow .scroll + .qa { margin-bottom: 18px }
+#gc-flow td:first-child { width: 19% }
+#gc-flow td:nth-child(2) { width: 40% }
+@media (max-width: 760px) {
+  nav div { gap: 18px; min-height: 54px }
+  .qa { grid-template-columns: 1fr; gap: 15px }
+  header small { display: none }
+  section { padding: 26px 0; scroll-margin-top: 54px }
+  .lead { font-size: 16px }
+  svg { min-width: 780px }
+}
+@page { size: A4 landscape; margin: 12mm 14mm }
+@media print {
+  * { print-color-adjust: exact; -webkit-print-color-adjust: exact }
+  main { width: 100% }
+  nav { display: none }
+  body { background: white }
+  section { padding: 2mm 0; border: 0 }
+  section + section { break-before: page }
+  header { font-size: 11pt }
+  h1,h2 { font-size: 21pt; margin: 3mm 0 1.5mm }
+  .lead { font-size: 12pt }
+  figure { margin: 6mm 0 }
+  svg { max-height: 101mm; min-width: 0; margin: auto }
+  .scroll { overflow: visible }
+  .qa { gap: 7mm; margin-top: 6mm }
+  .qa div { padding-top: 3mm }
+  .qa h3 { font-size: 12.5pt }
+  .qa p, th, td { font-size: 11.6pt; line-height: 1.55 }
+  .caption { font-size: 10.8pt; margin-top: 5mm }
+  th, td { padding: 2.6mm 3mm }
+  .msg { stroke: white }
+  #write-flow figure, #read-flow figure { margin: 3mm 0 1mm }
+  #write-flow .qa h3 { font-size: 11.4pt }
+  #write-flow .qa p { font-size: 10.7pt; line-height: 1.42 }
+  #write-flow svg { max-height: 113mm }
+  #read-flow svg { max-height: 126mm }
+  #gc-flow svg { max-height: 61mm }
+  #gc-flow .qa, #write-flow .qa { margin: 2.8mm 0 }
+  #gc-flow .qa div, #write-flow .qa div { padding-top: 1.5mm }
+  #gc-flow figure, #reconcile figure { margin: 2.8mm 0 }
+  #gc-flow th, #gc-flow td, #reconcile th, #reconcile td {
+    padding: 1.8mm 2.6mm;
+    font-size: 10.5pt;
+    line-height: 1.42;
+  }
+  #gc-flow .qa p { font-size: 10.5pt; line-height: 1.42 }
+  #gc-flow .caption, #read-flow .caption { margin: 2.5mm 0 0 }
+}
+
+.focus .topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5em 1.4em;
+  font-size: .9em;
+  margin: 11px 0 20px;
+  color: var(--muted);
+}
+.focus .topics a { border-bottom: 2px solid transparent }
+.focus .topics a[aria-current] {
+  color: var(--clay);
+  border-color: var(--blue);
+}
+.focus .qa { margin: 21px 0 }
+.focus .fact {
+  font-size: 16px;
+  margin: 21px 0 0;
+  background: #f6f2ef;
+  padding: 12px 17px;
+  border-left: 3px solid var(--blue);
+}
+.focus .fact b {
+  font-weight: 600;
+  margin-right: .9em;
+  color: var(--clay);
+}
+.focus .qa a {
+  border-bottom: 1px solid var(--blue);
+  color: var(--clay);
+}
+.focus td:first-child { width: 20% }
+.focus td:nth-child(2) { width: 38% }
+@media print {
+  .topics, .focus .topics { display: none }
+  .focus figure, #gc-flow figure { margin: 3.5mm 0 }
+  .focus svg, #gc-flow svg { max-height: 82mm }
+  .focus .qa, #gc-flow .qa { margin: 3mm 0 }
+  .focus .qa div { padding-top: 2mm }
+  #gc-lock figure { margin: 2.5mm 0 }
+  #gc-lock svg { max-height: 62mm }
+  #gc-lock .qa { margin: 2mm 0 0 }
+  #gc-lock td, #gc-lock th { padding: 1.5mm 2.7mm }
+  #gc-guard td, #reconcile-files td { padding: 1.6mm 2.7mm }
+  .focus .qa div, .focus tr { break-inside: avoid }
+  .focus .qa h3 { font-size: 11.6pt }
+  .focus .qa p, #gc-flow .qa p, .focus th, .focus td {
+    font-size: 10.7pt;
+    line-height: 1.48;
+  }
+  .focus td, .focus th { padding: 2mm 2.7mm }
+  .focus .fact, .focus .caption {
+    font-size: 10.4pt;
+    line-height: 1.48;
+    margin-top: 3mm;
+  }
+  .focus .fact { padding: 2mm 3mm }
+}
+</style>
+</head>
+<body>
+<nav aria-label="评审目录"><div><b>MoonIndex-按窗口备份</b>
+<a href="#overview">整体架构</a>
+<a href="#routing">路由选择</a>
+<a href="#write-flow">写入流程</a>
+<a href="#read-flow">读取流程</a>
+<a href="#gc-report">定期上报</a>
+<a href="#gc-flow">GC 淘汰</a>
+<a href="#reconcile">文件对账</a>
+<a href="#memory">内存结构与占用</a>
+</div></nav>
+<main>
+<section id="overview">
+<header>
+<b><span>01</span>整体架构</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<h1>百亿个 key 的索引和数据分别放在哪里？</h1>
+<p class="lead">MoonIndex Server 在内存维护主备索引。Mooncake Client 拿到位置后，
+<strong>直接读写 DFS 桶文件。</strong></p>
+<figure class="scroll" tabindex="0" aria-label="整体架构示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 415"
+ role="img" aria-labelledby="overview-name overview-desc">
+<title id="overview-name">百亿个 key 的索引和数据分别放在哪里？</title>
+<desc id="overview-desc">推理引擎经 CakeBox 调用 Mooncake Client。
+Client 从 etcd 发现服务，按窗口选主备。Server C 兼任 GC Leader。</desc>
+<defs>
+<marker id="overview-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="48" y="10" width="198" height="68" rx="19" class="n"/>
+<text x="147" y="51" class="t">推理引擎</text>
+<rect x="346" y="10" width="203" height="68" rx="19" class="n"/>
+<text x="447" y="51" class="t">CakeBox</text>
+<rect x="644" y="10" width="310" height="68" rx="19" class="n"/>
+<text x="799" y="51" class="t">Mooncake Client</text>
+<path class="wire" d="M246 44H346" marker-end="url(#overview-tip)"/>
+<path class="wire" d="M549 44H644" marker-end="url(#overview-tip)"/>
+<rect x="238" y="184" width="645" height="218" rx="5" class="frame"/>
+<text x="408" y="222" class="sub">MoonIndex 集群  ·  最多 20 台</text>
+<path class="wire dash" d="M681 78V101Q681 111 671 111H112Q102 111 102
+121V250" marker-end="url(#overview-tip)"/>
+<path class="wire" d="M798 78V146Q798 156 788 156H284Q274 156 274 166V244"
+marker-end="url(#overview-tip)"/>
+<path class="wire" d="M560 156V244" marker-end="url(#overview-tip)"/>
+<path class="wire" d="M786 156V244" marker-end="url(#overview-tip)"/>
+<path class="wire" d="M920 78V102Q920 112 930 112H1007Q1017 112 1017
+122V250" marker-end="url(#overview-tip)"/>
+<rect x="24" y="159" width="157" height="36" rx="18" class="p"/>
+<text x="102" y="183" class="cap">发现服务</text>
+<rect x="466" y="138" width="181" height="36" rx="18" class="p"/>
+<text x="556" y="162" class="cap">按窗口选路</text>
+<rect x="942" y="159" width="151" height="36" rx="18" class="p"/>
+<text x="1017" y="183" class="cap">数据直读写</text>
+<rect x="259" y="244" width="178" height="82" rx="19" class="n"/>
+<text x="348" y="280" class="t">Server A</text>
+<text x="348" y="307" class="sub">Lane 0 / 1</text>
+<rect x="468" y="244" width="178" height="82" rx="19" class="n"/>
+<text x="557" y="280" class="t">Server B</text>
+<text x="557" y="307" class="sub">Lane 0 / 1</text>
+<rect x="694" y="244" width="178" height="82" rx="19" class="n"/>
+<text x="783" y="280" class="t">Server C</text>
+<text x="783" y="307" class="sub">Lane 0 / 1</text>
+<rect x="704" y="348" width="158" height="36" rx="18" class="p"/>
+<text x="783" y="372" class="cap">兼任 GC Leader</text>
+<path class="n" d="M5 266 v96 a97 16 0 0 0 194 0 v-96 a97 16 0 0 0 -194 0Z"/>
+<ellipse cx="102" cy="266" rx="97" ry="16" class="n"/>
+<text x="102" y="319" class="t">etcd × 3</text>
+<text x="102" y="345" class="sub">注册与选主</text>
+<path class="n" d="M922 266 v96 a95 16 0 0 0 190 0 v-96 a95 16 0 0 0 -190 0Z"/>
+<ellipse cx="1017" cy="266" rx="95" ry="16" class="n"/>
+<text x="1017" y="319" class="t">DFS / ParaStor</text>
+<text x="1017" y="345" class="sub">4 GiB / 桶</text>
+<path class="wire dash" d="M259 284H199" marker-end="url(#overview-tip)"/>
+<path class="wire dash" d="M872 284H922" marker-end="url(#overview-tip)"/>
+<text x="461" y="374" class="sub">读写线程隔离  ·  主备共用本机正反向索引</text>
+</svg>
+</figure>
+<div class="qa" style="--cols:2">
+<div><h3>主备各存一份数据吗？</h3>
+<p>只备份索引。主备指向同一桶的同一偏移，只有创建者能分配。</p></div>
+<div><h3>谁管理全局容量？</h3>
+<p>Server 通过 etcd 选出 GC Leader，负责选桶并调度文件回收。</p></div>
+</div>
+<p class="caption">目标规模为 500 个推理节点、4,000 个 Client。正常读 RPC 均值 ≤ 20 ms，
+Start 和 End 各 ≤ 100 ms。</p>
+</section>
+<section id="routing">
+<header>
+<b><span>02</span>路由选择</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<h2>请求从 K3 开始，为什么仍用 K1 选路？</h2>
+<p class="lead">推理引擎从 root 固定划窗。以每窗 8 个 key 为例，<strong>K3 ～ K8 属于第一窗，
+统一用 K1 选主备。</strong></p>
+<figure class="scroll" tabindex="0" aria-label="路由选择示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 296"
+ role="img" aria-labelledby="routing-name routing-desc">
+<title id="routing-name">请求从 K3 开始，为什么仍用 K1 选路？</title>
+<desc id="routing-desc">本次请求 K3 至 K19 分成三段，路由 key 分别为 K1、K9 和 K17。示例排名为 A/C、
+B/C 和 A/B。</desc>
+<defs>
+<marker id="routing-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<text x="61" y="56" class="sub">root</text>
+<path class="wire" d="M87 49H130" marker-end="url(#routing-tip)"/>
+<rect x="130" y="10" width="307" height="78" rx="19" class="n"/>
+<text x="283" y="44" class="t">窗口  K1 ～ K8</text>
+<text x="283" y="71" class="sub">本批 K3 ～ K8</text>
+<path class="wire" d="M283 88V198" marker-end="url(#routing-tip)"/>
+<rect x="204" y="123" width="159" height="36" rx="18" class="p"/>
+<text x="283" y="147" class="cap">WRH ( K1 )</text>
+<rect x="130" y="198" width="307" height="80" rx="19" class="n"/>
+<text x="283" y="233" class="t">主 A   /   备 C</text>
+<text x="283" y="260" class="sub">以 K1 为路由 key</text>
+<rect x="465" y="10" width="307" height="78" rx="19" class="n"/>
+<text x="618" y="44" class="t">窗口  K9 ～ K16</text>
+<text x="618" y="71" class="sub">本批 K9 ～ K16</text>
+<path class="wire" d="M618 88V198" marker-end="url(#routing-tip)"/>
+<rect x="539" y="123" width="159" height="36" rx="18" class="p"/>
+<text x="618" y="147" class="cap">WRH ( K9 )</text>
+<rect x="465" y="198" width="307" height="80" rx="19" class="n"/>
+<text x="618" y="233" class="t">主 B   /   备 C</text>
+<text x="618" y="260" class="sub">以 K9 为路由 key</text>
+<rect x="800" y="10" width="307" height="78" rx="19" class="n"/>
+<text x="953" y="44" class="t">窗口  K17 ～ K24</text>
+<text x="953" y="71" class="sub">本批 K17 ～ K19</text>
+<path class="wire" d="M953 88V198" marker-end="url(#routing-tip)"/>
+<rect x="874" y="123" width="159" height="36" rx="18" class="p"/>
+<text x="953" y="147" class="cap">WRH ( K17 )</text>
+<rect x="800" y="198" width="307" height="80" rx="19" class="n"/>
+<text x="953" y="233" class="t">主 A   /   备 B</text>
+<text x="953" y="260" class="sub">以 K17 为路由 key</text>
+</svg>
+</figure>
+<div class="qa" style="--cols:3">
+<div><h3>如何选主备？</h3>
+<p>Client 每 30 秒刷新 READY 列表。以窗口首 key 和 IP:Port 做 WRH 加权打分，最低为主，次低为备。</p></div>
+<div><h3>窗口首 key 缺失怎么办？</h3>
+<p>K1 可由引擎单独传入。拿不到时仅 K3 ～ K8 逐 key 选路，后两段保持原规则。</p></div>
+<div><h3>同地址重启排名会变吗？</h3>
+<p>成员和权重不变时排名不变。每次重启生成新 UUID，旧请求不能交给新进程。</p></div>
+</div>
+<p class="caption">加权 Rendezvous 哈希（WRH）只决定目标节点，查询始终使用完整对象 key。</p>
+</section>
+<section id="write-flow">
+<header>
+<b><span>03</span>写入流程</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<h2>17 个 key 落在两个主节点，要发几次 RPC？</h2>
+<p class="lead">K3 ～ K19 按主节点合批，每个阶段每台只发一次。<strong>两次 Start 分配位置，
+两次 End 提交结果。</strong>主节点发布后按窗口异步复制索引。</p>
+<figure class="scroll" tabindex="0" aria-label="写入流程示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 600"
+ role="img" aria-labelledby="write-flow-name write-flow-desc">
+<title id="write-flow-name">17 个 key 落在两个主节点，要发几次 RPC？</title>
+<desc id="write-flow-desc">窗口 1 和 3 合并为 9 项发给 A，窗口 2 的 8 项发给 B。
+Client 写 DFS 后回原进程提交。A 向 C、B 复制索引，B 向 C 复制。</desc>
+<defs>
+<marker id="write-flow-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="165" y="4" width="196" height="49" rx="13" class="n"/>
+<text x="263" y="35" class="t">Mooncake Client</text>
+<path d="M263 53V591" class="life"/>
+<rect x="427" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="503" y="35" class="t">Server A</text>
+<path d="M503 53V591" class="life"/>
+<rect x="623" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="699" y="35" class="t">Server B</text>
+<path d="M699 53V591" class="life"/>
+<rect x="799" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="875" y="35" class="t">Server C</text>
+<path d="M875 53V591" class="life"/>
+<rect x="964" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="1040" y="35" class="t">DFS</text>
+<path d="M1040 53V591" class="life"/>
+<rect x="8" y="93" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="117" class="cap">① 分配位置</text>
+<text x="91" y="153" class="sub">按主节点合批</text>
+<path class="wire" d="M263 90H503" marker-end="url(#write-flow-tip)"/>
+<text x="383" y="81" class="msg">Start · 窗口 1 + 3，9 项</text>
+<path class="wire" d="M263 127H699" marker-end="url(#write-flow-tip)"/>
+<text x="481" y="118" class="msg">Start · 窗口 2，共 8 项</text>
+<path class="wire dash" d="M503 164H263" marker-end="url(#write-flow-tip)"/>
+<text x="383" y="155" class="msg">返回 9 项副本位置</text>
+<path class="wire dash" d="M699 201H263" marker-end="url(#write-flow-tip)"/>
+<text x="481" y="192" class="msg">返回 8 项副本位置</text>
+<path class="rule" d="M7 216H1113"/>
+<rect x="8" y="244" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="268" class="cap">② 异步写入</text>
+<path class="wire" d="M263 252H1040" marker-end="url(#write-flow-tip)"/>
+<text x="651" y="243" class="msg">拷入 Buffer 并入队后，按桶和偏移合并写入</text>
+<path class="wire dash" d="M1040 289H263" marker-end="url(#write-flow-tip)"/>
+<text x="651" y="280" class="msg">写入完成，数据跨节点可见</text>
+<path class="rule" d="M7 303H1113"/>
+<rect x="8" y="352" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="376" class="cap">③ 发布索引</text>
+<text x="91" y="412" class="sub">回原分配进程</text>
+<path class="wire" d="M263 339H503" marker-end="url(#write-flow-tip)"/>
+<text x="383" y="330" class="msg">End · 提交 A 的 9 项</text>
+<path class="wire" d="M263 376H699" marker-end="url(#write-flow-tip)"/>
+<text x="481" y="367" class="msg">End · 提交 B 的 8 项</text>
+<path class="wire dash" d="M503 413H263" marker-end="url(#write-flow-tip)"/>
+<text x="383" y="404" class="msg">返回处理结果</text>
+<path class="wire dash" d="M699 450H263" marker-end="url(#write-flow-tip)"/>
+<text x="481" y="441" class="msg">返回处理结果</text>
+<path class="rule" d="M7 464H1113"/>
+<rect x="8" y="492" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="516" class="cap">④ 异步备份</text>
+<text x="91" y="552" class="sub">只传索引</text>
+<path class="wire" d="M503 500H875" marker-end="url(#write-flow-tip)"/>
+<text x="689" y="491" class="msg">窗口 1 · K3 ～ K8</text>
+<path class="wire" d="M503 537H699" marker-end="url(#write-flow-tip)"/>
+<text x="601" y="528" class="msg">窗口 3 · K17 ～ K19</text>
+<path class="wire" d="M699 574H875" marker-end="url(#write-flow-tip)"/>
+<text x="787" y="565" class="msg">窗口 2 · K9～K16</text>
+</svg>
+</figure>
+<div class="qa" style="--cols:2">
+<div><h3>引擎何时能复用源数据？</h3>
+<p>Client 拷入 Buffer 并入队后就返回已接收。各主节点的请求可以并发，本例两组均成功。</p></div>
+<div><h3>何时能命中？</h3>
+<p>原进程核对占位并发布后，主端可读，无需等备端。复制完成前主节点故障，近期写入可能丢命中。</p></div>
+</div>
+</section>
+<section id="read-flow">
+<header>
+<b><span>04</span>读取流程</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<h2>主节点故障、重启或扩容，Client 怎么读？</h2>
+<p class="lead">以窗口 1 的 K3 为例，A 为主、C 为备。<strong>只有新主在恢复窗口内提示空缺时，
+Client 才补查一次。</strong></p>
+<figure class="scroll" tabindex="0" aria-label="读取流程示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 707"
+ role="img" aria-labelledby="read-flow-name read-flow-desc">
+<title id="read-flow-name">主节点故障、重启或扩容，Client 怎么读？</title>
+<desc id="read-flow-desc">按四个独立场景看时序。正常查主，故障后用新请求查当前首选，新主缺失时按需查备恢复，新备不补历史。
+</desc>
+<defs>
+<marker id="read-flow-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="197" y="4" width="196" height="49" rx="13" class="n"/>
+<text x="295" y="35" class="t">Mooncake Client</text>
+<path d="M295 53V698" class="life"/>
+<rect x="467" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="543" y="35" class="t">Server A</text>
+<path d="M543 53V698" class="life"/>
+<rect x="731" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="807" y="35" class="t">Server C</text>
+<path d="M807 53V698" class="life"/>
+<rect x="954" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="1030" y="35" class="t">DFS</text>
+<path d="M1030 53V698" class="life"/>
+<rect x="8" y="88" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="112" class="cap">① 主节点正常</text>
+<text x="91" y="148" class="sub">直接查 A</text>
+<path class="wire" d="M295 89H543" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="80" class="msg">Get K3</text>
+<path class="wire dash" d="M543 123H295" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="114" class="msg">命中，返回原位置</text>
+<path class="wire" d="M295 157H1030" marker-end="url(#read-flow-tip)"/>
+<text x="662" y="148" class="msg">按位置直读 DFS</text>
+<path class="rule" d="M7 170H1113"/>
+<rect x="8" y="199" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="223" class="cap">② 主节点故障</text>
+<text x="91" y="259" class="sub">更新成员后</text>
+<path class="wire" d="M295 203H543" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="194" class="msg">Get 超时，本次请求失败</text>
+<path class="wire" d="M295 237H807" marker-end="url(#read-flow-tip)"/>
+<text x="551" y="228" class="msg">新请求 · C 升为首选，查询 K3</text>
+<path class="wire dash" d="M807 271H295" marker-end="url(#read-flow-tip)"/>
+<text x="551" y="262" class="msg">已复制则返回位置</text>
+<path class="wire" d="M295 305H1030" marker-end="url(#read-flow-tip)"/>
+<text x="662" y="296" class="msg">命中后按原位置直读 DFS</text>
+<path class="rule" d="M7 318H1113"/>
+<rect x="8" y="377" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="401" class="cap">③ 新主上线</text>
+<text x="91" y="437" class="sub">重启或扩容</text>
+<path class="wire" d="M295 351H543" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="342" class="msg">Get K3</text>
+<path class="wire dash" d="M543 385H295" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="376" class="msg">空缺，提示查备</text>
+<path class="wire" d="M295 419H807" marker-end="url(#read-flow-tip)"/>
+<text x="551" y="410" class="msg">按目标合批，补查 K3</text>
+<path class="wire dash" d="M807 453H295" marker-end="url(#read-flow-tip)"/>
+<text x="551" y="444" class="msg">返回原桶位置</text>
+<path class="wire" d="M295 487H1030" marker-end="url(#read-flow-tip)"/>
+<text x="662" y="478" class="msg">读文件，校验成功后交付</text>
+<path class="wire" d="M295 521H543" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="512" class="msg">异步回传原位置</text>
+<path class="wire" d="M543 555H807" marker-end="url(#read-flow-tip)"/>
+<text x="675" y="546" class="msg">向 C 核实原位置</text>
+<path class="wire dash" d="M807 589H543" marker-end="url(#read-flow-tip)"/>
+<text x="675" y="580" class="msg">仍匹配，A 只补空位</text>
+<path class="rule" d="M7 602H1113"/>
+<rect x="8" y="628" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="652" class="cap">④ 新备上线</text>
+<text x="91" y="688" class="sub">重启或扩容</text>
+<path class="wire" d="M295 637H543" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="628" class="msg">Get K3</text>
+<path class="wire dash" d="M543 671H295" marker-end="url(#read-flow-tip)"/>
+<text x="419" y="662" class="msg">主命中，按原位置读</text>
+<text x="872" y="648" class="msg">新备 C 只接收后续发布</text>
+<text x="872" y="678" class="msg">主命中不触发历史复制</text>
+</svg>
+</figure>
+<p class="caption">四种场景独立。RPC 失败不重试。恢复窗口从 READY 开始，未复制或仍未命中时由上层重算。
+Exist 补查只取布尔值，不能据此恢复索引。</p>
+</section>
+<section id="gc-report">
+<header>
+<b><span>05</span>定期上报</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<h2>多台 Server 引用同一桶，热度和容量怎么算？</h2>
+<p class="lead">各 Server 每 5 秒全量上报。Leader 按<strong>创建者 UUID 和桶号</strong>合并，
+同一桶只计一次，取最近的 Get 命中时间。</p>
+<figure class="scroll" tabindex="0" aria-label="定期上报示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 274"
+ role="img" aria-labelledby="gc-report-name gc-report-desc">
+<title id="gc-report-name">多台 Server 引用同一桶，热度和容量怎么算？</title>
+<desc id="gc-report-desc">A 的桶 9 同时被 C 引用。A 最近命中 10:01:32，C 为 10:03:10。
+Leader 汇总后只计一个桶，取 10:03:10。</desc>
+<defs>
+<marker id="gc-report-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="8" y="14" width="268" height="93" rx="19" class="n"/>
+<text x="142" y="55" class="t">Server A  ·  创建者</text>
+<text x="142" y="82" class="sub">A / 9   ·   10:01:32</text>
+<rect x="8" y="166" width="268" height="93" rx="19" class="n"/>
+<text x="142" y="207" class="t">Server C  ·  备索引</text>
+<text x="142" y="234" class="sub">A / 9   ·   10:03:10</text>
+<path class="wire" d="M276 60H596Q609 60 609 76"
+marker-end="url(#gc-report-tip)"/>
+<path class="wire" d="M276 212H596Q609 212 609 196"
+marker-end="url(#gc-report-tip)"/>
+<rect x="345" y="42" width="148" height="36" rx="18" class="p"/>
+<text x="419" y="66" class="cap">桶状态与热度</text>
+<rect x="343" y="194" width="153" height="36" rx="18" class="p"/>
+<text x="419" y="218" class="cap">原桶引用与热度</text>
+<rect x="478" y="76" width="262" height="120" rx="19" class="n"/>
+<text x="609" y="131" class="t">GC Leader</text>
+<text x="609" y="158" class="sub">按原桶合并</text>
+<path class="wire" d="M740 136H844" marker-end="url(#gc-report-tip)"/>
+<path class="n" d="M844 83 v106 a133 16 0 0 0 266 0 v-106 a133 16 0 0 0 -266
+0Z"/>
+<ellipse cx="977" cy="83" rx="133" ry="16" class="n"/>
+<text x="977" y="141" class="t">A / 9  ·  计 1 桶</text>
+<text x="977" y="167" class="sub">取较新值 10:03:10</text>
+</svg>
+</figure>
+<div class="qa" style="--cols:3">
+<div><h3>上报哪些桶？</h3>
+<p>上报主备引用和自管桶。创建者还要报告创建中、预建、激活、封存状态，空桶也要报。</p></div>
+<div><h3>热度怎么传？</h3>
+<p>桶 ID 用 Bitmap，每个置位对应一个 Unix 秒时间戳。仅 Get 命中计热。</p></div>
+<div><h3>一台不上报怎么办？</h3>
+<p>缺报或缺块沿用旧值。已知封存桶仍可按 LRU 淘汰，孤儿回收暂停。长期缺报触发驱逐检查。</p></div>
+</div>
+<p class="caption">Leader 通过 etcd 通知指定 UUID 退出。一次一台，恢复上报并冷却后再继续。多台集中异常时暂停，
+Leader 自身异常时让主。</p>
+</section>
+<section class="focus" id="gc-flow">
+<header>
+<b><span>06.1</span>GC 淘汰 · 选桶与回收</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="GC 淘汰小节">
+<a href="#gc-flow" aria-current="location">6.1 选桶与回收</a>
+<a href="#gc-lock">6.2 墓碑与并发</a>
+<a href="#gc-ack">6.3 逐桶确认</a>
+<a href="#gc-network">6.4 超时与重启</a>
+<a href="#gc-guard">6.5 自动驱逐</a>
+</div>
+<h2>超过高水位，要选哪些桶，谁来删文件？</h2>
+<p class="lead">GC Leader 每 30 秒评估一次。<strong>各 Server 先停止返回旧位置。
+逐桶确认并等足 30 秒后，Leader 才派 Worker 删文件。</strong></p>
+<figure class="scroll" tabindex="0" aria-label="选桶与回收示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 316"
+ role="img" aria-labelledby="gc-flow-name gc-flow-desc">
+<title id="gc-flow-name">超过高水位，要选哪些桶，谁来删文件？</title>
+<desc id="gc-flow-desc">激活和封存桶共 1080 个，先退役 30 个低利用率桶，高水位为 1000，
+再按 LRU 选 50 个。各目标满足条件后才开始 30 秒保护期。</desc>
+<defs>
+<marker id="gc-flow-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="6" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="128" y="44" class="t">1,080 个桶</text>
+<text x="128" y="71" class="sub">激活 + 封存，按原桶去重</text>
+<rect x="294" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="416" y="44" class="t">先退役 30 个</text>
+<text x="416" y="71" class="sub">全部合格低利用率桶</text>
+<path class="wire" d="M250 49H294" marker-end="url(#gc-flow-tip)"/>
+<rect x="582" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="704" y="44" class="t">剩余 1,050 个</text>
+<text x="704" y="71" class="sub">高水位 1,000 个</text>
+<path class="wire" d="M538 49H582" marker-end="url(#gc-flow-tip)"/>
+<rect x="870" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="992" y="44" class="t">再选 50 个</text>
+<text x="992" y="71" class="sub">取最久未访问的封存桶</text>
+<path class="wire" d="M826 49H870" marker-end="url(#gc-flow-tip)"/>
+<path class="wire" d="M992 89V133Q992 145 980 145H140Q128 145 128 157V207"
+marker-end="url(#gc-flow-tip)"/>
+<rect x="403" y="127" width="314" height="36" rx="18" class="p"/>
+<text x="560" y="151" class="cap">合计 80 个桶，按批并发通知各端</text>
+<rect x="6" y="207" width="244" height="89" rx="19" class="n"/>
+<text x="128" y="246" class="t">Leader 发 RPC</text>
+<text x="128" y="273" class="sub">固定目标进程和注册租约</text>
+<rect x="294" y="207" width="244" height="89" rx="19" class="n"/>
+<text x="416" y="246" class="t">各端写墓碑</text>
+<text x="416" y="273" class="sub">停止发放，安排异步清表</text>
+<path class="wire" d="M250 251H294" marker-end="url(#gc-flow-tip)"/>
+<rect x="582" y="207" width="244" height="89" rx="19" class="n"/>
+<text x="704" y="246" class="t">逐桶等齐条件</text>
+<text x="704" y="273" class="sub">每个目标回复 OK 或失租</text>
+<path class="wire" d="M538 251H582" marker-end="url(#gc-flow-tip)"/>
+<rect x="870" y="207" width="244" height="89" rx="19" class="n"/>
+<text x="992" y="246" class="t">再等 30 秒</text>
+<text x="992" y="273" class="sub">复核任期和桶身份后删除</text>
+<path class="wire" d="M826 251H870" marker-end="url(#gc-flow-tip)"/>
+</svg>
+</figure>
+<div class="qa" style="--cols:3">
+<div><h3>哪些桶绝不能选？</h3>
+<p>只从封存满 33 秒的 SEALED 桶中选择。创建中、预建、激活以及状态不明的桶不选。低利用率判定规则待定。</p></div>
+<div><h3>低于水位也会淘汰吗？</h3>
+<p>会先淘汰所有合格低利用率桶，再按超出水位的差额选冷桶。预建和待删桶不计水位。候选不足则告警，下轮重算。</p></div>
+<div><h3>等确认会占用清理线程吗？</h3>
+<p>计时与重试不占 Worker 名额。单台默认并行清理 4 个桶。待删文件仍占空间，积压导致容量紧张时限制回填。</p></div>
+</div>
+<p class="fact"><b>同一个桶怎么算？</b>A / 9 表示进程 A 的 UUID 和桶号 9。即使 B 也有备索引，容量只计一次。</p>
+<p class="caption">创建者宕机时，备索引不能证明桶已封存。确认旧进程无法再分配后，原激活桶按封存处理，重新等满 33 秒。</p>
+</section>
+<section class="focus" id="gc-lock">
+<header>
+<b><span>06.2</span>GC 淘汰 · 墓碑与并发</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="GC 淘汰小节">
+<a href="#gc-flow">6.1 选桶与回收</a>
+<a href="#gc-lock" aria-current="location">6.2 墓碑与并发</a>
+<a href="#gc-ack">6.3 逐桶确认</a>
+<a href="#gc-network">6.4 超时与重启</a>
+<a href="#gc-guard">6.5 自动驱逐</a>
+</div>
+<h2>退役时，如何拦住在途的复制和恢复？</h2>
+<p class="lead">退役、复制和恢复共用 <strong>bucket_map 的同一把分片锁</strong>。
+检查墓碑和安装记录必须在同一次加锁内完成。</p>
+<figure class="scroll" tabindex="0" aria-label="墓碑与并发示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 287"
+ role="img" aria-labelledby="gc-lock-name gc-lock-desc">
+<title id="gc-lock-name">退役时，如何拦住在途的复制和恢复？</title>
+<desc id="gc-lock-desc">先写墓碑时，复制或恢复被拒绝。复制先完成时，墓碑使索引立即失效，再由 Worker 异步摘除。</desc>
+<defs>
+<marker id="gc-lock-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<text x="365" y="27" class="sub">第一次持锁</text>
+<text x="661" y="27" class="sub">第二次持锁</text>
+<text x="963" y="27" class="sub">最终结果</text>
+<rect x="14" y="75" width="173" height="36" rx="18" class="p"/>
+<text x="100" y="99" class="cap">GC 先拿锁</text>
+<rect x="230" y="48" width="267" height="90" rx="19" class="n"/>
+<text x="363" y="88" class="t">写 TOMBSTONE</text>
+<text x="363" y="115" class="sub">本机无记录也建墓碑</text>
+<rect x="541" y="48" width="267" height="90" rx="19" class="n"/>
+<text x="674" y="88" class="t">复制或恢复查桶</text>
+<text x="674" y="115" class="sub">看到墓碑，跳过安装</text>
+<path class="wire" d="M497 93H541" marker-end="url(#gc-lock-tip)"/>
+<rect x="852" y="48" width="267" height="90" rx="19" class="n"/>
+<text x="985" y="88" class="t">不再返回旧位置</text>
+<text x="985" y="115" class="sub">Get / Exist 未命中</text>
+<path class="wire" d="M808 93H852" marker-end="url(#gc-lock-tip)"/>
+<rect x="14" y="205" width="173" height="36" rx="18" class="p"/>
+<text x="100" y="229" class="cap">复制先拿锁</text>
+<rect x="230" y="178" width="267" height="90" rx="19" class="n"/>
+<text x="363" y="218" class="t">检查并安装索引</text>
+<text x="363" y="245" class="sub">锁内完成正反向关联</text>
+<rect x="541" y="178" width="267" height="90" rx="19" class="n"/>
+<text x="674" y="218" class="t">GC 写墓碑</text>
+<text x="674" y="245" class="sub">关闭 A / 9 的访问入口</text>
+<path class="wire" d="M497 223H541" marker-end="url(#gc-lock-tip)"/>
+<rect x="852" y="178" width="267" height="90" rx="19" class="n"/>
+<text x="985" y="218" class="t">后台清旧索引</text>
+<text x="985" y="245" class="sub">同名新位置保留</text>
+<path class="wire" d="M808 223H852" marker-end="url(#gc-lock-tip)"/>
+<path class="rule" d="M7 157H1113"/>
+</svg>
+</figure>
+<div class="scroll" tabindex="0">
+<table><thead><tr>
+<th scope="col">Server 收到退役 RPC</th>
+<th scope="col">本地如何处理？</th>
+<th scope="col">能否返回该桶的 OK？</th>
+</tr></thead><tbody>
+<tr>
+<td>正常退役</td>
+<td>核对任期、目标 UUID 和桶身份。写墓碑，停止发放旧位置并排空已进入的操作。</td>
+<td>后台任务入队或确认已在处理后回复 OK。无需等全部 key 清完。End 不能再发布旧占位。</td>
+</tr>
+<tr>
+<td>队列满或响应丢失</td>
+<td>入队失败保留墓碑。重复请求复核当前状态，缺任务就补排，已有任务不重复入队。</td>
+<td>入队失败不能 OK。若仅响应丢失，复核通过即可再次回复。</td>
+</tr>
+<tr>
+<td>桶仍在创建或分配</td>
+<td>发现创建中、PRECREATED 或 ACTIVE 状态冲突，保留桶、告警、复核候选。</td>
+<td>拒绝该项，暂停该桶删除。不能用驱逐绕过分配状态检查。</td>
+</tr>
+</tbody></table>
+</div>
+<div class="qa" style="--cols:2">
+<div><h3>重写的 key 会被误删吗？</h3>
+<p>清理 A / 9 时，若 K3 已指向 B / 4，就保留新记录。只删仍指向旧位置的正向记录。</p></div>
+<div><h3>墓碑一直保留吗？</h3>
+<p>到期且清表完成就释放，重启也会丢失。极晚的复制或恢复带回旧索引，
+靠 Get 反馈或<a href="#reconcile-files">对账</a>清理。</p></div>
+</div>
+</section>
+<section class="focus" id="gc-ack">
+<header>
+<b><span>06.3</span>GC 淘汰 · 逐桶确认</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="GC 淘汰小节">
+<a href="#gc-flow">6.1 选桶与回收</a>
+<a href="#gc-lock">6.2 墓碑与并发</a>
+<a href="#gc-ack" aria-current="location">6.3 逐桶确认</a>
+<a href="#gc-network">6.4 超时与重启</a>
+<a href="#gc-guard">6.5 自动驱逐</a>
+</div>
+<h2>同一批两个桶，一个没收到回复，另一个也要等吗？</h2>
+<p class="lead">不必。<strong>ACK 就是退役 RPC 逐桶返回的 OK。</strong>对同一个桶，
+每个目标都已确认或原租约已失效，才开始计时。</p>
+<figure class="scroll" tabindex="0" aria-label="逐桶确认示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 319"
+ role="img" aria-labelledby="gc-ack-name gc-ack-desc">
+<title id="gc-ack-name">同一批两个桶，一个没收到回复，另一个也要等吗？</title>
+<desc id="gc-ack-desc">C 向 A、B 并发发送两个桶，C 也在本机执行。B 仅对桶 9 返回成功，Leader 只重发桶 10，
+后者在第 7 秒获得最后确认。</desc>
+<defs>
+<marker id="gc-ack-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="159" y="4" width="196" height="49" rx="13" class="n"/>
+<text x="257" y="35" class="t">C · GC Leader</text>
+<path d="M257 53V313" class="life"/>
+<rect x="552" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="628" y="35" class="t">Server A</text>
+<path d="M628 53V313" class="life"/>
+<rect x="894" y="4" width="152" height="49" rx="13" class="n"/>
+<text x="970" y="35" class="t">Server B</text>
+<path d="M970 53V313" class="life"/>
+<rect x="8" y="75" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="99" class="cap">第 0 秒</text>
+<text x="91" y="135" class="sub">固定目标集合</text>
+<path class="wire" d="M257 88H628" marker-end="url(#gc-ack-tip)"/>
+<text x="442" y="79" class="msg">退役 A / 9、A / 10</text>
+<path class="wire" d="M257 123H970" marker-end="url(#gc-ack-tip)"/>
+<text x="613" y="114" class="msg">同批并发调用，本机 C 也执行</text>
+<path class="wire dash" d="M628 162H257" marker-end="url(#gc-ack-tip)"/>
+<text x="442" y="153" class="msg">两个桶均返回 OK</text>
+<path class="wire dash" d="M970 200H257" marker-end="url(#gc-ack-tip)"/>
+<text x="613" y="191" class="msg">仅 A / 9 成功，A / 10 未确认</text>
+<rect x="8" y="231" width="166" height="36" rx="18" class="p"/>
+<text x="91" y="255" class="cap">第 5 秒</text>
+<text x="91" y="291" class="sub">第 7 秒收到 OK</text>
+<path class="wire" d="M257 253H970" marker-end="url(#gc-ack-tip)"/>
+<text x="613" y="244" class="msg">核实 B 的原租约有效，只重发 A / 10</text>
+<path class="wire dash" d="M970 296H257" marker-end="url(#gc-ack-tip)"/>
+<text x="613" y="287" class="msg">A / 10 返回 OK</text>
+</svg>
+</figure>
+<div class="scroll" tabindex="0">
+<table><thead><tr>
+<th scope="col">按桶独立计算</th>
+<th scope="col">首次广播目标 A、B、C 的结果</th>
+<th scope="col">最早何时可以删除？</th>
+</tr></thead><tbody>
+<tr>
+<td>A / 9</td>
+<td>假设第 1 秒三个目标都已确认。</td>
+<td>第 31 秒。无需等待 A / 10。</td>
+</tr>
+<tr>
+<td>A / 10</td>
+<td>第 7 秒收到 B 的最后一份成功结果。</td>
+<td>第 37 秒。重复 OK 不重置计时。</td>
+</tr>
+</tbody></table>
+</div>
+<div class="qa" style="--cols:3">
+<div><h3>哪些进程必须收到通知？</h3>
+<p>按注册信息固定首发时可能持有索引的进程，含本机及排空中的实例。缺报也要通知。尚不能服务的 STARTING 实例不参与。</p></div>
+<div><h3>迟到回复能算数吗？</h3>
+<p>仍在等该桶时，任期、任务 ID、应答 UUID 和原桶身份全部匹配才计入。响应缺项或无法对应时继续等待。</p></div>
+<div><h3>等满 30 秒就一定能删吗？</h3>
+<p>Worker 还要复核任期、原文件和删除资格。Client 从首次请求前计 25 秒。保护期无法保证在途 I/O 都已结束。</p></div>
+</div>
+</section>
+<section class="focus" id="gc-network">
+<header>
+<b><span>06.4</span>GC 淘汰 · 超时与重启</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="GC 淘汰小节">
+<a href="#gc-flow">6.1 选桶与回收</a>
+<a href="#gc-lock">6.2 墓碑与并发</a>
+<a href="#gc-ack">6.3 逐桶确认</a>
+<a href="#gc-network" aria-current="location">6.4 超时与重启</a>
+<a href="#gc-guard">6.5 自动驱逐</a>
+</div>
+<h2>B 断网、宕机或同址重启，Leader 还要等多久？</h2>
+<p class="lead">退役 RPC 超时就查 etcd 的<strong>原 UUID 和原租约</strong>。例中单次超时 5 秒，
+首发时注册租期 15 秒，重发与续租均不重新计时。</p>
+<figure class="scroll" tabindex="0" aria-label="超时与重启示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 276"
+ role="img" aria-labelledby="gc-network-name gc-network-desc">
+<title id="gc-network-name">B 断网、宕机或同址重启，Leader 还要等多久？</title>
+<desc id="gc-network-desc">单次超时 5 秒、租期 15 秒。第 5 和 10 秒核实有效后重发。第 15 秒检查驱逐。
+第 18 秒确认最后一个目标失租，最早第 48 秒可删。</desc>
+<defs>
+<marker id="gc-network-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<text x="85" y="36" class="t">0 秒</text>
+<text x="285" y="36" class="t">5 秒</text>
+<text x="485" y="36" class="t">10 秒</text>
+<text x="685" y="36" class="t">15 秒</text>
+<text x="887" y="36" class="t">18 秒</text>
+<path class="wire" d="M85 62H890"/>
+<circle cx="85" cy="62" r="5" fill="#bc5c37"/>
+<text x="85" y="102">首次发送</text>
+<text x="85" y="132" class="sub">记录 B 的租约</text>
+<circle cx="285" cy="62" r="5" fill="#bc5c37"/>
+<text x="285" y="102">第 1 次重发</text>
+<text x="285" y="132" class="sub">查到租约有效</text>
+<circle cx="485" cy="62" r="5" fill="#bc5c37"/>
+<text x="485" y="102">第 2 次重发</text>
+<text x="485" y="132" class="sub">租约仍有效</text>
+<circle cx="685" cy="62" r="5" fill="#bc5c37"/>
+<text x="685" y="102">检查驱逐</text>
+<text x="685" y="132" class="sub">累计满一个租期</text>
+<circle cx="887" cy="62" r="5" fill="#bc5c37"/>
+<text x="887" y="102">确认 B 失租</text>
+<text x="887" y="132" class="sub">最后一个目标</text>
+<path class="wire" d="M887 62H1031Q1044 62 1044 75V177"
+marker-end="url(#gc-network-tip)"/>
+<rect x="981" y="100" width="127" height="36" rx="18" class="p"/>
+<text x="1044" y="124" class="cap">再等 30 秒</text>
+<rect x="903" y="177" width="210" height="82" rx="19" class="n"/>
+<text x="1008" y="213" class="t">第 48 秒</text>
+<text x="1008" y="240" class="sub">最早可复核删除</text>
+<rect x="9" y="180" width="853" height="77" rx="12" class="frame"/>
+<text x="436" y="211" class="sub">如果 B 在第 7 秒恢复并返回匹配的 OK</text>
+<text x="436" y="242" class="t">其他目标都已确认，最早第 37 秒可复核删除</text>
+</svg>
+</figure>
+<div class="scroll" tabindex="0">
+<table><thead><tr>
+<th scope="col">故障</th>
+<th scope="col">Leader 如何判断？</th>
+<th scope="col">结果</th>
+</tr></thead><tbody>
+<tr>
+<td>仅 RPC 链路中断</td>
+<td>B 正常续租，甚至还能上报热度。只重发缺结果的桶，独立于 30 秒选桶周期。</td>
+<td>满一个注册租期仍缺确认，检查驱逐。正常上报不能替代退役响应。</td>
+</tr>
+<tr>
+<td>B 宕机或换了 UUID</td>
+<td>查询原 Lease ID。仅凭地址变化或本地成员列表中消失，不能判定原租约失效。</td>
+<td>确认原租约失效后解除旧 B 的等待。新进程不代答、不补发、不重置计时。</td>
+</tr>
+<tr>
+<td>etcd 暂不可达</td>
+<td>无法区分宕机和网络分区。保留文件，退避复查。</td>
+<td>超时不能算作确认，也不能据此驱逐。失去选主资格时立即停止调度和删除。</td>
+</tr>
+</tbody></table>
+</div>
+<p class="fact"><b>第 15 秒能开始倒计时吗？</b>如果 B 仍在续租且没有回复，就继续保留文件。
+假设第 18 秒才查实原租约失效，30 秒从第 18 秒算起。</p>
+</section>
+<section class="focus" id="gc-guard">
+<header>
+<b><span>06.5</span>GC 淘汰 · 自动驱逐</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="GC 淘汰小节">
+<a href="#gc-flow">6.1 选桶与回收</a>
+<a href="#gc-lock">6.2 墓碑与并发</a>
+<a href="#gc-ack">6.3 逐桶确认</a>
+<a href="#gc-network">6.4 超时与重启</a>
+<a href="#gc-guard" aria-current="location">6.5 自动驱逐</a>
+</div>
+<h2>多个 Server 同时失联，如何避免误驱逐整个集群？</h2>
+<p class="lead">长期缺报和退役超时共用驱逐保护。<strong>先排查 Leader 自身及公共链路，再决定是否让一个进程退出。
+</strong></p>
+<figure class="scroll" tabindex="0" aria-label="自动驱逐示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 302"
+ role="img" aria-labelledby="gc-guard-name gc-guard-desc">
+<title id="gc-guard-name">多个 Server 同时失联，如何避免误驱逐整个集群？</title>
+<desc id="gc-guard-desc">两个入口共用保护检查。多台集中异常时暂停，Leader 自身异常时让主。
+通过保护后才经 etcd 下发退出指令。</desc>
+<defs>
+<marker id="gc-guard-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="21" y="10" width="352" height="73" rx="19" class="n"/>
+<text x="197" y="41" class="t">持续缺少完整清单</text>
+<text x="197" y="68" class="sub">报告超时阈值待压测</text>
+<rect x="747" y="10" width="352" height="73" rx="19" class="n"/>
+<text x="923" y="41" class="t">缺少退役成功响应</text>
+<text x="923" y="68" class="sub">满一个租期且原租约有效</text>
+<path class="wire" d="M197 83V116Q197 127 208 127H391"
+marker-end="url(#gc-guard-tip)"/>
+<path class="wire" d="M923 83V116Q923 127 912 127H729"
+marker-end="url(#gc-guard-tip)"/>
+<rect x="391" y="92" width="338" height="70" rx="19" class="n"/>
+<text x="560" y="122" class="t">复核触发原因</text>
+<text x="560" y="149" class="sub">任期、目标 UUID、异常范围</text>
+<path class="wire" d="M560 162V188H180V214" marker-end="url(#gc-guard-tip)"/>
+<path class="wire" d="M560 188V214" marker-end="url(#gc-guard-tip)"/>
+<path class="wire" d="M560 188H940V214" marker-end="url(#gc-guard-tip)"/>
+<rect x="8" y="214" width="344" height="78" rx="19" class="n"/>
+<text x="180" y="248" class="t">多台集中异常</text>
+<text x="180" y="275" class="sub">暂停驱逐，检查公共链路</text>
+<rect x="388" y="214" width="344" height="78" rx="19" class="n"/>
+<text x="560" y="248" class="t">Leader 自身异常</text>
+<text x="560" y="275" class="sub">停止调度，主动让主</text>
+<rect x="768" y="214" width="344" height="78" rx="19" class="n"/>
+<text x="940" y="248" class="t">保护条件允许</text>
+<text x="940" y="275" class="sub">仅向一个 UUID 发退出指令</text>
+</svg>
+</figure>
+<div class="scroll" tabindex="0">
+<table><thead><tr>
+<th scope="col">步骤</th>
+<th scope="col">谁执行什么操作？</th>
+<th scope="col">防止什么误判？</th>
+</tr></thead><tbody>
+<tr>
+<td>① 发令前再检查</td>
+<td>Leader 通过 etcd 条件写核对任期、注册 UUID 和驱逐状态。同一进程有多个超时桶，只发一次退出指令。</td>
+<td>补报不能替代退役 OK。发令前所有触发原因均已解除时，取消驱逐。冷却期内不追加驱逐。</td>
+</tr>
+<tr>
+<td>② 目标停服</td>
+<td>Server 监听本代退出指令，续租时再次检查。停接新请求、停发位置、停止建桶和分配，排空后注销退出。</td>
+<td>下发指令不等于已退出。Leader 仍等有效 OK 或原租约确认失效。新 UUID 忽略旧指令。</td>
+</tr>
+<tr>
+<td>③ 恢复后再评估</td>
+<td>同址新进程恢复完整上报，冷却结束后再评估下一台。新主先读驱逐状态并观察。</td>
+<td>未恢复就告警并暂停。缺报阈值、异常比例、观察和冷却时长待压测。</td>
+</tr>
+</tbody></table>
+</div>
+<p class="fact"><b>如果 B 自己连不上 etcd？</b>以 15 秒租期、3 秒安全余量为例。若最后成功的续租在第 0 秒发起，
+B 在第 12 秒停服，Leader 仍要独立核实。</p>
+</section>
+<section class="focus" id="reconcile">
+<header>
+<b><span>07.1</span>文件对账 · 清单缺报</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="文件对账小节">
+<a href="#reconcile" aria-current="location">7.1 清单缺报</a>
+<a href="#reconcile-files">7.2 文件与索引差异</a>
+<a href="#gc-handover">7.3 Leader 切主</a>
+</div>
+<h2>创建者 A 已离线，为什么还不能删 A / 9？</h2>
+<p class="lead">A 离线后，B 仍可能持有备索引。<strong>未收到 B 的完整清单，与 B 明确上报空清单，含义不同。
+</strong></p>
+<figure class="scroll" tabindex="0" aria-label="清单缺报示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 311"
+ role="img" aria-labelledby="reconcile-name reconcile-desc">
+<title id="reconcile-name">创建者 A 已离线，为什么还不能删 A / 9？</title>
+<desc id="reconcile-desc">A 离线，DFS 上仍有 A / 9。若 B 漏报，暂停孤儿回收。B 恢复后仍引用则保留，
+全群无引用才检查创建者停写。</desc>
+<defs>
+<marker id="reconcile-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="12" y="12" width="289" height="84" rx="19" class="n"/>
+<text x="156" y="49" class="t">DFS 发现 A / 9</text>
+<text x="156" y="76" class="sub">A 已离线，文件仍在</text>
+<rect x="421" y="12" width="295" height="84" rx="19" class="n"/>
+<text x="568" y="49" class="t">检查扫描后的报告</text>
+<text x="568" y="76" class="sub">B 的清单缺了一个分块</text>
+<path class="wire" d="M301 54H421" marker-end="url(#reconcile-tip)"/>
+<path class="wire" d="M716 54H821" marker-end="url(#reconcile-tip)"/>
+<rect x="821" y="12" width="286" height="84" rx="19" class="n"/>
+<text x="964" y="49" class="t">保留 A / 9</text>
+<text x="964" y="76" class="sub">暂缓孤儿回收</text>
+<path class="wire" d="M964 96V139Q964 150 953 150H181Q170 150 170 161V205"
+marker-end="url(#reconcile-tip)"/>
+<path class="wire" d="M560 150V205" marker-end="url(#reconcile-tip)"/>
+<path class="wire" d="M940 150V205" marker-end="url(#reconcile-tip)"/>
+<rect x="399" y="132" width="323" height="36" rx="18" class="p"/>
+<text x="560" y="156" class="cap">B 恢复上报或成员变化后重查</text>
+<rect x="8" y="205" width="344" height="78" rx="19" class="n"/>
+<text x="180" y="239" class="t">B 仍引用 A / 9</text>
+<text x="180" y="266" class="sub">保留文件，可继续提供命中</text>
+<rect x="388" y="205" width="344" height="78" rx="19" class="n"/>
+<text x="560" y="239" class="t">全体在线实例均无引用</text>
+<text x="560" y="266" class="sub">转入创建者停写检查</text>
+<rect x="768" y="205" width="344" height="78" rx="19" class="n"/>
+<text x="940" y="239" class="t">仍缺报告或成员再变化</text>
+<text x="940" y="266" class="sub">继续保留，重新收集清单</text>
+</svg>
+</figure>
+<div class="qa" style="--cols:3">
+<div><h3>怎样才算报全？</h3>
+<p>扫描完成后取新一轮报告。按任期、进程 UUID、轮次和块数验收。空清单也要明确上报。缺块、旧轮次和旧进程的报告都不能证明零引用。</p></div>
+<div><h3>B 一直不报怎么办？</h3>
+<p>沿用上次热度，暂停孤儿回收。长期缺报按<a href="#gc-guard">第 6.5 节</a>检查驱逐。B 重启后按新 UUID 重收清单，
+旧报告不能代替。</p></div>
+<div><h3>正常淘汰也要停吗？</h3>
+<p>已知合格的封存桶仍可按 LRU 淘汰，但必须逐桶确认。Leader 复核文件缺失后也可清残留索引，无需等 B 补报。</p></div>
+</div>
+<p class="fact"><b>网络只断在上报链路呢？</b>即使 B 还能续租，也能正常回应退役 RPC，缺清单时依然不能推断 B 没有索引。</p>
+<p class="caption">对账按独立周期限速扫描 DFS 单层目录，热度缺报不额外触发扫描。成员变化后重新核对清单。
+退役 RPC 首发后才固定目标。</p>
+</section>
+<section class="focus" id="reconcile-files">
+<header>
+<b><span>07.2</span>文件对账 · 文件与索引差异</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="文件对账小节">
+<a href="#reconcile">7.1 清单缺报</a>
+<a href="#reconcile-files" aria-current="location">7.2 文件与索引差异</a>
+<a href="#gc-handover">7.3 Leader 切主</a>
+</div>
+<h2>文件与索引对不上，清哪一边？</h2>
+<p class="lead">对账独立定期执行，按创建者 UUID 与桶号比较。<strong>文件无引用，先核对创建者。索引无文件，先复核文件缺失。
+</strong></p>
+<figure class="scroll" tabindex="0" aria-label="文件与索引差异示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 279"
+ role="img" aria-labelledby="reconcile-files-name reconcile-files-desc">
+<title id="reconcile-files-name">文件与索引对不上，清哪一边？</title>
+<desc id="reconcile-files-desc">只有文件时，检查引用、桶池及创建者停写条件，再发退役 RPC。只有索引时，
+经 Get 反馈或扫描发现文件缺失，只清理旧位置。</desc>
+<defs>
+<marker id="reconcile-files-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="17" y="42" width="161" height="36" rx="18" class="p"/>
+<text x="97" y="66" class="cap">只有文件</text>
+<rect x="209" y="15" width="266" height="91" rx="19" class="n"/>
+<text x="342" y="55" class="t">全群无引用</text>
+<text x="342" y="82" class="sub">扫描后清单完整</text>
+<rect x="527" y="15" width="266" height="91" rx="19" class="n"/>
+<text x="660" y="55" class="t">核对分配权</text>
+<text x="660" y="82" class="sub">查桶池或确认已停写</text>
+<path class="wire" d="M475 60H527" marker-end="url(#reconcile-files-tip)"/>
+<rect x="845" y="15" width="266" height="91" rx="19" class="n"/>
+<text x="978" y="55" class="t">新建退役任务</text>
+<text x="978" y="82" class="sub">广播、确认、等 30 秒</text>
+<path class="wire" d="M793 60H845" marker-end="url(#reconcile-files-tip)"/>
+<rect x="17" y="189" width="161" height="36" rx="18" class="p"/>
+<text x="97" y="213" class="cap">只有索引</text>
+<rect x="209" y="162" width="266" height="91" rx="19" class="n"/>
+<text x="342" y="202" class="t">发现旧位置</text>
+<text x="342" y="229" class="sub">Get 反馈或独立对账</text>
+<rect x="527" y="162" width="266" height="91" rx="19" class="n"/>
+<text x="660" y="202" class="t">Leader 复核</text>
+<text x="660" y="229" class="sub">确认原文件确实缺失</text>
+<path class="wire" d="M475 207H527" marker-end="url(#reconcile-files-tip)"/>
+<rect x="845" y="162" width="266" height="91" rx="19" class="n"/>
+<text x="978" y="202" class="t">只清旧索引</text>
+<text x="978" y="229" class="sub">不调度物理删除</text>
+<path class="wire" d="M793 207H845" marker-end="url(#reconcile-files-tip)"/>
+<path class="rule" d="M7 133H1113"/>
+</svg>
+</figure>
+<div class="scroll" tabindex="0">
+<table><thead><tr>
+<th scope="col">具体场景</th>
+<th scope="col">还要核实什么？</th>
+<th scope="col">处理决定</th>
+</tr></thead><tbody>
+<tr>
+<td>A 的完整清单无桶 9</td>
+<td>向 A 批量核对自管桶池和索引。新建文件可能早于本轮报告。</td>
+<td>创建中、预建和激活桶都保留。A 无响应也保留。确认已不管理且全群无引用，才发退役 RPC。</td>
+</tr>
+<tr>
+<td>A 宕机后同址重启</td>
+<td>新 A 使用新 UUID。原租约失效可解除 RPC 等待，但判定孤儿还要确认旧进程无法再分配。</td>
+<td>核实旧进程已停分配并退出。无法证明停写时保留文件。删前发现新引用则重新评估。</td>
+</tr>
+<tr>
+<td>旧位置又被安装</td>
+<td>本地墓碑已过期，或新进程未收到旧广播。Exist 可能命中，Get 读文件时才发现缺失。</td>
+<td>Client 反馈原 UUID 和桶号并回退重算。Leader 复核后广播清理。没有后续 Get 的记录靠对账发现。</td>
+</tr>
+<tr>
+<td>文件和引用都在</td>
+<td>至少一个主索引或备索引仍指向该文件。</td>
+<td>保留文件，交给正常容量策略处理。不能按旧 UUID 整批删除。</td>
+</tr>
+</tbody></table>
+</div>
+<p class="caption">创建者先登记桶再创建文件。对账周期和本地墓碑保留时长可配置，具体取值待定。</p>
+</section>
+<section class="focus" id="gc-handover">
+<header>
+<b><span>07.3</span>文件对账 · Leader 切主</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<div class="topics" role="navigation" aria-label="文件对账小节">
+<a href="#reconcile">7.1 清单缺报</a>
+<a href="#reconcile-files">7.2 文件与索引差异</a>
+<a href="#gc-handover" aria-current="location">7.3 Leader 切主</a>
+</div>
+<h2>保护期内 Leader 宕机，新主从哪一步接着做？</h2>
+<p class="lead">GC 任务和确认进度只在旧主内存里。<strong>新主重新判断文件是否应删，不能沿用旧主的确认或剩余秒数。
+</strong></p>
+<figure class="scroll" tabindex="0" aria-label="Leader 切主示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 286"
+ role="img" aria-labelledby="gc-handover-name gc-handover-desc">
+<title id="gc-handover-name">保护期内 Leader 宕机，新主从哪一步接着做？</title>
+<desc id="gc-handover-desc">旧主第 7 秒集齐确认，第 20 秒宕机。若新主经对账判定为孤儿，第 50 秒集齐新确认，
+最早第 80 秒复核删除。</desc>
+<defs>
+<marker id="gc-handover-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="6" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="128" y="44" class="t">第 7 秒</text>
+<text x="128" y="71" class="sub">旧任务收齐确认</text>
+<rect x="294" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="416" y="44" class="t">第 20 秒</text>
+<text x="416" y="71" class="sub">旧主故障，原计时失效</text>
+<path class="wire" d="M250 49H294" marker-end="url(#gc-handover-tip)"/>
+<rect x="582" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="704" y="44" class="t">第 50 秒</text>
+<text x="704" y="71" class="sub">假设新任务收齐确认</text>
+<path class="wire" d="M538 49H582" marker-end="url(#gc-handover-tip)"/>
+<rect x="870" y="9" width="244" height="80" rx="19" class="n"/>
+<text x="992" y="44" class="t">最早第 80 秒</text>
+<text x="992" y="71" class="sub">新主复核后再删文件</text>
+<path class="wire" d="M826 49H870" marker-end="url(#gc-handover-tip)"/>
+<path class="wire" d="M416 89V127" marker-end="url(#gc-handover-tip)"/>
+<path class="wire" d="M702 127V89" marker-end="url(#gc-handover-tip)"/>
+<rect x="144" y="127" width="832" height="146" rx="14" class="frame"/>
+<text x="560" y="162" class="t">新任期内重新判定 A / 9</text>
+<rect x="173" y="201" width="205" height="36" rx="18" class="p"/>
+<text x="275" y="225" class="cap">扫描 DFS 目录</text>
+<rect x="451" y="201" width="215" height="36" rx="18" class="p"/>
+<text x="558" y="225" class="cap">取新清单并复核</text>
+<rect x="739" y="201" width="205" height="36" rx="18" class="p"/>
+<text x="841" y="225" class="cap">重新广播退役</text>
+<path class="wire" d="M378 219H450" marker-end="url(#gc-handover-tip)"/>
+<path class="wire" d="M666 219H739" marker-end="url(#gc-handover-tip)"/>
+</svg>
+</figure>
+<div class="scroll" tabindex="0">
+<table><thead><tr>
+<th scope="col">切主时任务停在哪里？</th>
+<th scope="col">新主看到什么？</th>
+<th scope="col">接下来怎么做？</th>
+</tr></thead><tbody>
+<tr>
+<td>广播只到达部分节点</td>
+<td>文件仍在，B 仍引用旧位置。</td>
+<td>不按孤儿删除。回到常规管理，满足淘汰条件后重新发起退役。</td>
+</tr>
+<tr>
+<td>已清索引，尚未删文件</td>
+<td>DFS 有文件。所有在线清单无引用，创建者也不再分配。</td>
+<td>重新建任务并确定本次目标。逐桶等齐成功响应或原租约失效，再等足 30 秒。</td>
+</tr>
+<tr>
+<td>删除已发出，结果未知</td>
+<td>先核对原文件是否还在。</td>
+<td>已缺失则只清残留索引。文件仍在则重新判定资格。无法确认则保留，稍后复查。</td>
+</tr>
+</tbody></table>
+</div>
+<p class="fact"><b>旧主恢复怎么办？</b>旧主任期失效后停止派单和删除，旧响应作废。Worker 执行前再核对任期。
+新主从 etcd 读取驱逐状态，避免重复驱逐。</p>
+</section>
+<section id="memory">
+<header>
+<b><span>08</span>内存结构与占用</b>
+<small>MoonIndex-按窗口备份 · DFS 元数据扩展方案评审</small>
+</header>
+<h2>百亿个 key 存两份索引，单台 200 GB 够吗？</h2>
+<p class="lead">按 20 台、每条 112 B 估算，最忙节点约 <strong>213.2 GB，
+超过预算 13.2 GB</strong>。瓶颈在逐 key 记录。</p>
+<figure class="scroll" tabindex="0" aria-label="内存结构与占用示意图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 301"
+ role="img" aria-labelledby="memory-name memory-desc">
+<title id="memory-name">百亿个 key 存两份索引，单台 200 GB 够吗？</title>
+<desc id="memory-desc">本机正向目录和桶反向清单引用同一条 key 记录。平均节点约 183.3 GB，
+最忙节点约 213.2 GB，超过 200 GB。</desc>
+<defs>
+<marker id="memory-tip" viewBox="0 0 11 14"
+ refX="10" refY="7" markerUnits="userSpaceOnUse"
+ markerWidth="11" markerHeight="14" orient="auto">
+<path d="M2 1L9 7L2 13" class="wire"/>
+</marker>
+</defs>
+<rect x="9" y="10" width="242" height="78" rx="19" class="n"/>
+<text x="130" y="44" class="t">正向目录</text>
+<text x="130" y="71" class="sub">完整 key → 当前记录</text>
+<rect x="9" y="124" width="242" height="78" rx="19" class="n"/>
+<text x="130" y="158" class="t">反向清单</text>
+<text x="130" y="185" class="sub">按桶遍历所有记录</text>
+<path class="wire" d="M251 49H289Q299 49 299 59V153Q299 163 289 163H251"/>
+<path class="wire" d="M299 106H357" marker-end="url(#memory-tip)"/>
+<rect x="357" y="60" width="262" height="92" rx="19" class="n"/>
+<text x="488" y="101" class="t">桶内记录</text>
+<text x="488" y="128" class="sub">原桶、偏移、长度、状态</text>
+<path class="wire" d="M619 106H795" marker-end="url(#memory-tip)"/>
+<rect x="643" y="88" width="128" height="36" rx="18" class="p"/>
+<text x="707" y="112" class="cap">异步复制</text>
+<rect x="795" y="60" width="311" height="92" rx="19" class="n"/>
+<text x="950" y="101" class="t">备端内存</text>
+<text x="950" y="128" class="sub">同一 DFS 位置，独立索引</text>
+<text x="492" y="191" class="sub">正反向共享一份完整 key</text>
+<text x="110" y="239">平均节点</text>
+<rect x="206" y="220" width="632" height="26" rx="7" class="n"/>
+<text x="1022" y="240" class="t">183.3 GB</text>
+<text x="110" y="283">最忙节点</text>
+<rect x="206" y="264" width="736" height="26" rx="7" class="n"/>
+<path d="M896 264h46v26h-46Z" fill="#d57b56"/>
+<text x="1022" y="284" class="t">213.2 GB</text>
+<path class="wire dash" d="M896 203V298"/>
+<rect x="806" y="174" width="180" height="36" rx="18" class="p"/>
+<text x="896" y="198" class="cap">预算 200 GB</text>
+</svg>
+</figure>
+<div class="qa" style="--cols:2">
+<div><h3>内存花在哪里？</h3>
+<p>平均每台 10 亿条，净记录 112 GB。记录区计 1.2 倍驻留和 90% 填充率，最忙节点再乘 1.2 倍偏斜，
+最后各加 34 GB 其他开销。</p></div>
+<div><h3>要压到多少才有余量？</h3>
+<p>若保留 16 GB 余量，记录区上限 150 GB，平均每条最多 93.75 B。需实测 key 长度、复制队列和扩容峰值。</p></div>
+</div>
+<p class="caption">容量为理论估算，GB 按十进制计算。每桶 4 GiB、对象平均 128 KiB 时，
+百亿对象至少需要 305,176 个桶文件。</p>
+</section>
+</main>
+</body>
+</html>

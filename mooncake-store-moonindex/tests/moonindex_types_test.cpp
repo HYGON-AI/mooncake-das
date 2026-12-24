@@ -139,7 +139,7 @@ TEST(MoonIndexRpc, PutStartPartialSuccess) {
 TEST(MoonIndexRpc, PutEndMixedActions) {
     auto request = RoundTrip(BatchPutEndRequest{{
         {"a", kEpoch, 7, kOffset, PutAction::END, kChecksum},
-        {"b", kEpoch, 8, 0, PutAction::REVOKE, 0},
+        {"b", kEpoch, 8, 0, PutAction::REVOKE, std::nullopt},
     }});
     ASSERT_TRUE(request);
     ASSERT_EQ(request->items.size(), 2u);
@@ -149,9 +149,29 @@ TEST(MoonIndexRpc, PutEndMixedActions) {
     EXPECT_EQ(request->items[0].object_checksum, kChecksum);
     EXPECT_EQ(request->items[1].bucket_id, 8u);
     EXPECT_EQ(request->items[1].action, PutAction::REVOKE);
+    EXPECT_FALSE(request->items[1].object_checksum);
     auto response = RoundTrip(BatchPutEndResponse{ErrorCode::OK});
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, ErrorCode::OK);
+}
+
+TEST(MoonIndexRpc, AbsentAndZeroChecksumsAreDistinct) {
+    auto request = RoundTrip(BatchPutEndRequest{{
+        {"a", kEpoch, 1, 0, PutAction::END, std::nullopt},
+        {"b", kEpoch, 2, 0, PutAction::END, 0},
+    }});
+    ASSERT_TRUE(request);
+    ASSERT_EQ(request->items.size(), 2u);
+    EXPECT_FALSE(request->items[0].object_checksum);
+    EXPECT_EQ(request->items[1].object_checksum, 0u);
+    auto response = RoundTrip(BatchGetReplicaListResponse{
+        ErrorCode::OK, kTimestamp, 25000,
+        {{ErrorCode::OK, kUuid, 1, 0, 42, 4096, std::nullopt},
+         {ErrorCode::OK, kUuid, 2, 0, 42, 4096, 0}}});
+    ASSERT_TRUE(response);
+    ASSERT_EQ(response->items.size(), 2u);
+    EXPECT_FALSE(response->items[0].object_checksum);
+    EXPECT_EQ(response->items[1].object_checksum, 0u);
 }
 
 TEST(MoonIndexRpc, GetPreservesOrderAndProtection) {

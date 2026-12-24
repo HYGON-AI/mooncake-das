@@ -14,7 +14,7 @@ MoonIndex Server 批量占位、Client 异步写 DFS（ParaStor）到无状态 `
 
 - **Mooncake Client（MoonIndex Write Client）**：复用本地 `ServerRouter` 均匀随机选路（30 秒周期轮询 etcd）、
   发起 `BatchPutStart`（不传 `batch_id`）、统一 Buffer 暂存、按代际和本地桶号缓存写 fd 并后台合并写 DFS、
-  跨客户端可见性保障、CRC-32C 校验计算、无状态 `BatchPutEnd`（`END` 发布 / `REVOKE` 条件删除 `PENDING`）与优雅退出排空。
+  跨客户端可见性保障、CRC32C 校验计算、无状态 `BatchPutEnd`（`END` 发布 / `REVOKE` 条件删除 `PENDING`）与优雅退出排空。
 - **MoonIndex Server（写入侧）**：`RpcDispatcher` 准入与队列隔离、Write Pool 与
   Allocation Lane 串行分配，Server 进程内的 IndexStore 按事务预算和桶边界切分并串行执行，
   单机共享预建桶池、超时熔断以及切桶时封存旧桶。
@@ -79,7 +79,7 @@ Client 仅向返回 OK 且带分配位置的项写入。
 
 | 表 | 写入内容 | 事务约束 |
 | --- | --- | --- |
-| ObjectIndex | `BatchPutStart` 写 PENDING（45 B），发布后 Value 为 41 B | 同一 key 的并发写必须检测冲突 |
+| ObjectIndex | `BatchPutStart` 写 PENDING（45 B），发布后 37 B，带校验值时 41 B | 同一 key 的并发写必须检测冲突 |
 | BucketMember | 每个新分配项写一条空值反向记录 | 与正向占位一起提交，保留到 GC |
 | BucketState | 激活、封存和退役 | `BatchPutStart` 在事务内保护目标桶的 ACTIVE 条件 |
 | BucketAccess | 激活时写初始时间，退役时删除 | 两次都和状态变化同事务，热度仅改已有行 |
@@ -119,12 +119,17 @@ Client 仅向返回 OK 且带分配位置的项写入。
 
 `BatchPutStart` 沿用原有批量占位名称。原 DFS 路径按结果分组调用
 `BatchPutEnd` 和 `BatchPutRevoke`。带分配代际时分别使用 `BatchPutEndV2` 和 `BatchPutRevokeV2`。
-MoonIndex 将两类结果合并到一次 `BatchPutEnd`，每项用 `PutAction`
-指定 `END` 或 `REVOKE`。没有单独的撤回 RPC，也不重发失败请求。
+MoonIndex 复用 Store 的分组流程和两个 V2 接口的入参。`PutCompletion` 按原分配批次
+收集 `ObjectMetaV2` 和 `RevokeObjectMetaV2`，用 key 匹配原桶 UUID、桶号和偏移。
+V2 调用只暂存结果，`Flush()` 统一返回整批汇报状态。即使 Store 按 128 项分组，
+MoonIndex 也只发送一次 `BatchPutEnd`，逐项标记 `END` 或 `REVOKE`，失败不重发。
 `IndexStoreAdapter::Commit()` 仅指数据库事务提交。
 
-以下结构属于 MoonIndex 协议。`object_checksum` 为 32 位 CRC-32C，
-对应 `ObjectIndex.crc32c`。`REVOKE` 忽略该字段。
+Client 沿用 Store 的 `MOONCAKE_STORE_CHECKSUM`，进程首次使用时读取，默认关闭。
+设置为 `1` 时，原 Store 使用 CRC64，MoonIndex 使用 CRC32C。两者共用一个开关。
+Store V2 的校验值容器仍为 64 位，MoonIndex 在协议边界检查取值范围并写入 32 位字段。
+关闭时省略 `object_checksum`，写盘成功的对象仍按 `END` 发布。
+`REVOKE` 不携带校验值。
 
 MoonIndex 的 RPC 使用独立的 `mooncake::moonindex::ErrorCode`（`int32_t`），
 仅定义 Server 协议需要的错误码，保留 Store 中对应的名称、数值和语义。
@@ -186,7 +191,7 @@ struct BatchPutEndItem {
     uint32_t bucket_id;       // 原副本 shard_idx
     uint64_t offset;
     PutAction action;      // 本项写盘结果
-    uint32_t object_checksum;  // 仅 END 使用
+    std::optional<uint32_t> object_checksum;  // END 可选
 };
 
 struct BatchPutEndRequest {
@@ -204,7 +209,7 @@ struct BatchPutEndResponse {
 stateDiagram-v2
     [*] --> PENDING : 缺失时 BatchPutStart 插入
     PENDING --> PENDING : 满 30 秒后新 BatchPutStart 覆盖，换位置
-    PENDING --> COMMITTED : END 匹配，写入 crc32c
+    PENDING --> COMMITTED : END 匹配，按需写入 crc32c
     PENDING --> [*] : REVOKE 匹配或 GC 条件删除
     COMMITTED --> [*] : GC 条件删除
 ```
@@ -320,7 +325,8 @@ Client 内部用 `StartBatchPut` 准备请求，调用 Server 的 `BatchPutStart
 1. **写盘预算**。从 Client 发起 `BatchPutStart` 前记录的本地单调时间开始计时，
    包含 RPC、暂存和排队耗时。到达 `deadline`（默认 25 秒）后停止启动新 I/O，未完成项标记放弃。
    写盘预算独立于新 `BatchPutStart` 的覆盖条件。`BatchPutEnd` 不复核占位年龄。
-2. **后台计算 CRC-32C**：在暂存 Host Buffer 上逐对象计算 `object_checksum`（仅覆盖 `object_size` 有效字节，不含 padding），结果保存在 `object_checksums` 中。
+2. **可选校验值**。开启校验时，MoonIndex 后台写任务在调用 `BatchWrite` 前
+   计算暂存数据的 CRC32C，只覆盖有效字节，跳过对齐填充。
 3. **按代际和桶号打开或复用写 fd**：
    - 从 `file_path` 解析代际，从 `shard_idx` 取得本地桶号。仅当两者都相同时
      才复用写 fd。冷打开时按 §3.2 构造文件名。配置 **LRU 容量上限与空闲 TTL 自动关闭**，避免长期持有已被 GC `unlink` 的文件；
@@ -336,14 +342,14 @@ Client 内部用 `StartBatchPut` 准备请求，调用 Server 的 `BatchPutStart
 
 ### 5.5 阶段五：整批 `BatchPutEnd`，Server 串行执行事务
 
-1. Client 在后台通过 `FinalizeBatchPut` 汇总所有已分配对象，写入成功项标记 `END`，放弃项标记 `REVOKE`。
+1. Client 在 `RunAsyncDfsWrite` 中汇总所有已分配对象，写入成功项标记 `END`，放弃项标记 `REVOKE`。
    为整个请求独立随机选路一次，发送一个 `BatchPutEnd`。单批跨桶、
    超过单事务预算或部分写盘失败均不增加 RPC 次数。
 2. 接收 Server 的 Write Pool 将完整列表交给 IndexStore。IndexStore 按桶边界、
    对象数和字节预算串行执行事务。每笔只读写 `ObjectIndex`。
 3. 按 key 核对 PENDING、`server_epoch`、`bucket_id` 和 `offset`。
    不查桶状态，不核对时间或长度。`END` 将状态改为 COMMITTED，
-   将 `object_checksum` 写入正向表的 `crc32c` 字段，替换占位时间。`REVOKE` 删除匹配的正向记录。
+   删除占位时间，有校验值时写入 `crc32c`。`REVOKE` 删除匹配的正向记录。
    不匹配则跳过，全部跳过仍返回 OK。两种动作都保留反向成员。
    响应只含处理状态。写 fd 按缓存容量、空闲 TTL 和 I/O 错误清理。
 4. 数据库访问失败或事务结果未知时停止后续事务，返回系统错误。此前已提交的
@@ -542,7 +548,7 @@ flowchart TD
 
 ### 8.3 故障注入与验证矩阵
 
-1. **防写串压测（I2）**：向 `BatchPutStart` 事务注入 `COMMIT_RESULT_UNKNOWN`，验证 Lane 跳过不确定区间不回退、不发放位置，所有成功发布对象读回 CRC-32C 100% 一致、物理区间零重叠。
+1. **防写串压测（I2）**：读写两端开启校验，向 `BatchPutStart` 事务注入 `COMMIT_RESULT_UNKNOWN`，验证 Lane 跳过不确定区间不回退、不发放位置，所有成功发布对象读回 CRC32C 100% 一致、物理区间零重叠。
 2. **切桶超时**。验证 B2 激活时两行同事务创建，B1 补封不重置热度。
 3. **连续超时熔断**：注入连续 DB 超时，验证达阈值后熔断器打开不再空跳耗尽桶空间，恢复后半开自愈。
 4. **分配期前缀截断（I5）**：构造跨 2 个桶的 400-key 批次，在切桶时耗尽预建池或注入单对象超桶容量（`INVALID_PARAMS`），验证前桶前缀成功且可读、后桶全部截断。
