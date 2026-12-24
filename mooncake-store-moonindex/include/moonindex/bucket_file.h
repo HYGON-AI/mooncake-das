@@ -10,7 +10,9 @@
 
 namespace mooncake::moonindex {
 
-std::optional<std::string> BucketFileName(const BucketKey& key);
+std::optional<std::string> EpochDirName(const ServerEpoch& epoch);
+std::optional<std::string> BucketFileName(uint32_t bucket_id);
+std::optional<std::string> BucketRelativePath(const BucketKey& key);
 
 // Only the creator may remove a file, and only before handing it to a Lane.
 struct BucketFile {
@@ -37,6 +39,7 @@ class BucketFiles {
 class PosixBucketFiles final : public BucketFiles {
    public:
     explicit PosixBucketFiles(std::string root) : root_(std::move(root)) {}
+    int EnsureEpochDir(const ServerEpoch& epoch) const;
     BucketCreation Create(const BucketKey& key, uint64_t capacity) override;
     int Remove(const BucketFile& file,
                const std::function<bool()>& can_remove) override;
