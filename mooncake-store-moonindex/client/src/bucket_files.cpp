@@ -2,6 +2,8 @@
 
 #include <list>
 
+#include "client_service.h"
+#include "moonindex/bucket_file.h"
 #include "moonindex/client.h"
 
 namespace mooncake {
@@ -20,6 +22,8 @@ struct MoonIndexClient::BucketFiles {
     using ResolvedTarget = DistributedStorageBackend::ResolvedTarget;
     tl::expected<ResolvedTarget, ErrorCode> Resolve(
         const DistributedFSDescriptor& desc, bool read, bool direct);
+    tl::expected<ResolvedTarget, ErrorCode> Open(const std::string& name,
+                                                 bool read, bool direct);
     explicit BucketFiles(DistributedStorageBackend& owner) : backend(owner) {}
     DistributedStorageBackend& backend;
     using Clock = std::chrono::steady_clock;
@@ -62,14 +66,20 @@ struct MoonIndexClient::BucketFiles {
 };
 
 // A dedicated backend uses its local root binding, never the L3 epoch.
-bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend) {
+bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
+                                    EffectiveDfsConfig* effective) {
     const auto& config = backend.distributed_config_;
     if (!backend.IsInitialized() || !backend.IsBucketMode() ||
         backend.UsesObjectStorage() || backend.master_epoch_provider_ ||
         backend.bucket_resolver_ || config.fs_adapter_type != "posix" ||
-        !config.direct_write_enabled || capacity_ != config.bucket_capacity ||
-        alignment_ != config.alignment) {
+        !config.direct_write_enabled ||
+        context_.layout.bucket_capacity != config.bucket_capacity ||
+        context_.layout.alignment != config.alignment) {
         return false;
+    }
+    if (effective) {
+        const auto root = std::atomic_load(&backend.root_binding_);
+        *effective = EffectiveDfsConfig{config, root->identity, config.fsdir};
     }
     auto files = std::make_shared<BucketFiles>(backend);
     backend.bucket_resolver_ = [files](const auto& desc, bool read,
@@ -82,12 +92,31 @@ bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend) {
 tl::expected<MoonIndexClient::BucketFiles::ResolvedTarget, ErrorCode>
 MoonIndexClient::BucketFiles::Resolve(const DistributedFSDescriptor& desc,
                                       bool read, bool direct) {
-    if (!moonindex::ParseServerEpoch(desc.file_path) || desc.shard_idx <= 0) {
+    const auto epoch = moonindex::ParseServerEpoch(desc.file_path);
+    if (!epoch || desc.shard_idx <= 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    const auto path = moonindex::BucketRelativePath(
+        {*epoch, static_cast<uint32_t>(desc.shard_idx)});
+    if (!path) return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto result = Open(*path, read, direct);
+    if (result || result.error() != ErrorCode::FILE_NOT_FOUND) return result;
+
+    // A missing file in a live epoch may already have been reclaimed.
+    // Only a missing epoch directory permits the old flat layout.
+    const auto dir = backend.canonical_root_dir_ + "/" +
+                     moonindex::EpochDirName(*epoch).value();
+    auto exists = backend.fs_adapter_->FileExists(dir);
+    if (!exists) return tl::unexpected(exists.error());
+    if (*exists) return result;
     auto id = std::to_string(desc.shard_idx);
     if (id.size() < 6) id.insert(0, 6 - id.size(), '0');
-    const auto name = "bucket_" + desc.file_path + "_" + id + ".data";
+    return Open("bucket_" + desc.file_path + "_" + id + ".data", read, direct);
+}
+
+tl::expected<MoonIndexClient::BucketFiles::ResolvedTarget, ErrorCode>
+MoonIndexClient::BucketFiles::Open(const std::string& name, bool read,
+                                   bool direct) {
     const auto key = (read ? (direct ? "d:" : "r:") : "w:") + name;
     auto handle = Get(key);
     if (!handle) {

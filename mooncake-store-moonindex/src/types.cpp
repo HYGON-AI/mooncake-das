@@ -17,6 +17,25 @@ constexpr bool StartsGroup(size_t byte) {
 
 }  // namespace
 
+// The canonical UUID is a big-endian pair, unlike Store client ID text.
+RpcUuid StoreEpoch(const ServerEpoch& bytes) {
+    RpcUuid epoch{};
+    for (size_t i = 0; i < 8; ++i) {
+        epoch.first = (epoch.first << 8) | bytes[i];
+        epoch.second = (epoch.second << 8) | bytes[i + 8];
+    }
+    return epoch;
+}
+
+ServerEpoch ServerEpochBytes(const RpcUuid& epoch) {
+    ServerEpoch bytes{};
+    for (size_t i = 0; i < 8; ++i) {
+        bytes[7 - i] = static_cast<uint8_t>(epoch.first >> (8 * i));
+        bytes[15 - i] = static_cast<uint8_t>(epoch.second >> (8 * i));
+    }
+    return bytes;
+}
+
 std::optional<ServerEpoch> ParseServerEpoch(std::string_view text) {
     if (text.size() != 36) {
         return std::nullopt;

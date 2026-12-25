@@ -2,14 +2,20 @@
 #include "common/client_buffer_allocation.h"
 #include "common/network.h"
 #include "crc32c.h"
+#include "device/accelerator_registry.h"
 #include "embedded_master.h"
+#include "file_storage.h"
 #include "l4/real_client_read_internal.h"
+#include "moonindex/bucket_file.h"
 #include "moonindex/client.h"
+#include "real_client.h"
 #include "test_location.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 
 #include <filesystem>
+#include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -52,10 +58,14 @@ class TestClient : public Client {
 class TestFs : public PosixFsAdapter {
    public:
     std::atomic<size_t> opens{0}, reads{0}, writes{0};
+    bool deny_epoch_reads = false;
 
     tl::expected<int, ErrorCode> OpenFileReadOnly(
         const std::string& path) override {
         ++opens;
+        if (deny_epoch_reads && path.find("/epoch_") != std::string::npos) {
+            return tl::unexpected(ErrorCode::FILE_OPEN_FAIL);
+        }
         return PosixFsAdapter::OpenFileReadOnly(path);
     }
     tl::expected<int, ErrorCode> OpenFileDirectReadWriteExisting(
@@ -93,10 +103,10 @@ class BucketServer : public mi::Channel {
 
     bool Probe() override { return true; }
     mi::BatchReply<mi::Replicas> BatchPutStart(
-        mi::Deadline, const UUID& id, const mi::Keys& keys,
+        mi::Deadline, const mi::ChannelContext& id, const mi::Keys& keys,
         const std::vector<uint64_t>& totals, const ReplicateConfig&,
         const std::string&) override {
-        writer_id = id;
+        writer_id = id.client_id;
         mi::Batch<mi::Replicas> result;
         for (size_t i = 0; i < keys.size(); ++i) {
             result.emplace_back(mi::test::Location(
@@ -105,7 +115,8 @@ class BucketServer : public mi::Channel {
         }
         return result;
     }
-    mi::BatchReply<void> BatchPutEndV2(mi::Deadline, const UUID& client,
+    mi::BatchReply<void> BatchPutEndV2(mi::Deadline,
+                                       const mi::ChannelContext& client,
                                        const std::vector<ObjectMetaV2>& metas,
                                        ReplicaType type,
                                        const std::string& tenant,
@@ -113,26 +124,26 @@ class BucketServer : public mi::Channel {
         ++ends;
         Check(owner == mi::StoreEpoch(*mi::ParseServerEpoch(kEpoch)) &&
                   type == ReplicaType::DFS && tenant == "default" &&
-                  client == writer_id,
+                  client.client_id == writer_id,
               "end identity");
         completed.set_value(metas);
         return mi::Batch<void>(metas.size());
     }
     mi::BatchReply<void> BatchPutRevokeV2(
-        mi::Deadline, const UUID& client,
+        mi::Deadline, const mi::ChannelContext& client,
         const std::vector<RevokeObjectMetaV2>& metas, ReplicaType type,
         const std::string& tenant, const UUID& owner) override {
         ++revokes;
         Check(owner == mi::StoreEpoch(*mi::ParseServerEpoch(kEpoch)) &&
                   type == ReplicaType::DFS && tenant == "default" &&
-                  client == writer_id,
+                  client.client_id == writer_id,
               "revoke identity");
         revoked.set_value(metas);
         return mi::Batch<void>(metas.size());
     }
     mi::BatchReply<mi::QueryResponse> BatchGetReplicaList(
-        mi::Deadline, const mi::Keys& keys, const std::string&,
-        ReadSourcePolicy) override {
+        mi::Deadline, const mi::ChannelContext&, const mi::Keys& keys,
+        const std::string&, ReadSourcePolicy) override {
         looked_up = keys;
         mi::Batch<mi::QueryResponse> result;
         for (const auto& key : keys) {
@@ -146,17 +157,20 @@ class BucketServer : public mi::Channel {
         }
         return result;
     }
-    mi::BatchReply<bool> BatchExistKey(mi::Deadline, const mi::Keys& keys,
-                                       const std::string&,
+    mi::BatchReply<bool> BatchExistKey(mi::Deadline, const mi::ChannelContext&,
+                                       const mi::Keys& keys,
+                                       const std::string& tenant,
                                        ReadSourcePolicy) override {
+        Check(tenant == "default", "exist tenant");
         mi::Batch<bool> result;
         for (const auto& key : keys) result.emplace_back(key == "a");
         return result;
     }
     mi::BatchReply<mi::Verify> BatchInvalidateDfsBucketsV2(
-        mi::Deadline, const UUID& client, const mi::Reports& reports,
-        const std::string&, const UUID& epoch) override {
-        reported.set_value({client, epoch, reports});
+        mi::Deadline, const mi::ChannelContext& client,
+        const mi::Reports& reports, const std::string&,
+        const UUID& epoch) override {
+        reported.set_value({client.client_id, epoch, reports});
         return mi::Batch<mi::Verify>(reports.size(),
                                      mi::Verify::MARKED_CLEANING);
     }
@@ -173,14 +187,32 @@ void Select(const std::shared_ptr<mi::ServerRouter>& router, bool other) {
 
 struct Directory {
     fs::path root = fs::temp_directory_path() / UuidToString(generate_uuid());
-    Directory() {
+    bool legacy;
+    explicit Directory(bool flat = false) : legacy(flat) {
         Check(fs::create_directory(root), "create root");
         std::ofstream(root / kDfsRootIdentityFileName) << "test";
+        if (!legacy) {
+            mi::PosixBucketFiles files(root.string());
+            for (const auto* id : {kEpoch, kOther}) {
+                auto result =
+                    files.Create({*mi::ParseServerEpoch(id), 1}, kCapacity);
+                Check(!result.error, "server bucket creation");
+            }
+            // Stale flat files must not win or hide a missing new bucket.
+            std::ofstream(Flat(kEpoch)) << "old";
+            std::ofstream(Flat(kEpoch, 2)) << "old";
+        }
         std::ofstream(File(kEpoch)) << std::string(kCapacity, '!');
-        std::ofstream(File(kOther)) << "xyz" << std::string(4093, '\0');
+        std::ofstream(File(kOther)) << "xyz" << std::string(kCapacity - 3, 0);
+    }
+    fs::path Flat(const std::string& id, int bucket = 1) const {
+        return root /
+               ("bucket_" + id + "_00000" + std::to_string(bucket) + ".data");
     }
     fs::path File(const std::string& epoch) const {
-        return root / ("bucket_" + epoch + "_000001.data");
+        if (legacy) return Flat(epoch);
+        return root /
+               *mi::BucketRelativePath({*mi::ParseServerEpoch(epoch), 1});
     }
     ~Directory() {
         std::error_code ec;
@@ -235,53 +267,55 @@ void CheckTierPolicy(const std::shared_ptr<mi::ServerRouter>& router) {
 // Return a valid prefix and a malformed last item over TCP. A prefix from
 // a structurally invalid response must never reach the file adapter.
 struct BadLocationServer {
-    using Wire = mi::MoonIndexRpcService;
+    using Wire = mi::MoonIndexRpcContract;
     std::atomic<int> starts{0}, queries{0};
     coro_rpc::coro_rpc_server server{2, 0, "127.0.0.1"};
 
-    static mi::Replicas Location(const std::string& key, ReplicaStatus state) {
-        if (key == "empty") return {};
-        auto r = mi::test::Location(kEpoch, 1, 0, 3, state);
-        auto& desc = r.front().get_dfs_descriptor();
-        if (key == "uuid") desc.file_path = "invalid";
-        if (key == "epoch") desc.master_epoch = UUID{};
-        if (key == "range") desc.offset = kCapacity;
-        if (key == "overflow") desc.offset = UINT64_MAX - 4095;
-        if (key == "generation") desc.allocation_generation = 0;
-        return r;
+    template <class T>
+    static void SetLocation(const std::string& key, T& item) {
+        item.file_path = key == "uuid" ? "invalid" : kEpoch;
+        if (key == "epoch") item.file_path = kOther;
+        item.shard_idx = key == "bucket" ? 0 : 1;
+        item.object_size = key == "empty" ? 0 : 3;
+        item.aligned_size = 4096;
+        if (key == "range") item.offset = kCapacity;
+        if (key == "overflow") item.offset = UINT64_MAX - 4095;
     }
 
-    mi::Batch<mi::Replicas> Start(const UUID&, const mi::Keys& keys,
-                                  const std::vector<uint64_t>&,
-                                  const ReplicateConfig&, const std::string&) {
+    mi::BatchPutStartResponse Start(const mi::BatchPutStartRequest& req) {
         ++starts;
-        mi::Batch<mi::Replicas> result;
-        for (const auto& key : keys) {
-            if (key != "short") {
-                result.emplace_back(Location(key, ReplicaStatus::PROCESSING));
-            }
+        mi::BatchPutStartResponse response{mi::ErrorCode::OK, 4096, {}, {}};
+        for (const auto& entry : req.items) {
+            if (entry.key == "short") continue;
+            mi::BatchPutStartResult location;
+            location.input_index = response.key_status.size();
+            SetLocation(entry.key, location);
+            response.allocated_items.push_back(std::move(location));
+            response.key_status.push_back(mi::ErrorCode::OK);
         }
-        return result;
+        return response;
     }
 
-    using Queries = mi::Batch<mi::QueryResponse>;
-    Queries Query(const mi::Keys& keys, const std::string&, uint8_t) {
+    mi::BatchGetReplicaListResponse Query(
+        const mi::BatchGetReplicaListRequest& req) {
         ++queries;
-        Queries result;
-        for (const auto& key : keys) {
+        mi::BatchGetReplicaListResponse response{
+            mi::ErrorCode::OK, 0, 25000, {}};
+        for (const auto& key : req.keys) {
             if (key == "short") continue;
-            result.emplace_back(tl::in_place,
-                                Location(key, ReplicaStatus::COMPLETE), 25000,
-                                std::nullopt);
+            mi::GetReplicaListResponse item;
+            item.status = mi::ErrorCode::OK;
+            SetLocation(key, item);
+            response.items.push_back(std::move(item));
         }
-        return result;
+        return response;
     }
 
     mi::Member Listen() {
         server.register_handler<&BadLocationServer::Start>(
             this, coro_rpc::func_id<&Wire::BatchPutStart>());
         server.register_handler<&BadLocationServer::Query>(
-            this, coro_rpc::func_id<&Wire::BatchGetReplicaListWithPolicy>());
+            this, coro_rpc::func_id<&Wire::BatchGetReplicaList>());
         Check(!server.async_start().hasResult(), "start fault server");
         return {"127.0.0.1:" + std::to_string(server.port()),
                 *mi::ParseServerEpoch(kEpoch), mi::Member::READY};
@@ -295,8 +329,8 @@ void CheckRejectedLocations(Client& client, BadLocationServer& server,
     config.dfs_replica_num = 1;
     const auto opens = fs.opens.load();
     int cases = 0;
-    for (const auto* bad : {"short", "empty", "uuid", "epoch", "range",
-                            "overflow", "generation"}) {
+    for (const auto* bad :
+         {"short", "empty", "uuid", "epoch", "range", "overflow", "bucket"}) {
         mi::Keys keys{"prefix", bad};
         char a[4] = "abc", b[4] = "def";
         std::vector<std::vector<Slice>> input{{{a, 3}}, {{b, 3}}};
@@ -406,8 +440,8 @@ void CheckRouting() {
           "unmount");
 }
 
-void RoundTrip(bool enabled) {
-    Directory dir;
+void RoundTrip(bool enabled, bool legacy_layout = false) {
+    Directory dir(legacy_layout);
     auto server = std::make_shared<BucketServer>();
     auto router = std::make_shared<mi::ServerRouter>(
         [server](const mi::Member&) { return server; });
@@ -475,6 +509,9 @@ void RoundTrip(bool enabled) {
     std::string payload(4096, '!');
     file.read(payload.data(), payload.size());
     Check(payload == "abc" + std::string(4093, '\0'), "padding");
+    if (!legacy_layout) {
+        Check(fs::file_size(dir.Flat(kEpoch)) == 3, "stale file modified");
+    }
     const std::vector<std::string> keys{"a", "other"};
     auto exists = reader.BatchIsExist(keys, ReadSourcePolicy::DFS_ONLY);
     auto typed = reader.BatchIsExistByReplicaType(keys, ReplicaType::DFS);
@@ -549,6 +586,14 @@ void RoundTrip(bool enabled) {
     auto failed = reader.Get("missing", missing, outputs[0]);
     Check(!failed && failed.error() == ErrorCode::FILE_NOT_FOUND,
           "missing bucket");
+    auto epoch_dir =
+        dir.root / *mi::EpochDirName(*mi::ParseServerEpoch(kEpoch));
+    Check(!fs::exists(epoch_dir / "bucket_000002.data"),
+          "client created a missing bucket");
+    if (legacy_layout) {
+        Check(!fs::exists(epoch_dir), "client created an epoch directory");
+        Check(!fs::exists(dir.Flat(kEpoch, 2)), "client created a flat file");
+    }
     Check(
         report.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
         "missing bucket report timeout");
@@ -584,9 +629,139 @@ void StagingFailure() {
           "staging failure lost the generation or sent twice");
 }
 
+void CheckLegacySwitch() {
+    Directory dir(true);
+    auto server = std::make_shared<BucketServer>();
+    auto router = std::make_shared<mi::ServerRouter>(
+        [server](const mi::Member&) { return server; });
+    Select(router, false);
+    auto fs = std::make_unique<TestFs>();
+    auto* io = fs.get();
+    TestClient reader(Setup(dir, router, std::move(fs)));
+    auto result = reader.BatchQuery({"a"}, ReadSourcePolicy::DFS_ONLY);
+    Check(result.at(0).has_value(), "legacy query");
+    char bytes[4]{};
+    std::vector<Slice> slices{{bytes, 3}};
+    auto read = [&] { return reader.Get("a", *result[0], slices); };
+    io->deny_epoch_reads = true;
+    Check(!read() && io->opens == 1, "open failure tried the old layout");
+    io->deny_epoch_reads = false;
+    Check(read() && std::string(bytes) == "!!!", "legacy read");
+    mi::PosixBucketFiles files(dir.root.string());
+    const mi::BucketKey bucket{*mi::ParseServerEpoch(kEpoch), 1};
+    Check(!files.Create(bucket, kCapacity).error, "create new layout");
+    const auto path = dir.root / *mi::BucketRelativePath(bucket);
+    std::fstream(path, std::ios::in | std::ios::out) << "new";
+    Check(read() && std::string(bytes) == "new", "stale legacy fd reused");
+}
+
+// CPU-only CI uses host storage for the pinned allocator, just like the
+// Store session tests. This process never issues DMA.
+class HostDevice final : public device::AcceleratorDevice {
+   public:
+    device::AcceleratorVendor Vendor() const override {
+        return device::AcceleratorVendor::kSunrise;
+    }
+    bool Available(bool = false) const override { return true; }
+    device::PointerInfo QueryPointer(const void*) const override {
+        return {device::MemoryKind::kHost, -1};
+    }
+    int32_t CurrentDeviceId() const override { return -1; }
+    void SetContext(int32_t) const override {}
+    bool Copy(void* dst, const void* src, size_t n,
+              device::CopyDirection) const override {
+        std::memcpy(dst, src, n);
+        return true;
+    }
+    PinnedHostBuffer AllocatePinnedHost(size_t size) const override {
+        void* p = nullptr;
+        if (posix_memalign(&p, 4096, size)) return {};
+        return {p, size, std::free};
+    }
+};
+
+void CheckUnifiedBuffer() {
+    if (!PinnedBufferPool::AllocatePinned(4096).data) {
+        static HostDevice host;
+        device::AcceleratorDeviceRegistrar registration(host);
+        device::GetAcceleratorRegistry().RuntimeAccelerators(true);
+    }
+    Directory dir;
+    auto server = std::make_shared<BucketServer>();
+    auto router = std::make_shared<mi::ServerRouter>(
+        [server](const mi::Member&) { return server; });
+    Select(router, false);
+    auto fs = std::make_unique<TestFs>();
+    auto* io = fs.get();
+    auto opts = Setup(dir, router, std::move(fs));
+    DfsOptions dfs;
+    dfs.local_buffer_size = 1 << 20;
+    dfs.unified_buffer_size = 1 << 20;
+    dfs.read_chunk_size = dfs.write_chunk_size = 4096;
+    auto real = RealClient::create();
+    auto setup = real->setup_internal(
+        "127.0.0.1", "P2PHANDSHAKE", 0, 1 << 20, "tcp", "", "", nullptr, "",
+        50052, false, false, "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
+        true, true, "", dfs, opts);
+    Check(setup.has_value(), "RealClient setup");
+    auto info = real->get_dfs_info();
+    Check(real->get_dfs_enabled() == 1 && info.enabled &&
+              info.root == dir.root.string() && info.fs_adapter == "posix",
+          "dedicated backend configuration");
+    Check(real->client_->GetDedicatedDfsBackend() == opts.moonindex->backend,
+          "dedicated backend replaced");
+    Check(real->dfs_prefetch_arena_available(), "no prefetch arena");
+    auto usage = real->file_storage_->UnifiedBufferUsageTracker();
+    Check(usage && usage->Snapshot().total_bytes == 0, "arena not empty");
+    auto completion = server->completed.get_future();
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.dfs_replica_num = 1;
+    const std::string payload = "abc";
+    Check(real->put("a", payload, config) == 0, "real async put");
+    Check(completion.wait_for(3s) == std::future_status::ready &&
+              completion.get().size() == 1 && io->writes == 1,
+          "real completion");
+    const auto after_put = usage->Snapshot();
+    Check(after_put.peak_total_bytes > 0 && !after_put.total_bytes,
+          "write did not use and release the unified buffer");
+    const std::vector<std::string> keys{"a"};
+    const std::vector<int> ok{0};
+    auto session = real->batch_get_session_start_with_policy(
+        keys, ReadSourcePolicy::DFS_ONLY);
+    Check(session.codes == ok, "session start");
+    Check(real->batch_get_session_prefetch(keys) == ok, "prefetch");
+    const auto cached = usage->Snapshot().prefetch_bytes;
+    Check(cached && io->reads == 1, "prefetch did not cache the DFS read");
+    char out[3]{};
+    Check(real->register_buffer(out, sizeof(out)) == 0, "register output");
+    auto read = real->batch_get_into_multi_buffer_ranges(
+        keys, {{out}}, {{sizeof(out)}}, {{0}});
+    Check(read == std::vector<int>{3} && std::string(out, 3) == payload &&
+              io->reads == 1,
+          "session did not reuse prefetched bytes");
+    Check(real->unregister_buffer(out) == 0, "unregister output");
+    Check(real->batch_get_session_end(keys) == 0 &&
+              !usage->Snapshot().total_bytes,
+          "session leaked prefetched bytes");
+    std::cout << "Unified buffer: write peak=" << after_put.peak_total_bytes
+              << " cached=" << cached << " reads=" << io->reads
+              << " released=" << usage->Snapshot().total_bytes << '\n';
+    Check(real->tearDownAll() == 0, "teardown");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "prefetch") {
+        CheckUnifiedBuffer();
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "legacy") {
+        RoundTrip(false, true);
+        CheckLegacySwitch();
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "routing") {
         CheckRouting();
         return 0;

@@ -1,0 +1,95 @@
+# MoonIndex 原生 RPC 与客户端适配
+
+[设计目录](../../README.md) · [路由](routing.md) ·
+[写入](write-path.md) · [读取](read-path.md) · [索引](index-store.md)
+
+Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立 V2 终态。
+[RpcChannel](../../../client/src/rpc_channel.cpp) 负责将调用转换为
+[MoonIndexRpcContract](../../../include/moonindex/rpc_contract.h)
+的原生请求，再把响应转换回 Store 类型。
+客户端和服务端都从同一个成员函数指针获取方法号。
+
+## 1　接口边界
+
+| 上层方法 | 网络方法 | 传输的业务字段 |
+| --- | --- | --- |
+| BatchPutStart | BatchPutStart | client_id、逐项 key 和总长度、rpc_timeout_ms |
+| BatchGetReplicaList | BatchGetReplicaList | client_id、keys、rpc_timeout_ms |
+| BatchExistKey | BatchExistKey | client_id、keys、rpc_timeout_ms |
+| BatchPutEndV2 | BatchPutEndV2 | client_id、原进程代际、逐项 key、桶号、字节偏移和可选校验值 |
+| BatchPutRevokeV2 | BatchPutRevokeV2 | client_id、原进程代际、逐项 key、桶号和字节偏移 |
+| BatchInvalidateDfsBucketsV2 | BatchInvalidateDfsBuckets | client_id、逐项原代际和桶号、reason |
+
+每个网络方法收一个[原生请求结构](../../../include/moonindex/rpc_types.h)。
+另有 Ping、ReportBucketSummary、EvictBuckets 三个控制方法。
+服务端独立编译，无需 Store 的副本变体和分配器。
+普通 Master 继续调用 WrappedMasterService。
+
+- 调用方 UUID 通过 UuidToString 转成字符串。进程代际使用 16 字节 ServerEpoch。
+  二者独立。共享连接不缓存调用者身份、桶容量或对齐粒度。
+- 只支持 default 租户和单份 DFS。上层检查配置和逐项提示长度。
+  Store 的 group_ids、session_ids、HCA、驻留偏好等字段不进入本机单副本分配协议。
+- L3 分流仍在客户端完成。到达 L4 的 DEFAULT 和 DFS_ONLY 使用同一网络方法。
+  MEMORY_ONLY 不发往 MoonIndex。
+- Start 和读请求组包时填入剩余毫秒预算，服务端沿用出队剪枝。
+  公共发送函数在建连及实际发送前检查绝对截止点。传输超时不能取消已执行的操作。
+  所有方法只发一次，不改投。统一 Buffer、文件读写和预取继续使用 Store 数据面。
+
+## 2　Start、Get 和 Exist 的回包
+
+1. Start 先检查批状态和逐项 key_status，再按 input_index 展开稀疏 allocated_items。
+   位置必须与成功项一一对应。索引重复、越界、缺失、大小或对齐不一致时，
+   客户端拒绝该目标的整个错误回包，禁止使用部分位置启动写盘。
+2. Start 和 Get 从 file_path 解析真实分配进程 UUID，用本机桶号和偏移
+   [编码位置](index-store.md#23-由位置计算-v2-分配代号)。每个成功项生成一个 DFS
+   副本，分别为 PROCESSING 和 COMPLETE。描述符 ID 使用代际内的位置代号。
+   只有 master_epoch 与 allocation_generation 参与终态定向及位置还原。
+3. Get 按原序返回。read_protection_window_ms 映射到相对 lease_ttl_ms，
+   计时起点仍为首次查询之前。绝对 Unix 秒 read_lease_deadline_s 不用作 TTL。
+   原生可选 CRC-32C 无损扩为 Store 的 64 位字段，保留缺省和零值的区别。
+4. Get 未命中为 -704，Exist 未命中为成功的 false。Exist 的存在性字节只允许
+   0 或 1。Exist 和复核回包可附带 struct_pack 版本 1 的可选 key_status。
+   未提供时按原协议的批状态与结果数组处理。提供时按项检查，长度必须与请求相同。
+   老客户端无法解释逐项错误，混部时服务端应使用其能识别的批级错误。
+
+## 3　两个 V2 方法如何复用原终态队列
+
+[位置编解码](../../../include/moonindex/dfs_generation.h)在 RpcChannel 完成。
+客户端用高 32 位保存本地桶号，低 32 位保存 offset / alignment。
+发终态时，先校验桶号和块号，再乘以调用者配置的对齐粒度还原字节偏移。
+同一进程内禁止重复分配已用位置。索引头保持 32 B。
+
+以 4096 B 对齐、桶 7、偏移 4096 为例，上层收到代号 30064771073。
+上层回传 key、代号和原进程 UUID。网络报文逐项携带 key、7、4096。
+提交另传可选 64 位校验值。撤销的结构没有校验字段。
+
+- [RpcServer](../../../src/rpc_server.cpp) 分别注册两个 V2 方法，
+  按方法确定 END 或 REVOKE，转换为原 BatchPutEndRequest 交给
+  [RpcDispatcher](../../../src/rpc_dispatcher.cpp)。旧的混合 BatchPutEnd
+  没有注册。各动作每个原进程至多一次，结果未知不重发、不反向补发。
+- 有效租约下，READY 和 DRAINING 可接收同代终态。跨代返回 INVALID_WRITE
+  （-700），不进入处理器。非法 key、桶号、偏移或编码返回 INVALID_PARAMS
+  （-600），其他合法项保序处理。
+- 处理器拿到原有的 key、server_epoch、bucket_id、offset 和 action。
+  持有完整 key 的条带锁时调用 item.CheckPending，匹配 PENDING、
+  当前桶号与偏移后继续检查桶准入。保持锁直到发布或撤销完成。
+  状态或位置不匹配返回 -700。不能根据旧请求直接修改新占位。
+- 批级失败按项返回批错误。成功回包必须提供等长 key_status，缺项不能视为成功。
+  原终态队列和指标合计两个方法。仅实现旧混合终态的服务端需先升级这两个入口。
+
+## 4　缺桶与联调边界
+
+上层按原代际过滤、去重，RpcChannel 将代际写入每条原生报告，
+显式检查桶号范围 1～INT32_MAX 后再转为 uint32_t。
+跨代返回 VERIFY_UNAVAILABLE，不查盘。保留独立低优先级队列和四个复核枚举。
+
+[网络互测](../../../client/tests/rpc_interop_test.cpp) 连接真实 RpcChannel
+和 RpcServer，测试注入索引和桶处理器。生产启动仍需注入实际 Lane、索引、
+租约及复核回调。有效请求没有处理器时返回 -1010，不能解释成未命中。
+
+```sh
+ctest --test-dir "$build" --output-on-failure --no-tests=error \
+  -R '^moonindex_(types|rpc_server|rpc_interop|rpc_channel)_test$'
+```
+
+独立构建关闭 WITH_STORE 时只包含前两项。

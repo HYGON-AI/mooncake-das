@@ -1,4 +1,4 @@
-add_library(moonindex_types STATIC types.cpp config.cpp)
+add_library(moonindex_types STATIC types.cpp config.cpp bucket_path.cpp)
 target_include_directories(moonindex_types
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 

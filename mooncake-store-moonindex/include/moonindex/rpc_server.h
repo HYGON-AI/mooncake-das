@@ -54,8 +54,10 @@ class RpcServer {
     void HandlePing(coro_rpc::context<PingResponse> ctx, PingRequest request);
     void HandleBatchPutStart(coro_rpc::context<BatchPutStartResponse> ctx,
                              BatchPutStartRequest request);
-    void HandleBatchPutEnd(coro_rpc::context<BatchPutEndResponse> ctx,
-                           BatchPutEndRequest request);
+    void HandleBatchPutEndV2(coro_rpc::context<BatchPutEndResponse> ctx,
+                             BatchPutEndV2Request request);
+    void HandleBatchPutRevokeV2(coro_rpc::context<BatchPutEndResponse> ctx,
+                                BatchPutRevokeV2Request request);
     void HandleBatchGetReplicaList(
         coro_rpc::context<BatchGetReplicaListResponse> ctx,
         BatchGetReplicaListRequest request);

@@ -189,6 +189,11 @@ class Client {
         return effective_dfs_config_;
     }
     bool IsDfsEnabled() const { return effective_dfs_config_.has_value(); }
+    // A dedicated backend owns its root binding and metadata lifecycle.
+    // FileStorage can share its data path without creating a Master backend.
+    std::shared_ptr<DistributedStorageBackend> GetDedicatedDfsBackend() const {
+        return client_options_.moonindex ? dfs_storage_backend_ : nullptr;
+    }
     // Preserve unrelated base fields while applying local options and the
     // Master-resolved DFS snapshot captured during Client::Create.
     FileStorageConfig BuildFileStorageConfig(FileStorageConfig base = {}) const;

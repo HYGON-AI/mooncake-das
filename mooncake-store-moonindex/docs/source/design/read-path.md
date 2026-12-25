@@ -61,13 +61,18 @@
 | `BatchExistKey` | `IsExist` / `BatchIsExist` / `BatchIsExistByReplicaType` | 同上，窗口 HRW 第一名扁平合批 | 同上，**绝不重试** |
 | `BatchInvalidateDfsBuckets` | 读保护期内直读 DFS 遇 `ENOENT` 或 `ESTALE` 时异步触发 | 按 `server_epoch` 分组定向发回原返回位置的属主 Server（属主已离线则丢弃） | 接收端**强制核对** `server_epoch == local_uuid`；Client Best-Effort，不重试、不阻塞前台 |
 
-### 3.2 复用既有协议报文
+### 3.2 查询、存在性与反馈报文
 
-读路径**直接复用现有 [include/moonindex/rpc_types.h](../../../include/moonindex/rpc_types.h)** 报文定义，零线协议破坏：
+以[业务 RPC 与处理器接入](rpc-protocol.md)为准。
 
-- **`BatchGetReplicaListRequest` / `BatchGetReplicaListResponse`**：扁平 `keys` 列表 + `client_id` + `rpc_timeout_ms`。响应返回批级 `status`、`read_lease_deadline_s`（绝对 Unix 秒）、`read_protection_window_ms`（相对时长，默认 `25000`）与同序 `items`（含 `status`、`file_path` 属主 UUID、`shard_idx` 本地桶号、`offset`、`object_size`、`aligned_size` 与 `std::optional<uint32_t> object_checksum`，`0` 值合法）。
-- **`BatchExistKeyRequest` / `BatchExistKeyResponse`**：扁平 `keys` 列表，返回批级 `status` 与同序字节数组 `exists`（`0` 或 `1`，批级失败绝不等同于全 `0`）。
-- **`BatchInvalidateDfsBucketsRequest` / `BatchInvalidateDfsBucketsResponse`**：`reports` 携带 `(server_epoch, bucket_id)` 列表与 `reason`。响应逐项返回 `MissingBucketVerifyStatus`（保持枚举值兼容：`MARKED_CLEANING` 对应单副本下属主已复核缺失并本机置 `RETIRING`，`ALREADY_CLEANING_OR_DELETED` 对应桶已 `RETIRING` 或已销毁，`STILL_EXISTS_ON_DFS` 对应文件仍在，`VERIFY_UNAVAILABLE` 对应挂载异常、代际不匹配或冷却跳过）。
+- RpcChannel 先校验租户和策略，DEFAULT 与 DFS_ONLY 共用原生读方法。
+  请求只传 client_id、keys 和 rpc_timeout_ms，保留原读池的出队预算检查。
+- Get 返回同序扁平位置和状态。RpcChannel 按[位置编码](index-store.md#23-由位置计算-v2-分配代号)
+  生成 COMPLETE DFS 描述符，将相对保护时长传给上层，保留校验值 0 和缺省的区别。
+  Exist 返回 0/1 字节。两种查询均保留业务错误。
+- 上层 BatchInvalidateDfsBucketsV2 按原进程分批、去重。网络复用
+  BatchInvalidateDfsBuckets，每项传原代际和本地桶号。合法桶号范围为
+  1～INT32_MAX。复核结果与输入等长同序，跨代不查盘。
 
 ### 3.3 纯时间窗口读保护协议
 
@@ -173,7 +178,7 @@ flowchart LR
 ```
 
 - **物理资源隔离**：Read Pool、Write Pool 与后台缺失桶复核/清表使用独立线程池与有界队列。单机内存触及 95% 硬上限拒写 `BatchPutStart` 时，**读路径完全不受影响**，仍以微秒级内存查找保障 ≤ 20 ms 读均值基线。
-- **入口与出队预算剪枝**：入口检查 `READY`、12 秒本地租约安全截止点、`max_read_batch_keys`（默认 `4096`）及队列深度（满则直返 `UNAVAILABLE_IN_CURRENT_STATUS`）；出队时若 `rpc_timeout_ms` 剩余预算已耗尽，直接放弃查表返回超时。
+- **入口与出队预算剪枝**：入口检查 `READY`、12 秒本地租约安全截止点、`max_read_batch_keys`（默认 `4096`）及队列深度（满则直返 `UNAVAILABLE_IN_CURRENT_STATUS`）；出队时若请求的 `rpc_timeout_ms` 预算耗尽，直接放弃查表返回超时。
 
 ## 6. 异常场景汇总矩阵
 

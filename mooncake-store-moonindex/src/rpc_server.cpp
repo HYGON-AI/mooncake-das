@@ -58,8 +58,11 @@ ErrorCode RpcServer::Start(bool mark_ready) {
             this, coro_rpc::func_id<&MoonIndexRpcContract::Ping>());
         server_->register_handler<&RpcServer::HandleBatchPutStart>(
             this, coro_rpc::func_id<&MoonIndexRpcContract::BatchPutStart>());
-        server_->register_handler<&RpcServer::HandleBatchPutEnd>(
-            this, coro_rpc::func_id<&MoonIndexRpcContract::BatchPutEnd>());
+        using Contract = MoonIndexRpcContract;
+        server_->register_handler<&RpcServer::HandleBatchPutEndV2>(
+            this, coro_rpc::func_id<&Contract::BatchPutEndV2>());
+        server_->register_handler<&RpcServer::HandleBatchPutRevokeV2>(
+            this, coro_rpc::func_id<&Contract::BatchPutRevokeV2>());
         server_->register_handler<&RpcServer::HandleBatchGetReplicaList>(
             this,
             coro_rpc::func_id<&MoonIndexRpcContract::BatchGetReplicaList>());
@@ -147,9 +150,32 @@ void RpcServer::HandleBatchPutStart(
                                       MakeReply(std::move(ctx)));
 }
 
-void RpcServer::HandleBatchPutEnd(coro_rpc::context<BatchPutEndResponse> ctx,
-                                  BatchPutEndRequest request) {
-    dispatcher_.DispatchBatchPutEnd(std::move(request),
+void RpcServer::HandleBatchPutEndV2(coro_rpc::context<BatchPutEndResponse> ctx,
+                                    BatchPutEndV2Request request) {
+    BatchPutEndRequest batch;
+    batch.client_id = std::move(request.client_id);
+    batch.items.reserve(request.items.size());
+    for (auto& item : request.items) {
+        batch.items.push_back({std::move(item.key), request.server_epoch,
+                               item.bucket_id, item.offset, PutAction::END,
+                               item.object_checksum});
+    }
+    dispatcher_.DispatchBatchPutEnd(std::move(batch),
+                                    MakeReply(std::move(ctx)));
+}
+
+void RpcServer::HandleBatchPutRevokeV2(
+    coro_rpc::context<BatchPutEndResponse> ctx,
+    BatchPutRevokeV2Request request) {
+    BatchPutEndRequest batch;
+    batch.client_id = std::move(request.client_id);
+    batch.items.reserve(request.items.size());
+    for (auto& item : request.items) {
+        batch.items.push_back({std::move(item.key), request.server_epoch,
+                               item.bucket_id, item.offset, PutAction::REVOKE,
+                               std::nullopt});
+    }
+    dispatcher_.DispatchBatchPutEnd(std::move(batch),
                                     MakeReply(std::move(ctx)));
 }
 

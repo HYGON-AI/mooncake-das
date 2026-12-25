@@ -49,6 +49,50 @@ Response MakeErrorResponse(ErrorCode code) {
     return resp;
 }
 
+// Keep item validation on the existing terminal worker. Invalid positions
+// must not reach the index or shift the replies of their valid neighbours.
+BatchPutEndResponse CompleteBatch(const RpcServiceHandlers& handlers,
+                                  const RpcCallContext& ctx,
+                                  const ServerConfig& config,
+                                  BatchPutEndRequest& request) {
+    auto valid = [&](const BatchPutEndItem& item) {
+        return !item.key.empty() && item.key.size() <= kMaxObjectKeyLength &&
+               IsValidBucketId(item.bucket_id) &&
+               item.offset < config.bucket_capacity &&
+               item.offset % config.alignment == 0;
+    };
+    auto& items = request.items;
+    const auto count = items.size();
+    std::vector<size_t> positions;
+    if (!std::all_of(items.begin(), items.end(), valid)) {
+        positions.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!valid(items[i])) continue;
+            if (i != positions.size()) {
+                items[positions.size()] = std::move(items[i]);
+            }
+            positions.push_back(i);
+        }
+        items.resize(positions.size());
+    }
+    BatchPutEndResponse result{ErrorCode::OK, {}};
+    if (!items.empty()) {
+        result = handlers.batch_put_end(ctx, request);
+        if (result.status == ErrorCode::OK &&
+            result.key_status.size() != items.size()) {
+            result = {ErrorCode::INTERNAL_ERROR, {}};
+        }
+    }
+    if (items.size() == count) return result;
+    std::vector<ErrorCode> codes(count, ErrorCode::INVALID_PARAMS);
+    for (size_t i = 0; i < positions.size(); ++i) {
+        codes[positions[i]] = result.status == ErrorCode::OK
+                                  ? result.key_status[i]
+                                  : result.status;
+    }
+    return {ErrorCode::OK, std::move(codes)};
+}
+
 struct InFlightGuard {
     std::atomic<uint64_t>& counter;
     ~InFlightGuard() { counter.fetch_sub(1, std::memory_order_relaxed); }
@@ -412,10 +456,14 @@ void RpcDispatcher::DispatchBatchPutEnd(
         return;
     }
     for (const auto& item : request.items) {
+        if (item.server_epoch == ServerEpoch{} || request.client_id.empty()) {
+            metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchPutEnd);
+            reply({ErrorCode::INVALID_PARAMS, {}});
+            return;
+        }
         if (item.server_epoch != local_epoch_) {
             metrics_.RecordRejectedEpochMismatch(RpcMethod::kBatchPutEnd);
-            reply(MakeErrorResponse<BatchPutEndResponse>(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+            reply({ErrorCode::INVALID_WRITE, {}});
             return;
         }
     }
@@ -423,7 +471,7 @@ void RpcDispatcher::DispatchBatchPutEnd(
         metrics_.RecordAccepted(RpcMethod::kBatchPutEnd);
         const uint64_t exec_us = ElapsedUs(received_at, Clock::now());
         metrics_.RecordCompleted(RpcMethod::kBatchPutEnd, 0, exec_us, exec_us);
-        reply(BatchPutEndResponse{ErrorCode::OK});
+        reply(BatchPutEndResponse{ErrorCode::OK, {}});
         return;
     }
 
@@ -451,8 +499,8 @@ void RpcDispatcher::DispatchBatchPutEnd(
                 BatchPutEndResponse response;
                 try {
                     if (handlers_.batch_put_end) {
-                        response = handlers_.batch_put_end(state->call_ctx,
-                                                           state->request);
+                        response = CompleteBatch(handlers_, state->call_ctx,
+                                                 config_, state->request);
                     } else {
                         response.status =
                             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;

@@ -244,10 +244,13 @@ std::unique_ptr<StoreMetadataClient> StoreMetadataClient::MakeMoonIndex(
         options.router, client.getClientId(), options.capacity,
         options.alignment, options.timeout_ms);
     const auto& backend = options.backend;
+    EffectiveDfsConfig effective;
     if (!backend || !TenantId(client.tenant_id()).IsDefault() ||
-        !index->AttachStorage(*backend)) {
+        !index->AttachStorage(*backend, &effective)) {
         throw std::invalid_argument("Invalid MoonIndex tenant or backend");
     }
+    // RealClient uses the effective layout to provision the shared arena.
+    client.effective_dfs_config_ = std::move(effective);
     client.SetDfsWriteAlignment(index->alignment());
     backend->SetBatchTimeoutFixedMs(client.GetDfsBatchTimeoutFixedMs());
     client.dfs_storage_backend_ = backend;

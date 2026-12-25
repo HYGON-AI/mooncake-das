@@ -6,7 +6,7 @@
 
 Mooncake Client 启动时从 etcd 拉取 `servers/` 快照，随后通过 **Watch 实时订阅 + 30 秒轮询兜底**同步成员，并结合本地连接快速熔断维护候选列表。
 业务请求按前缀窗口计算 **无权 Rendezvous 哈希（HRW）第一名**，将落到同一目标 Server 的多个窗口拍平为扁平 key 列表一次发出。
-**`BatchPutEnd` 与 `BatchInvalidateDfsBuckets` 均固定定向回原属主进程，业务 RPC 失败不换节点重试。**
+**[两个终态方法](rpc-protocol.md)与 `BatchInvalidateDfsBuckets` 均固定定向回原属主进程，业务 RPC 失败不换节点重试。**
 
 ## 1. 路由模块与边界
 
@@ -43,7 +43,7 @@ Server 之间不接管彼此的桶尾指针。
 | --- | --- | --- | --- |
 | `BatchPutStart` | 按窗口 HRW 第一名扁平合批 | 不强校 `target_epoch`（兼容现有报文，同址重启新进程可直接受理） | 不重试，失败触发本地熔断 |
 | `BatchGetReplicaList` / `BatchExistKey` | 按窗口 HRW 第一名扁平合批 | 不强校 `target_epoch`（同址重启新进程直接返回干净 `MISS`） | 不重试，失败触发本地熔断 |
-| `BatchPutEnd`（含 `END` / `REVOKE`） | 按原分配进程 `(server_id, server_epoch)` 聚合定向发送 | **强制核对** `server_epoch == local_uuid`，跨代拒绝 | 不重试、不改投其他节点 |
+| `BatchPutEndV2` / `BatchPutRevokeV2` | 按原分配进程 `(server_id, server_epoch)` 聚合定向发送 | **强制核对** `server_epoch == local_uuid`，跨代拒绝 | 不重试、不改投其他节点 |
 | `BatchInvalidateDfsBuckets` | 异步定向发回返回副本位置的属主 `(server_id, server_epoch)` | **强制核对** `server_epoch == local_uuid`；属主离线直接丢弃 | Best-Effort，不重试 |
 | `ApplyEvictionPolicy` | Leader 定向到属主 | 核验任期、目标代际、轮次与快照 | 由下轮重算 |
 | `ReportBucketSummary` | 属主定向到 Leader | 核验任期、两端代际及序号 | 下个周期覆盖 |
@@ -184,7 +184,10 @@ flowchart LR
 
 1. **同节点多窗口拍平**：所有路由至同一目标 Server 的完整 key（无论来自几个前缀窗口，还是包含缺首 key 退化的逐项 key）直接合并为**单次扁平 key 列表 RPC**，不携带窗口分段元数据；Client 本地记录每个子批条目到外层原始下标的映射。
 2. **跨节点并发扇出**：若批次涉及多个目标 Server，按目标节点拆分子批并发发送 RPC（单次请求并发数不超过当前在线节点数，最多 20）。收齐各子批响应后按原下标回填结果；**任一子批 RPC 失败仅标记该子批对应项失败，绝不伪装为 `MISS`**，且不换节点重试。
-3. **`BatchPutEnd` 严格回原分配进程**：`BatchPutStart` 返回后，Client 记住每个成功分配项所属的分配进程 `(server_id, server_epoch)`。异步写盘结束后，按原分配进程聚合跨桶结果（成功项 `END`、失败或超期项 `REVOKE`），至多向每个原分配进程发送一次 `BatchPutEnd`；禁止按最新成员表重算路由或交由同址新进程代发。
+3. **终态严格回原分配进程**。Client 保留每项的原地址、进程代际和分配代号。
+   成功项通过 BatchPutEndV2 提交，失败或超期项通过 BatchPutRevokeV2 撤销。
+   RpcChannel 把代号还原为桶号和字节偏移，两个独立的网络方法共享原终态队列。
+   每个原进程的每个非空动作组只发一次，不改投同址新进程。
 
 ## 4. Server 端入站分发、实例间调用与租约自停
 
@@ -192,7 +195,7 @@ flowchart LR
 flowchart LR
     IN["RPC I/O 线程 (校验 READY 与 12s 本地截止点)"] --> QR["Read Pool 有界队列 (Get / Exist)"]
     IN --> QWS["Write Lanes 有界队列 (BatchPutStart)"]
-    IN --> QWE["独立保底队列 (BatchPutEnd · 核对同代 UUID)"]
+    IN --> QWE["独立保底队列 (EndV2 / RevokeV2 · 核对同代 UUID)"]
     IN --> QINV["低优先级队列 (BatchInvalidateDfsBuckets · 核对同代 UUID)"]
     IN --> QGC["本机回收 Executor · 核验策略与快照"]
 
@@ -208,7 +211,7 @@ flowchart LR
 Client 已完成最终选址，接收端不将业务请求转发给其他 Server：
 1. **准入与截止点检查**：入口直接检查本机是否处于 `READY` 且未超过本地单调时钟租约截止点（12 秒）；`DRAINING` 或已超期立即拒绝新请求（返回 `UNAVAILABLE_IN_CURRENT_STATUS`）。
 2. **隔离队列分发。** 读请求入 Read Pool，`BatchPutStart` 进入 Allocation Lane，
-   `BatchPutEnd` 进入独立保底队列，缺失桶反馈进入低优先级复核队列。
+   两个 V2 终态方法共用独立保底队列，缺失桶反馈进入低优先级复核队列。
    `ApplyEvictionPolicy` 进入本机回收 Executor。排空期间仅在注册租约仍有效、
    策略和快照均通过校验时处理本代控制请求。
 3. **快速失败**：任一有界队列饱和立即在 I/O 线程返回 `UNAVAILABLE_IN_CURRENT_STATUS`，不阻塞等待空位。
@@ -283,7 +286,7 @@ deadline = request_sent_at + confirmed_ttl - lease_safety_margin
 | 固定窗口与缺首 key 回退 | `W = 8`，验证 `K3～K11` 同快照读写命中同一节点；移除 `K1` 后仅 `K3～K8` 退化逐项选址，`K9～K11` 仍按 `K9` 路由 |
 | 无权 HRW 确定性与重启不洗牌 | 跨进程验证同快照 `XXH3_64` 结果一致；20 台单机原址重启时其余 19 台归属 100% 不变；扩容 20 → 21 仅 ~4.8% 迁移 |
 | 扁平合批与原下标还原 | 多窗口命中同一 Server 合并为单次扁平 RPC；跨多节点子批乱序返回时原下标 100% 还原；单子批失败不伪装为 `MISS` |
-| 代际隔离与 `BatchPutEnd` 校验 | `BatchPutStart` 后重启同址新进程，验证旧 `BatchPutEnd` 和 `BatchInvalidateDfsBuckets` 被新代际拒绝，而新 `BatchGet` 直接返回干净 `MISS` |
+| 代际隔离与终态校验 | `BatchPutStart` 后重启同址新进程，验证旧代终态和 `BatchInvalidateDfsBuckets` 被新代际拒绝，而新 `BatchGet` 直接返回干净 `MISS` |
 | 两步注册防 30 秒误删 | 故意延迟启动期建桶超过 40 秒，验证先占 `epochs/{uuid}` 后，GC Leader 30 秒顶层巡检绝不误删正在启动的 `epoch_{uuid}/` 目录 |
 | 主动撤租约与本地熔断恢复 | 计划下线主动撤租约验证 Watch 切流 < 1 秒；注入断连 / `UNAVAILABLE_IN_CURRENT_STATUS` 验证立即 `Exclude`，恢复后 `Probe()` 自动回流且旧回调不回滚状态 |
 | 12 秒自停与 Watch 异常 | 阻断 Server 与 etcd 网络，验证满 12 秒准时拒服退出；注入 Watch 断开与历史压缩，验证 Client 通过重建 Watch 及 30 秒兜底准确收敛 |

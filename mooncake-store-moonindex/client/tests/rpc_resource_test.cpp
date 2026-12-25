@@ -41,9 +41,11 @@ bool Warm(coro_io::io_context_pool& pool) {
 
 struct Peer {
     std::atomic<int> calls{0};
-    Batch<bool> Exists(const Keys& keys, const std::string&, uint8_t) {
+    BatchExistKeyResponse Exists(const BatchExistKeyRequest& request) {
         ++calls;
-        return Batch<bool>(keys.size(), true);
+        EXPECT_EQ(request.client_id, "33-44");
+        return {
+            ErrorCode::OK, std::vector<uint8_t>(request.keys.size(), 1), {}};
     }
 };
 
@@ -80,9 +82,9 @@ struct Sample {
 TEST(RpcResources, RepeatedShutdownAndGenerationIsolation) {
     Peer peer;
     coro_rpc::coro_rpc_server server{2, 0, "127.0.0.1"};
-    using Wire = MoonIndexRpcService;
+    using Wire = MoonIndexRpcContract;
     server.register_handler<&Peer::Exists>(
-        &peer, coro_rpc::func_id<&Wire::BatchExistKeyWithPolicy>());
+        &peer, coro_rpc::func_id<&Wire::BatchExistKey>());
     ASSERT_FALSE(server.async_start().hasResult());
     const auto address = "127.0.0.1:" + std::to_string(server.port());
     auto config = detail::MakeMasterRpcClientPoolConfig();

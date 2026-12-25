@@ -127,14 +127,18 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 
     // Resolve the backend mode before allocating DFS staging: filesystem and
     // KVCS need the unified buffer, while other object stores use offloading.
-    auto create_storage_backend_result = CreateStorageBackend(
-        config_, client_ ? client_->GetDfsRootIdentity() : std::string{});
-    if (!create_storage_backend_result) {
-        LOG(ERROR) << "Failed to create storage backend";
-        throw std::runtime_error("Failed to create storage backend");
+    auto dedicated = client_ ? client_->GetDedicatedDfsBackend() : nullptr;
+    if (dedicated) {
+        storage_backend_ = dedicated;
+    } else {
+        auto backend = CreateStorageBackend(
+            config_, client_ ? client_->GetDfsRootIdentity() : std::string{});
+        if (!backend) {
+            LOG(ERROR) << "Failed to create storage backend";
+            throw std::runtime_error("Failed to create storage backend");
+        }
+        storage_backend_ = backend.value();
     }
-
-    storage_backend_ = create_storage_backend_result.value();
     distributed_backend_ =
         std::dynamic_pointer_cast<DistributedStorageBackend>(storage_backend_);
     if (distributed_backend_) {
@@ -287,7 +291,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         }
     }
 
-    if (auto distributed_backend = distributed_backend_) {
+    if (auto distributed_backend = distributed_backend_;
+        distributed_backend && !dedicated) {
         if (client_) {
             distributed_backend->SetRootIdentityProvider(
                 [weak_client = std::weak_ptr<Client>(client_)]()
@@ -469,12 +474,14 @@ std::string FileStorage::UnifiedBufferDiagnostics() const {
 }
 
 tl::expected<void, ErrorCode> FileStorage::InitDfs() {
-    dfs_heartbeat_interval_seconds_.store(30, std::memory_order_release);
-    LOG(INFO) << "DFS storage mode enabled; starting DFS heartbeat thread";
-    dfs_snapshot_worker_.Start();
-    dfs_heartbeat_running_.store(true);
-    dfs_heartbeat_thread_ =
-        std::thread(&FileStorage::DfsHeartbeatThreadFunc, this);
+    if (!client_->GetDedicatedDfsBackend()) {
+        dfs_heartbeat_interval_seconds_.store(30, std::memory_order_release);
+        LOG(INFO) << "DFS storage mode enabled; starting DFS heartbeat thread";
+        dfs_snapshot_worker_.Start();
+        dfs_heartbeat_running_.store(true);
+        dfs_heartbeat_thread_ =
+            std::thread(&FileStorage::DfsHeartbeatThreadFunc, this);
+    }
 
     client_buffer_gc_running_.store(true);
     client_buffer_gc_thread_ =
@@ -489,6 +496,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                    << register_memory_result.error();
         return register_memory_result;
     }
+    // A dedicated backend was initialized and validated before attachment.
+    if (client_->GetDedicatedDfsBackend()) return InitDfs();
     auto init_storage_backend_result = storage_backend_->Init();
     if (!init_storage_backend_result) {
         if (!distributed_backend_ ||
