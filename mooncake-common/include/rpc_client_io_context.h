@@ -229,8 +229,14 @@ class RpcClientPool {
 
     // Probe a candidate without publishing it to concurrent callers.
     std::shared_ptr<ClientPool> PoolForAddress(std::string_view address) const {
+        return PoolForAddress(address, {});
+    }
+
+    // Keep distinct traffic classes isolated even at the same endpoint.
+    std::shared_ptr<ClientPool> PoolForAddress(
+        std::string_view address, std::string_view traffic_class) const {
         return detail::SharedPoolRegistryImpl(address, config_,
-                                              io_context_pool_);
+                                              io_context_pool_, traffic_class);
     }
 
    private:

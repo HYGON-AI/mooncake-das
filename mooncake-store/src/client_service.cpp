@@ -2585,6 +2585,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
             dfs_read_requests.push_back(
                 DfsReadRequest{key, desc, object_slices,
                                std::move(buffer_owner)});
+            if (!metadata_client_->dfs().master_managed &&
+                !metadata_client_->PrepareDfsIo(
+                    dfs_read_requests.back().descriptor)) {
+                dfs_read_requests.pop_back();
+                results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
             dfs_read_requests.back().read_deadline = *deadline;
             dfs_read_indices.push_back(i);
             dfs_read_replicas.push_back(replica);

@@ -1,6 +1,7 @@
 #include "moonindex/client.h"
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 
 #include "store_metadata.h"
@@ -185,6 +186,18 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
         index_->ChecksumWrites(requests, checksums);
     }
 
+    bool PrepareDfsIo(DistributedFSDescriptor& desc) const override {
+        const auto epoch = moonindex::ParseServerEpoch(desc.file_path);
+        if (!epoch || moonindex::StoreEpoch(*epoch) != desc.MasterEpoch() ||
+            !desc.AllocationGeneration()) {
+            return false;
+        }
+        // AttachStorage requires a dedicated, locally bound backend.
+        // Keep file_path and the generation intact for bucket resolution.
+        desc.master_epoch = UUID{};
+        return true;
+    }
+
     std::unique_ptr<Completion> BeginCompletion(
         const Keys& keys, const Locations& locations) override {
         return std::make_unique<IndexCompletion>(*index_, keys, locations);
@@ -228,7 +241,7 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
 std::unique_ptr<StoreMetadataClient> StoreMetadataClient::MakeMoonIndex(
     Client& client, const MoonIndexOptions& options) {
     auto index = std::make_shared<MoonIndexClient>(
-        options.router, UuidToString(client.getClientId()), options.capacity,
+        options.router, client.getClientId(), options.capacity,
         options.alignment, options.timeout_ms);
     const auto& backend = options.backend;
     if (!backend || !TenantId(client.tenant_id()).IsDefault() ||
@@ -251,7 +264,7 @@ void MoonIndexClient::ChecksumWrites(
     const std::vector<DfsWriteRequest>& requests,
     std::vector<std::optional<uint64_t>>& checksums) {
     for (size_t i = 0; i < requests.size(); ++i) {
-        // The V2 envelope is 64 bits. Only the MoonIndex wire type is 32.
+        // Store CRC-32C in the optional 64-bit V2 checksum field.
         const auto crc = Checksum(requests[i]);
         if (!crc) throw std::invalid_argument("Invalid staged DFS slices");
         checksums.at(i) = *crc;
@@ -267,18 +280,6 @@ tl::expected<void, ErrorCode> MoonIndexClient::VerifyRead(
         return tl::unexpected(ErrorCode::CHECKSUM_MISMATCH);
     }
     return {};
-}
-
-void MoonIndexClient::PutCompletion::Finish(size_t& end_ok, size_t& revoke_ok,
-                                            size_t& end_failed,
-                                            size_t& revoke_failed) {
-    const auto status = Flush();
-    if (status != ErrorCode::OK) {
-        LOG(WARNING) << "MoonIndex completion failed: " << status;
-    }
-    (status == ErrorCode::OK ? end_ok : end_failed) += published_;
-    (status == ErrorCode::OK ? revoke_ok : revoke_failed) +=
-        request_.items.size() - published_;
 }
 
 MoonIndexClient::Results<GetReplicaListResponse> MoonIndexClient::Query(
@@ -349,10 +350,13 @@ void MoonIndexClient::Revoke(Keys keys,
                       locations = std::move(locations)] {
             try {
                 PutCompletion completion(*self, keys, locations);
-                std::vector<RevokeObjectMetaV2> metas;
-                metas.reserve(keys.size());
-                for (const auto& key : keys) metas.push_back({key, 0});
-                completion.BatchPutRevokeV2(metas, ReplicaType::DFS);
+                if (keys.size() != locations.size()) return;
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    const auto& desc = locations[i];
+                    completion.BatchPutRevokeV2(
+                        {{keys[i], desc.AllocationGeneration()}},
+                        ReplicaType::DFS, desc.MasterEpoch());
+                }
                 auto status = completion.Flush();
                 if (status != ErrorCode::OK) {
                     LOG(WARNING) << "MoonIndex revoke failed: " << status;
@@ -370,7 +374,8 @@ void MoonIndexClient::ReportMissing(
     const std::vector<DfsReadRequest>& requests, const Results<void>& results,
     ThreadPool& pool) {
     if (results.size() != requests.size() || reporting_.load()) return;
-    std::vector<moonindex::DfsMissingBucketReport> reports;
+    using Pending = std::map<int, moonindex::Deadline>;
+    std::map<UUID, Pending> reports;
     for (size_t i = 0; i < results.size(); ++i) {
         if (results[i] ||
             (results[i].error() != ErrorCode::FILE_NOT_FOUND &&
@@ -381,7 +386,9 @@ void MoonIndexClient::ReportMissing(
         const auto& desc = requests[i].descriptor;
         auto epoch = moonindex::ParseServerEpoch(desc.file_path);
         if (epoch && desc.shard_idx > 0) {
-            reports.push_back({*epoch, static_cast<uint32_t>(desc.shard_idx)});
+            auto& until =
+                reports[moonindex::StoreEpoch(*epoch)][desc.shard_idx];
+            until = std::max(until, requests[i].read_deadline);
         }
     }
     // Best effort, at most one pending report per client.
@@ -389,16 +396,28 @@ void MoonIndexClient::ReportMissing(
     try {
         pool.enqueue([self = shared_from_this(),
                       reports = std::move(reports)]() mutable {
-            auto status = ErrorCode::INTERNAL_ERROR;
-            try {
-                status = self->BatchInvalidateDfsBuckets(std::move(reports));
-            } catch (const std::exception& e) {
-                LOG(WARNING) << "MoonIndex report failed: " << e.what();
+            for (const auto& [owner, buckets] : reports) {
+                try {
+                    moonindex::Reports batch;
+                    const auto now = std::chrono::steady_clock::now();
+                    for (const auto& [id, until] : buckets) {
+                        if (now < until) batch.push_back({id});
+                    }
+                    if (batch.empty()) continue;
+                    auto replies =
+                        self->BatchInvalidateDfsBucketsV2(batch, owner);
+                    for (const auto& item : replies) {
+                        if (!item) {
+                            LOG(WARNING) << "MoonIndex missing bucket RPC: "
+                                         << item.error();
+                            break;
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    LOG(WARNING) << "MoonIndex report failed: " << e.what();
+                }
             }
             self->reporting_.store(false);
-            if (status != ErrorCode::OK) {
-                LOG(WARNING) << "MoonIndex bucket report failed: " << status;
-            }
         });
     } catch (const std::exception& e) {
         reporting_.store(false);

@@ -34,7 +34,7 @@ Server 之间不接管彼此的桶尾指针。
 | --- | --- | --- |
 | Discovery（服务发现） | Watch + 30 秒全量 Range 订阅 `servers/`（不感知 `gc_leader`） | Range + Watch 订阅 `servers/` 与 `gc_leader` |
 | Router（选路） | 前缀窗口 + 无权 HRW 取第一名、同节点扁平合批、本地熔断 | 按指定 `(server_id, server_epoch)` 定向查找目标 |
-| Connection（RPC 连接） | 按 `(server_id, server_epoch)` 复用业务长连接，反馈可达性 | 仅按需建立 Leader ↔ 属主之间的摘要上报与 `EvictBuckets` 长连接 |
+| Connection（RPC 连接） | 按地址与代际复用长连接、反馈可达性 | 按需复用 Leader 与属主间的长连接 |
 | EtcdConnection | 仅供 Discovery 读取与 Watch `servers/` | 共用于两步原子注册、续租复核、成员 Watch 与 GC 选主 |
 
 ### 1.1 各类 RPC 路由目标与代际校验边界
@@ -45,8 +45,8 @@ Server 之间不接管彼此的桶尾指针。
 | `BatchGetReplicaList` / `BatchExistKey` | 按窗口 HRW 第一名扁平合批 | 不强校 `target_epoch`（同址重启新进程直接返回干净 `MISS`） | 不重试，失败触发本地熔断 |
 | `BatchPutEnd`（含 `END` / `REVOKE`） | 按原分配进程 `(server_id, server_epoch)` 聚合定向发送 | **强制核对** `server_epoch == local_uuid`，跨代拒绝 | 不重试、不改投其他节点 |
 | `BatchInvalidateDfsBuckets` | 异步定向发回返回副本位置的属主 `(server_id, server_epoch)` | **强制核对** `server_epoch == local_uuid`；属主离线直接丢弃 | Best-Effort，不重试 |
-| `EvictBuckets`（Leader → 属主） | GC Leader 按桶属主 `(server_id, server_epoch)` 定向调用 | **强制核对** `target_epoch == local_uuid` | 按任期退避重试或由下轮重发 |
-| 封存桶摘要上报（Server → Leader） | 各 Server 定向发往当前 `gc_leader` | 核对 Leader 选主任期 `term` | 下个 5 秒周期覆盖上报 |
+| `ApplyEvictionPolicy` | Leader 定向到属主 | 核验任期、目标代际、轮次与快照 | 由下轮重算 |
+| `ReportBucketSummary` | 属主定向到 Leader | 核验任期、两端代际及序号 | 下个周期覆盖 |
 
 ## 2. 服务注册与成员同步
 
@@ -134,7 +134,9 @@ flowchart TD
 4. 完整读取成功时按 `(server_id, server_epoch)` 对比新旧成员，清理已下线或换代的旧连接；成功读到空列表时发布空快照，禁止继续沿用旧成员；读取失败或超时保留最近成功快照，下一轮重试。首次成功前或候选为空时，业务请求立即返回 `DFS_SERVICE_UNAVAILABLE`。
 
 **Server：Range + Watch 同步。**
-Server 同样通过 Range + Watch 订阅 `servers/`（用于 GC Leader 发现属主并发出 `EvictBuckets`）以及观察 `gc_leader`（用于各 Server 定向发送 5 秒封存桶摘要）。成员快照版本与连接代际分开保存，状态变化保留 UUID，同址重启更换 UUID。
+Server 通过 Range + Watch 订阅 `servers/` 以发现各属主，并观察
+`gc_leader` 以定向上报等深直方图。成员版本与连接代际分开保存，
+同址重启更换 UUID，不能沿用旧代际的报告或策略。
 
 ## 3. Client 端前缀窗口路由与扁平合批
 
@@ -192,29 +194,40 @@ flowchart LR
     IN --> QWS["Write Lanes 有界队列 (BatchPutStart)"]
     IN --> QWE["独立保底队列 (BatchPutEnd · 核对同代 UUID)"]
     IN --> QINV["低优先级队列 (BatchInvalidateDfsBuckets · 核对同代 UUID)"]
-    IN --> QGC["本机回收 Executor (EvictBuckets · 核对 term 与 UUID)"]
+    IN --> QGC["本机回收 Executor · 核验策略与快照"]
 
     ETCD_C["EtcdConnection"] --> MEM["MembershipManager (双步注册 · 5s 续租 · 12s Watchdog)"]
     ETCD_C --> SD["Server Discovery (Range + Watch servers/ & gc_leader)"]
     SD --> OUT_R["出站定向 Router"]
     OUT_R --> OUT_C["ConnectionManager (按 server_id + epoch 复用)"]
-    OUT_C -->|"5s 摘要上报 / EvictBuckets"| PEER["GC Leader 或目标属主 Server"]
+    OUT_C -->|"等深摘要上报 / 阈值下发"| PEER["GC Leader 或属主"]
 ```
 
 ### 4.1 入站请求分发（`RpcDispatcher`）
 
 Client 已完成最终选址，接收端不将业务请求转发给其他 Server：
 1. **准入与截止点检查**：入口直接检查本机是否处于 `READY` 且未超过本地单调时钟租约截止点（12 秒）；`DRAINING` 或已超期立即拒绝新请求（返回 `UNAVAILABLE_IN_CURRENT_STATUS`）。
-2. **隔离队列分发**：读请求入 Read Pool；`BatchPutStart` 进入 Allocation Lane；`BatchPutEnd` 进入独立保底队列，防止新占位洪峰阻塞已写完数据的发布；缺失桶反馈进入低优先级复核队列；GC Leader 下发的 `EvictBuckets` 进入本机回收 Executor（排空期间仍允许处理本代 `EvictBuckets`）。
+2. **隔离队列分发。** 读请求入 Read Pool，`BatchPutStart` 进入 Allocation Lane，
+   `BatchPutEnd` 进入独立保底队列，缺失桶反馈进入低优先级复核队列。
+   `ApplyEvictionPolicy` 进入本机回收 Executor。排空期间仅在注册租约仍有效、
+   策略和快照均通过校验时处理本代控制请求。
 3. **快速失败**：任一有界队列饱和立即在 I/O 线程返回 `UNAVAILABLE_IN_CURRENT_STATUS`，不阻塞等待空位。
 
 ### 4.2 Server 间定向调用
 
-单副本模式下无横向复制与跨机恢复流量，Server 间仅存在两类轻量控制面定向 RPC：
-- **各 Server → GC Leader**：每 5 秒定向发送本机封存桶摘要（携带上报者 `server_epoch` 与轮次）；
-- **GC Leader → 桶属主 Server**：每 30 秒选桶后按属主 `(server_id, server_epoch)` 定向发送 `EvictBuckets(term, target_epoch, bucket_ids[])`。
+常规 GC 的两种调用均按地址与进程 UUID 定向，目标在本机时直接走相同处理逻辑。
+远端按 `(server_id, server_epoch)` 复用连接，禁止转发给其他实例。
 
-Router 按目标 `server_id` 查找本地成员表并核对目标代际（若目标即本机则直接调用本地处理逻辑）；远端目标按 `(server_id, server_epoch)` 复用长连接。接收端执行前强制复核 `target_epoch == local_uuid`，目标离线、不可达或代际不匹配时直接返回原因，禁止随机改投。
+- **属主 → Leader**　每 5 秒发送 `ReportBucketSummary`，包含状态计数、
+  低利用率数量及等深直方图（默认每组 16 桶）。Leader 校验目标代际、任期、
+  上报者身份和递增的 `report_seq`，每个在线进程只保留最新有效版本。
+- **Leader → 属主**　每 30 秒计算统一策略，有回收目标时并行发送
+  `ApplyEvictionPolicy`。各节点共享同一轮次和复合阈值，每份请求单独绑定
+  `target_epoch` 与对应 `report_seq`。重复轮次不重复执行，拒绝旧代际、
+  旧任期和缺失或过期的快照。失败时按后续报告重算。
+
+一个决策周期内不追加明细查询。常规 GC 不传桶 ID，低频在线对账仍拉取属主桶清单，
+Client 缺失反馈仍按 UUID 与桶号定向。详见[GC 详设](eviction.md) §4、§6。
 
 ### 4.3 租约监控与提前 3 秒自停退出（`LeaseWatchdog`）
 

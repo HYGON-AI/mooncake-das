@@ -450,6 +450,13 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                 context->slices[i]});
         }
         try {
+            if (!metadata_client_->dfs().master_managed) {
+                for (auto& request : requests) {
+                    if (!metadata_client_->PrepareDfsIo(request.descriptor)) {
+                        throw std::invalid_argument("Invalid DFS allocation");
+                    }
+                }
+            }
             if (object_checksum_enabled_) {
                 metadata_client_->ChecksumWrites(requests,
                                                  context->object_checksums);

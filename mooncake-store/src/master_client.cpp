@@ -13,6 +13,8 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "mutex.h"
+#include "rpc_batch_invoker.h"
+#include "rpc_batch_methods.h"
 #include "rpc_service.h"
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
@@ -515,50 +517,35 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
             input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
 
-    // Increment RPC counter
     if (metrics_) {
         metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
     }
+    const auto start = std::chrono::steady_clock::now();
+    auto on_response = [metrics = metrics_, start] {
+        if (metrics) {
+            metrics->rpc_latency.observe({RpcNameTraits<ServiceMethod>::value},
+                                         elapsed_us_since(start));
+        }
+    };
+    auto reply = detail::SendBatchOnce<ServiceMethod, ResultType>(
+        std::move(pool), std::nullopt, on_response,
+        std::forward<Args>(args)...);
+    if (reply) {
+        return std::move(*reply);
+    }
+    const auto error = reply.error().code == coro_rpc::errc::timed_out
+                           ? ErrorCode::RPC_TIMEOUT
+                           : ErrorCode::RPC_FAIL;
+    return std::vector<tl::expected<ResultType, ErrorCode>>(
+        input_size, tl::make_unexpected(error));
+}
 
-    auto start_time = std::chrono::steady_clock::now();
-    return async_simple::coro::syncAwait(
-        [&]() -> async_simple::coro::Lazy<
-                  std::vector<tl::expected<ResultType, ErrorCode>>> {
-            auto ret = co_await pool->send_request(
-                [&](coro_io::client_reuse_hint,
-                    coro_rpc::coro_rpc_client& client) {
-                    return client.send_request<ServiceMethod>(
-                        std::forward<Args>(args)...);
-                });
-            if (!ret.has_value()) {
-                LOG(ERROR) << "Client not available";
-                co_return std::vector<tl::expected<ResultType, ErrorCode>>(
-                    input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
-            }
-            auto result = co_await std::move(ret.value());
-            if (!result) {
-                const ErrorCode err_code =
-                    (result.error().code == coro_rpc::errc::timed_out)
-                        ? ErrorCode::RPC_TIMEOUT
-                        : ErrorCode::RPC_FAIL;
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
-                std::vector<tl::expected<ResultType, ErrorCode>> error_results;
-                error_results.reserve(input_size);
-                for (size_t i = 0; i < input_size; ++i) {
-                    error_results.emplace_back(tl::make_unexpected(err_code));
-                }
-                co_return error_results;
-            }
-            if (metrics_) {
-                auto end_time = std::chrono::steady_clock::now();
-                auto latency =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        end_time - start_time);
-                metrics_->rpc_latency.observe(
-                    {RpcNameTraits<ServiceMethod>::value}, latency.count());
-            }
-            co_return result->result();
-        }());
+template <typename ResultType>
+auto MasterClient::batch_sender(size_t input_size) {
+    return [this, input_size]<auto Method>(auto&&... args) {
+        return invoke_batch_rpc<Method, ResultType>(
+            input_size, std::forward<decltype(args)>(args)...);
+    };
 }
 
 MasterClient::~MasterClient() {
@@ -670,13 +657,10 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
     timer.LogRequest("keys_count=", object_keys.size());
 
     auto result =
-        policy == ReadSourcePolicy::DEFAULT
-            ? invoke_batch_rpc<&WrappedMasterService::BatchExistKey, bool>(
-                  object_keys.size(), object_keys, tenant_id_.value())
-            : invoke_batch_rpc<&WrappedMasterService::BatchExistKeyWithPolicy,
-                               bool>(object_keys.size(), object_keys,
-                                     tenant_id_.value(),
-                                     static_cast<uint8_t>(policy));
+        detail::SendBatchRead<&WrappedMasterService::BatchExistKey,
+                              &WrappedMasterService::BatchExistKeyWithPolicy>(
+            batch_sender<bool>(object_keys.size()), object_keys,
+            tenant_id_.value(), policy);
     timer.LogResponse("result=", result.size(), " keys");
     return result;
 }
@@ -800,16 +784,11 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     timer.LogRequest("keys_count=", object_keys.size(),
                      ", tenant_id=", tenant_id);
 
-    auto result =
-        policy == ReadSourcePolicy::DEFAULT
-            ? invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
-                               GetReplicaListResponse>(object_keys.size(),
-                                                       object_keys, tenant_id)
-            : invoke_batch_rpc<
-                  &WrappedMasterService::BatchGetReplicaListWithPolicy,
-                  GetReplicaListResponse>(object_keys.size(), object_keys,
-                                          tenant_id,
-                                          static_cast<uint8_t>(policy));
+    auto result = detail::SendBatchRead<
+        &WrappedMasterService::BatchGetReplicaList,
+        &WrappedMasterService::BatchGetReplicaListWithPolicy>(
+        batch_sender<GetReplicaListResponse>(object_keys.size()), object_keys,
+        tenant_id, policy);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -879,16 +858,7 @@ MasterClient::BatchPutStart(
     ScopedVLogTimer timer(1, "MasterClient::BatchPutStart");
     timer.LogRequest("keys_count=", keys.size());
 
-    std::vector<uint64_t> total_slice_lengths;
-    total_slice_lengths.reserve(slice_lengths.size());
-    for (const auto& slice_lengths : slice_lengths) {
-        uint64_t total_slice_length = 0;
-        for (const auto& slice_length : slice_lengths) {
-            total_slice_length += slice_length;
-        }
-        total_slice_lengths.emplace_back(total_slice_length);
-    }
-
+    const auto total_slice_lengths = detail::BatchSliceTotals(slice_lengths);
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
                                    std::vector<Replica::Descriptor>>(
         keys.size(), client_id_, keys, total_slice_lengths, config,
@@ -1016,9 +986,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEndV2(
     ScopedVLogTimer timer(1, "MasterClient::BatchPutEndV2");
     timer.LogRequest("keys_count=", object_metas.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutEndV2, void>(
-        object_metas.size(), client_id_, object_metas, replica_type,
-        tenant_id_.value(), dfs_epoch);
+    auto result = detail::SendBatchCompletionV2<WrappedMasterService>(
+        batch_sender<void>(object_metas.size()), client_id_, object_metas,
+        replica_type, tenant_id_.value(), dfs_epoch);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -1042,10 +1012,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevokeV2(
     ScopedVLogTimer timer(1, "MasterClient::BatchPutRevokeV2");
     timer.LogRequest("keys_count=", object_metas.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutRevokeV2,
-                                   void>(
-        object_metas.size(), client_id_, object_metas, replica_type,
-        tenant_id_.value(), dfs_epoch);
+    auto result = detail::SendBatchCompletionV2<WrappedMasterService>(
+        batch_sender<void>(object_metas.size()), client_id_, object_metas,
+        replica_type, tenant_id_.value(), dfs_epoch);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
