@@ -25,8 +25,8 @@ Client 在适配层将 MoonIndex 报文映射到既有对外接口，
   由单条 Allocation Lane 顺序追加到 4 GiB 桶的连续对齐区间，减少网络扇出与磁盘随机小 I/O。
 - **缩短前台等待与单跳查询。** 隔离读写与后台资源。写入方完成本地 Buffer 拷贝与入队即返回；
   读取与存在性查询单跳查本机内存，未命中直接返回 `MISS`，无二次跳查放大。
-- **可控容量与单机自保。** GC Leader 汇总各端轻量封存桶摘要并下发全局 LRU 淘汰指令，
-  同时每台 Server 具备独立的两档本地内存防线，避免热点偏斜或切主期间触发 OOM。
+- **可控容量与单机自保。** GC Leader 合并各机等深直方图并下发统一阈值。
+  属主按本地快照选桶并复核。两档内存自保在热点偏斜和切主期间独立运行。
 - **适用语义。** 面向同一命名空间下不可变、可重算的 KV Cache。
   单台故障仅丢失该机负责的约 `1/N` 窗口命中，由上层推理引擎重算回填。
 
@@ -40,10 +40,10 @@ flowchart TB
     C -->|"其他窗口直达"| S2["Server 2 (独占 UUID2 桶索引 · Lane · 本机回收)"]
     C -->|"其他窗口直达"| S3["Server 3 (兼任 GC Leader · 亦服务本机窗口)"]
     C ==>|"直接读写授权区间"| DFS[("ParaStor (root/epoch_UUID/bucket_ID.data)")]
-    S1 -.->|"5s 封存桶摘要"| S3
-    S2 -.->|"5s 封存桶摘要"| S3
-    S3 -->|"EvictBuckets(term, ids[])"| S1
-    S3 -->|"EvictBuckets(term, ids[])"| S2
+    S1 -.->|"5s 容量与等深直方图"| S3
+    S2 -.->|"5s 容量与等深直方图"| S3
+    S3 -->|"统一阈值 + 各自快照序号"| S1
+    S3 -->|"统一阈值 + 各自快照序号"| S2
     S1 -->|"属主排空等满 30s unlink"| DFS
     S2 -->|"属主排空等满 30s unlink"| DFS
     S3 -->|"30s 离线 epoch 目录清理 · 30min 在线全量对账"| DFS
@@ -65,8 +65,8 @@ Client 仅订阅 `servers/`，完全不感知或发现 `gc_leader`。
 | MembershipManager | 两步原子注册 `epochs/{uuid}` 与 `servers/{ip:port}=READY`，维持 15 秒租约与 12 秒本地自停监控，处理 `DRAINING` 优雅撤租约 |
 | Read Pool | 批查本机 `ObjectIndex`，原子刷新本机桶 `last_hit_sec`，单跳返回位置或 `MISS` |
 | Write Pool | 按 Allocation Lane 分配 4 GiB 桶连续对齐区间并写本机 `PENDING`；独立保底池处理本代 `BatchPutEnd`（`END`/`REVOKE`） |
-| Local Reclaim Executor | 接收 Leader 下发的 `EvictBuckets` 或本地内存自保触发，本机桶锁置 `RETIRING`、并行执行异步扫 `BucketArena` 清表与等满 30 秒 `unlink` |
-| GC Leader | 一台 `READY` Server 兼任；接收 5 秒封存桶摘要、每 30 秒全局 LRU 选桶并单点下发属主；每 30 秒巡检离线 `epoch_*` 顶层目录，每 30 分钟执行在线桶全量对账 |
+| Local Reclaim Executor | 按阈值或自保规则本机选桶、复核，退役后并行清表与延迟删盘 |
+| GC Leader | 合并各机带权代表、计算统一边界，并调度离线巡检和在线对账 |
 | etcd | 保存 `epochs/{uuid}`、`servers/{ip:port}` 注册租约及 `gc_leader` 选主租约，不存位图或淘汰任务 |
 | ParaStor（DFS） | 按 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 存储共享不可变桶文件 |
 
@@ -79,7 +79,8 @@ Client 仅订阅 `servers/`，完全不感知或发现 `gc_leader`。
 | `BatchQuery`、`BatchGet` | `BatchGetReplicaList` | 发往 HRW 第一名，单跳返回已发布位置与可选校验值，命中计热 |
 | `BatchIsExist` | `BatchExistKey` | 发往 HRW 第一名，仅判断存在性，不读文件、不计热 |
 | 读保护期内遇 `ENOENT`/`ESTALE` | `BatchInvalidateDfsBuckets` | 异步定向发回原返回位置的属主 Server，核验挂载与 `stat==ENOENT` 后本机置 `RETIRING` |
-| GC 全局选桶下发 | `EvictBuckets` | GC Leader 定向发往桶属主（携带 `term` 与本地 `bucket_id` 列表） |
+| 容量与热度分布上报 | `ReportBucketSummary` | 属主每 5 秒上报计数和等深代表 |
+| 全局策略下发 | `ApplyEvictionPolicy` | Leader 指定各自快照，属主执行同一边界 |
 
 ### 2.2 单机并发模型与两档内存防线
 
@@ -143,18 +144,23 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    REP["各 Server 每 5s 上报本机封存桶摘要 (全群 < 1 MB/s)"] --> LDR["GC Leader (一台 Server 兼任)"]
-    LDR -->|"每 30s 精确全局 LRU (先低利用率, 再按最老访问时间)"| CMD["按属主单点下发 EvictBuckets(term, ids[])"]
-    SELF["单机内存触及 85% 高水位 (独立本地 LRU)"] --> RET
-    CMD --> RET["属主本机桶锁内置 RETIRING (一步关闭读写准入, 排空微秒级查表)"]
-    RET --> PA["路径 A: 异步顺序扫 BucketArena 摘除仍指向本桶的正向索引"]
-    RET --> PB["路径 B: 本机单调时钟等满 30s 复核挂载后直接 unlink 桶文件"]
-    PB -->|"删盘失败"| CLEAN["转入本机 CLEANING 退避队列重试"]
-    LDR -->|"每 30s 低成本扫顶层 epoch_* 目录"| OFF["离线 UUID 首次确认失租满 30s 整批删目录"]
-    LDR -->|"每 30min 低频调度"| REC["在线桶文件全量对账 (补删残留 · 拦截缺失异常)"]
+    REP["各 Server · 每 5 秒容量和等深摘要"] --> LDR["GC Leader"]
+    LDR -->|"每 30 秒合并一次"| CMD["低利用率优先 + 普通桶统一阈值"]
+    CMD --> PICK["各属主按指定快照选桶"]
+    SELF["本机 85% 自保"] --> RET
+    PICK --> RET["锁内复核，置 RETIRING 并排空查表"]
+    RET --> PA["异步扫 BucketArena 清理旧槽位"]
+    RET --> PB["等满 30 秒并复核挂载后 unlink"]
+    PB -->|"失败"| CLEAN["CLEANING 退避重试"]
+    LDR -->|"每 30 秒"| OFF["离线目录巡检"]
+    LDR -->|"默认每 30 分钟"| REC["在线桶全量对账"]
 ```
 
-- **轻量摘要上报与精准选桶。** 百亿对象均摊至 20 台后，每台仅持有约 1.53 万个本机桶。各 Server 每 5 秒上报本机封存桶摘要（全群 < 1.0 MB/s，无需跨机取 `max` 合并）。GC Leader 每 30 秒筛选封存满 33 秒的 `SEALED` 桶，先退役全部合格低利用率桶，再按全局最老访问时间补足高水位差额，并按属主分组下发 `EvictBuckets(term, ids[])`。
+- **单轮统计与近似全局 LRU。** 水位计 ACTIVE 和全部 SEALED。
+  属主筛出封存满 33 秒且不在冷却中的桶，单列低利用率桶数。其余候选按冷热排序，
+  每 16 桶取第 8 个作代表，尾组按实长取下中位项。Leader 用每台的最新快照
+  计算容量缺口和加权分位点。各机按同一复合边界、本机报告序号和最新热度执行。
+  常规策略不传桶号，不再请求临界区间明细。在线对账仍核对具体桶文件。
 - **一步逻辑失效与双路并行回收。** 因集群内无其他节点引用该桶，属主在本机桶锁内将桶置为 `RETIRING` 并等待微秒级在途查表退出即完成全群逻辑失效，无需两级位图或全员 ACK。随后两条本地路径并行推进：异步扫 `BucketArena` 清理仍指向 `(本桶, 原偏移)` 的正向记录（保护退役后重写到新桶的同名 key），以及自排空时刻起按本机单调时钟等满 30 秒直接 `unlink` 文件（覆盖已发出的 25 秒读窗口）。删盘失败留在本机 `CLEANING` 退避队列幂等重试。
 - **双层目录对账。** 依托 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 分层布局：每 30 秒随 GC 周期低成本扫描顶层 `epoch_*` 目录并线性一致核对 etcd `epochs/`，确认离线 UUID 满本机单调时钟 30 秒（叠加旧进程提前 3 秒自停）后整批删除目录；在线桶文件的残留与缺失核对独立按低频周期（默认 30 分钟，可配置）执行，并设挂载健康校验、根目录身份校验与差异熔断保护。详见 [淘汰与 GC 详细设计](eviction.md)。
 

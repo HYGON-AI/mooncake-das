@@ -4,14 +4,19 @@
 
 [整体架构](architecture.md) · [设计基线](baseline.md) · [服务发现与路由](routing.md) · [内存索引与桶状态](index-store.md) · [写入路径](write-path.md) · [读路径](read-path.md)
 
-本文定义单副本架构下的 GC Leader 选举、每 5 秒属主轻量封存桶摘要上报、每 30 秒精确全局 LRU 选桶与单点下发 `EvictBuckets`、单机 85%/95% 两档内存自保防线、属主一步逻辑失效与双路并行回收，以及基于 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 的双层目录对账与故障恢复协议。
+**GC Leader 算全局阈值，Server 在本地选桶。** 每台 Server 每 5 秒上报容量计数
+和等深直方图，默认每 16 个普通候选桶取一个代表。Leader 每 30 秒用每台最新的
+一份报告计算近似全局 LRU 边界，单轮统计即可决策，无须再请求临界区间明细。
+属主复核后退役，按本机状态并行清表和延迟删盘。
 
 ## 1. 设计范围与核心决策
 
 ### 1.1 五项核心设计决策
 
 1. **彻底移除跨机淘汰共识**：单副本下任意桶只被唯一属主进程引用，取消两级退役 Bitmap、etcd 持久化批次任务、全员 ACK 汇总及 `exit/{UUID}` 驱逐指令；etcd 仅承担注册租约与 GC Leader 选主，常态零业务写。
-2. **轻量属主摘要 + 精确全局 LRU**：百亿对象（约 30.5 万桶）均摊至 20 台后，每台仅持有约 1.53 万本机桶。各 Server 每 5 秒上报本机封存桶摘要（全群 **< 1.0 MB/s**，无需跨机取 `max` 合并）；GC Leader 每 30 秒从封存满 33 秒的桶中先淘汰低利用率桶，再按全局最老访问时间补足高水位差额，按属主单点下发 `EvictBuckets`。
+2. **低利用率优先，普通桶按等深直方图选取。** 各属主单独统计合格低利用率桶，
+   对其余合格桶排序采样。Leader 合并带权代表，通过 `ApplyEvictionPolicy`
+   下发同一复合边界。常规淘汰不传桶号，在线文件对账仍核对桶号清单。
 3. **单机内存两档自保防线**：因无外部引用，单台 Server 内存（双口径取大值）触及 **85%（170 GB）** 时独立按本地 LRU 淘汰冷桶，触及 **95%（190 GB）** 时拒写新 `BatchPutStart` 防 OOM，即使 Leader 切主或上报断连仍独立自保。
 4. **一步逻辑失效 + 双路并行回收**：属主在桶独占锁内将状态不可逆置为 `RETIRING` 并排空微秒级查表即完成全群逻辑失效；随后**路径 A（异步扫 `BucketArena` 释放内存）**与**路径 B（本机单调时钟等满 30 秒直接 `unlink`）**并行推进，删盘失败留本机 `CLEANING` 退避队列重试。
 5. **双层目录对账与分开设防**：
@@ -23,7 +28,7 @@
 | 能力 | Store 参考实现 | MoonIndex Server 实现要求 |
 | --- | --- | --- |
 | GC Leader 选举与租约监控 | `EtcdLeaderCoordinator` | 使用独立 etcd 目录 `/moonindex/{cluster}/gc_leader`（15 s TTL / 5 s 续租）与失主回调 |
-| 属主发现与定向下发 | `ServiceDiscovery` | Range + Watch 跟踪 `servers/`，向在线属主定向发送 `EvictBuckets` |
+| 属主发现与策略下发 | `ServiceDiscovery` | Watch 在线代际，向对应属主下发策略 |
 | 离线代际判定 | `EtcdConnection` | 顶层目录扫描后线性一致读取 `epochs/`，保留全部在线 UUID（含两步注册刚占位的新进程） |
 | 挂载点健康检查 | `CheckDfsMount`（`dfs_mount_health.h`） | 每次 `unlink`、缺失桶 `stat` 与双层对账前实时校验 `/proc/mounts` 与 `/proc/storage` |
 | DFS 根目录身份校验 | `ParseDfsRootIdentity` / `.mooncake_dfs_root_identity` | 第一层离线目录清理与第二层在线全量对账前必须校验当前挂载仍属本集群与同存储代际 |
@@ -35,9 +40,9 @@ GC 与淘汰子系统的所有状态跃迁、清理与对账逻辑必须严格�
 
 | 编号 | 不变量 | 含义与保障手段 |
 | --- | --- | --- |
-| **G1** | 唯一调度与任期校验 | 任一时刻至多 1 台 GC Leader 当选；`EvictBuckets` 与摘要上报均携带 `leader_term` 和 `target_epoch`，旧任期指令立即作废。 |
-| **G2** | 本机桶表唯一真值 | Leader 仅维护可 5 秒重建的内存软状态；任意桶是否处于 `PRECREATED`/`ACTIVE`/`SEALED`/`RETIRING` 以属主本机 `local_buckets` 独占锁为准，绝不误淘汰活跃或预建桶。 |
-| **G3** | 封存保护期候选资格 | 低利用率淘汰、全局 LRU 与单机 85% 自保 LRU 均仅选 `SEALED` 且封存满 33 秒（`SEALED ≥ 33 s`）的桶，覆盖 25 秒写窗口与 30 秒占位。 |
+| **G1** | 任期与快照 | 核验任期及目标 UUID。策略只执行一次，只引用指定版本的属主快照 |
+| **G2** | 本机桶表为准 | Leader 只保存可重建的统计。属主锁内复核，禁止淘汰活动桶和预建桶 |
+| **G3** | 封存保护期 | 低利用率、阈值淘汰及本地自保均只选已封存满 33 秒的桶 |
 | **G4** | 排空后 30 秒删盘保护 | 属主置 `RETIRING` 并排空微秒级 `in_flight` 查表临界区后，按本机单调时钟等满 30 秒才 `unlink`，安全覆盖客户端 25 秒在途读窗口。 |
 | **G5** | 保护同名新副本 | 路径 A 扫 `BucketArena` 逐条在 `key 条带锁` 内核对 `ObjectIndex[key] == 当前旧槽位指针` 才摘除，零误删退役后重写至新桶的同名 key。 |
 | **G6** | 离线目录删除四重防线 | 第一层离线 `epoch_{uuid}/` 清理必须同时通过：挂载健康 + 根目录身份匹配 + 线性一致 `epochs/` 可信（非空且含 Leader 自身 UUID）+ Leader 本机单调时钟确认失租满 30 秒（叠加旧进程 12 秒提前自停）；切主不继承旧计时。 |
@@ -49,85 +54,245 @@ GC 与淘汰子系统的所有状态跃迁、清理与对账逻辑必须严格�
 
 1. **选举机制**：所有 `READY` Server（≤ 20 台）在 `/moonindex/{cluster}/gc_leader` 上竞争唯一 Leader 锁（租约 TTL 默认 `15 s`，每 `5 s` 续租）。
 2. **职责边界**：
-   - **GC Leader（1 台）**：接收各 Server 每 5 秒上报的本机封存桶摘要；每 30 秒执行精确全局 LRU 选桶并按属主单点下发 `EvictBuckets`；每 30 秒扫描顶层 `epoch_*` 目录回收离线目录；每 30 分钟执行在线桶全量对账。Leader 自身同样处理前台读写与本机桶回收。
-   - **所有 `READY` Server（含 Leader）**：本地独占计热，每 5 秒上报本机摘要；接收 `EvictBuckets` 或由本地 85% 内存高水位触发，在本机闭环完成 `RETIRING`、异步清表与 30 秒延迟删盘。
-3. **当选与失主**：新主当选后只需等待一个上报周期（5 秒）收齐各在线节点摘要即可启动全局选桶，无需从 etcd 恢复任何任务。失去领导权时立即停止选桶、下发与对账并清空内存软状态；注册租约仍有效时继续提供前台读写，已下发至各属主的退役任务由属主自行完成。`DRAINING` 优雅下线时主动调用 `ReleaseLeadership`。
-4. **前后台隔离**：摘要上报、GC 选桶、异步清表、`unlink` 删盘与目录对账均运行在独立低优先级线程池中，绝不挤压 20 ms 读 / 100 ms 写均值及 P99/P99.9 基线。
+   - **GC Leader** 同时处理前台请求和本机回收。每 30 秒计算统一策略并巡检
+     离线目录，每 30 分钟核对在线文件。常规调度仅保存各实例最新报告和轮次。
+   - **所有 READY Server**（含 Leader）独占计热，每 5 秒报告一次。
+     本机可独立触发内存自保，和全局策略共用回收执行器。
+3. **切主。** 新主从新任期的报告重建统计，按 §6.2 重新计离线保护时间。
+   旧主立即停止决策、下发与对账，清空调度状态。注册租约仍有效时继续服务。
+   属主停止用失效策略发起新退役，已进入 RETIRING 的任务由属主收尾。
+   DRAINING 主动释放领导权。
+4. **隔离。** 快照排序、归并、清表、删盘与对账放入低优先级后台线程池。
+   前台读写不等待上报、选桶或跨节点确认。
 
 ### 3.2 全局 + 单机双层淘汰与双层对账架构
 
 ```mermaid
 flowchart TD
-    S1["Server 1 (约 1.53 万本机桶 · 5s 上报 ~184 KB)"] --> LDR
-    S2["Server 2 (约 1.53 万本机桶 · 5s 上报 ~184 KB)"] --> LDR
-    SN["Server N (5s 摘要上报 · 全群 < 1.0 MB/s)"] --> LDR
-
-    LDR["GC Leader (内存软状态 ~150 MB · 零跨机 max 合并)"] -->|"每 30s 筛选 SEALED >= 33s (低利用率优先 + 全局 LRU)"| EV["按属主分组下发 EvictBuckets(term, target_epoch, ids[])"]
-    SELF["单机内存双档自保 (85% 本地 LRU · 95% 拒写 Start)"] --> EXEC
-    EV --> EXEC["属主本机闭环回收 Executor (置 RETIRING · 清表与 30s 删盘并行)"]
-
-    LDR -->|"第一层: 每 30s 扫顶层 epoch_* 目录"| OFF["离线 UUID 确认失租满 30s -> 限速整批清理目录 (无 5% 熔断)"]
-    LDR -->|"第二层: 每 30min 低频调度"| ONLINE["在线 epoch_*/ 全量核对 (护预建池 · 5% 差异熔断)"]
+    S1["Server A · 容量和等深摘要"] -->|"每 5 秒"| LDR
+    S2["Server B · 容量和等深摘要"] -->|"每 5 秒"| LDR
+    LDR["GC Leader · 合并带权代表"] -->|"每 30 秒"| EV["统一策略"]
+    EV --> A["A 按指定快照选桶"]
+    EV --> B["B 按指定快照选桶"]
+    A --> EXEC["各自锁内复核并退役"]
+    B --> EXEC
+    SELF["本机 85% 自保"] --> EXEC
+    EXEC --> MEM["异步清表"]
+    EXEC --> DISK["排空后等待 30 秒删盘"]
+    LDR -->|"每 30 秒"| OFF["离线目录巡检"]
+    LDR -->|"每 30 分钟"| ONLINE["在线文件全量对账"]
 ```
 
-## 4. 轻量摘要上报、全局精确 LRU 与单机自保
+## 4. 等深直方图与统一淘汰阈值
 
-### 4.1 每 5 秒本机封存桶摘要上报（`ReportBucketSummary`）
+### 4.1 属主每 5 秒上报一个快照（`ReportBucketSummary`）
 
-每个桶只有唯一属主进程计热，各 Server 每 5 秒（`summary_report_interval_ms = 5000`）向当前 GC Leader 发送本机完整摘要（Leader 本机走同一汇总接口）：
+**全量统计，分组上报。** 每台 Server 在后台按桶读取本代桶表，
+每个桶在一份快照中只计一次。只复制值，释放桶准入后再排序和发包。
+同一桶多次 Get 只取最新的 `last_hit_sec`，保留从激活起未命中桶的初值。
+Leader 本机走同一接口。每次报告独立替换上一份，不能累加多个周期的计数。
+
+| 桶集合 | 计入全局水位 | 本轮处理 |
+| --- | --- | --- |
+| ACTIVE | 是 | 只报总数 |
+| SEALED 未满 33 秒或仍在冷却 | 是 | 只计入封存总数 |
+| 合格且低利用率的 SEALED | 是 | 另报数量，本地留清单，优先退役 |
+| 其余合格 SEALED | 是 | 全部参与等深分组 |
+| PRECREATED、RETIRING、CLEANING | 否 | 分别报告数量，监控储备和积压 |
+
+合格要求已封存满 33 秒，且不在本机回收或冷却中。低利用率由属主按集群统一规则
+判定，具体阈值待压测。它与普通候选互斥。即使没有候选也要发完整计数和空数组。
+
+#### 4.1.1 采样与同秒决胜
+
+1. 把普通候选按 `(last_hit_sec, sealed_at_s, bucket_id)` 升序排序，
+   本机排名 `r` 从 1 开始。冻结本轮排序和低利用率清单，桶号只留在属主。
+2. 默认组大小 `B = 16`，从最冷端连续分组。每组取下中位项，权重为实际组长。
+   对本机 `n` 个普通候选，第 `j` 组（从 0 开始）的代表排名如下。
+   计算时先扩展到 64 位，避免上溢。
+
+   ```text
+   groups = ceil(n / B)
+   w[j]   = min(B, n - j * B)
+   r[j]   = j * B + floor((w[j] + 1) / 2)
+   ```
+
+   例如 36 个候选分为 16、16、4 三组，代表为第 8、24、34 项，权重为 16、16、4。
+   单项尾组权重为 1。各机分组独立，不能按数组下标把不同节点的代表直接相加。
+3. 采集完成时记录 `report_time_s`。每组仅传 4 B 的时间偏移
+   `report_time_s - last_hit_sec`。Leader 用各自
+   报告的基准秒还原绝对时间，按组号推导排名和权重。比较前统一使用 Unix 秒，
+   禁止直接比较来自不同时刻的偏移。若时钟回拨使差值为负或超出 `uint32_t`，
+   本轮报告作废并告警，禁止截断、回绕或钳位后继续选桶。
+4. 全局排序键为 **`(last_hit_sec, server_epoch, r)`**，依次升序。
+   UUID 按规范的 16 字节字典序比较，排名仅在同一属主的指定快照内有效。
+   同秒跨机先比较 UUID，机内再按冻结排名决胜。封存时间只参与本机排序。
+   这样即使全部桶同秒命中，也能在同一秒内部划出边界。大量并列可能让部分属主
+   承担更多回收，需观察各机分布。
+
+#### 4.1.2 报文与快照寿命
+
+下文报文示例沿用 `mooncake::moonindex` 的 `ServerEpoch` 和 `ErrorCode`，
+使用 `<cstdint>`、`<optional>`、`<string>` 和 `<vector>`。
 
 ```cpp
-struct SealedBucketSummary {
-    uint32_t bucket_id;
-    uint32_t last_hit_offset_s;  // 相对 report_time_s 的访问年龄秒数（或紧凑编码）
-    uint32_t sealed_age_s;       // 距 sealed_at_s 的封存秒数，低位/高位复用低利用率标志
-};  // 紧凑逻辑编码 12 B/桶；按 1.53 万桶/台计，每轮仅约 184 KB
-
 struct ReportBucketSummaryRequest {
     uint64_t leader_term;
+    ServerEpoch target_epoch;  // 当前 Leader 的 UUID
     std::string server_id;
-    ServerEpoch server_epoch;
-    uint64_t report_seq;         // 本代际单调递增轮次号
-    uint64_t report_time_s;      // Unix 秒
-    uint32_t active_buckets;     // 本机 ACTIVE 桶数
-    uint32_t precreated_buckets; // 本机 PRECREATED 预建桶数（不计入水位）
-    uint32_t cleaning_backlog;   // 本机 RETIRING/CLEANING 待删积压桶数
-    std::vector<SealedBucketSummary> sealed_buckets;  // 仅含本机 SEALED 桶
+    ServerEpoch server_epoch;  // 上报者的 UUID
+    uint64_t report_seq;       // 本进程单调递增
+    uint64_t report_time_s;    // 本轮时间偏移的基准
+    uint32_t group_size;       // 默认 16
+    uint32_t active_count;
+    uint32_t sealed_count;     // 包含未满保护期的封存桶
+    uint32_t precreated_count;
+    uint32_t retiring_count;   // 不含已转入 CLEANING 的桶
+    uint32_t cleaning_count;
+    uint32_t low_utilization_count;
+    uint32_t eligible_count;   // 仅普通候选
+    std::vector<uint32_t> heat_samples;
 };
 ```
 
-- **带宽与内存极低**：20 台每 5 秒上报一次，Leader 总接收带宽 **< 1.0 MB/s**；全群 30.5 万桶摘要在 Leader 内存中仅占约 **150 MB**。
-- **幂等与缺报容错**：Leader 校验 `leader_term`、`server_epoch` 与单调递增的 `report_seq`，原子替换该实例旧快照，丢弃乱序旧轮次；即使本机无封存桶也发送空报告。某台短暂漏报时沿用其上次摘要并告警；若该节点失租离线，Leader 直接将其从在线摘要池移除，其桶交由第一层离线目录清理回收，绝不阻塞其余 19 台淘汰。
+- **校验与替换。** Leader 核对任期、目标 UUID、上报者的地址和在线代际。
+  同代只接受更新的 `report_seq`。校验组大小与配置一致、样本数等于
+  `ceil(eligible_count / B)`、偏移可还原且非递增、两类候选数之和不超过
+  `sealed_count`。无效报告不替换旧快照，空候选的有效报告必须覆盖旧值。
+- **绑定本地快照。** 属主按 `(leader_term, server_epoch, report_seq)`
+  保存有界多版本快照，包含候选桶号、原热度、类别和本地冻结时刻。禁止保存会随
+  清表失效的裸指针。新报告不能改写旧排名。保留期覆盖策略允许的最大快照年龄，
+  到期或内存不足淘汰快照时，引用它的策略必须拒绝。
+- **新主和缺报。** 新任期先收齐在线属主新报告，正常约一个上报周期。
+  运行中短暂缺报可沿用仍新鲜的最近报告并告警。Leader 以本地收报时间限制缓存年龄，
+  属主以冻结时间独立限制执行年龄，两端各用本地单调时钟。超龄节点本轮不参与
+  汇总和下发，记录覆盖缺口。部分报告只反映参与节点的占用，不能据此推算
+  DFS 剩余空间。确认失租后移出在线集，残留交给 §6.2 处理。
 
-### 4.2 每 30 秒精确全局 LRU 选桶与单点下发（`EvictBuckets`）
+### 4.2 Leader 每 30 秒计算统一策略（`ApplyEvictionPolicy`）
 
-GC Leader 默认每 30 秒（`eviction_check_interval_ms = 30000`）执行一次全局选桶：
+#### 4.2.1 计算缺口和加权分位数
 
-1. **汇总在线桶数**：汇总当前全部在线快照的 `active_buckets + sealed_buckets.size()` 得到全群计入水位的桶数 `total_count`（排除 `PRECREATED` 与 `CLEANING` 积压；同时单独监控待删积压与 DFS 物理剩余空间）。
-2. **筛选合格候选**：仅选取 `SEALED` 且封存满 **33 秒**（`sealed_age_s >= 33`）的桶，跳过未满保护期及处于本轮在途冷却中的桶。
-3. **优先退役低利用率桶**：先选出全部 `is_low_utilization == true` 的合格桶（独立于高水位，具体判定阈值待压测确认），并从 `total_count` 扣减对应数量。
-4. **按差额精确 LRU 补足**：若扣除后仍满足 `remaining_count > high_watermark_buckets`，计算 `N = remaining_count - high_watermark_buckets`，对剩余全部合格 `SEALED` 桶按 `last_hit_sec` 升序精确取最冷 `N` 桶（相同访问时间依次按 `sealed_at_s`、`server_epoch`、`bucket_id` 决胜）；候选不足时仅退役全部合格桶并告警，绝不选择 `ACTIVE` 或未满 33 秒的桶。
-5. **按属主单点下发**：将选中的桶按属主 `(server_id, server_epoch)` 分组并发调用 `EvictBuckets`：
+每轮固定成员与报告版本，每台只取一份有效快照。全局水位沿用在线
+`ACTIVE + SEALED`。以下各项在同一组快照上用 64 位整数求和。
+
+```text
+T = sum(active_count + sealed_count)
+H = high_watermark_buckets
+L = sum(low_utilization_count)
+M = sum(eligible_count)
+D = max(0, T - L - H)
+K = min(M, D)
+```
+
+先选全部 `L` 个合格低利用率桶，即使未超水位也执行。再从普通候选近似选出
+`K` 个。先比较再做无符号减法。若 `D > M`，记录尚缺的 `D - M` 并告警。
+计划量 `L + K` 不代表实际退役数或物理释放量，后续报告按真实状态重新计算。
+已进入 RETIRING 的桶已经退出水位，不再重复扣减。
+
+| 普通候选条件 | 模式 | 属主处理 |
+| --- | --- | --- |
+| `M = 0` 或 `K = 0` | `NONE` | 不选普通桶，低利用率分支仍可执行 |
+| `0 < K < M` | `CUTOFF` | 只选冻结复合键小于等于统一边界的普通桶 |
+| `0 < K = M` | `ALL` | 选快照中全部合格普通桶，包括尾组 |
+
+在 `CUTOFF` 模式下，目标分位为 `p = K / M`，10% 只是常见输入。
+Leader 对各机有序代表做多路归并，按复合键从小到大累加权重，
+取**累计权重首次达到或超过 K 的代表键**。不平均各机 P10，不二次压缩，
+也不请求第二轮细分。若 `L + K = 0` 则无需发起新策略。
+
+属主对 n 个普通候选排序耗时为 O(n log n)，本地快照空间为 O(n)。
+Leader 可以用最小堆归并 S 份有序数组。若全群共 R 个代表，最坏耗时
+O(R log S)，除报告缓存外只需 O(S) 额外空间，达到目标权重即可停止。
+
+例如 `T=1080, H=1000, L=30, M=500`，先选低利用率 30 个，
+还需普通 50 个，目标正好是 P10。若 T 改为 1050，其余不变，普通目标只有 20 个。
+
+#### 4.2.2 同秒算例与静态误差
+
+假设 A 的 UUID 小于 B。A 有 20 个普通桶，B 有 16 个。A 的前 16 桶与
+B 的 16 桶的最后访问秒均为 100，A 的后 4 桶为 110。两机的报告时刻不同。
+
+| 属主 | 基准秒 | 上报偏移 | 还原的代表键与权重 |
+| --- | ---: | --- | --- |
+| A | 120 | [20, 10] | (100,A,8) × 16，(110,A,18) × 4 |
+| B | 125 | [25] | (100,B,8) × 16 |
+
+归并后的累计权重为 16、32、36。若 K=24，边界为 `(100,B,8)`。
+A 选前 16 桶，B 选前 8 桶。若仅按时间 ≤100 将误选 32 桶。
+若 K=25，仍选 24 桶，体现近似误差。若 K=36 必须走 ALL，避免遗漏末组后半段。
+
+**误差边界。** 对任意切点，每台至多一组跨越切点，代表集中该组权重引入的
+计数偏差最多 `floor(B/2)`。分别取边界之前和包含边界的累计数，
+由复合键唯一且加权累计首次跨过 K，得普通桶的静态数量误差
+`abs(selected - K) ≤ S × floor(B/2)`，其中 S 是普通候选非空的节点数。
+20 台、B=16 时最多偏 160 桶，小缺口也可能超选。必须单列多选与少选的绝对量。
+该界只针对同一组冻结快照，不能用于承诺执行时数量、命中损失或物理释放量。
+
+**离线验证。** 以 20 台各 15,300 个普通候选，分别生成均匀、节点冷热偏斜、
+有序、30 秒突发和大量同秒命中五类输入，每类 100 份。对时间偏移解码后，
+用冻结排名还原复合边界，逐机核对该边界下实际选中的前缀长度。
+
+| 目标比例 | 目标桶数 | 绝对数量误差 P95 | 本次最大误差 |
+| ---: | ---: | ---: | ---: |
+| 8% | 24,480 | 48 | 81 |
+| 10% | 30,600 | 43 | 69 |
+| 12% | 36,720 | 47 | 64 |
+
+以上是合成快照上的观测值。生产验收还需按真实报告时差、执行延迟和热度变化回放。
+
+#### 4.2.3 下发与属主复核
 
 ```cpp
-struct EvictBucketsRequest {
-    uint64_t leader_term;
-    ServerEpoch target_epoch;           // 强制核对接收端本代 UUID
-    std::vector<uint32_t> bucket_ids;   // 仅含该属主本机桶号
+enum class OrdinaryMode : uint8_t { NONE, CUTOFF, ALL };
+
+struct EvictionCutoff {
+    uint64_t last_hit_sec;
+    ServerEpoch boundary_epoch;  // 边界代表所属进程，可能并非接收者
+    uint32_t local_rank;         // 该代表的本机排名，从 1 开始
 };
 
-struct EvictBucketsResponse {
-    ErrorCode status;                   // OK、任期过期或代际不匹配
-    uint32_t accepted_count;            // 已置 RETIRING 或已在回收的桶数
-    uint32_t skipped_count;             // 非 SEALED / 刚被复核跳过等桶数
+struct ApplyEvictionPolicyRequest {
+    uint64_t leader_term;
+    uint64_t round_id;           // 本任期单调递增
+    ServerEpoch target_epoch;    // 接收者 UUID
+    uint64_t report_seq;         // 接收者参与本轮计算的快照
+    uint32_t max_snapshot_age_ms;
+    bool evict_low_utilization;
+    OrdinaryMode mode;
+    std::optional<EvictionCutoff> cutoff;  // 仅 CUTOFF 时有值
+};
+
+struct ApplyEvictionPolicyResponse {
+    ErrorCode status;
+    uint32_t selected_count;     // 冻结快照中选出的总数
+    uint32_t retired_count;      // 本轮实际转为 RETIRING
+    uint32_t skipped_count;      // 被复核跳过的数量
 };
 ```
 
-- **零 etcd 持久化任务**：若某台属主因网络抖动导致 `EvictBuckets` 超时或失败，未进入 `RETIRING` 的桶仍会出现在该属主下一轮 5 秒摘要中，下个 30 秒周期自动重新选出下发；已进入 `RETIRING` 的桶自动从摘要消失，天然幂等自愈。
+1. **同一轮共用边界。** 对每个参与的属主定向发送同一模式、阈值、轮次和低利用率
+   开关（`L > 0` 时打开）。仅目标代际与引用的报告序号按收件人填写。
+   常规 GC 的上下行均不带桶 ID。§6.3 在线全量对账另行拉取桶清单。
+2. **先验证再选桶。** 复核注册租约、当前 Leader 身份与任期、目标 UUID、模式、
+   快照和有效期。最大年龄取本地配置与报文值的较小者，自快照冻结起算，
+   收到策略不会续期。按任期串行登记递增轮次，同轮重复不重复执行，
+   旧轮次、旧任期、快照缺失或过期均拒绝。禁止用最新快照替换指定版本。
+3. **本地选桶。** 先取该快照的低利用率清单，再按模式取普通候选。
+   对 CUTOFF 用本机 `(last_hit_sec, server_epoch, r)` 与边界做包含等号的
+   字典序比较，可二分查找本机前缀。保留原排名，跳过的项不引起重排。
+4. **逐桶关门。** 在本机桶独占锁下复核租约、任期、轮次、有效期、本代桶身份、
+   SEALED 状态、33 秒保护期、冷却、类别及最新热度。命中时间较快照推进、
+   已被本地自保退役或已不合格的桶均跳过，不临时拿更热的桶填补。
+   通过者按 §5 转为 RETIRING。失主或超期后停止尚未执行的部分。
+5. **按实际状态收敛。** 回复只统计选中、退役和跳过，不等清表或删盘。
+   策略丢失、拒绝或回包不明时不改投、不发第二轮统计请求。下个周期从更新的
+   报告重算，已经退役的桶不会再次成为候选。单机自保与已退役任务可独立继续。
 
 ### 4.3 单机内存两档自保防线
 
-当热点偏斜导致单机内存冲高，或 GC Leader 正在切主暂停全局选桶期间，各 Server 依据 [内存索引设计](index-store.md) §4.3 的双口径内存 `effective_mem` 自主保护：
+热点偏斜或 Leader 切主期间，属主按[内存索引设计](index-store.md) §4.3 的
+双口径内存 `effective_mem` 独立自保，无须等待全局策略。
 
 1. **高水位异步本地 LRU（默认 85% / 170 GB）**：后台自保线程按本机 `local_buckets` 中 `SEALED ≥ 33 s` 桶的 `last_hit_sec` 升序分批挑出冷桶，直接送入本机回收 Executor 置 `RETIRING`，直至 `effective_mem` 回落到低水位（建议默认 75% / 150 GB，可配置）。
 2. **硬上限拒写保护（默认 95% / 190 GB）**：若瞬时写入洪峰快于后台清表速度，入口立即拒绝新的 `BatchPutStart`（返回 `NO_AVAILABLE_HANDLE`，既防 OOM 又避免误触发 Client `Exclude`），同时继续放行在途 `BatchPutEnd`、读查询与后台清表，回落后自动恢复。
@@ -136,18 +301,22 @@ struct EvictBucketsResponse {
 
 ```mermaid
 flowchart TD
-    TRIG["1. 收到 Leader EvictBuckets(term, epoch, ids) 或本机 85% 自保触发"] --> CHK{"核验本代 UUID (Leader 路径并核验 term)"}
-    CHK -->|"不匹配"| REJ["拒绝请求 (绝不误删他代桶)"]
-    CHK -->|"通过"| LOCK["2. 独占本机桶锁 (不持任何 key 条带锁) · 复核 state == SEALED"]
-    LOCK -->|"已非 SEALED 或不存在"| SKIP["幂等跳过"]
-    LOCK -->|"确认 SEALED"| RET["不可逆置 state = RETIRING · 等待微秒级 in_flight 查表排空 · 释放桶锁"]
-    RET --> PA["路径 A: 后台 Worker 顺序扫 BucketArena (仅拿单条 key 条带锁摘除匹配正向指针) -> 整块归还 Arena Slab"]
-    RET --> PB["路径 B: 延迟队列自排空时刻按本机单调时钟等满 30s (不占清表线程)"]
-    PB --> MNT{"到期复核 CheckDfsMount() == kPresent?"}
-    MNT -->|"否"| CLQ["转入本机 CLEANING 退避队列 (5s ~ 300s 幂等重试)"]
-    MNT -->|"是"| UNL["直接 unlink root/epoch_UUID/bucket_ID.data (并发上限 4)"]
-    UNL -->|"成功或 ENOENT"| DONE["两路径均完成后销毁本机桶描述符"]
-    UNL -->|"EIO / EACCES"| CLQ
+    TRIG["统一策略选中的本地候选"] --> CHK{"策略与快照仍有效？"}
+    CHK -->|"无效"| REJ["停止本轮新增退役"]
+    CHK -->|"有效"| LOCK["独占桶锁，复核资格与热度"]
+    SELF["本机自保候选"] --> LOCK
+    LOCK -->|"不再合格或已变热"| SKIP["跳过"]
+    LOCK -->|"合格"| RET["置 RETIRING，排空查表后释放桶锁"]
+    RET --> PA["路径 A · 清表并归还 Slab"]
+    RET --> PB["路径 B · 等满 30 秒"]
+    PB --> MNT{"挂载健康？"}
+    MNT -->|"否"| CLQ["CLEANING 退避重试"]
+    MNT -->|"是"| UNL["限速 unlink"]
+    UNL -->|"成功或 ENOENT"| DISK["删盘完成"]
+    UNL -->|"其他错误"| CLQ
+    CLQ --> MNT
+    PA --> DONE["两路均完成后销毁桶描述符"]
+    DISK --> DONE
 ```
 
 - **一步逻辑失效**：本机桶锁内置 `RETIRING` 并排空微秒级 `in_flight` 查表后，全集群已不可能再发放该桶任何新位置，也禁止迟到 `BatchPutEnd` 发布；随后释放桶锁并立即记录 `retired_at = steady_clock::now()`，**无需任何跨机广播或全员 ACK**。
@@ -204,15 +373,15 @@ flowchart TD
 
 | 分类 | # | 异常场景 | 检测手段 | 处理与恢复动作 | 最终状态与不变量 |
 | --- | --- | --- | --- | --- | --- |
-| **选主与切主** | 1 | GC Leader 崩溃或 `DRAINING` 优雅切主 | etcd 选主租约过期 / `ReleaseLeadership` | 其余 Server 前台读写与 85%/95% 自保完全无感；新主 5 秒内收齐摘要恢复全局选桶，已下发退役由属主自行收尾，离线目录由新主重新计满 30 秒 | 守住 G1、G2、G6 |
-| | 2 | 僵尸 GC Leader（网络分区 / STW） | `on_leadership_lost` 回调 + `leader_term` 校验 | 回调停调度清软状态；迟到 `EvictBuckets` 因 `term` 过时被属主拒收；注册租约满 12 秒自停退出 | 守住 G1 |
-| **上报与自保** | 3 | 某台 Server 短暂漏报摘要或上报链路中断 | 摘要超时告警 | 只要注册租约有效，读写与单机 85%/95% 内存自保照常运行；Leader 暂沿用上次摘要，DFS 逼近硬上限时优先从健康节点淘汰冷桶并告警 | 故障隔离在单机 |
+| **选主与切主** | 1 | GC Leader 退出 | 选主变更 | 新任期重收摘要，离线计时重置 | 已退役任务继续 |
+| | 2 | 旧主迟到策略 | 任期变化 | 拒绝旧策略，注册失租按 12 秒截止点退出 | G1 |
+| **上报与自保** | 3 | 短暂漏报 | 监测快照年龄 | 仅沿用有效版本，超龄排除并告警 | §4.1.2 |
 | | 4 | 热点偏斜 + Leader 切主暂停选桶 60 秒 | 单机双口径内存达 85% / 95% | 85% 自主触发本地 LRU 淘汰冷桶；95% 拒写 `BatchPutStart` 保进程不 OOM | 零 OOM，零依赖 Leader |
 | | 5 | 候选不足（全是 `ACTIVE` 或封存未满 33 秒） | 候选数 < 超水位差额 | 仅退役全部合格桶并告警，下轮重算；绝不选 `ACTIVE` 或保护期内桶 | 守住 G3 |
-| **本机双路回收** | 6 | `EvictBuckets` 下发 RPC 超时或丢包 | RPC 错误 | 无 etcd 遗留任务；未退役桶保留在下次 5 秒摘要中自动重选，已退役桶幂等消失 | 自愈收敛 |
+| **本机双路回收** | 6 | 策略 RPC 超时 | 结果未知 | 不改投，下一周期按更新后的报告重算 | G1、G2 |
 | | 7 | 清表期间同名 key 在新桶重写 | `key 条带锁` 内指针比对 | 正向指针已指向新槽位，旧桶清表跳过摘除，仅释放旧 Arena Slab | 守住 G5，零误删新对象 |
 | | 8 | 删盘前挂载异常或 `unlink` 返 `EIO`/`EACCES` | `CheckDfsMount` / `unlink` 报错 | 转入本机 `CLEANING` 退避队列（5 s～300 s）幂等重试并告警；属主若崩溃由离线目录清理兜底 | 守住 G4，防漏删 |
-| | 9 | 属主收到过时 `target_epoch` 或针对 `ACTIVE` 桶的退役指令 | 代际与本机桶锁复核 | 拒绝或跳过并告警，绝不误删他代或活跃桶 | 守住 G1、G2 |
+| | 9 | 换代、缺快照或乱序 | UUID、序号、轮次 | 拒绝，禁止套用其他快照 | G1、G2 |
 | **第一层离线清理** | 10 | 单机崩溃（~1.53 万文件）或全群重启（~30.5 万文件） | 30 秒顶层扫 `epoch_*` + 线性一致 `epochs/` | 失租满本机单调时钟 30 秒后二次点查确认离线，绕开 5% 熔断限速并发整批清空目录并 `rmdir` | 彻底回收崩溃/重启旧空间 |
 | | 11 | 新进程启动建桶慢超过 30 秒 | 两步注册先占 `epochs/{uuid}` | 新进程 UUID 已在线存在于 `E_live`，顶层巡检 100% 识别为在线目录绝不误删 | 零启动竞态误删 |
 | | 12 | etcd `epochs/` 查询失败、空集合或缺失 Leader 自身 UUID | 强可信检查 | 立即中止本轮离线清理并 P0 告警，绝不把查询失败当成全员离线 | 守住 G6 |
@@ -227,9 +396,11 @@ flowchart TD
 | 模块 | 参数名 | 推荐默认值 | 说明与硬约束 |
 | --- | --- | --- | --- |
 | 选主 | `gc_leader_lease_ttl_ms` / `renew_ms` | `15000 ms` / `5000 ms` | etcd 选主租约 TTL 与续租间隔 |
-| 摘要与选桶 | `summary_report_interval_ms` | `5000 ms` | 各 Server 上报本机封存桶摘要周期 |
-| 摘要与选桶 | `eviction_check_interval_ms` | `30000 ms` | Leader 全局 LRU 选桶与第一层离线顶层目录巡检周期 |
-| 摘要与选桶 | `high_watermark_buckets` | 按配额配置（如 `floor(0.90 × 配额 / 4 GiB)`） | `ACTIVE + SEALED > high_watermark_buckets` 触发全局 LRU |
+| 等深摘要 | `summary_report_interval_ms` | 5000 | 每台只保留最新有效报告参与汇总 |
+| 等深摘要 | `group_size` | 16 | 集群统一正整数，变更后收齐同配置报告再决策 |
+| 快照 | `max_snapshot_age_ms` | 建议 15000 | 自冻结起算，覆盖上报抖动，待实测 |
+| 全局策略 | `eviction_check_interval_ms` | 30000 | 决策与离线巡检周期 |
+| 全局策略 | `high_watermark_buckets` | 按配额配置 | 低利用率优先后，超出部分算普通目标 |
 | 保护期 | `submission_protection_ms` | `33000 ms`（33 秒） | `SEALED` 桶入选淘汰的最小封存保护期（≥ 30 s + 3 s） |
 | 保护期 | `gc_retire_grace_period_ms` | `30000 ms`（30 秒） | 属主置 `RETIRING` 排空后删盘等待期 |
 | 保护期 | `offline_epoch_grace_period_ms` | `30000 ms`（30 秒） | Leader 首次确认失租后删除离线 `epoch_*` 目录前的保护期 |
@@ -245,15 +416,32 @@ flowchart TD
 
 统一使用 `moonindex_*` 前缀：
 
-- **选主与上报**：`moonindex_gc_is_leader`、`moonindex_gc_tick_duration_ms`、`moonindex_gc_summary_report_bytes`、`moonindex_gc_summary_report_lag_s{server_id}`、`moonindex_gc_summary_missing_servers`。
-- **桶水位与双层触发**：`moonindex_cluster_buckets{state=active|sealed|precreated|cleaning}`、`moonindex_gc_buckets_evicted_total{trigger=global_low_util|global_lru|local_mem_self|missing_file}`、`moonindex_gc_evict_rpc_total{target_server, result}`、`moonindex_local_mem_effective_bytes`、`moonindex_local_mem_self_evict_active`。
+- **选主与上报**　`moonindex_gc_is_leader`、`moonindex_gc_tick_duration_ms`、
+  `moonindex_gc_summary_report_bytes`、`moonindex_gc_summary_report_lag_s`、
+  `moonindex_gc_summary_missing_servers`。单列候选数、代表数、排序时间和缓存大小。
+- **策略与执行**　记录 T、H、L、M、K、各机选中数、实际退役数、变热跳过数、
+  超龄与重复策略拒绝数。用 `moonindex_gc_policy_rpc_total` 统计下发结果。
+  对照实验把采样偏差、执行期变化和未回包分别统计。
+- **水位与本地自保**　`moonindex_cluster_buckets` 分状态统计，
+  `moonindex_gc_buckets_evicted_total` 区分低利用率、阈值、自保和缺失复核，
+  另记 `moonindex_local_mem_effective_bytes` 与
+  `moonindex_local_mem_self_evict_active`。
 - **属主双路回收**：`moonindex_reclaim_arena_cleanup_duration_ms`、`moonindex_reclaim_index_entries_removed_total{outcome=deleted|skipped_superseded}`、`moonindex_reclaim_slab_reclaimed_bytes_total`、`moonindex_reclaim_unlink_failures_total{reason=mount|eio|eacces}`、`moonindex_reclaim_cleaning_backlog`。
 - **双层对账**：`moonindex_offline_epoch_scan_duration_ms`、`moonindex_offline_epochs_cleaned_total`、`moonindex_offline_files_unlinked_total`、`moonindex_online_reconcile_duration_ms`、`moonindex_online_reconcile_diff_total{side=online_orphan|missing}`、`moonindex_online_reconcile_circuit_breaker_tripped_total`。
 
 ### 8.3 故障注入与验证矩阵
 
-1. **轻量上报与精确全局 LRU（G2、G3）**：模拟 20 台各 1.53 万封存桶上报，验证 Leader 接收总带宽 < 1.0 MB/s；构造超水位差额 50 桶与 30 个低利用率桶，验证优先淘汰全部合格低利用率桶再按最老访问时间精确取 50 桶，绝不选 `ACTIVE` 或封存不足 33 秒的桶。
-2. **一步失效与双路并行回收（G4、G5）**：对冷桶并发读与重写同名 key 的同时下发 `EvictBuckets`，验证微秒级关闭准入后路径 A 零误删新桶同名 key 且 Arena Slab 整块归还 RSS 回落，路径 B 最早于排空后第 30 秒才 `unlink`。
+1. **单轮采样与阈值（G1～G3）。**
+   - 覆盖普通候选数 0、1、15、16、17、36，验证下中位、尾组权重与权重总和。
+     复现 §4.2 的缺口及同秒算例。低利用率未超水位也优先退役。
+   - 20 台各 15,300 个普通候选，每台 957 个代表。检查常规报文无桶号、
+     无二次补报。核对代表载荷和实际线上字节数，分别报告排序、归并和快照内存。
+   - 在 8%、10%、12% 和实际缺口下，回放均匀、偏斜、同秒集中及全部同秒数据。
+     对照相同复合键的精确排序，静态误差不超过 160 桶。记录偏差的 P95 与最大值。
+   - 注入空报告、乱序、版本淘汰、重复策略、换代和上一任期消息，
+     确认不会错用排名或重复退役。报告后变热或刚被自保回收的桶须跳过。
+2. **一步失效与双路并行回收（G4、G5）。** 在统一策略执行期间并发读与重写同名 key。
+   验证旧槽位清理不误删新记录，Slab 归还后 RSS 回落，排空后满 30 秒才允许删盘。
 3. **单机内存两档自保**：注入 1.3× 偏斜写洪峰并强杀 GC Leader 暂停全局选桶 60 秒，验证偏斜节点达 85% 自主淘汰冷桶，进一步加速写入达 95% 拒写新 `BatchPutStart`（不误摘节点、不阻断 `BatchPutEnd` 与读），全程无 OOM。
 4. **单机崩溃与全群冷重启（G6）**：强杀 1 台 Server（含 1.53 万桶）及全群 20 台同时重启换新 UUID，验证第一层 30 秒巡检不触发 5% 熔断，在确认失租满 30 秒后限速清空全部离线 `epoch_*` 目录并 `rmdir`，新代际零误删；同时注入 etcd 查询失败/空集合与慢启动建桶（> 40 秒），验证 100% 保护在线目录。
 5. **切主不继承计时（G1、G6）**：在某离线目录观测满 20 秒时强杀 GC Leader，验证新主当选后 5 秒收齐摘要，且对该离线目录**重新计满 30 秒**后才开始删除。

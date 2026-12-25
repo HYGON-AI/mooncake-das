@@ -132,12 +132,16 @@ void ServiceDiscovery::Start() {
     });
 }
 
-ServiceDiscovery::~ServiceDiscovery() {
+void ServiceDiscovery::RequestStop() {
     {
         std::lock_guard lock(mutex_);
         stop_ = true;
     }
     wake_.notify_one();
+}
+
+ServiceDiscovery::~ServiceDiscovery() {
+    RequestStop();
     if (worker_.joinable()) worker_.join();
 }
 

@@ -35,7 +35,9 @@ flowchart LR
 | `Allocation Lane` | 本机通道（默认 2 条） | 独占 1 个 4 GiB `ACTIVE` 桶及其 64 位追加尾指针，共享访问本机 `BucketPool` |
 | `CLEANING` 退避队列 | 本机待删列表 | 仅存放等满 30 秒后 `unlink` 报错的本地桶路径，用于后台幂等重试 |
 
-> 实现衔接：仓库现有 [types.h](../../../include/moonindex/types.h) 仍为原数据库四表逻辑结构，落地单副本时精简为上述本机内存布局；其中 `ServerEpoch`、`BucketEntryState` 与 `IsValidBucketId` 保持复用。GC Leader 侧汇总的约 150 MB 全群封存桶软状态见 [淘汰与 GC 详细设计](eviction.md)。
+> 现有 [types.h](../../../include/moonindex/types.h) 保留旧逻辑结构。
+> 单副本复用 `ServerEpoch`、`BucketEntryState` 与 `IsValidBucketId`。
+> 等深直方图与本机快照的关系见[GC 详设](eviction.md) §4。
 
 ## 2. 对象身份与分层桶目录路径
 
@@ -114,20 +116,26 @@ stateDiagram-v2
     [*] --> PRECREATED : 排他创建 epoch_UUID/bucket_ID.data
     PRECREATED --> ACTIVE : Lane 弹出激活 (初始化 last_hit_sec)
     ACTIVE --> SEALED : 桶满切桶或优雅下线封存 (记录 sealed_at_s)
-    SEALED --> RETIRING : Leader EvictBuckets 或本机 85% 自保 (SEALED >= 33s) 或确认文件缺失
+    SEALED --> RETIRING : 阈值策略或本机自保且封存满 33 秒，或确认文件缺失
     ACTIVE --> RETIRING : 缺失桶复核确认 ENOENT
     RETIRING --> CLEANING : 路径 B 等满 30s unlink 失败转入本机退避队列
     RETIRING --> [*] : 路径 A 清表释 Arena 且路径 B 删盘成功
     CLEANING --> [*] : 后台退避重试 unlink 成功
 ```
 
-| 桶状态 | 允许新分配 | 允许读已发布 | 允许在途 `END` | 纳入 5 秒封存摘要上报 |
+| 桶状态 | 新分配 | 读已发布 | 在途 `END` | 5 秒等深摘要中的处理 |
 | --- | --- | --- | --- | --- |
-| `PRECREATED` | 否（在共享池待命） | 否 | 否 | 否（仅在总量统计中按预建池计数） |
-| `ACTIVE` | 仅所属 Lane 独占 | 是 | 是 | 否（单独统计活跃桶数，不参与 LRU） |
-| `SEALED` | 否 | 是 | 是（保护期内完成在途提交） | **是**（上报 `bucket_id`、`sealed_at_s`、`last_hit_sec`、低利用率标记） |
-| `RETIRING` | 否 | **否（立即关闭）** | **否（跳过）** | 否（逻辑已失效，从候选移除） |
-| `CLEANING`（退避队列） | 否 | 否 | 否 | 否（仅暴露待删积压监控指标） |
+| `PRECREATED` | 否 | 否 | 否 | 只报预建数 |
+| `ACTIVE` | 所属 Lane | 是 | 是 | 计入水位，不参与分组 |
+| `SEALED` | 否 | 是 | 是 | 全部计入水位，合格后分为低利用率与普通候选 |
+| `RETIRING` | 否 | 否 | 否 | 只报退役积压数 |
+| `CLEANING` | 否 | 否 | 否 | 只报删盘重试数，不与退役积压重复 |
+
+**属主保留排名与桶号的映射。** 按本代报告序号冻结合格候选的值拷贝。
+低利用率桶单列，普通桶按 `(last_hit_sec, sealed_at_s, bucket_id)` 升序，
+本机排名从 1 开始。每 16 桶上报一个代表的时间偏移，桶 ID 和列表只留在本地。
+收到策略后按指定快照找回桶号，再检查当前桶表。快照不能延长桶或 Arena 的寿命，
+不允许用新排名解释旧边界。在线全量对账另按当前桶表提供文件清单。
 
 ### 4.2 条带锁内值拷贝与单向无死锁协议
 
@@ -139,7 +147,10 @@ stateDiagram-v2
 
 2. **不可逆 `RETIRING` 排空 + 单向锁序，结构上杜绝死锁。**
    - **前台路径（`Get` / `Exist` / `BatchPutEnd`）**：先加 `key 条带锁` 查 `ObjectIndex` 拿到目标 `bucket_id` → 获取该桶的共享准入（读锁或原子检查 `state` 并递增 `in_flight`）→ 确认桶处于 `ACTIVE`/`SEALED` → 锁内完成值拷贝或 `PENDING→COMMITTED` 状态翻转（`Get` 命中同时原子更新 `last_hit_sec`）→ 立即释放桶准入与 `key 条带锁`（微秒级临界区，锁内严禁做 RPC、网络发送或 DFS I/O）。
-   - **桶退役关门（Leader `EvictBuckets` / 本机自保 / 缺失桶复核）**：**不持有任何 `key 条带锁`**，独占目标桶锁（或原子 CAS），复核桶仍为 `SEALED`（缺失复核允许 `ACTIVE`）后将状态不可逆地置为 `RETIRING`，等待该桶微秒级 `in_flight` 查表/发布临界区全部退出，随即释放桶锁。
+   - **退役关门。** 不持 key 条带锁，独占桶锁。全局策略和本机自保都要确认
+     桶仍为 SEALED、封存满 33 秒且未变热。策略路径还需复核任期和指定快照。
+     缺失文件复核允许 ACTIVE 或 SEALED 直接退役。将桶不可逆置为 RETIRING，
+     等待本机 `in_flight` 查表和发布临界区退出后释放桶锁。
    - **双路并行回收**：排空完成的瞬间记录本机单调时钟 `retired_at` 并同时推进：
      - **路径 A（异步清表）**：后台清表线程顺序遍历该桶 `BucketArena`，逐条（或按条带分组）获取 `key 条带锁` 核对指针匹配并摘除，**全程不再持有桶锁**；遍历结束立即归还全部 Arena Slab。
      - **路径 B（30 秒延迟删盘）**：将 `(bucket_id, retired_at + 30s)` 投入定时器队列（不占用清表线程），到期复核挂载健康后直接 `unlink` `{root}/epoch_{local_epoch}/bucket_{bucket_id:06d}.data`，失败转入 `CLEANING` 退避队列。

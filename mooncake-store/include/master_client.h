@@ -903,6 +903,9 @@ class MasterClient {
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args&&... args);
 
+    template <typename ResultType>
+    auto batch_sender(size_t input_size);
+
     std::shared_ptr<RpcClientPool> client_accessor_;
     RpcClientPool ha_control_client_accessor_;
     RpcClientPool ha_probe_client_accessor_;

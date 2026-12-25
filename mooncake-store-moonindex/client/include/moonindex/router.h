@@ -1,79 +1,155 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 #include <ylt/util/tl/expected.hpp>
 
 #include "moonindex/discovery.h"
+#include "moonindex/rpc_service.h"
 #include "moonindex/rpc_types.h"
+#include "rpc_client_io_context.h"
 
 namespace mooncake::moonindex {
 
 // One channel per address and generation. Implementations must support
 // concurrent calls. A transport failure is distinct from a server status.
-enum class RpcFailure { NoServer, Disconnected, Timeout, InvalidResponse };
+enum class RpcFailure {
+    NoServer,
+    Disconnected,
+    Timeout,
+    Deadline,
+    InvalidResponse
+};
+
+using Deadline = std::chrono::steady_clock::time_point;
+
+UUID StoreEpoch(const ServerEpoch& bytes);
+ServerEpoch ServerEpochBytes(const UUID& epoch);
 
 template <class T>
 using Reply = tl::expected<T, RpcFailure>;
+
+template <class T>
+using BatchReply = Reply<Batch<T>>;
 
 class Channel {
    public:
     virtual ~Channel() = default;
     virtual bool Probe() = 0;
-    virtual Reply<BatchPutStartResponse> Call(const BatchPutStartRequest&) = 0;
-    virtual Reply<BatchPutEndResponse> Call(const BatchPutEndRequest&) = 0;
-    virtual Reply<BatchGetReplicaListResponse> Call(
-        const BatchGetReplicaListRequest&) = 0;
-    virtual Reply<BatchExistKeyResponse> Call(const BatchExistKeyRequest&) = 0;
-    virtual Reply<BatchInvalidateDfsBucketsResponse> Call(
-        const BatchInvalidateDfsBucketsRequest&) = 0;
+    virtual BatchReply<Replicas> BatchPutStart(Deadline, const UUID&,
+                                               const Keys&,
+                                               const std::vector<uint64_t>&,
+                                               const ReplicateConfig&,
+                                               const std::string& tenant) = 0;
+    virtual BatchReply<QueryResponse> BatchGetReplicaList(
+        Deadline deadline, const Keys& keys, const std::string& tenant,
+        ReadSourcePolicy policy) = 0;
+    virtual BatchReply<bool> BatchExistKey(Deadline, const Keys&,
+                                           const std::string& tenant,
+                                           ReadSourcePolicy) = 0;
+
+    virtual BatchReply<void> BatchPutEndV2(
+        Deadline, const UUID& client, const std::vector<ObjectMetaV2>& items,
+        ReplicaType, const std::string& tenant, const UUID& epoch) = 0;
+    virtual BatchReply<void> BatchPutRevokeV2(
+        Deadline, const UUID& client,
+        const std::vector<RevokeObjectMetaV2>& items, ReplicaType,
+        const std::string& tenant, const UUID& epoch) = 0;
+    virtual BatchReply<Verify> BatchInvalidateDfsBucketsV2(
+        Deadline, const UUID& client, const Reports& reports,
+        const std::string& tenant, const UUID& epoch) = 0;
 };
 
 class ServerRouter {
+    struct Target;
+
    public:
+    using Handle = std::shared_ptr<Target>;
     using Factory = std::function<std::shared_ptr<Channel>(const Member&)>;
 
     explicit ServerRouter(Factory factory);
+    ~ServerRouter();
     // Call once at setup. All clients sharing a router share one poller.
     void Start(std::string cluster, ServiceDiscovery::Range range);
     void Update(const std::vector<Member>& members);
+    // Stop the shared router, not a single client. Timeout leaves admission
+    // closed and outstanding calls alive. The owner can wait again.
+    [[nodiscard]] bool Shutdown(
+        std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-    template <class Request>
-    auto Call(const Request& req) {
-        using Result = decltype(std::declval<Channel&>().Call(req));
-        auto target = Pick();
-        if (!target) {
+    Handle SelectTarget();
+    bool BindOwner(const Handle& source, const UUID& epoch);
+    Handle FindOwner(const UUID& epoch, bool report = false);
+
+    template <auto Method, class... Args>
+    auto CallBatch(const Handle& target, size_t count, Deadline deadline,
+                   const Args&... args) {
+        using Result = std::invoke_result_t<decltype(Method), Channel&,
+                                            Deadline, const Args&...>;
+        RpcDrainGuard::ScopedCall call(drain_);
+        if (!call.ok() || !target) {
             return Result(tl::unexpected(RpcFailure::NoServer));
         }
         try {
-            auto reply = target->channel->Call(req);
-            if (!reply ||
-                reply->status == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+            auto reply =
+                std::invoke(Method, *target->channel, deadline, args...);
+            if (!reply) {
+                if (reply.error() == RpcFailure::Disconnected ||
+                    reply.error() == RpcFailure::Timeout) {
+                    Exclude(target);
+                }
+            } else if (reply->size() != count) {
+                return Result(tl::unexpected(RpcFailure::InvalidResponse));
+            } else if (count && std::all_of(reply->begin(), reply->end(),
+                                            IsUnavailable{})) {
                 Exclude(target);
             }
             return reply;
         } catch (const std::exception&) {
-            Exclude(target);
-            return Result(tl::unexpected(RpcFailure::Disconnected));
+            // Only an explicit transport error proves the peer failed.
+            return Result(tl::unexpected(RpcFailure::InvalidResponse));
         }
     }
 
    private:
+    struct IsUnavailable {
+        template <typename T>
+        bool operator()(
+            const tl::expected<T, mooncake::ErrorCode>& item) const {
+            constexpr auto code =
+                mooncake::ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            return !item && item.error() == code;
+        }
+    };
+
     struct Target {
         Member member;
         std::shared_ptr<Channel> channel;
         bool excluded = false;
+        // A newer process replied before the membership refresh arrived.
+        // Never add this owner-only channel to the ready list.
+        Handle observed{};
     };
-    using Handle = std::shared_ptr<Target>;
-    Handle Pick();
+    // Pin each process identity to one address, never to a particular key.
+    std::map<UUID, std::string> origins_;
     void Exclude(const Handle& target);
     Factory factory_;
+    RpcDrainGuard drain_;
+    std::once_flag cleanup_;
     std::mutex mutex_;
+    bool stopping_ = false;
     std::vector<Handle> targets_;
     std::vector<Handle> ready_;
     std::unique_ptr<ServiceDiscovery> discovery_;
 };
+
+ServerRouter::Factory MakeRpcChannelFactory();
 
 }  // namespace mooncake::moonindex

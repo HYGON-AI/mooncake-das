@@ -139,6 +139,26 @@ TEST(RpcClientIoContextPoolTest, RegistrySharesPoolOnlyForIdenticalConfig) {
     EXPECT_NE(first_pool.get(), second.GetOrCreateClientPool(address).get());
 }
 
+TEST(RpcClientIoContextPoolTest, TrafficClassDoesNotChangePublishedRoute) {
+    const std::string address = "127.0.0.1:59996";
+    auto& io = GetFirstTestRpcClientIoContextPool();
+    RpcClientPool first(io, {}, "dfs_epoch");
+    RpcClientPool second(io);
+    auto master = first.GetOrCreateClientPool(address);
+    auto epoch = first.GetDedicatedClientPool();
+
+    auto a = first.PoolForAddress(address, "moonindex/a");
+    ASSERT_TRUE(a);
+    EXPECT_EQ(a, second.PoolForAddress(address, "moonindex/a"));
+    EXPECT_NE(a, second.PoolForAddress(address, "moonindex/b"));
+    EXPECT_NE(a, master);
+    EXPECT_NE(a, epoch);
+    EXPECT_EQ(master, second.PoolForAddress(address, {}));
+    EXPECT_EQ(master, first.GetClientPool());
+    EXPECT_EQ(epoch, first.GetDedicatedClientPool());
+    EXPECT_FALSE(second.GetClientPool());
+}
+
 TEST(RpcClientIoContextPoolTest, KeepClientPoolsAliveRetainsCollection) {
     using Pools = coro_io::client_pools<coro_rpc::coro_rpc_client>;
     std::weak_ptr<Pools> weak;

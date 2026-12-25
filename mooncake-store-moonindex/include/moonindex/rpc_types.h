@@ -48,7 +48,7 @@ enum class PutAction : uint8_t { END = 0, REVOKE = 1 };
 
 struct BatchPutEndItem {
     ObjectKey key;
-    ServerEpoch server_epoch{};  // Original allocation, even across servers.
+    ServerEpoch server_epoch{};  // Original allocating server's epoch.
     uint32_t bucket_id = 0;
     uint64_t offset = 0;
     PutAction action = PutAction::REVOKE;
@@ -111,7 +111,7 @@ struct BatchInvalidateDfsBucketsRequest {
 };
 
 enum class MissingBucketVerifyStatus : uint8_t {
-    MARKED_CLEANING = 0,
+    MARKED_CLEANING = 0,  // Single-owner: owner verified ENOENT -> RETIRING.
     ALREADY_CLEANING_OR_DELETED = 1,
     STILL_EXISTS_ON_DFS = 2,
     VERIFY_UNAVAILABLE = 3,
@@ -120,6 +120,73 @@ enum class MissingBucketVerifyStatus : uint8_t {
 struct BatchInvalidateDfsBucketsResponse {
     ErrorCode status = ErrorCode::INTERNAL_ERROR;
     std::vector<MissingBucketVerifyStatus> results;
+};
+
+struct PingRequest {
+    std::string client_id;
+};
+
+struct PingResponse {
+    ErrorCode status = ErrorCode::INTERNAL_ERROR;
+    ServerEpoch server_epoch{};
+};
+
+// Compact 12-byte sealed bucket summary (eviction.md section 4.1).
+// Bit 31 of sealed_age_and_flags marks low-utilization buckets; bits 0..30
+// hold sealed age in seconds (saturated at kSealedSummaryMaxAgeSeconds).
+constexpr uint32_t kSealedSummaryLowUtilFlag = 1u << 31;
+constexpr uint32_t kSealedSummaryMaxAgeSeconds = kSealedSummaryLowUtilFlag - 1u;
+
+struct SealedBucketSummary {
+    uint32_t bucket_id = 0;
+    uint32_t last_hit_offset_s = 0;  // Age relative to report_time_s.
+    uint32_t sealed_age_and_flags = 0;
+};
+static_assert(sizeof(SealedBucketSummary) == 12);
+
+constexpr uint32_t PackSealedAgeAndFlags(uint32_t sealed_age_s,
+                                         bool is_low_utilization) {
+    const uint32_t clamped = sealed_age_s > kSealedSummaryMaxAgeSeconds
+                                 ? kSealedSummaryMaxAgeSeconds
+                                 : sealed_age_s;
+    return is_low_utilization ? (clamped | kSealedSummaryLowUtilFlag) : clamped;
+}
+
+constexpr uint32_t UnpackSealedAgeSeconds(uint32_t sealed_age_and_flags) {
+    return sealed_age_and_flags & kSealedSummaryMaxAgeSeconds;
+}
+
+constexpr bool IsSealedSummaryLowUtilization(uint32_t sealed_age_and_flags) {
+    return (sealed_age_and_flags & kSealedSummaryLowUtilFlag) != 0;
+}
+
+struct ReportBucketSummaryRequest {
+    uint64_t leader_term = 0;
+    std::string server_id;
+    ServerEpoch server_epoch{};
+    uint64_t report_seq = 0;
+    uint64_t report_time_s = 0;
+    uint32_t active_buckets = 0;
+    uint32_t precreated_buckets = 0;
+    uint32_t cleaning_backlog = 0;
+    std::vector<SealedBucketSummary> sealed_buckets;
+};
+
+struct ReportBucketSummaryResponse {
+    ErrorCode status = ErrorCode::INTERNAL_ERROR;
+    uint64_t leader_term = 0;
+};
+
+struct EvictBucketsRequest {
+    uint64_t leader_term = 0;
+    ServerEpoch target_epoch{};  // Must match receiving owner's local epoch.
+    std::vector<uint32_t> bucket_ids;
+};
+
+struct EvictBucketsResponse {
+    ErrorCode status = ErrorCode::INTERNAL_ERROR;
+    uint32_t accepted_count = 0;
+    uint32_t skipped_count = 0;
 };
 
 }  // namespace mooncake::moonindex

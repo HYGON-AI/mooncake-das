@@ -1,0 +1,181 @@
+#include "moonindex/rpc_metrics.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <utility>
+
+namespace mooncake::moonindex {
+namespace {
+
+constexpr uint64_t kFirstBucketMaxUs = 16;
+
+size_t SelectLatencyBucket(uint64_t value_us) {
+    if (value_us <= kFirstBucketMaxUs) {
+        return 0;
+    }
+    const uint64_t shifted = (value_us - 1) >> 4;
+    const size_t bucket = static_cast<size_t>(std::bit_width(shifted));
+    return std::min(bucket, kLatencyBucketCount - 1);
+}
+
+}  // namespace
+
+const char* RpcMethodName(RpcMethod method) {
+    switch (method) {
+        case RpcMethod::kPing:
+            return "Ping";
+        case RpcMethod::kBatchPutStart:
+            return "BatchPutStart";
+        case RpcMethod::kBatchPutEnd:
+            return "BatchPutEnd";
+        case RpcMethod::kBatchGetReplicaList:
+            return "BatchGetReplicaList";
+        case RpcMethod::kBatchExistKey:
+            return "BatchExistKey";
+        case RpcMethod::kBatchInvalidateDfsBuckets:
+            return "BatchInvalidateDfsBuckets";
+        case RpcMethod::kReportBucketSummary:
+            return "ReportBucketSummary";
+        case RpcMethod::kEvictBuckets:
+            return "EvictBuckets";
+        case RpcMethod::kCount:
+            break;
+    }
+    return "Unknown";
+}
+
+uint64_t LatencyBucketUpperBoundUs(size_t bucket_index) {
+    if (bucket_index >= kLatencyBucketCount - 1) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return kFirstBucketMaxUs << bucket_index;
+}
+
+double LatencyStageSnapshot::AverageUs() const {
+    if (count == 0) {
+        return 0.0;
+    }
+    return static_cast<double>(sum_us) / static_cast<double>(count);
+}
+
+uint64_t LatencyStageSnapshot::PercentileUpperBoundUs(double quantile) const {
+    if (count == 0 || quantile <= 0.0) {
+        return 0;
+    }
+    const double clamped = std::min(quantile, 1.0);
+    const uint64_t target = std::clamp<uint64_t>(
+        static_cast<uint64_t>(std::ceil(clamped * static_cast<double>(count))),
+        1, count);
+    uint64_t seen = 0;
+    for (size_t i = 0; i < kLatencyBucketCount; ++i) {
+        seen += buckets[i];
+        if (seen >= target) {
+            if (i == kLatencyBucketCount - 1) {
+                return max_us;
+            }
+            return std::min(max_us, LatencyBucketUpperBoundUs(i));
+        }
+    }
+    return max_us;
+}
+
+void RpcMetrics::AtomicLatencyStage::Record(uint64_t value_us) {
+    count.fetch_add(1, std::memory_order_relaxed);
+    sum_us.fetch_add(value_us, std::memory_order_relaxed);
+    uint64_t current = max_us.load(std::memory_order_relaxed);
+    while (value_us > current &&
+           !max_us.compare_exchange_weak(current, value_us,
+                                         std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+    }
+    buckets[SelectLatencyBucket(value_us)].fetch_add(1,
+                                                     std::memory_order_relaxed);
+}
+
+LatencyStageSnapshot RpcMetrics::AtomicLatencyStage::Snapshot() const {
+    LatencyStageSnapshot out;
+    out.count = count.load(std::memory_order_relaxed);
+    out.sum_us = sum_us.load(std::memory_order_relaxed);
+    out.max_us = max_us.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < kLatencyBucketCount; ++i) {
+        out.buckets[i] = buckets[i].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
+void RpcMetrics::RecordAccepted(RpcMethod method) {
+    MethodSlot(method).accepted_total.fetch_add(1, std::memory_order_relaxed);
+}
+
+void RpcMetrics::RecordCompleted(RpcMethod method, uint64_t queue_wait_us,
+                                 uint64_t exec_us, uint64_t total_us) {
+    auto& slot = MethodSlot(method);
+    slot.completed_total.fetch_add(1, std::memory_order_relaxed);
+    slot.queue_wait.Record(queue_wait_us);
+    slot.handler_exec.Record(exec_us);
+    slot.total.Record(total_us);
+}
+
+void RpcMetrics::RecordRejectedUnavailable(RpcMethod method) {
+    MethodSlot(method).rejected_unavailable_total.fetch_add(
+        1, std::memory_order_relaxed);
+}
+
+void RpcMetrics::RecordRejectedInvalidParams(RpcMethod method) {
+    MethodSlot(method).rejected_invalid_params_total.fetch_add(
+        1, std::memory_order_relaxed);
+}
+
+void RpcMetrics::RecordRejectedQueueFull(RpcMethod method) {
+    MethodSlot(method).rejected_queue_full_total.fetch_add(
+        1, std::memory_order_relaxed);
+}
+
+void RpcMetrics::RecordRejectedMemHardLimit(RpcMethod method) {
+    MethodSlot(method).rejected_mem_hard_limit_total.fetch_add(
+        1, std::memory_order_relaxed);
+}
+
+void RpcMetrics::RecordRejectedEpochMismatch(RpcMethod method) {
+    MethodSlot(method).rejected_epoch_mismatch_total.fetch_add(
+        1, std::memory_order_relaxed);
+}
+
+void RpcMetrics::RecordExpiredInQueue(RpcMethod method,
+                                      uint64_t queue_wait_us) {
+    auto& slot = MethodSlot(method);
+    slot.expired_in_queue_total.fetch_add(1, std::memory_order_relaxed);
+    slot.queue_wait.Record(queue_wait_us);
+}
+
+RpcMetricsSnapshot RpcMetrics::Snapshot(RpcQueueMetricsSnapshot queues) const {
+    RpcMetricsSnapshot snapshot;
+    snapshot.queues = std::move(queues);
+    for (size_t i = 0; i < kRpcMethodCount; ++i) {
+        const auto& src = methods_[i];
+        auto& dst = snapshot.methods[i];
+        dst.accepted_total = src.accepted_total.load(std::memory_order_relaxed);
+        dst.completed_total =
+            src.completed_total.load(std::memory_order_relaxed);
+        dst.rejected_unavailable_total =
+            src.rejected_unavailable_total.load(std::memory_order_relaxed);
+        dst.rejected_invalid_params_total =
+            src.rejected_invalid_params_total.load(std::memory_order_relaxed);
+        dst.rejected_queue_full_total =
+            src.rejected_queue_full_total.load(std::memory_order_relaxed);
+        dst.rejected_mem_hard_limit_total =
+            src.rejected_mem_hard_limit_total.load(std::memory_order_relaxed);
+        dst.rejected_epoch_mismatch_total =
+            src.rejected_epoch_mismatch_total.load(std::memory_order_relaxed);
+        dst.expired_in_queue_total =
+            src.expired_in_queue_total.load(std::memory_order_relaxed);
+        dst.queue_wait = src.queue_wait.Snapshot();
+        dst.handler_exec = src.handler_exec.Snapshot();
+        dst.total = src.total.Snapshot();
+    }
+    return snapshot;
+}
+
+}  // namespace mooncake::moonindex

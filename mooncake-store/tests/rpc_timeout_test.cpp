@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <thread>
 #include <vector>
 #include <optional>
@@ -66,6 +67,8 @@ struct CandidateMaster {
     std::atomic<int> epoch_calls{0};
     ErrorCode epoch_error = ErrorCode::OK;
     std::chrono::milliseconds epoch_delay{0};
+    std::atomic<int> batch_calls{0};
+    std::chrono::milliseconds batch_delay{0};
     coro_rpc::coro_rpc_server server;
 
     tl::expected<UUID, ErrorCode> Epoch() {
@@ -79,7 +82,31 @@ struct CandidateMaster {
 
     tl::expected<std::string, ErrorCode> Ready() { return version; }
 
+    std::vector<tl::expected<bool, ErrorCode>> Exist(
+        const std::vector<std::string>&, const std::string&) {
+        ++batch_calls;
+        std::this_thread::sleep_for(batch_delay);
+        return {true, tl::make_unexpected(ErrorCode::RPC_TIMEOUT), false};
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> Revoke(
+        const UUID& id, const std::vector<RevokeObjectMetaV2>& items,
+        ReplicaType type, const std::string& tenant, const UUID& owner) {
+        ++batch_calls;
+        if (items.size() != 1 || owner != epoch || type != ReplicaType::DFS ||
+            items.front().key != tenant ||
+            id != UUID{items.front().dfs_generation, 42}) {
+            return {tl::make_unexpected(ErrorCode::INVALID_PARAMS)};
+        }
+        return {tl::expected<void, ErrorCode>{}};
+    }
+
     bool Start() {
+        const auto revoke_id =
+            coro_rpc::func_id<&WrappedMasterService::BatchPutRevokeV2>();
+        server.register_handler<&CandidateMaster::Revoke>(this, revoke_id);
+        server.register_handler<&CandidateMaster::Exist>(
+            this, coro_rpc::func_id<&WrappedMasterService::BatchExistKey>());
         server.register_handler<&CandidateMaster::Ready>(
             this, coro_rpc::func_id<&WrappedMasterService::ServiceReady>());
         server.register_handler<&CandidateMaster::Epoch>(
@@ -207,6 +234,77 @@ TEST_F(RpcTimeoutEnvTest, RpcTimesOutAgainstUnresponsiveMaster) {
         << "returned too early to be the configured timeout";
     EXPECT_LT(elapsed, 5000) << "did not honor MC_RPC_TIMEOUT_MS (default 30s "
                                 "timeout still active?)";
+}
+
+TEST_F(RpcTimeoutEnvTest, BatchTimeoutExpandsToEveryInputOnce) {
+    ASSERT_EQ(setenv("MC_RPC_TIMEOUT_MS", "300", 1), 0);
+    CandidateMaster master;
+    master.batch_delay = std::chrono::milliseconds(700);
+    ASSERT_TRUE(master.Start());
+    MasterClientMetric metrics;
+    MasterClient client(generate_uuid(), &metrics);
+    ASSERT_EQ(client.Connect(master.address()), ErrorCode::OK);
+
+    auto reply = client.BatchExistKey({"a", "b"});
+    ASSERT_EQ(reply.size(), 2u);
+    for (const auto& item : reply) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), ErrorCode::RPC_TIMEOUT);
+    }
+    EXPECT_EQ(master.batch_calls.load(), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchExistKey"}), 1);
+    for (const auto& bucket : metrics.rpc_latency.get_bucket_counts()) {
+        EXPECT_EQ(bucket->value({"BatchExistKey"}), 0);
+    }
+}
+
+TEST_F(RpcTimeoutEnvTest, BatchItemErrorIsStillASuccessfulRpc) {
+    CandidateMaster master;
+    ASSERT_TRUE(master.Start());
+    MasterClientMetric metrics;
+    MasterClient client(generate_uuid(), &metrics);
+    ASSERT_EQ(client.Connect(master.address()), ErrorCode::OK);
+
+    auto reply = client.BatchExistKey({"a", "b", "c"});
+    ASSERT_EQ(reply.size(), 3u);
+    ASSERT_TRUE(reply[0]);
+    EXPECT_TRUE(*reply[0]);
+    ASSERT_FALSE(reply[1]);
+    EXPECT_EQ(reply[1].error(), ErrorCode::RPC_TIMEOUT);
+    ASSERT_TRUE(reply[2]);
+    EXPECT_FALSE(*reply[2]);
+    EXPECT_EQ(master.batch_calls.load(), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchExistKey"}), 1);
+    int64_t observations = 0;
+    for (const auto& bucket : metrics.rpc_latency.get_bucket_counts()) {
+        observations += bucket->value({"BatchExistKey"});
+    }
+    EXPECT_EQ(observations, 1);
+}
+
+TEST_F(RpcTimeoutEnvTest, SharedBatchPoolKeepsCallerIdentity) {
+    CandidateMaster master;
+    ASSERT_TRUE(master.Start());
+    MasterClient first({1, 42}, nullptr, "tenant-a");
+    MasterClient second({2, 42}, nullptr, "tenant-b");
+    ASSERT_EQ(first.Connect(master.address()), ErrorCode::OK);
+    ASSERT_EQ(second.Connect(master.address()), ErrorCode::OK);
+    ASSERT_EQ(MasterClientTestPeer::Pools(first).first,
+              MasterClientTestPeer::Pools(second).first);
+
+    // Encode the expected tenant and client number in each test item.
+    auto pending = std::async(std::launch::async, [&] {
+        return first.BatchPutRevokeV2({{"tenant-a", 1}}, ReplicaType::DFS,
+                                      master.epoch);
+    });
+    auto b = second.BatchPutRevokeV2({{"tenant-b", 2}}, ReplicaType::DFS,
+                                     master.epoch);
+    auto a = pending.get();
+    ASSERT_EQ(a.size(), 1u);
+    ASSERT_EQ(b.size(), 1u);
+    EXPECT_TRUE(a.front());
+    EXPECT_TRUE(b.front());
+    EXPECT_EQ(master.batch_calls.load(), 2);
 }
 
 TEST_F(RpcTimeoutEnvTest, UnpublishedPoolsFailSingleBatchAndPing) {

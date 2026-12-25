@@ -1,13 +1,21 @@
 #include "moonindex/client.h"
 
+#include <future>
+#include <iostream>
 #include <stdexcept>
 
 #include "crc32c.h"
+#include "test_location.h"
 
 namespace {
 namespace mi = mooncake::moonindex;
 using mooncake::ErrorCode;
 using mooncake::MoonIndexClient;
+using mooncake::ObjectMetaV2;
+using mooncake::ReplicaType;
+using mooncake::RevokeObjectMetaV2;
+using mooncake::UUID;
+using namespace std::chrono_literals;
 
 constexpr char kEpoch[] = "550e8400-e29b-41d4-a716-446655440000";
 constexpr char kOther[] = "550e8400-e29b-41d4-a716-446655440001";
@@ -18,51 +26,71 @@ void Check(bool ok, const char* message) {
 
 class Fake final : public mi::Channel {
    public:
-    mi::BatchPutStartResponse start;
-    mi::BatchPutEndRequest end;
-    mi::BatchGetReplicaListResponse read;
-    mi::BatchExistKeyResponse exist;
-    mi::BatchInvalidateDfsBucketsRequest invalidations;
+    mi::Batch<mi::Replicas> start;
+    std::vector<ObjectMetaV2> ends;
+    std::vector<RevokeObjectMetaV2> revokes;
+    mi::Batch<mi::QueryResponse> read;
+    mi::Batch<bool> exist;
+    mi::Reports invalidations;
     int exists_calls = 0;
     int completions = 0;
     bool timeout = false;
     bool healthy = true;
     std::function<void()> on_exist;
+    std::function<void()> on_probe;
 
-    bool Probe() override { return healthy; }
-    mi::Reply<mi::BatchPutStartResponse> Call(
-        const mi::BatchPutStartRequest& request) override {
-        if (request.items.size() != 4 || request.items[0].object_size != 9 ||
-            request.items[1].key != request.items[0].key ||
-            request.client_id != "client" || request.rpc_timeout_ms != 500) {
+    bool Probe() override {
+        if (on_probe) on_probe();
+        return healthy;
+    }
+    mi::BatchReply<mi::Replicas> BatchPutStart(
+        mi::Deadline deadline, const mooncake::UUID& id, const mi::Keys& keys,
+        const std::vector<uint64_t>& totals, const mooncake::ReplicateConfig&,
+        const std::string& tenant) override {
+        if (keys.size() != 4 || totals.at(0) != 9 || keys[0] != keys[1] ||
+            id != mooncake::UUID{11, 22} || tenant != "default" ||
+            deadline <= std::chrono::steady_clock::now()) {
             return tl::unexpected(mi::RpcFailure::InvalidResponse);
         }
         return start;
     }
-    mi::Reply<mi::BatchPutEndResponse> Call(
-        const mi::BatchPutEndRequest& request) override {
+    mi::BatchReply<void> BatchPutEndV2(mi::Deadline, const UUID&,
+                                       const std::vector<ObjectMetaV2>& metas,
+                                       ReplicaType, const std::string&,
+                                       const UUID&) override {
         ++completions;
-        end = request;
+        ends = metas;
         if (timeout) return tl::unexpected(mi::RpcFailure::Timeout);
-        return mi::BatchPutEndResponse{mi::ErrorCode::OK};
+        return mi::Batch<void>(metas.size());
     }
-    mi::Reply<mi::BatchGetReplicaListResponse> Call(
-        const mi::BatchGetReplicaListRequest&) override {
+    mi::BatchReply<void> BatchPutRevokeV2(
+        mi::Deadline, const UUID& client,
+        const std::vector<RevokeObjectMetaV2>& metas, ReplicaType,
+        const std::string&, const UUID&) override {
+        ++completions;
+        revokes = metas;
+        if (timeout) return tl::unexpected(mi::RpcFailure::Timeout);
+        return mi::Batch<void>(metas.size());
+    }
+    mi::BatchReply<mi::QueryResponse> BatchGetReplicaList(
+        mi::Deadline, const mi::Keys&, const std::string&,
+        mooncake::ReadSourcePolicy) override {
         return read;
     }
-    mi::Reply<mi::BatchExistKeyResponse> Call(
-        const mi::BatchExistKeyRequest&) override {
+    mi::BatchReply<bool> BatchExistKey(mi::Deadline, const mi::Keys&,
+                                       const std::string&,
+                                       mooncake::ReadSourcePolicy) override {
         ++exists_calls;
         if (on_exist) on_exist();
         if (timeout) return tl::unexpected(mi::RpcFailure::Timeout);
         return exist;
     }
-    mi::Reply<mi::BatchInvalidateDfsBucketsResponse> Call(
-        const mi::BatchInvalidateDfsBucketsRequest& request) override {
-        invalidations = request;
-        mi::BatchInvalidateDfsBucketsResponse response{mi::ErrorCode::OK, {}};
-        response.results.resize(request.reports.size());
-        return response;
+    mi::BatchReply<mi::Verify> BatchInvalidateDfsBucketsV2(
+        mi::Deadline, const UUID&, const mi::Reports& reports,
+        const std::string&, const UUID&) override {
+        invalidations = reports;
+        return mi::Batch<mi::Verify>(reports.size(),
+                                     mi::Verify::STILL_EXISTS_ON_DFS);
     }
 };
 
@@ -77,7 +105,7 @@ void DiscoveryAndRouting() {
     std::shared_ptr<Fake> last;
     auto router = std::make_shared<mi::ServerRouter>([&](const auto&) {
         last = std::make_shared<Fake>();
-        last->exist = {mi::ErrorCode::OK, {1}};
+        last->exist = {true};
         return last;
     });
     mi::ServiceDiscovery source(
@@ -89,7 +117,7 @@ void DiscoveryAndRouting() {
             return json;
         },
         [&](const auto& snapshot) { router->Update(snapshot); });
-    MoonIndexClient client(router, "client", 8192, 4096, 500);
+    MoonIndexClient client(router, {11, 22}, 8192, 4096, 500);
     auto call = [&] { return client.BatchExistKey({"key"}).front(); };
     auto unavailable = [&] {
         auto result = call();
@@ -140,6 +168,65 @@ void DiscoveryAndRouting() {
     Check(call().value(), "synchronous first refresh");
 }
 
+void ShutdownDuringRefresh() {
+    auto fake = std::make_shared<Fake>();
+    fake->exist = {true};
+    auto router = std::make_shared<mi::ServerRouter>(
+        [fake](const auto&) { return fake; });
+    const mi::Member member{"127.0.0.1:1", *mi::ParseServerEpoch(kEpoch),
+                            mi::Member::READY};
+    router->Update({member});
+    MoonIndexClient client(router, {11, 22}, 8192, 4096, 500);
+    fake->on_exist = [] { throw std::runtime_error("local decode error"); };
+    Check(client.BatchExistKey({"a"})[0].error() == ErrorCode::RPC_FAIL,
+          "channel exception");
+    fake->on_exist = {};
+    Check(client.BatchExistKey({"a"})[0].value(), "local error evicted peer");
+    fake->timeout = true;
+    Check(!client.BatchExistKey({"a"})[0], "transport timeout");
+    std::promise<void> entered, resume;
+    auto released = resume.get_future().share();
+    fake->on_probe = [&] {
+        entered.set_value();
+        released.wait_for(3s);
+    };
+    auto update =
+        std::async(std::launch::async, [&] { router->Update({member}); });
+    Check(entered.get_future().wait_for(2s) == std::future_status::ready,
+          "probe not started");
+    Check(!router->Shutdown(0ms), "shutdown missed probe");
+    resume.set_value();
+    update.get();
+    Check(router->Shutdown(1s) && !router->SelectTarget(),
+          "probe republished after shutdown");
+    std::cout << "Fake: local errors retained peer, probe drained\n";
+}
+
+void ShutdownDuringRange() {
+    std::promise<void> entered, resume;
+    auto release = resume.get_future().share();
+    std::atomic<int> created{0};
+    mi::ServerRouter router([&](const auto&) {
+        ++created;
+        return std::make_shared<Fake>();
+    });
+    auto setup = std::async(std::launch::async, [&] {
+        router.Start("test", [&](const auto&, const auto&) {
+            entered.set_value();
+            release.wait_for(3s);
+            return Range(kEpoch, "READY");
+        });
+    });
+    Check(entered.get_future().wait_for(2s) == std::future_status::ready,
+          "initial range not entered");
+    Check(!router.Shutdown(0ms), "shutdown missed Range");
+    resume.set_value();
+    setup.get();
+    Check(router.Shutdown(1s) && !created && !router.SelectTarget(),
+          "late Range published after shutdown");
+    std::cout << "Fake: blocked Range drained, late snapshot ignored\n";
+}
+
 void Protocol() {
     auto a = std::make_shared<Fake>();
     auto b = std::make_shared<Fake>();
@@ -151,7 +238,7 @@ void Protocol() {
             {{"127.0.0.1:1", *mi::ParseServerEpoch(id), mi::Member::READY}});
     };
     activate(kEpoch);
-    MoonIndexClient client(router, "client", 8192, 4096, 500);
+    MoonIndexClient client(router, {11, 22}, 8192, 4096, 500);
     mooncake::ReplicateConfig config;
     config.replica_num = 0;
     config.dfs_replica_num = 1;
@@ -159,12 +246,12 @@ void Protocol() {
         return client.BatchPutStart({"a", "a", "b", "c"},
                                     {{3, 6}, {9}, {1}, {2}}, config);
     };
-    using E = mi::ErrorCode;
-    a->start = {
-        E::OK,
-        4096,
-        {E::OK, E::REPLICA_IS_NOT_READY, E::OBJECT_ALREADY_EXISTS, E::OK},
-        {{3, kEpoch, 2, 0, 2, 4096, 1}, {0, kEpoch, 1, 4096, 9, 4096, 1}}};
+    using E = ErrorCode;
+    using S = mooncake::ReplicaStatus;
+    a->start = {mi::test::Location(kEpoch, 1, 4096, 9, S::PROCESSING, {}, 101),
+                tl::make_unexpected(E::REPLICA_IS_NOT_READY),
+                tl::make_unexpected(E::OBJECT_ALREADY_EXISTS),
+                mi::test::Location(kEpoch, 2, 0, 2, S::PROCESSING, {}, 102)};
     auto items = reserve();
     Check(items[1].error() == ErrorCode::REPLICA_IS_NOT_READY &&
               items[2].error() == ErrorCode::OBJECT_ALREADY_EXISTS,
@@ -173,98 +260,98 @@ void Protocol() {
     auto last = items[3].value().front().get_dfs_descriptor();
     Check(first.offset == 4096 && first.file_path == kEpoch &&
               last.shard_idx == 2,
-          "input_index mapping");
-    a->start.allocated_items[0] = a->start.allocated_items[1];
-    Check(reserve()[0].error() == ErrorCode::RPC_FAIL, "duplicate index");
-    a->start.allocated_items[0].input_index = 7;
-    Check(reserve()[0].error() == ErrorCode::RPC_FAIL, "bad input index");
-    a->start.status = E::INTERNAL_ERROR;
-    Check(reserve()[0].error() == ErrorCode::INTERNAL_ERROR, "batch error");
+          "ordered result mapping");
+    a->start[3] = a->start[0];
+    Check(reserve()[0].error() == E::RPC_FAIL, "wrong object size");
+    a->start[3] = mi::Replicas{};
+    Check(reserve()[0].error() == E::RPC_FAIL, "empty successful allocation");
+    a->start.assign(4, tl::make_unexpected(E::INTERNAL_ERROR));
+    Check(reserve()[0].error() == E::INTERNAL_ERROR, "batch error");
 
-    activate(kOther);
     auto crc = mooncake::Crc32cValue("123456789", 9);
     using Completion = MoonIndexClient::PutCompletion;
-    constexpr auto dfs = mooncake::ReplicaType::DFS;
+    constexpr auto dfs = ReplicaType::DFS;
+    const auto owner = first.MasterEpoch();
     Completion mixed(client, {"a", "c"}, {first, last});
-    mixed.BatchPutRevokeV2({{"c", 0}}, dfs);
-    mixed.BatchPutEndV2({{"a", crc, 0}}, dfs);
-    Check(b->completions == 0, "no RPC until all groups have been staged");
-    Check(mixed.Flush() == ErrorCode::OK && a->completions == 0 &&
-              b->completions == 1 && b->end.items.size() == 2,
-          "one independent completion");
-    const auto& end = b->end.items;
-    Check(end[0].server_epoch == *mi::ParseServerEpoch(kEpoch) &&
-              end[0].bucket_id == 1 && end[0].offset == 4096 &&
-              end[0].action == mi::PutAction::END &&
-              end[0].object_checksum == 0xe3069283u &&
-              end[1].action == mi::PutAction::REVOKE,
-          "preserve location, mixed actions and checksum");
+    mixed.BatchPutRevokeV2({{"c", 102}}, dfs, owner);
+    mixed.BatchPutEndV2({{"a", crc, 101}}, dfs, owner);
+    Check(!a->completions, "no RPC until all groups have been staged");
+    const auto old = *mi::ParseServerEpoch(kEpoch);
+    const auto next = *mi::ParseServerEpoch(kOther);
+    router->Update({{"127.0.0.1:1", old, mi::Member::DRAINING},
+                    {"127.0.0.1:2", next, mi::Member::READY}});
+    Check(mixed.Flush() == E::OK && a->completions == 2 && !b->completions &&
+              a->ends.size() == 1 && a->revokes.size() == 1 &&
+              a->ends[0].object_checksum == 0xe3069283u &&
+              a->ends[0].dfs_generation == 101 &&
+              a->revokes[0].dfs_generation == 102,
+          "only the original draining owner gets both actions");
     Completion publish(client, {"a", "c"}, {first, last});
-    publish.BatchPutEndV2({{"a", std::nullopt, 0}, {"c", 0, 0}}, dfs);
-    Check(publish.Flush() == ErrorCode::OK &&
-              b->end.items[0].action == mi::PutAction::END &&
-              !b->end.items[0].object_checksum &&
-              b->end.items[1].object_checksum == 0,
+    publish.BatchPutEndV2({{"a", std::nullopt, 101}, {"c", 0, 102}}, dfs,
+                          owner);
+    Check(publish.Flush() == E::OK && !a->ends[0].object_checksum &&
+              a->ends[1].object_checksum == 0,
           "an absent checksum and a zero checksum both publish");
     Completion duplicate(client, {"a", "c"}, {first, last});
-    duplicate.BatchPutRevokeV2({{"a", 0}, {"a", 0}}, dfs);
-    Check(
-        duplicate.Flush() == ErrorCode::INVALID_PARAMS && b->completions == 2,
-        "reject duplicate actions before send");
+    duplicate.BatchPutRevokeV2({{"a", 101}, {"a", 101}}, dfs, owner);
+    Check(duplicate.Flush() == E::INVALID_PARAMS && a->completions == 3,
+          "reject duplicate actions before send");
     Completion incomplete(client, {"a", "c"}, {first, last});
-    incomplete.BatchPutRevokeV2({{"a", 0}}, dfs);
-    Check(
-        incomplete.Flush() == ErrorCode::INVALID_PARAMS && b->completions == 2,
-        "missing actions cannot revoke a key");
-    Completion oversized(client, {"a"}, {first});
-    oversized.BatchPutEndV2({{"a", 1ULL << 32, 0}}, dfs);
-    Check(
-        oversized.Flush() == ErrorCode::INVALID_PARAMS && b->completions == 2,
-        "never truncate a legacy CRC64 to CRC-32C");
-    b->read = {E::OK,
-               0,
-               25000,
-               {{E::OK, kEpoch, 1, 4096, 9, 4096, crc},
-                {E::OBJECT_NOT_FOUND, {}, 0, 0, 0, 0, std::nullopt}}};
+    incomplete.BatchPutRevokeV2({{"a", 101}}, dfs, owner);
+    Check(incomplete.Flush() == E::INVALID_PARAMS && a->completions == 3,
+          "missing actions cannot revoke a key");
+    Completion wide(client, {"a"}, {first});
+    wide.BatchPutEndV2({{"a", 1ULL << 40, 101}}, dfs, owner);
+    Check(wide.Flush() == E::OK && a->ends[0].object_checksum == (1ULL << 40),
+          "keep the full V2 checksum");
+    b->read = {
+        mi::QueryResponse{mi::test::Location(kOther, 1, 4096, 9, S::COMPLETE),
+                          25000, crc},
+        tl::make_unexpected(E::OBJECT_NOT_FOUND)};
     auto get = [&] {
         return client.BatchGetReplicaList({"a", "c"}, "default");
     };
     auto result = get();
     Check(result[0].has_value(), "read hit");
-    Check(
-        result[0]->lease_ttl_ms == 25000 &&
-            result[0]->object_checksum == crc &&
-            result[0]->replicas[0].get_dfs_descriptor().file_path == kEpoch &&
-            result[1].error() == ErrorCode::OBJECT_NOT_FOUND,
-        "query location, checksum and lease");
-    b->read.items[0].file_path = "../not-a-uuid";
+    const auto& location = result[0]->replicas[0].get_dfs_descriptor();
+    Check(result[0]->lease_ttl_ms == 25000 &&
+              result[0]->object_checksum == crc &&
+              location.file_path == kOther &&
+              result[1].error() == ErrorCode::OBJECT_NOT_FOUND,
+          "query location, checksum and lease");
+    auto& dfs_desc = b->read[0]->replicas[0].get_dfs_descriptor();
+    dfs_desc.file_path = "../not-a-uuid";
     Check(get()[0].error() == ErrorCode::RPC_FAIL, "invalid bucket identity");
-    b->read.items.pop_back();
+    dfs_desc.file_path = kOther;
+    b->read.pop_back();
     Check(get()[0].error() == ErrorCode::RPC_FAIL, "short response");
-    b->exist = {E::OK, {1, 0}};
+    b->exist = {true, false};
     auto exists = client.BatchExistKey({"a", "c"});
     Check(exists[0].value() && !exists[1].value(), "existence");
-    b->exist.exists = {2};
+    b->exist.clear();
     Check(client.BatchExistKey({"a"})[0].error() == ErrorCode::RPC_FAIL,
-          "invalid existence byte");
-    const mi::DfsMissingBucketReport one{*mi::ParseServerEpoch(kEpoch), 1};
-    const mi::DfsMissingBucketReport two{*mi::ParseServerEpoch(kOther), 1};
-    Check(client.BatchInvalidateDfsBuckets({one, one, two}) == ErrorCode::OK &&
-              b->invalidations.reports.size() == 2,
-          "missing reports deduplicate on epoch and bucket");
-    b->timeout = true;
+          "short existence response");
+    auto verified = client.BatchInvalidateDfsBucketsV2({{1}, {1}, {2}},
+                                                       mi::StoreEpoch(next));
+    Check(verified.size() == 3 && verified[0] && verified[1] &&
+              b->invalidations.size() == 2,
+          "missing reports deduplicate within the owner");
+    a->timeout = true;
     Completion revoke(client, {"a"}, {first});
-    revoke.BatchPutRevokeV2({{"a", 0}}, dfs);
-    Check(revoke.Flush() == ErrorCode::DFS_NETWORK_TIMEOUT &&
-              b->end.items.front().action == mi::PutAction::REVOKE &&
-              revoke.Flush() == ErrorCode::INVALID_PARAMS &&
-              b->completions == 3,
+    revoke.BatchPutRevokeV2({{"a", 101}}, dfs, owner);
+    Check(revoke.Flush() == E::DFS_NETWORK_TIMEOUT &&
+              revoke.outcomes()[0].state == Completion::State::Unknown &&
+              revoke.Flush() == E::INVALID_PARAMS && a->completions == 5,
           "an ambiguous completion is never retried");
+    router->Update({{"127.0.0.1:3", old, mi::Member::READY}});
+    Check(!router->FindOwner(owner), "UUID cannot migrate to a new address");
 }
 
 }  // namespace
 
 int main() {
     DiscoveryAndRouting();
+    ShutdownDuringRefresh();
+    ShutdownDuringRange();
     Protocol();
 }

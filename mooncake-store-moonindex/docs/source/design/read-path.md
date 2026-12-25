@@ -231,7 +231,9 @@ flowchart LR
 1. **发布可见性与单跳零放大（R1）**：验证缺失、`PENDING` 与已置 `RETIRING` 桶均立即返回 `OBJECT_NOT_FOUND`（`Exist` 返 `0`），确认全程仅 1 次元数据 RPC、无二次跳查。
 2. **并发退役与读保护（R3、R5）**：高并发读某封存桶的同时触发 `RETIRING`，验证排空前拿到的位置在 25 秒窗口内全部成功读回，且属主最早于排空后第 30 秒才 `unlink` 文件，零死锁、零 UAF。
 3. **跨目标部分故障与本地熔断（R4）**：跨 Server A、B 并发读时对 B 注入断连、`DRAINING` 或队列满，验证仅 B 对应下标返错（不伪装 `MISS`）、绝不换节点重试且本地立即 `Exclude(B)`，同时 A 对应项正常读回。
-4. **仅 Get 计热（R6）**：持续对冷桶发送 `BatchExistKey` 验证其 `last_hit_sec` 不变且按期被 LRU 淘汰；发送 `BatchGetReplicaList` 命中后验证 `last_hit_sec` 立即推进并避开当轮淘汰。
+4. **仅 Get 计热（R6）。** 在冻结快照后对入选的冷桶持续调用 `BatchExistKey`，
+   验证 `last_hit_sec` 不变。对另一入选桶跨秒执行 `BatchGetReplicaList` 命中，
+   再下发引用该快照的阈值策略，验证属主只跳过热度已推进的桶，不补选其他桶。
 5. **缺失桶定向属主复核（R7）**：模拟单 Client 挂载异常（属主 `stat == 0`）、属主挂载异常、属主已重启换代以及真实删文件四种场景，验证仅在属主同代、挂载健康且 `stat == ENOENT` 时将桶置为 `RETIRING`。
 6. **分层路径防串读与可选 CRC-32C（R2、R3）**：验证不同进程同 `bucket_id` 位于各自 `epoch_{uuid}/` 子目录互不串桶；开启 `MOONCAKE_STORE_CHECKSUM` 时篡改单对象 1 字节（并覆盖 `crc32c == 0` 用例），验证仅该对象返回 `CHECKSUM_MISMATCH`，同批其余项返回 `OK`。
 7. **L3 分流与对外兼容回归**：复用 `Client::BatchQuery` / `BatchGet` / `BatchIsExist` 验证 `DEFAULT`（仅 L3 miss 透传 L4）、`DFS_ONLY` 与 `MEMORY_ONLY` 语义，并验证冷桶 `unlink` 后只读 fd 按 LRU/TTL 及时关闭。
