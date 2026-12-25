@@ -14,6 +14,7 @@ Leader 每 30 秒计算统一阈值，各属主按本地快照选桶并复核。
 - [整体架构设计](source/design/architecture.md)
 - [服务发现与请求路由](source/design/routing.md)
 - [内存索引与桶状态设计](source/design/index-store.md)
+- [单副本业务 RPC 与处理器接入](source/design/rpc-protocol.md)
 - [写入路径详细设计](source/design/write-path.md)
 - [读路径详细设计](source/design/read-path.md)
 - [淘汰与 GC 详细设计](source/design/eviction.md)

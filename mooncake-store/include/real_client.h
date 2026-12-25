@@ -50,6 +50,7 @@ struct SessionRangeReadRequest {
     std::vector<size_t> src_offsets;
     std::chrono::steady_clock::time_point lease_deadline;
     size_t transferred_bytes{0};
+    uint64_t session_revision{0};
 };
 
 using NonMemReadEntry = SessionRangeReadRequest;
@@ -247,6 +248,11 @@ class RealClient : public PyClient {
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
         bool prefer_alloc_in_same_node);
+    std::vector<int> batch_get_into_multi_buffers_with_routing(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node, const BatchRouteHints &hints);
 
     /**
      * @brief Put object data directly from a pre-allocated buffer
@@ -329,6 +335,18 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config) override;
 
+    std::vector<int> batch_put_from_multi_buffers_with_routing(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &sizes,
+        const ReplicateConfig &config, const BatchRouteHints &hints,
+        bool stage_nonlocal = false);
+    std::vector<int> batch_put_from_multi_buffers_with_policy_and_routing(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &sizes,
+        const ReplicateConfig &config, const BatchRouteHints &hints);
+
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
 
@@ -343,6 +361,9 @@ class RealClient : public PyClient {
     GetSessionStartResult batch_get_session_start_with_policy(
         const std::vector<std::string> &keys,
         ReadSourcePolicy source_policy) override;
+    GetSessionStartResult batch_get_session_start_with_routing(
+        const std::vector<std::string> &keys, ReadSourcePolicy policy,
+        const BatchRouteHints &hints);
 
     bool all_get_sessions_memory(
         const std::vector<std::string> &keys) const override;
@@ -600,6 +621,9 @@ class RealClient : public PyClient {
     int isExist(const std::string &key, const ExistOptions &options) override;
     std::vector<int> batchIsExist(const std::vector<std::string> &keys,
                                   const ExistOptions &options) override;
+    std::vector<int> batchIsExistWithRouting(
+        const std::vector<std::string> &keys, const ExistOptions &options,
+        const BatchRouteHints &hints);
 
     /**
      * @brief Get the size of an object
@@ -1433,7 +1457,21 @@ class RealClient : public PyClient {
     };
     mutable std::mutex session_mutex_;
     std::condition_variable session_cv_;
-    std::unordered_map<std::string, QueryResult> get_sessions_;
+    // Keep the head even for L3 hits. A refresh may later fall through to
+    // DFS. Copies held by pending refreshes must outlive session erasure.
+    struct GetSessionEntry : QueryResult {
+        std::shared_ptr<const std::string> head_key;
+        uint64_t revision;
+
+        explicit GetSessionEntry(const QueryResult &query,
+                                 std::shared_ptr<const std::string> head = {},
+                                 uint64_t version = 0)
+            : QueryResult(query),
+              head_key(std::move(head)),
+              revision(version) {}
+    };
+    uint64_t session_revision_ = 0;  // Protected by session_mutex_.
+    std::unordered_map<std::string, GetSessionEntry> get_sessions_;
     struct GetSessionAccessRecord {
         std::string source;
         bool success{true};
@@ -1563,10 +1601,17 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys,
         const std::vector<size_t> *request_ids);
     std::vector<tl::expected<bool, ErrorCode>> batchIsExistWithPolicy_internal(
-        const std::vector<std::string> &keys, ReadSourcePolicy source_policy);
+        const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
+        const BatchRouteHints &hints = {});
+    std::vector<tl::expected<int64_t, ErrorCode>> GetMultiBuffersImpl(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node, const BatchRouteHints &hints);
     GetSessionStartResult StartGetSessions(
         const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
-        const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results);
+        const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
+        const BatchRouteHints &hints);
     const Replica::Descriptor *SelectSessionReplica(
         const std::vector<Replica::Descriptor> &replicas,
         const std::unordered_set<std::string> &local_endpoints,

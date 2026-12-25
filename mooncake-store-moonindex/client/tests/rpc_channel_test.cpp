@@ -21,13 +21,16 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using E = mooncake::ErrorCode;
-using Wire = MoonIndexRpcService;
+using Wire = MoonIndexRpcContract;
 
 constexpr char kFile[] = "550e8400-e29b-41d4-a716-446655440000";
 constexpr UUID kOwner{0x550e8400e29b41d4ULL, 0xa716446655440000ULL};
 constexpr UUID kWriter{11, 22};
 constexpr UUID kReader{33, 44};
 constexpr auto kDfs = ReplicaType::DFS;
+constexpr ChannelContext kCaller{kReader, {12288, 4096}};
+constexpr uint64_t kFirst = 7ULL << 32;
+constexpr uint64_t kSecond = kFirst + 1;
 constexpr uint64_t kCrc = 3808858755ULL;
 const Keys kWrites{"a", "a", "old", "c"};
 const Keys kReads{"a", "c", "a"};
@@ -45,7 +48,6 @@ class MockServer {
    public:
     enum Mode {
         Normal,
-        Hints,
         Partial,
         Busy,
         Full,
@@ -54,7 +56,11 @@ class MockServer {
         DelayedFeedback,
         DelayedStart,
         BadVerify,
-        MissingGeneration,
+        MissingLocation,
+        DuplicateIndex,
+        BadIndex,
+        BadBool,
+        BadAlignment,
         BadEpoch,
         MixedEpochs,
         BadOffset,
@@ -66,9 +72,9 @@ class MockServer {
 
     struct Record {
         int ends = 0, revokes = 0, feedback = 0, applied = 0, checked = 0;
-        std::vector<ObjectMetaV2> published;
-        std::vector<RevokeObjectMetaV2> revoked;
-        Reports reports;
+        std::vector<BatchPutEndV2Item> published;
+        std::vector<BatchPutRevokeV2Item> revoked;
+        std::vector<DfsMissingBucketReport> reports;
     };
     std::mutex mutex;
     Record record;
@@ -78,10 +84,9 @@ class MockServer {
     }
 
     UUID owner = kOwner;
-    std::atomic<uint64_t> current{101};
+    std::atomic<uint64_t> current_offset{0};
     std::atomic<Mode> mode{Normal};
     std::atomic<int> starts{0}, gets{0}, exists{0};
-    std::atomic<int> default_gets{0}, default_exists{0};
     std::atomic<int> classic{0};
     std::promise<void> entered;
     std::promise<void> resume;
@@ -102,17 +107,13 @@ class MockServer {
         server.register_handler<&MockServer::Revoke>(
             this, coro_rpc::func_id<&Wire::BatchPutRevokeV2>());
         const auto feedback =
-            coro_rpc::func_id<&Wire::BatchInvalidateDfsBucketsV2>();
+            coro_rpc::func_id<&Wire::BatchInvalidateDfsBuckets>();
         server.register_handler<&MockServer::Missing>(this, feedback);
         server.register_handler<&MockServer::Reserve>(
             this, coro_rpc::func_id<&Wire::BatchPutStart>());
         server.register_handler<&MockServer::Lookup>(
-            this, coro_rpc::func_id<&Wire::BatchGetReplicaListWithPolicy>());
-        server.register_handler<&MockServer::Contains>(
-            this, coro_rpc::func_id<&Wire::BatchExistKeyWithPolicy>());
-        server.register_handler<&MockServer::DefaultGet>(
             this, coro_rpc::func_id<&Wire::BatchGetReplicaList>());
-        server.register_handler<&MockServer::DefaultExist>(
+        server.register_handler<&MockServer::Contains>(
             this, coro_rpc::func_id<&Wire::BatchExistKey>());
         return !server.async_start().hasResult();
     }
@@ -139,68 +140,59 @@ class MockServer {
                 ServerEpochBytes(owner), Member::READY};
     }
 
-    Batch<Replicas> Reserve(const UUID& client, const Keys& keys,
-                            const std::vector<uint64_t>& totals,
-                            const ReplicateConfig& config,
-                            const std::string& tenant) {
+    BatchPutStartResponse Reserve(const BatchPutStartRequest& request) {
         ++starts;
-        EXPECT_EQ(client, kWriter);
+        EXPECT_EQ(request.client_id, UuidToString(kWriter));
+        EXPECT_GT(request.rpc_timeout_ms, 0u);
+        Keys keys;
+        std::vector<uint64_t> totals;
+        for (const auto& entry : request.items) {
+            keys.push_back(entry.key);
+            totals.push_back(entry.object_size);
+        }
         EXPECT_EQ(keys, kWrites);
         EXPECT_EQ(totals, (std::vector<uint64_t>{9, 9, 1, 4097}));
-        EXPECT_EQ(tenant, "default");
-        EXPECT_EQ(config.dfs_replica_num, 1u);
-        EXPECT_EQ(config.replica_num, 0u);
-        EXPECT_EQ(config.nof_replica_num, 0u);
         const auto fault = mode.load();
         if (fault == DelayedStart) {
             entered.set_value();
             released.wait_for(3s);
         }
-        if (fault == Hints) {
-            EXPECT_EQ(config.group_ids, kWrites);
-            EXPECT_EQ(config.session_ids.value_or(Keys{}), kWrites);
-        }
-        if (fault == Full) {
-            auto full = tl::make_unexpected(E::NO_AVAILABLE_HANDLE);
-            return Batch<Replicas>(keys.size(), full);
-        }
-        constexpr auto pending = ReplicaStatus::PROCESSING;
-        auto a = test::Location(kFile, 7, 0, 9, pending, kOwner,
-                                fault == MissingGeneration ? 0 : 101);
-        auto c = test::Location(kFile, 7, 4096, 4097, pending, kOwner, 102);
-        auto& desc = c[0].get_dfs_descriptor();
-        if (fault == BadOffset) desc.offset = 8192;
-        if (fault == BadEpoch) desc.master_epoch = UUID{};
-        if (fault == MixedEpochs) {
-            desc.file_path.back() = '1';
-            desc.master_epoch = UUID{kOwner.first, kOwner.second + 1};
-        }
-        Batch<Replicas> result{a, tl::make_unexpected(E::REPLICA_IS_NOT_READY),
-                               tl::make_unexpected(E::OBJECT_ALREADY_EXISTS),
-                               c};
+        if (fault == Full) return {ErrorCode::NO_AVAILABLE_HANDLE, 0, {}, {}};
+        BatchPutStartResponse result{
+            ErrorCode::OK,
+            4096,
+            {ErrorCode::OK, ErrorCode::REPLICA_IS_NOT_READY,
+             ErrorCode::OBJECT_ALREADY_EXISTS, ErrorCode::OK},
+            {{3, kFile, 7, 4096, 4097, 8192, 12345},
+             {0, kFile, 7, 0, 9, 4096, 12345}}};
+        auto& c = result.allocated_items.front();
+        if (fault == BadOffset) c.offset = 8192;
+        if (fault == BadEpoch) c.file_path.clear();
+        if (fault == MixedEpochs) c.file_path.back() = '1';
+        if (fault == DuplicateIndex) c.input_index = 0;
+        if (fault == BadIndex) c.input_index = 4;
+        if (fault == BadAlignment) result.alignment = 8192;
+        if (fault == MissingLocation) result.allocated_items.pop_back();
         if (fault == Partial) {
-            result[3] = tl::make_unexpected(E::UNAVAILABLE_IN_CURRENT_STATUS);
+            result.key_status[3] = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            result.allocated_items.erase(result.allocated_items.begin());
         }
         return result;
     }
 
-    Batch<void> End(const UUID& client, const std::vector<ObjectMetaV2>& items,
-                    ReplicaType type, const std::string& tenant,
-                    const UUID& epoch) {
-        EXPECT_EQ(client, kWriter);
-        EXPECT_EQ(type, ReplicaType::DFS);
-        EXPECT_EQ(tenant, "default");
-        EXPECT_EQ(epoch, owner);
-        Batch<void> reply(items.size());
+    BatchPutEndResponse End(const BatchPutEndV2Request& req) {
+        EXPECT_EQ(req.client_id, UuidToString(kWriter));
+        EXPECT_EQ(StoreEpoch(req.server_epoch), owner);
+        BatchPutEndResponse reply{ErrorCode::OK, {}};
         {
             std::lock_guard lock(mutex);
             ++record.ends;
-            record.published = items;
-            for (size_t i = 0; i < items.size(); ++i) {
-                const auto& item = items[i];
-                if (item.key == "a" && item.dfs_generation != current) {
-                    reply[i] = tl::make_unexpected(E::INVALID_WRITE);
+            record.published = req.items;
+            for (const auto& item : req.items) {
+                if (item.key == "a" && item.offset != current_offset.load()) {
+                    reply.key_status.push_back(ErrorCode::INVALID_WRITE);
                 } else {
+                    reply.key_status.push_back(ErrorCode::OK);
                     ++record.applied;
                 }
             }
@@ -209,125 +201,110 @@ class MockServer {
             entered.set_value();
             released.wait_for(3s);
         }
-        if (mode == Short && !reply.empty()) reply.pop_back();
+        if (mode == Short) reply.key_status.clear();
         return reply;
     }
 
-    Batch<void> Revoke(const UUID& client,
-                       const std::vector<RevokeObjectMetaV2>& items,
-                       ReplicaType type, const std::string& tenant,
-                       const UUID& epoch) {
-        EXPECT_EQ(client, kWriter);
-        EXPECT_EQ(type, ReplicaType::DFS);
-        EXPECT_EQ(tenant, "default");
-        EXPECT_EQ(epoch, owner);
+    BatchPutEndResponse Revoke(const BatchPutRevokeV2Request& req) {
+        EXPECT_EQ(req.client_id, UuidToString(kWriter));
+        EXPECT_EQ(StoreEpoch(req.server_epoch), owner);
         std::unique_lock lock(mutex);
         ++record.revokes;
-        record.revoked = items;
-        Batch<void> reply(items.size());
-        for (size_t i = 0; i < items.size(); ++i) {
-            if (items[i].key == "a" && items[i].dfs_generation != current) {
-                reply[i] = tl::make_unexpected(E::INVALID_WRITE);
-            }
+        record.revoked = req.items;
+        BatchPutEndResponse reply{ErrorCode::OK, {}};
+        for (const auto& item : req.items) {
+            const bool stale =
+                item.key == "a" && item.offset != current_offset.load();
+            reply.key_status.push_back(stale ? ErrorCode::INVALID_WRITE
+                                             : ErrorCode::OK);
         }
         lock.unlock();
         if (mode == DelayedRevoke) released.wait_for(3s);
         return reply;
     }
 
-    Batch<Verify> Missing(const UUID& client, const Reports& reports,
-                          const std::string& tenant, const UUID& epoch) {
-        EXPECT_EQ(client, kReader);
-        EXPECT_EQ(tenant, "default");
+    BatchInvalidateDfsBucketsResponse Missing(
+        const BatchInvalidateDfsBucketsRequest& req) {
+        EXPECT_EQ(req.client_id, UuidToString(kReader));
+        EXPECT_FALSE(req.reason.empty());
         std::unique_lock lock(mutex);
         ++record.feedback;
-        record.reports = reports;
-        if (epoch != owner) {
-            return Batch<Verify>(reports.size(), Verify::VERIFY_UNAVAILABLE);
-        }
-        Batch<Verify> reply;
-        for (const auto& report : reports) {
-            if (report.bucket_id <= 0) {
-                reply.emplace_back(tl::make_unexpected(E::INVALID_PARAMS));
+        record.reports = req.reports;
+        BatchInvalidateDfsBucketsResponse reply{ErrorCode::OK, {}, {}};
+        for (const auto& report : req.reports) {
+            if (StoreEpoch(report.server_epoch) != owner) {
+                reply.results.push_back(Verify::VERIFY_UNAVAILABLE);
                 continue;
             }
             ++record.checked;
             switch (report.bucket_id) {
                 case 7:
-                    reply.emplace_back(Verify::MARKED_CLEANING);
+                    reply.results.push_back(Verify::MARKED_CLEANING);
                     break;
                 case 8:
-                    reply.emplace_back(Verify::ALREADY_CLEANING_OR_DELETED);
+                    reply.results.push_back(
+                        Verify::ALREADY_CLEANING_OR_DELETED);
                     break;
                 case 9:
-                    reply.emplace_back(Verify::STILL_EXISTS_ON_DFS);
+                    reply.results.push_back(Verify::STILL_EXISTS_ON_DFS);
                     break;
                 default:
-                    reply.emplace_back(Verify::VERIFY_UNAVAILABLE);
+                    reply.results.push_back(Verify::VERIFY_UNAVAILABLE);
             }
         }
         lock.unlock();
         if (mode == DelayedFeedback) released.wait_for(3s);
-        if (mode == BadVerify) reply.at(0) = static_cast<Verify>(99);
-        if (mode == Short && !reply.empty()) reply.pop_back();
+        if (mode == BadVerify) reply.results.at(0) = static_cast<Verify>(99);
+        if (mode == Short) reply.results.clear();
         return reply;
     }
 
-    Batch<QueryResponse> Lookup(const Keys& keys, const std::string& tenant,
-                                uint8_t policy) {
+    BatchGetReplicaListResponse Lookup(
+        const BatchGetReplicaListRequest& request) {
         ++gets;
-        EXPECT_EQ(keys, kReads);
-        EXPECT_EQ(tenant, "default");
-        EXPECT_EQ(policy, 2);
+        EXPECT_EQ(request.client_id, UuidToString(kReader));
+        EXPECT_EQ(request.keys, kReads);
+        EXPECT_GT(request.rpc_timeout_ms, 0u);
         const auto fault = mode.load();
-        QueryResponse hit{test::Location(kFile, 7, 0, 9,
-                                         ReplicaStatus::COMPLETE, kOwner, 101),
-                          fault == BadTtl ? 0ULL : 25000ULL,
-                          fault == ZeroChecksum ? 0ULL : kCrc};
-        hit.resolved_tenant_id = tenant;
-        Batch<QueryResponse> result{
-            hit, tl::make_unexpected(E::OBJECT_NOT_FOUND), hit};
-        if (fault == Short) result.pop_back();
+        const uint32_t crc = fault == ZeroChecksum ? 0 : kCrc;
+        GetReplicaListResponse hit{ErrorCode::OK, kFile, 7, 0, 9, 4096, crc};
+        GetReplicaListResponse miss;
+        miss.status = ErrorCode::OBJECT_NOT_FOUND;
+        BatchGetReplicaListResponse result{ErrorCode::OK,
+                                           1900000000,
+                                           fault == BadTtl ? 0u : 25000u,
+                                           {hit, miss, hit}};
+        if (fault == Short) result.items.pop_back();
         return result;
     }
 
-    Batch<bool> Contains(const Keys& keys, const std::string& tenant,
-                         uint8_t policy) {
+    BatchExistKeyResponse Contains(const BatchExistKeyRequest& req) {
         ++exists;
-        EXPECT_EQ(keys, kReads);
-        EXPECT_EQ(tenant, "default");
-        EXPECT_EQ(policy, 2);
+        EXPECT_EQ(req.client_id, UuidToString(kReader));
+        EXPECT_EQ(req.keys, kReads);
+        EXPECT_GT(req.rpc_timeout_ms, 0u);
         switch (mode.load()) {
             case Busy:
-                return Batch<bool>(
-                    keys.size(),
-                    tl::make_unexpected(E::UNAVAILABLE_IN_CURRENT_STATUS));
+                return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, {}, {}};
             case Delayed:
                 entered.set_value();
                 released.wait_for(3s);
                 break;
             case Short:
-                return {true};
-            case Partial:
-                return {true, tl::make_unexpected(E::RPC_TIMEOUT), false};
+                return {ErrorCode::OK, {1}, {}};
+            case Partial: {
+                BatchExistKeyResponse result{ErrorCode::OK, {1, 0, 0}, {}};
+                result.key_status =
+                    std::vector{ErrorCode::OK, ErrorCode::DFS_NETWORK_TIMEOUT,
+                                ErrorCode::OK};
+                return result;
+            }
+            case BadBool:
+                return {ErrorCode::OK, {1, 2, 0}, {}};
             default:
                 break;
         }
-        return {true, false, true};
-    }
-
-    Batch<QueryResponse> DefaultGet(const Keys& keys,
-                                    const std::string& tenant) {
-        ++default_gets;
-        EXPECT_EQ(tenant, "default");
-        return Batch<QueryResponse>(keys.size(),
-                                    tl::make_unexpected(E::OBJECT_NOT_FOUND));
-    }
-
-    Batch<bool> DefaultExist(const Keys& keys, const std::string& tenant) {
-        ++default_exists;
-        EXPECT_EQ(tenant, "default");
-        return Batch<bool>(keys.size(), false);
+        return {ErrorCode::OK, {1, 0, 1}, {}};
     }
 };
 
@@ -369,11 +346,11 @@ TEST_F(RpcChannelTest, M01OrderedStartGetExist) {
     const auto& a = items[0]->at(0).get_dfs_descriptor();
     const auto& c = items[3]->at(0).get_dfs_descriptor();
     EXPECT_EQ(a.MasterEpoch(), kOwner);
-    EXPECT_EQ(a.AllocationGeneration(), 101u);
+    EXPECT_EQ(a.AllocationGeneration(), kFirst);
     EXPECT_EQ(a.shard_idx, 7);
     EXPECT_EQ(a.offset, 0u);
     EXPECT_EQ(c.MasterEpoch(), kOwner);
-    EXPECT_EQ(c.AllocationGeneration(), 102u);
+    EXPECT_EQ(c.AllocationGeneration(), kSecond);
     EXPECT_EQ(c.offset, 4096u);
     EXPECT_EQ(c.aligned_size, 8192u);
 
@@ -388,7 +365,7 @@ TEST_F(RpcChannelTest, M01OrderedStartGetExist) {
         EXPECT_EQ(read[i]->resolved_tenant_id.value(), "default");
         const auto& desc = read[i]->replicas.at(0).get_dfs_descriptor();
         EXPECT_EQ(desc.MasterEpoch(), kOwner);
-        EXPECT_EQ(desc.AllocationGeneration(), 101u);
+        EXPECT_EQ(desc.AllocationGeneration(), kFirst);
         EXPECT_EQ(desc.file_path, kFile);
     }
     auto hits = Exists();
@@ -401,27 +378,30 @@ TEST_F(RpcChannelTest, M01OrderedStartGetExist) {
     EXPECT_EQ(server.exists.load(), 1);
 }
 
-TEST_F(RpcChannelTest, DefaultReadUsesTwoArguments) {
+TEST_F(RpcChannelTest, DefaultAndDfsReadShareNativeRoutes) {
     auto channel = factory(server.Ready());
     const auto deadline = Clock::now() + 2s;
-    auto get = channel->BatchGetReplicaList(deadline, kReads, "default",
-                                            ReadSourcePolicy::DEFAULT);
-    auto exist = channel->BatchExistKey(deadline, kReads, "default",
+    auto get = channel->BatchGetReplicaList(
+        deadline, kCaller, kReads, "default", ReadSourcePolicy::DEFAULT);
+    auto exist = channel->BatchExistKey(deadline, kCaller, kReads, "default",
                                         ReadSourcePolicy::DEFAULT);
     ASSERT_TRUE(get);
     ASSERT_TRUE(exist);
-    EXPECT_EQ(get->at(0).error(), E::OBJECT_NOT_FOUND);
-    EXPECT_FALSE(exist->at(0).value());
-    EXPECT_EQ(server.default_gets.load(), 1);
-    EXPECT_EQ(server.default_exists.load(), 1);
-    EXPECT_EQ(server.gets.load() + server.exists.load(), 0);
+    EXPECT_EQ(get->at(1).error(), E::OBJECT_NOT_FOUND);
+    EXPECT_FALSE(exist->at(1).value());
+    EXPECT_EQ(server.gets.load(), 1);
+    EXPECT_EQ(server.exists.load(), 1);
+    auto memory = channel->BatchExistKey(deadline, kCaller, kReads, "default",
+                                         ReadSourcePolicy::MEMORY_ONLY);
+    ASSERT_TRUE(memory);
+    EXPECT_EQ(memory->at(0).error(), E::INVALID_PARAMS);
+    EXPECT_EQ(server.exists.load(), 1);
 }
 
-TEST_F(RpcChannelTest, PerKeyHintsAndActualOwnerSurviveTheRoundTrip) {
+TEST_F(RpcChannelTest, StoreHintsStayLocalAndActualOwnerIsUsed) {
     auto stale = server.Ready();
     stale.epoch.back() ^= 1;
     router->Update({stale});
-    server.mode = MockServer::Hints;
     auto config = DfsConfig();
     config.group_ids = kWrites;
     config.session_ids = kWrites;
@@ -432,7 +412,7 @@ TEST_F(RpcChannelTest, PerKeyHintsAndActualOwnerSurviveTheRoundTrip) {
     EXPECT_EQ(desc.MasterEpoch(), kOwner);
     EXPECT_EQ(desc.file_path, kFile);
     EXPECT_EQ(server.starts.load(), 1);
-    auto end = writer.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner);
+    auto end = writer.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner);
     EXPECT_TRUE(end.at(0));
     EXPECT_EQ(server.Calls().ends, 1);
 }
@@ -446,8 +426,9 @@ TEST_F(RpcChannelTest, RejectsInvalidInputsWithoutSending) {
     auto tenant = reader.BatchGetReplicaList(kReads, "other");
     EXPECT_EQ(tenant.at(0).error(), E::INVALID_PARAMS);
     auto channel = factory(server.Ready());
-    auto expired = channel->BatchExistKey(Clock::now() - 1s, kReads, "default",
-                                          ReadSourcePolicy::DFS_ONLY);
+    auto expired =
+        channel->BatchExistKey(Clock::now() - 1s, kCaller, kReads, "default",
+                               ReadSourcePolicy::DFS_ONLY);
     ASSERT_FALSE(expired);
     EXPECT_EQ(expired.error(), RpcFailure::Deadline);
     EXPECT_EQ(server.starts.load() + server.gets.load() + server.exists.load(),
@@ -455,8 +436,10 @@ TEST_F(RpcChannelTest, RejectsInvalidInputsWithoutSending) {
 }
 
 TEST_F(RpcChannelTest, BadReplyFailsWholeTargetWithoutEviction) {
-    for (auto mode : {MockServer::MissingGeneration, MockServer::BadEpoch,
-                      MockServer::MixedEpochs, MockServer::BadOffset}) {
+    for (auto mode : {MockServer::MissingLocation, MockServer::BadEpoch,
+                      MockServer::DuplicateIndex, MockServer::BadIndex,
+                      MockServer::BadAlignment, MockServer::MixedEpochs,
+                      MockServer::BadOffset}) {
         server.mode = mode;
         for (const auto& item : Reserve()) {
             ASSERT_FALSE(item);
@@ -472,7 +455,9 @@ TEST_F(RpcChannelTest, BadReplyFailsWholeTargetWithoutEviction) {
     auto reply = Lookup();
     ASSERT_TRUE(reply.at(0));
     EXPECT_EQ(reply[0]->object_checksum, 0u);
-    EXPECT_EQ(server.starts.load(), 4);
+    EXPECT_EQ(server.starts.load(), 7);
+    server.mode = MockServer::BadBool;
+    EXPECT_EQ(Exists().at(1).error(), E::RPC_FAIL);
 }
 
 TEST_F(RpcChannelTest, OnlyWholeTargetUnavailableTriggersExclusion) {
@@ -482,7 +467,7 @@ TEST_F(RpcChannelTest, OnlyWholeTargetUnavailableTriggersExclusion) {
     EXPECT_EQ(items.at(3).error(), E::UNAVAILABLE_IN_CURRENT_STATUS);
     auto hits = Exists();
     EXPECT_TRUE(hits.at(0).value());
-    EXPECT_EQ(hits.at(1).error(), E::RPC_TIMEOUT);
+    EXPECT_EQ(hits.at(1).error(), E::DFS_NETWORK_TIMEOUT);
     EXPECT_FALSE(hits.at(2).value());
     server.mode = MockServer::Normal;
     auto pending = Reserve();
@@ -491,8 +476,9 @@ TEST_F(RpcChannelTest, OnlyWholeTargetUnavailableTriggersExclusion) {
     server.mode = MockServer::Full;
     EXPECT_EQ(Reserve().at(0).error(), E::NO_AVAILABLE_HANDLE);
     EXPECT_TRUE(Lookup().at(0));
-    EXPECT_TRUE(writer.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner).at(0));
-    EXPECT_TRUE(writer.BatchPutRevokeV2({{"c", 102}}, kDfs, kOwner).at(0));
+    EXPECT_TRUE(
+        writer.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner).at(0));
+    EXPECT_TRUE(writer.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kOwner).at(0));
     EXPECT_EQ(server.Calls().ends, 1);
     EXPECT_EQ(server.Calls().revokes, 1);
     server.mode = MockServer::Busy;
@@ -586,7 +572,7 @@ TEST_F(RpcChannelTest, ShutdownDrainsRetiredCallsAndRejectsSavedHandles) {
     EXPECT_FALSE(router->SelectTarget());
     EXPECT_FALSE(router->FindOwner(kOwner));
     auto saved = router->CallBatch<&Channel::BatchExistKey>(
-        handle, kReads.size(), Clock::now() + 2s, kReads, "default",
+        handle, kReads.size(), Clock::now() + 2s, kCaller, kReads, "default",
         ReadSourcePolicy::DFS_ONLY);
     ASSERT_FALSE(saved);
     EXPECT_EQ(saved.error(), RpcFailure::NoServer);
@@ -610,7 +596,7 @@ TEST_F(RpcChannelTest, ShutdownPreservesPendingEndAndClosesSharedRouter) {
     const auto entries = Reserve();
     const auto a = entries.at(0).value().at(0).get_dfs_descriptor();
     Completion batch(writer, {"a"}, {a});
-    batch.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner);
+    batch.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner);
     server.mode = MockServer::DelayedEnd;
     auto entered = server.entered.get_future();
     auto pending =
@@ -621,8 +607,8 @@ TEST_F(RpcChannelTest, ShutdownPreservesPendingEndAndClosesSharedRouter) {
     EXPECT_EQ(Reserve().at(0).error(), down);
     EXPECT_EQ(Lookup().at(0).error(), down);
     EXPECT_EQ(Exists().at(0).error(), down);
-    auto end = writer.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner);
-    auto revoke = writer.BatchPutRevokeV2({{"c", 102}}, kDfs, kOwner);
+    auto end = writer.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner);
+    auto revoke = writer.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kOwner);
     auto feedback = reader.BatchInvalidateDfsBucketsV2({{7}}, kOwner);
     EXPECT_EQ(end.at(0).error(), down);
     EXPECT_EQ(revoke.at(0).error(), down);
@@ -653,8 +639,8 @@ TEST_F(RpcChannelTest, M01EndRevokeRemainOnDrainingOwner) {
     EXPECT_EQ(second.exists.load(), 1);
 
     Completion batch(writer, {"a", "c"}, {a, c});
-    batch.BatchPutRevokeV2({{"c", 102}}, kDfs, kOwner);
-    batch.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner);
+    batch.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kOwner);
+    batch.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner);
     EXPECT_EQ(server.Calls().ends + server.Calls().revokes, 0);
     EXPECT_EQ(batch.Flush(), E::OK);
     EXPECT_EQ(batch.Flush(), E::INVALID_PARAMS);
@@ -665,9 +651,9 @@ TEST_F(RpcChannelTest, M01EndRevokeRemainOnDrainingOwner) {
     ASSERT_EQ(calls.revoked.size(), 1u);
     EXPECT_EQ(calls.published[0].key, "a");
     EXPECT_EQ(calls.published[0].object_checksum, kCrc);
-    EXPECT_EQ(calls.published[0].dfs_generation, 101u);
+    EXPECT_EQ(calls.published[0].offset, 0u);
     EXPECT_EQ(calls.revoked[0].key, "c");
-    EXPECT_EQ(calls.revoked[0].dfs_generation, 102u);
+    EXPECT_EQ(calls.revoked[0].offset, 4096u);
     EXPECT_EQ(second.Calls().ends + second.Calls().revokes, 0);
 }
 
@@ -675,9 +661,9 @@ TEST_F(RpcChannelTest, StaleCompletionKeepsOtherResultsAndCounters) {
     auto entries = Reserve();
     const auto a = entries.at(0).value().at(0).get_dfs_descriptor();
     const auto c = entries.at(3).value().at(0).get_dfs_descriptor();
-    server.current = 103;
+    server.current_offset = 8192;
     Completion batch(writer, {"a", "c"}, {a, c});
-    batch.BatchPutEndV2({{"c", 0, 102}, {"a", std::nullopt, 101}}, kDfs,
+    batch.BatchPutEndV2({{"c", 0, kSecond}, {"a", std::nullopt, kFirst}}, kDfs,
                         kOwner);
     size_t end = 0, revoke = 0, end_fail = 0, revoke_fail = 0;
     batch.Finish(end, revoke, end_fail, revoke_fail);
@@ -705,37 +691,37 @@ TEST_F(RpcChannelTest, InvalidCredentialsNeverFallBack) {
     zero.BatchPutEndV2({{"a", kCrc, 0}}, kDfs, kOwner);
     EXPECT_EQ(zero.Flush(), E::INVALID_PARAMS);
     Completion wrong(writer, {"c"}, {c});
-    wrong.BatchPutRevokeV2({{"c", 102}}, kDfs, kNext);
+    wrong.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kNext);
     EXPECT_EQ(wrong.Flush(), E::INVALID_PARAMS);
     Completion missing(writer, {"a"}, {a});
-    missing.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, {});
+    missing.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, {});
     EXPECT_EQ(missing.Flush(), E::INVALID_PARAMS);
     EXPECT_EQ(server.Calls().ends + server.Calls().revokes, 0);
 
     Completion mixed(writer, {"a", "c"}, {a, c});
-    mixed.BatchPutRevokeV2({{"a", 0}, {"c", 102}}, kDfs, kOwner);
+    mixed.BatchPutRevokeV2({{"a", 0}, {"c", kSecond}}, kDfs, kOwner);
     EXPECT_EQ(mixed.Flush(), E::INVALID_PARAMS);
     EXPECT_EQ(mixed.outcomes().at(0).state, Completion::State::NotSent);
     EXPECT_EQ(mixed.outcomes().at(1).error, E::OK);
     auto calls = server.Calls();
     ASSERT_EQ(calls.revoked.size(), 1u);
-    EXPECT_EQ(calls.revoked[0].dfs_generation, 102u);
+    EXPECT_EQ(calls.revoked[0].offset, 4096u);
     EXPECT_EQ(calls.revokes, 1);
 }
 
 TEST_F(RpcChannelTest, DirectV2RejectsInvalidItemsAndKeepsOrder) {
     ASSERT_TRUE(Reserve().at(0));
     auto end = writer.BatchPutEndV2(
-        {{"a", kCrc, 101}, {"bad", 0, 0}, {"c", 0, 102}}, kDfs, kOwner);
+        {{"a", kCrc, kFirst}, {"bad", 0, 0}, {"c", 0, kSecond}}, kDfs, kOwner);
     ASSERT_EQ(end.size(), 3u);
     EXPECT_TRUE(end.at(0));
     EXPECT_EQ(end.at(1).error(), E::INVALID_PARAMS);
     EXPECT_TRUE(end.at(2));
-    server.current = 103;
-    auto stale = writer.BatchPutRevokeV2({{"a", 101}}, kDfs, kOwner);
+    server.current_offset = 8192;
+    auto stale = writer.BatchPutRevokeV2({{"a", kFirst}}, kDfs, kOwner);
     EXPECT_EQ(stale.at(0).error(), E::INVALID_WRITE);
     EXPECT_TRUE(writer.BatchPutRevokeV2({}, kDfs, kOwner).empty());
-    auto absent = writer.BatchPutEndV2({{"a", 0, 101}}, kDfs, {});
+    auto absent = writer.BatchPutEndV2({{"a", 0, kFirst}}, kDfs, {});
     EXPECT_EQ(absent.at(0).error(), E::INVALID_PARAMS);
     auto zero = writer.BatchPutRevokeV2({{"a", 0}}, kDfs, kOwner);
     EXPECT_EQ(zero.at(0).error(), E::INVALID_PARAMS);
@@ -751,26 +737,28 @@ TEST_F(RpcChannelTest, InternalChunksDoNotSplitTerminalRpcs) {
     std::vector<ObjectMetaV2> first;
     for (size_t i = 0; i < 129; ++i) {
         keys.push_back("key-" + std::to_string(i));
-        auto d = test::Location(kFile, 7 + i / 64, (i % 64) * 4096, 9,
-                                ReplicaStatus::PROCESSING, kOwner, 1001 + i);
+        const auto bucket = 7 + i / 2;
+        const auto gen = (uint64_t{bucket} << 32) + i % 2;
+        auto d = test::Location(kFile, bucket, (i % 2) * 4096, 9,
+                                ReplicaStatus::PROCESSING, kOwner, gen);
         locations.push_back(d.at(0).get_dfs_descriptor());
         if (i != 1 && i < 128) {
-            first.push_back({keys.back(), 0, 1001 + i});
+            first.push_back({keys.back(), 0, gen});
         }
     }
     Completion batch(writer, keys, locations);
     batch.BatchPutEndV2(first, kDfs, kOwner);
-    batch.BatchPutRevokeV2({{keys[1], 1002}}, kDfs, kOwner);
+    batch.BatchPutRevokeV2({{keys[1], kSecond}}, kDfs, kOwner);
     EXPECT_EQ(server.Calls().ends + server.Calls().revokes, 0);
-    batch.BatchPutEndV2({{keys.back(), 0, 1129}}, kDfs, kOwner);
+    batch.BatchPutEndV2({{keys.back(), 0, 71ULL << 32}}, kDfs, kOwner);
     EXPECT_EQ(batch.Flush(), E::OK);
     auto calls = server.Calls();
     EXPECT_EQ(calls.ends, 1);
     EXPECT_EQ(calls.revokes, 1);
     ASSERT_EQ(calls.published.size(), 128u);
     ASSERT_EQ(calls.revoked.size(), 1u);
-    EXPECT_EQ(calls.revoked[0].dfs_generation, 1002u);
-    EXPECT_EQ(calls.published.back().dfs_generation, 1129u);
+    EXPECT_EQ(calls.revoked[0].offset, 4096u);
+    EXPECT_EQ(calls.published.back().bucket_id, 71u);
     std::cout << "Completion: input=" << keys.size()
               << " peer=" << server.Ready().address << " epoch=" << kFile
               << " end=" << calls.ends
@@ -790,15 +778,17 @@ TEST_F(RpcChannelTest, MixedOwnersReceiveOnlyTheirOwnActions) {
     constexpr auto pending = ReplicaStatus::PROCESSING;
     for (auto id : {kOwner, kNext, kNext, kOwner}) {
         const auto file = FormatServerEpoch(ServerEpochBytes(id)).value();
-        auto d = test::Location(file.c_str(), 7, 0, 9, pending, id,
-                                101 + locations.size());
+        const bool second_position = locations.size() >= 2;
+        auto d =
+            test::Location(file.c_str(), 7, second_position ? 4096 : 0, 9,
+                           pending, id, second_position ? kSecond : kFirst);
         locations.push_back(d.at(0).get_dfs_descriptor());
     }
     Completion batch(writer, keys, locations);
-    batch.BatchPutEndV2({{"two", 1, 102}}, kDfs, kNext);
-    batch.BatchPutEndV2({{"one", 1, 101}}, kDfs, kOwner);
-    batch.BatchPutRevokeV2({{"three", 103}}, kDfs, kNext);
-    batch.BatchPutRevokeV2({{"four", 104}}, kDfs, kOwner);
+    batch.BatchPutEndV2({{"two", 1, kFirst}}, kDfs, kNext);
+    batch.BatchPutEndV2({{"one", 1, kFirst}}, kDfs, kOwner);
+    batch.BatchPutRevokeV2({{"three", kSecond}}, kDfs, kNext);
+    batch.BatchPutRevokeV2({{"four", kSecond}}, kDfs, kOwner);
     EXPECT_EQ(batch.Flush(), E::OK);
     auto a = server.Calls();
     auto b = second.Calls();
@@ -820,8 +810,8 @@ TEST_F(RpcChannelTest, RestartDropsOldActionsAndFeedback) {
     next.epoch = ServerEpochBytes(kNext);
     router->Update({next});
     Completion batch(writer, {"a", "c"}, {a, c});
-    batch.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner);
-    batch.BatchPutRevokeV2({{"c", 102}}, kDfs, kOwner);
+    batch.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner);
+    batch.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kOwner);
     EXPECT_EQ(batch.Flush(), E::DFS_SERVICE_UNAVAILABLE);
     auto result = reader.BatchInvalidateDfsBucketsV2({{7}}, kOwner);
     EXPECT_EQ(result.at(0).error(), E::DFS_SERVICE_UNAVAILABLE);
@@ -835,8 +825,8 @@ TEST_F(RpcChannelTest, DelayedEndDoesNotRetryOrRevokePublishedItem) {
     auto c = entries.at(3).value().at(0).get_dfs_descriptor();
     MoonIndexClient short_writer(router, kWriter, 12288, 4096, 250);
     Completion batch(short_writer, {"a", "c"}, {a, c});
-    batch.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner);
-    batch.BatchPutRevokeV2({{"c", 102}}, kDfs, kOwner);
+    batch.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner);
+    batch.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kOwner);
     server.mode = MockServer::DelayedEnd;
     auto entered = server.entered.get_future();
     auto sent = std::async(std::launch::async, [&] { return batch.Flush(); });
@@ -861,7 +851,7 @@ TEST_F(RpcChannelTest, DelayedRevokeIsUnknownAndNeverRetried) {
     const auto c = entries.at(3).value().at(0).get_dfs_descriptor();
     MoonIndexClient short_writer(router, kWriter, 12288, 4096, 200);
     Completion batch(short_writer, {"c"}, {c});
-    batch.BatchPutRevokeV2({{"c", 102}}, kDfs, kOwner);
+    batch.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kOwner);
     server.mode = MockServer::DelayedRevoke;
     auto status = batch.Flush();
     server.resume.set_value();
@@ -872,7 +862,7 @@ TEST_F(RpcChannelTest, DelayedRevokeIsUnknownAndNeverRetried) {
     EXPECT_EQ(calls.revokes, 1);
     EXPECT_EQ(calls.ends, 0);
     ASSERT_EQ(calls.revoked.size(), 1u);
-    EXPECT_EQ(calls.revoked[0].dfs_generation, 102u);
+    EXPECT_EQ(calls.revoked[0].offset, 4096u);
 }
 
 TEST_F(RpcChannelTest, DelayedFeedbackIsNeverRetriedOrRedirected) {
@@ -936,7 +926,7 @@ TEST_F(RpcChannelTest, FeedbackReturnsOrderedStatusAndDeduplicates) {
 TEST_F(RpcChannelTest, ForcedStaleAndInvalidReportsReachVerifier) {
     auto raw = factory(server.Ready());
     auto stale = raw->BatchInvalidateDfsBucketsV2(
-        Clock::now() + 2s, kReader, {{7}, {8}, {9}, {10}}, "default", kNext);
+        Clock::now() + 2s, kCaller, {{7}, {8}, {9}, {10}}, "default", kNext);
     ASSERT_TRUE(stale);
     ASSERT_EQ(stale->size(), 4u);
     for (const auto& item : *stale) {
@@ -944,7 +934,7 @@ TEST_F(RpcChannelTest, ForcedStaleAndInvalidReportsReachVerifier) {
     }
     EXPECT_EQ(server.Calls().checked, 0);
     auto invalid = raw->BatchInvalidateDfsBucketsV2(
-        Clock::now() + 2s, kReader, {{0}, {9}}, "default", kOwner);
+        Clock::now() + 2s, kCaller, {{0}, {9}}, "default", kOwner);
     ASSERT_TRUE(invalid);
     EXPECT_EQ(invalid->at(0).error(), E::INVALID_PARAMS);
     EXPECT_EQ(invalid->at(1).value(), Verify::STILL_EXISTS_ON_DFS);
@@ -955,7 +945,7 @@ TEST_F(RpcChannelTest, MalformedV2RepliesAreNotSuccess) {
     auto entries = Reserve();
     auto a = entries.at(0).value().at(0).get_dfs_descriptor();
     Completion batch(writer, {"a"}, {a});
-    batch.BatchPutEndV2({{"a", kCrc, 101}}, kDfs, kOwner);
+    batch.BatchPutEndV2({{"a", kCrc, kFirst}}, kDfs, kOwner);
     server.mode = MockServer::Short;
     EXPECT_EQ(batch.Flush(), E::RPC_FAIL);
     EXPECT_EQ(batch.outcomes().at(0).state, Completion::State::Unknown);

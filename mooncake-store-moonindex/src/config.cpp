@@ -3,20 +3,21 @@
 #include <bit>
 #include <limits>
 
+#include "moonindex/dfs_generation.h"
+
 namespace mooncake::moonindex {
 
 bool ServerConfig::Validate() const {
-    if (alignment < 4096 || !std::has_single_bit(alignment) ||
-        bucket_capacity < alignment ||
-        bucket_capacity >
-            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-        bucket_capacity % alignment != 0) {
-        return false;
-    }
+    if (!IsEncodableLayout({bucket_capacity, alignment})) return false;
     if (write_lanes_per_server == 0 || bucket_create_concurrency == 0 ||
         bucket_rollover_wait_ms == 0 ||
         ReadyBucketTarget() + write_lanes_per_server >
             static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    if (object_index_shards == 0 ||
+        object_index_shards > kMaxObjectIndexShards ||
+        !std::has_single_bit(object_index_shards)) {
         return false;
     }
     if (rpc_io_threads == 0 || read_pool_threads == 0 ||

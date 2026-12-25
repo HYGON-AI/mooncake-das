@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "moonindex/bucket_entry_state.h"
 
@@ -14,6 +15,10 @@ namespace mooncake::moonindex {
 
 using ObjectKey = std::string;
 using ServerEpoch = std::array<uint8_t, 16>;
+
+using RpcUuid = std::pair<uint64_t, uint64_t>;
+RpcUuid StoreEpoch(const ServerEpoch& bytes);
+ServerEpoch ServerEpochBytes(const RpcUuid& epoch);
 
 constexpr size_t kMaxObjectKeyLength = std::numeric_limits<uint16_t>::max();
 constexpr uint64_t kMaxObjectSize = std::numeric_limits<uint32_t>::max();

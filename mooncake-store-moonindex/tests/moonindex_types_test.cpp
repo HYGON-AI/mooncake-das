@@ -7,6 +7,7 @@
 #include <set>
 
 #include "moonindex/config.h"
+#include "moonindex/dfs_generation.h"
 #include "moonindex/rpc_contract.h"
 #include "moonindex/rpc_types.h"
 
@@ -76,6 +77,66 @@ TEST(MoonIndexTypes, AllocationIdentityAndStates) {
     EXPECT_NE(other, location);
 }
 
+TEST(MoonIndexTypes, GenerationEncodesBucketAndAlignedOffset) {
+    constexpr DfsLayout config{4ULL << 30, 4096};
+    static_assert(EncodeDfsGeneration(config, 7, 0) == 30064771072ULL);
+    static_assert(EncodeDfsGeneration(config, 7, 4096) == 30064771073ULL);
+    static_assert(EncodeDfsGeneration(config, 8, 0) == 34359738368ULL);
+    constexpr DfsLayout wide{16ULL << 30, 8192};
+    const auto value = EncodeDfsGeneration(wide, 7, 1ULL << 33);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(*value, (7ULL << 32) + (1ULL << 20));
+    EXPECT_TRUE(IsValidDfsGeneration(wide, *value));
+    EXPECT_FALSE(IsValidDfsGeneration(config, *value));
+    EXPECT_FALSE(EncodeDfsGeneration(config, 0, 0));
+    EXPECT_FALSE(EncodeDfsGeneration(config, UINT32_MAX, 0));
+    EXPECT_FALSE(EncodeDfsGeneration(config, 1, 1));
+    EXPECT_FALSE(EncodeDfsGeneration(config, 1, config.bucket_capacity));
+    EXPECT_FALSE(EncodeDfsGeneration(config, 1, UINT64_MAX));
+    EXPECT_FALSE(IsValidDfsGeneration(config, 0));
+    EXPECT_FALSE(IsValidDfsGeneration(config, 101));
+    EXPECT_FALSE(IsValidDfsGeneration(config, 1ULL << 63));
+}
+
+TEST(MoonIndexConfig, RejectGenerationWrapAtStartup) {
+    DfsLayout config{1ULL << 44, 4096};
+    auto valid = [&] {
+        ServerConfig server;
+        server.bucket_capacity = config.bucket_capacity;
+        server.alignment = config.alignment;
+        return server.Validate();
+    };
+    ASSERT_TRUE(valid());
+    const auto last = config.bucket_capacity - config.alignment;
+    const auto value = EncodeDfsGeneration(config, INT32_MAX, last);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(*value, 0x7fffffffffffffffULL);
+    EXPECT_TRUE(IsValidDfsGeneration(config, *value));
+
+    config.bucket_capacity += config.alignment;
+    EXPECT_FALSE(valid());
+    EXPECT_FALSE(EncodeDfsGeneration(config, 1, 1ULL << 44));
+    config.alignment = 0;
+    EXPECT_FALSE(EncodeDfsGeneration(config, 1, 0));
+    EXPECT_FALSE(IsValidDfsGeneration(config, *value));
+}
+
+TEST(MoonIndexTypes, DecodeUsesActualAlignmentAndRejectsBadBlocks) {
+    constexpr DfsLayout config{16ULL << 30, 8192};
+    const auto item = DecodeDfsGeneration(config, (7ULL << 32) + (1 << 20));
+    ASSERT_TRUE(item);
+    EXPECT_EQ(item->bucket_id, 7u);
+    EXPECT_EQ(item->offset, 1ULL << 33);
+    EXPECT_FALSE(DecodeDfsGeneration(config, (7ULL << 32) + (1 << 21)));
+    EXPECT_FALSE(DecodeDfsGeneration(config, UINT64_MAX));
+    EXPECT_FALSE(DecodeDfsGeneration(config, 101));
+    constexpr DfsLayout max{1ULL << 44, 4096};
+    const auto last = DecodeDfsGeneration(max, INT64_MAX);
+    ASSERT_TRUE(last);
+    EXPECT_EQ(last->bucket_id, INT32_MAX);
+    EXPECT_EQ(last->offset, max.bucket_capacity - 4096);
+}
+
 TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     ServerConfig config;
     EXPECT_FALSE(config.Validate());
@@ -129,6 +190,18 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
     bad = config;
     bad.max_read_batch_keys = 0;
     EXPECT_FALSE(bad.Validate());
+
+    EXPECT_EQ(config.object_index_shards, kDefaultObjectIndexShards);
+    for (uint32_t valid : {1u, 64u, 4096u, 16384u, 131072u}) {
+        auto ok = config;
+        ok.object_index_shards = valid;
+        EXPECT_TRUE(ok.Validate()) << valid;
+    }
+    for (uint32_t invalid : {0u, 3u, 4097u, 16385u, 131073u, 262144u}) {
+        auto err = config;
+        err.object_index_shards = invalid;
+        EXPECT_FALSE(err.Validate()) << invalid;
+    }
 }
 
 TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
@@ -227,30 +300,27 @@ TEST(MoonIndexRpc, PutStartPartialSuccess) {
     EXPECT_EQ(item.put_start_time_s, kTimestamp);
 }
 
-TEST(MoonIndexRpc, PutEndMixedActions) {
-    auto request = RoundTrip(BatchPutEndRequest{{
-        {"a", kEpoch, 7, kOffset, PutAction::END, kChecksum},
-        {"b", kEpoch, 8, 0, PutAction::REVOKE, std::nullopt},
-    }});
-    ASSERT_TRUE(request);
-    ASSERT_EQ(request->items.size(), 2u);
-    EXPECT_EQ(request->items[0].server_epoch, kEpoch);
-    EXPECT_EQ(request->items[0].offset, kOffset);
-    EXPECT_EQ(request->items[0].action, PutAction::END);
-    EXPECT_EQ(request->items[0].object_checksum, kChecksum);
-    EXPECT_EQ(request->items[1].bucket_id, 8u);
-    EXPECT_EQ(request->items[1].action, PutAction::REVOKE);
-    EXPECT_FALSE(request->items[1].object_checksum);
-    auto response = RoundTrip(BatchPutEndResponse{ErrorCode::OK});
+TEST(MoonIndexRpc, SeparateV2RoutesShareTheTerminalQueue) {
+    auto end = RoundTrip(BatchPutEndV2Request{
+        "client", kEpoch, {{"a", 7, kOffset, 1ULL << 42}}});
+    auto revoke =
+        RoundTrip(BatchPutRevokeV2Request{"client", kEpoch, {{"b", 8, 0}}});
+    ASSERT_TRUE(end);
+    ASSERT_TRUE(revoke);
+    EXPECT_EQ(end->server_epoch, kEpoch);
+    EXPECT_EQ(end->items.at(0).offset, kOffset);
+    EXPECT_EQ(end->items.at(0).object_checksum, 1ULL << 42);
+    EXPECT_EQ(revoke->server_epoch, kEpoch);
+    EXPECT_EQ(revoke->items.at(0).bucket_id, 8u);
+    auto response = RoundTrip(BatchPutEndResponse{
+        ErrorCode::OK, {ErrorCode::OK, ErrorCode::INVALID_WRITE}});
     ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, ErrorCode::OK);
+    EXPECT_EQ(response->key_status.at(1), ErrorCode::INVALID_WRITE);
 }
 
 TEST(MoonIndexRpc, AbsentAndZeroChecksumsAreDistinct) {
-    auto request = RoundTrip(BatchPutEndRequest{{
-        {"a", kEpoch, 1, 0, PutAction::END, std::nullopt},
-        {"b", kEpoch, 2, 0, PutAction::END, 0},
-    }});
+    auto request = RoundTrip(BatchPutEndV2Request{
+        "client", kEpoch, {{"a", 1, 0, std::nullopt}, {"b", 2, 0, 0}}});
     ASSERT_TRUE(request);
     ASSERT_EQ(request->items.size(), 2u);
     EXPECT_FALSE(request->items[0].object_checksum);
@@ -400,11 +470,44 @@ TEST(MoonIndexRpc, EvictBucketsRoundTrip) {
     EXPECT_EQ(response->skipped_count, 1u);
 }
 
+TEST(MoonIndexRpc, OriginalReadersAndOptionalItemErrorsInteroperate) {
+    struct OldExist {
+        ErrorCode status;
+        std::vector<uint8_t> exists;
+    };
+    struct OriginalFeedback {
+        ErrorCode status;
+        std::vector<MissingBucketVerifyStatus> results;
+    };
+    const OldExist original{ErrorCode::OK, {0, 1}};
+    auto exist = struct_pack::deserialize<BatchExistKeyResponse>(
+        struct_pack::serialize(original));
+    ASSERT_TRUE(exist);
+    EXPECT_FALSE(exist->key_status);
+    exist->key_status = std::vector{ErrorCode::INTERNAL_ERROR, ErrorCode::OK};
+    auto old =
+        struct_pack::deserialize<OldExist>(struct_pack::serialize(*exist));
+    ASSERT_TRUE(old);
+    EXPECT_EQ(old->exists, original.exists);
+    const OriginalFeedback feedback{
+        ErrorCode::OK, {MissingBucketVerifyStatus::STILL_EXISTS_ON_DFS}};
+    auto reply = struct_pack::deserialize<BatchInvalidateDfsBucketsResponse>(
+        struct_pack::serialize(feedback));
+    ASSERT_TRUE(reply);
+    EXPECT_FALSE(reply->key_status);
+    reply->key_status = std::vector{ErrorCode::INVALID_PARAMS};
+    auto decoded = struct_pack::deserialize<OriginalFeedback>(
+        struct_pack::serialize(*reply));
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->results, feedback.results);
+}
+
 TEST(MoonIndexRpc, ContractFuncIdsAreDistinct) {
-    constexpr std::array<uint32_t, 8> ids{
+    constexpr std::array<uint32_t, 9> ids{
         coro_rpc::func_id<&MoonIndexRpcContract::Ping>(),
         coro_rpc::func_id<&MoonIndexRpcContract::BatchPutStart>(),
-        coro_rpc::func_id<&MoonIndexRpcContract::BatchPutEnd>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::BatchPutEndV2>(),
+        coro_rpc::func_id<&MoonIndexRpcContract::BatchPutRevokeV2>(),
         coro_rpc::func_id<&MoonIndexRpcContract::BatchGetReplicaList>(),
         coro_rpc::func_id<&MoonIndexRpcContract::BatchExistKey>(),
         coro_rpc::func_id<&MoonIndexRpcContract::BatchInvalidateDfsBuckets>(),

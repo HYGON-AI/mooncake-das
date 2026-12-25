@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include <ylt/struct_pack/compatible.hpp>
+
 #include "moonindex/error_code.h"
 #include "moonindex/types.h"
 
@@ -44,6 +46,34 @@ struct BatchPutStartResponse {
     std::vector<BatchPutStartResult> allocated_items;
 };
 
+// Two distinct V2 routes, one allocating process per batch. The channel
+// decodes the Store generation into the exact location reserved by the lane.
+struct BatchPutEndV2Item {
+    ObjectKey key;
+    uint32_t bucket_id = 0;
+    uint64_t offset = 0;
+    std::optional<uint64_t> object_checksum;
+};
+
+struct BatchPutRevokeV2Item {
+    ObjectKey key;
+    uint32_t bucket_id = 0;
+    uint64_t offset = 0;
+};
+
+struct BatchPutEndV2Request {
+    std::string client_id;
+    ServerEpoch server_epoch{};
+    std::vector<BatchPutEndV2Item> items;
+};
+
+struct BatchPutRevokeV2Request {
+    std::string client_id;
+    ServerEpoch server_epoch{};
+    std::vector<BatchPutRevokeV2Item> items;
+};
+
+// Private to the existing terminal queue. The RPC route sets the action.
 enum class PutAction : uint8_t { END = 0, REVOKE = 1 };
 
 struct BatchPutEndItem {
@@ -53,15 +83,28 @@ struct BatchPutEndItem {
     uint64_t offset = 0;
     PutAction action = PutAction::REVOKE;
     // Absent if disabled or revoked. Zero is a valid CRC-32C.
-    std::optional<uint32_t> object_checksum;
+    std::optional<uint64_t> object_checksum;
+
+    // Call while holding the full key's stripe lock through the mutation.
+    [[nodiscard]] ErrorCode CheckPending(BucketEntryState state,
+                                         uint32_t current_bucket,
+                                         uint64_t current_offset) const {
+        return state == BucketEntryState::PENDING &&
+                       bucket_id == current_bucket && offset == current_offset
+                   ? ErrorCode::OK
+                   : ErrorCode::INVALID_WRITE;
+    }
 };
 
 struct BatchPutEndRequest {
-    std::vector<BatchPutEndItem> items;  // Mixed actions and buckets.
+    std::vector<BatchPutEndItem> items;
+    std::string client_id;
 };
 
 struct BatchPutEndResponse {
     ErrorCode status = ErrorCode::INTERNAL_ERROR;
+    // Required for V2 success, one result per input in request order.
+    std::vector<ErrorCode> key_status;
 };
 
 struct BatchGetReplicaListRequest {
@@ -97,6 +140,8 @@ struct BatchExistKeyResponse {
     ErrorCode status = ErrorCode::INTERNAL_ERROR;
     // One byte per key (0 or 1). A batch failure is never a cache miss.
     std::vector<uint8_t> exists;
+    // Omit for all-success replies and original MoonIndex peers.
+    struct_pack::compatible<std::vector<ErrorCode>, 1> key_status{};
 };
 
 struct DfsMissingBucketReport {
@@ -120,6 +165,7 @@ enum class MissingBucketVerifyStatus : uint8_t {
 struct BatchInvalidateDfsBucketsResponse {
     ErrorCode status = ErrorCode::INTERNAL_ERROR;
     std::vector<MissingBucketVerifyStatus> results;
+    struct_pack::compatible<std::vector<ErrorCode>, 1> key_status{};
 };
 
 struct PingRequest {

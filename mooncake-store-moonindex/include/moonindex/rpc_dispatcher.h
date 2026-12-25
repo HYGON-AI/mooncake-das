@@ -49,6 +49,7 @@ struct RpcServiceHandlers {
     std::function<BatchPutStartResponse(const RpcCallContext&,
                                         const BatchPutStartRequest&)>
         batch_put_start;
+    // Match the pending key, bucket ID and offset under the stripe lock.
     std::function<BatchPutEndResponse(const RpcCallContext&,
                                       const BatchPutEndRequest&)>
         batch_put_end;

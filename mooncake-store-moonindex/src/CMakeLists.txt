@@ -1,4 +1,4 @@
-add_library(moonindex_types STATIC types.cpp config.cpp)
+add_library(moonindex_types STATIC types.cpp config.cpp bucket_path.cpp)
 target_include_directories(moonindex_types
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 
@@ -7,6 +7,13 @@ add_library(moonindex_bucket_pool STATIC bucket_file.cpp bucket_pool.cpp)
 target_link_libraries(
   moonindex_bucket_pool
   PUBLIC moonindex_types Threads::Threads
+  PRIVATE glog::glog)
+
+add_library(moonindex_index STATIC bucket_arena.cpp local_bucket_table.cpp
+                                   object_index.cpp allocation_lane.cpp)
+target_link_libraries(
+  moonindex_index
+  PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
   PRIVATE glog::glog)
 
 add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp

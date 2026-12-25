@@ -111,8 +111,9 @@ RpcServiceHandlers MakeOkHandlers() {
         return resp;
     };
     handlers.batch_put_end = [](const RpcCallContext&,
-                                const BatchPutEndRequest&) {
-        return BatchPutEndResponse{ErrorCode::OK};
+                                const BatchPutEndRequest& req) {
+        return BatchPutEndResponse{
+            ErrorCode::OK, std::vector(req.items.size(), ErrorCode::OK)};
     };
     handlers.batch_get_replica_list =
         [](const RpcCallContext&, const BatchGetReplicaListRequest& req) {
@@ -155,7 +156,7 @@ RpcServiceHandlers MakeOkHandlers() {
     return handlers;
 }
 
-TEST(MoonIndexRpcServer, AllEightContractRpcsRoundTrip) {
+TEST(MoonIndexRpcServer, DataAndControlQueuesRoundTrip) {
     RpcServer server(MakeTestConfig(), kLocalEpoch, {"127.0.0.1", 0},
                      MakeOkHandlers());
     ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
@@ -174,9 +175,9 @@ TEST(MoonIndexRpcServer, AllEightContractRpcsRoundTrip) {
     ASSERT_EQ(put_start->allocated_items.size(), 1u);
     EXPECT_EQ(put_start->allocated_items[0].file_path, kLocalEpochStr);
 
-    auto put_end = CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
+    auto put_end = CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
         server.port(),
-        BatchPutEndRequest{{{"k1", kLocalEpoch, 1, 0, PutAction::END, 42}}});
+        BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 42}}});
     ASSERT_TRUE(put_end.has_value());
     EXPECT_EQ(put_end->status, ErrorCode::OK);
 
@@ -289,9 +290,8 @@ TEST(MoonIndexRpcServer, WriteQueueSaturationDoesNotBlockReadEndOrPing) {
     ASSERT_TRUE(exist.has_value());
     EXPECT_EQ(exist->status, ErrorCode::OK);
 
-    auto put_end = CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
-        port,
-        BatchPutEndRequest{{{"k1", kLocalEpoch, 1, 0, PutAction::END, 0}}});
+    auto put_end = CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+        port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 0}}});
     ASSERT_TRUE(put_end.has_value());
     EXPECT_EQ(put_end->status, ErrorCode::OK);
 
@@ -368,9 +368,8 @@ TEST(MoonIndexRpcServer, ReadQueueSaturationDoesNotBlockWriteStartEndOrPing) {
     ASSERT_TRUE(put_start.has_value());
     EXPECT_EQ(put_start->status, ErrorCode::OK);
 
-    auto put_end = CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
-        port,
-        BatchPutEndRequest{{{"k1", kLocalEpoch, 1, 0, PutAction::END, 1}}});
+    auto put_end = CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+        port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 1}}});
     ASSERT_TRUE(put_end.has_value());
     EXPECT_EQ(put_end->status, ErrorCode::OK);
 
@@ -474,9 +473,8 @@ TEST(MoonIndexRpcServer, ServingStatesLeaseAndPostHandlerLeaseRecheck) {
         CallRpc<&MoonIndexRpcContract::Ping>(port, PingRequest{"c1"})->status,
         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(
-        CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
-            port,
-            BatchPutEndRequest{{{"k1", kLocalEpoch, 1, 0, PutAction::END, 0}}})
+        CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+            port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 0}}})
             ->status,
         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(
@@ -501,9 +499,8 @@ TEST(MoonIndexRpcServer, ServingStatesLeaseAndPostHandlerLeaseRecheck) {
             ->status,
         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(
-        CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
-            port,
-            BatchPutEndRequest{{{"k1", kLocalEpoch, 1, 0, PutAction::END, 0}}})
+        CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+            port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 0}}})
             ->status,
         ErrorCode::OK);
     EXPECT_EQ(
@@ -519,9 +516,8 @@ TEST(MoonIndexRpcServer, ServingStatesLeaseAndPostHandlerLeaseRecheck) {
         CallRpc<&MoonIndexRpcContract::Ping>(port, PingRequest{"c1"})->status,
         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(
-        CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
-            port,
-            BatchPutEndRequest{{{"k1", kLocalEpoch, 1, 0, PutAction::END, 0}}})
+        CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+            port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 0}}})
             ->status,
         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(
@@ -566,9 +562,8 @@ TEST(MoonIndexRpcServer, HardMemoryLimitRejectsOnlyPutStartWithNoHandle) {
                   ->status,
               ErrorCode::OK);
     EXPECT_EQ(
-        CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
-            port,
-            BatchPutEndRequest{{{"k1", kLocalEpoch, 1, 0, PutAction::END, 0}}})
+        CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+            port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 0}}})
             ->status,
         ErrorCode::OK);
     EXPECT_EQ(
@@ -591,7 +586,7 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
     handlers.batch_put_end = [&](const RpcCallContext&,
                                  const BatchPutEndRequest&) {
         ++end_calls;
-        return BatchPutEndResponse{ErrorCode::OK};
+        return BatchPutEndResponse{ErrorCode::OK, {}};
     };
     handlers.batch_invalidate_dfs_buckets =
         [&](const RpcCallContext&, const BatchInvalidateDfsBucketsRequest&) {
@@ -608,13 +603,14 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
     ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
     const uint16_t port = server.port();
 
-    auto bad_end = CallRpc<&MoonIndexRpcContract::BatchPutEnd>(
-        port, BatchPutEndRequest{{
-                  {"k1", kLocalEpoch, 1, 0, PutAction::END, 0},
-                  {"k2", kOtherEpoch, 2, 0, PutAction::END, 0},
-              }});
+    auto bad_end = CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+        port, BatchPutEndV2Request{"c1", kOtherEpoch, {{"k1", 1, 0, 0}}});
     ASSERT_TRUE(bad_end.has_value());
-    EXPECT_EQ(bad_end->status, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(bad_end->status, ErrorCode::INVALID_WRITE);
+    auto revoke = CallRpc<&MoonIndexRpcContract::BatchPutRevokeV2>(
+        port, BatchPutRevokeV2Request{"c1", kOtherEpoch, {{"k1", 1, 0}}});
+    ASSERT_TRUE(revoke);
+    EXPECT_EQ(revoke->status, ErrorCode::INVALID_WRITE);
     EXPECT_EQ(end_calls.load(), 0);
 
     auto bad_evict = CallRpc<&MoonIndexRpcContract::EvictBuckets>(
@@ -641,10 +637,10 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
     EXPECT_EQ(inv_calls.load(), 0);
 
     // Empty same-epoch control/end calls succeed cleanly.
-    EXPECT_EQ(
-        CallRpc<&MoonIndexRpcContract::BatchPutEnd>(port, BatchPutEndRequest{})
-            ->status,
-        ErrorCode::OK);
+    EXPECT_EQ(CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+                  port, BatchPutEndV2Request{})
+                  ->status,
+              ErrorCode::OK);
     EXPECT_EQ(CallRpc<&MoonIndexRpcContract::BatchInvalidateDfsBuckets>(
                   port, BatchInvalidateDfsBucketsRequest{"c1", {}, ""})
                   ->status,
@@ -655,8 +651,8 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
               ErrorCode::OK);
 
     const auto snap = server.MetricsSnapshot();
-    EXPECT_EQ(
-        snap.Method(RpcMethod::kBatchPutEnd).rejected_epoch_mismatch_total, 1u);
+    const auto& end_metrics = snap.Method(RpcMethod::kBatchPutEnd);
+    EXPECT_EQ(end_metrics.rejected_epoch_mismatch_total, 2u);
     EXPECT_EQ(
         snap.Method(RpcMethod::kEvictBuckets).rejected_epoch_mismatch_total,
         2u);
@@ -664,6 +660,54 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
                   .rejected_epoch_mismatch_total,
               1u);
     server.Stop();
+}
+
+TEST(MoonIndexRpcServer, V2ActionsAndInvalidPositionsStayIsolated) {
+    auto handlers = MakeOkHandlers();
+    std::atomic<int> calls{0};
+    handlers.batch_put_end = [&](const RpcCallContext&,
+                                 const BatchPutEndRequest& req) {
+        const auto& item = req.items.at(0);
+        EXPECT_EQ(req.items.size(), 1u);
+        EXPECT_EQ(req.client_id, "c1");
+        EXPECT_EQ(item.server_epoch, kLocalEpoch);
+        EXPECT_EQ(item.bucket_id, 7u);
+        EXPECT_EQ(item.offset, 4096u);
+        if (++calls == 1) {
+            EXPECT_EQ(item.action, PutAction::END);
+            EXPECT_EQ(item.object_checksum, 0u);
+        } else {
+            EXPECT_EQ(item.action, PutAction::REVOKE);
+            EXPECT_FALSE(item.object_checksum);
+        }
+        return BatchPutEndResponse{ErrorCode::OK, {ErrorCode::OK}};
+    };
+    auto config = MakeTestConfig();
+    RpcServer server(config, kLocalEpoch, {"127.0.0.1", 0}, handlers);
+    ASSERT_EQ(server.Start(true), ErrorCode::OK);
+    server.SetServingState(ServingState::DRAINING);
+    using Contract = MoonIndexRpcContract;
+    auto end = CallRpc<&Contract::BatchPutEndV2>(
+        server.port(),
+        BatchPutEndV2Request{"c1",
+                             kLocalEpoch,
+                             {{"bad-id", 0, 0, 0},
+                              {"ok", 7, 4096, 0},
+                              {"unaligned", 7, 1, 0},
+                              {"past-end", 7, config.bucket_capacity, 0}}});
+    ASSERT_TRUE(end);
+    const auto bad = ErrorCode::INVALID_PARAMS;
+    EXPECT_EQ(end->key_status, (std::vector{bad, ErrorCode::OK, bad, bad}));
+    auto revoke = CallRpc<&Contract::BatchPutRevokeV2>(
+        server.port(),
+        BatchPutRevokeV2Request{"c1", kLocalEpoch, {{"ok", 7, 4096}}});
+    ASSERT_TRUE(revoke);
+    EXPECT_EQ(revoke->key_status, (std::vector{ErrorCode::OK}));
+    auto zero = CallRpc<&Contract::BatchPutRevokeV2>(
+        server.port(), BatchPutRevokeV2Request{"c1", {}, {{"ok", 7, 4096}}});
+    ASSERT_TRUE(zero);
+    EXPECT_EQ(zero->status, bad);
+    EXPECT_EQ(calls.load(), 2);
 }
 
 TEST(MoonIndexRpcServer, ParameterValidationAndQueueTimeoutPruning) {

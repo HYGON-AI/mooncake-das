@@ -1,4 +1,5 @@
 #include "moonindex/client.h"
+#include "moonindex/setup.h"
 
 #include <algorithm>
 #include <map>
@@ -31,13 +32,15 @@ std::optional<uint32_t> Checksum(const Request& request) {
 
 template <class T, class Local, class Remote, class Miss>
 MoonIndexClient::Results<T> Read(const MoonIndexClient::Keys& keys,
-                                 ReadSourcePolicy policy, Local local,
+                                 ReadSourcePolicy policy,
+                                 const BatchRouteHints& hints, Local local,
                                  Remote remote, Miss miss) {
-    if (policy == ReadSourcePolicy::DFS_ONLY) return remote(keys);
-    if (!IsValidReadSourcePolicy(policy)) {
+    if (!IsValidReadSourcePolicy(policy) ||
+        !ValidateBatchRouteHints(keys, hints)) {
         return MoonIndexClient::Results<T>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
+    if (policy == ReadSourcePolicy::DFS_ONLY) return remote(keys, hints);
     auto result = local();
     if (result.size() != keys.size()) {
         return MoonIndexClient::Results<T>(
@@ -53,10 +56,23 @@ MoonIndexClient::Results<T> Read(const MoonIndexClient::Keys& keys,
         missing.push_back(keys[i]);
         indices.push_back(i);
     }
-    if (!missing.empty()) {
-        auto fallback = remote(missing);
-        for (size_t i = 0; i < missing.size(); ++i) {
+    if (missing.empty()) return result;
+    auto query = [&]() -> MoonIndexClient::Results<T> {
+        if (hints.empty() || missing.size() == keys.size()) {
+            return remote(missing, hints);
+        }
+        auto subset = ProjectBatchRouteHints(hints, keys.size(), indices);
+        if (!subset) {
+            return {missing.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+        }
+        return remote(missing, *subset);
+    };
+    auto fallback = query();
+    for (size_t i = 0; i < missing.size(); ++i) {
+        if (fallback.size() == missing.size()) {
             result[indices[i]] = std::move(fallback[i]);
+        } else {
+            result[indices[i]] = tl::unexpected(ErrorCode::RPC_FAIL);
         }
     }
     return result;
@@ -89,6 +105,12 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
         return index_->Query(master_, keys, tenant, policy);
     }
 
+    Results<GetReplicaListResponse> BatchGetReplicaListWithRouting(
+        const Keys& keys, const std::string& tenant, ReadSourcePolicy policy,
+        const BatchRouteHints& hints) override {
+        return index_->QueryWithRouting(master_, keys, tenant, policy, hints);
+    }
+
     Result<bool> ExistKey(const std::string& key) override {
         return BatchExistKey({key}, ReadSourcePolicy::DEFAULT).front();
     }
@@ -96,6 +118,12 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
     Results<bool> BatchExistKey(const Keys& keys,
                                 ReadSourcePolicy policy) override {
         return index_->Exist(master_, keys, policy);
+    }
+
+    Results<bool> BatchExistKeyWithRouting(
+        const Keys& keys, ReadSourcePolicy policy,
+        const BatchRouteHints& hints) override {
+        return index_->ExistWithRouting(master_, keys, policy, hints);
     }
 
     Results<bool> BatchExistKeyByReplicaType(const Keys& keys,
@@ -111,6 +139,14 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
             return index_->BatchPutStart(keys, lengths, config);
         }
         return master_.BatchPutStart(keys, lengths, config);
+    }
+
+    Results<Replicas> BatchPutStartWithRouting(
+        const Keys& keys, const std::vector<std::vector<uint64_t>>& lengths,
+        const ReplicateConfig& config,
+        const BatchRouteContext& route) override {
+        return index_->StartOnSnapshot(keys, lengths, config, route.hints,
+                                       route.snapshot);
     }
 
     ReadPlan PlanRead(const std::vector<QueryResult>& queries, bool same_node,
@@ -149,6 +185,19 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
                            const ReplicateConfig& config,
                            const Client::WriteBufferStager& stager, bool group,
                            bool explicit_policy) override {
+        return BatchPutWithRouting(keys, slices, config, stager, group,
+                                   explicit_policy, {});
+    }
+
+    Results<void> BatchPutWithRouting(const Keys& keys, Buffers& slices,
+                                      const ReplicateConfig& config,
+                                      const Client::WriteBufferStager& stager,
+                                      bool group, bool explicit_policy,
+                                      const BatchRouteHints& hints) override {
+        // A bad table must not publish the memory half of a dual write.
+        if (!ValidateBatchRouteHints(keys, hints)) {
+            return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+        }
         if (!config.dfs_replica_num && (explicit_policy || !ForceDfs())) {
             return StoreMetadataClient::BatchPut(keys, slices, config, stager,
                                                  group, explicit_policy);
@@ -159,8 +208,11 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
             !config.HasValidKeyHints(keys.size())) {
             return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
         }
+        const BatchRouteContext route{hints, index_->router_->Snapshot()};
         auto put = [&](const ReplicateConfig& tier) {
-            if (!tier.replica_num) return SubmitDfsOnly(keys, slices, tier);
+            if (!tier.replica_num) {
+                return SubmitDfsOnly(keys, slices, tier, route);
+            }
             return StoreMetadataClient::BatchPut(keys, slices, tier, stager,
                                                  group, true);
         };
@@ -239,15 +291,20 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
 };
 
 std::unique_ptr<StoreMetadataClient> StoreMetadataClient::MakeMoonIndex(
-    Client& client, const MoonIndexOptions& options) {
+    Client& client, const MoonIndexOptions& input) {
+    auto options = input.setup ? OpenMoonIndex(*input.setup) : input;
     auto index = std::make_shared<MoonIndexClient>(
         options.router, client.getClientId(), options.capacity,
-        options.alignment, options.timeout_ms);
+        options.alignment, options.timeout_ms,
+        std::move(options.routing_namespace));
     const auto& backend = options.backend;
+    EffectiveDfsConfig effective;
     if (!backend || !TenantId(client.tenant_id()).IsDefault() ||
-        !index->AttachStorage(*backend)) {
+        !index->AttachStorage(*backend, &effective)) {
         throw std::invalid_argument("Invalid MoonIndex tenant or backend");
     }
+    // RealClient uses the effective layout to provision the shared arena.
+    client.effective_dfs_config_ = std::move(effective);
     client.SetDfsWriteAlignment(index->alignment());
     backend->SetBatchTimeoutFixedMs(client.GetDfsBatchTimeoutFixedMs());
     client.dfs_storage_backend_ = backend;
@@ -285,14 +342,27 @@ tl::expected<void, ErrorCode> MoonIndexClient::VerifyRead(
 MoonIndexClient::Results<GetReplicaListResponse> MoonIndexClient::Query(
     MasterClient& master, const Keys& keys, const std::string& tenant,
     ReadSourcePolicy policy) {
+    return QueryWithRouting(master, keys, tenant, policy, {});
+}
+
+MoonIndexClient::Results<GetReplicaListResponse>
+MoonIndexClient::QueryWithRouting(MasterClient& master, const Keys& keys,
+                                  const std::string& tenant,
+                                  ReadSourcePolicy policy,
+                                  const BatchRouteHints& hints) {
+    Snapshot snapshot;
+    if (policy != ReadSourcePolicy::MEMORY_ONLY) {
+        snapshot = router_->Snapshot();
+    }
     return Read<GetReplicaListResponse>(
-        keys, policy,
+        keys, policy, hints,
         [&] {
             return master.BatchGetReplicaList(keys, tenant,
                                               ReadSourcePolicy::MEMORY_ONLY);
         },
-        [&](const Keys& subset) {
-            return BatchGetReplicaList(subset, tenant);
+        [&](const Keys& subset, const BatchRouteHints& routes) {
+            return GetOnSnapshot(subset, tenant, ReadSourcePolicy::DFS_ONLY,
+                                 routes, snapshot);
         },
         [](const auto& item) {
             return !item && item.error() == ErrorCode::OBJECT_NOT_FOUND;
@@ -301,12 +371,25 @@ MoonIndexClient::Results<GetReplicaListResponse> MoonIndexClient::Query(
 
 MoonIndexClient::Results<bool> MoonIndexClient::Exist(
     MasterClient& master, const Keys& keys, ReadSourcePolicy policy) {
+    return ExistWithRouting(master, keys, policy, {});
+}
+
+MoonIndexClient::Results<bool> MoonIndexClient::ExistWithRouting(
+    MasterClient& master, const Keys& keys, ReadSourcePolicy policy,
+    const BatchRouteHints& hints) {
+    Snapshot snapshot;
+    if (policy != ReadSourcePolicy::MEMORY_ONLY) {
+        snapshot = router_->Snapshot();
+    }
     return Read<bool>(
-        keys, policy,
+        keys, policy, hints,
         [&] {
             return master.BatchExistKey(keys, ReadSourcePolicy::MEMORY_ONLY);
         },
-        [&](const Keys& subset) { return BatchExistKey(subset); },
+        [&](const Keys& subset, const BatchRouteHints& routes) {
+            return ExistOnSnapshot(subset, ReadSourcePolicy::DFS_ONLY, routes,
+                                   snapshot);
+        },
         [](const auto& item) { return item && !*item; });
 }
 

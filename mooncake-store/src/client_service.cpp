@@ -1877,10 +1877,22 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id,
     ReadSourcePolicy source_policy) {
+    return BatchQueryWithRouting(object_keys, tenant_id, source_policy, {});
+}
+
+StoreMetadataClient::Results<QueryResult> Client::BatchQueryWithRouting(
+    const std::vector<std::string>& keys, ReadSourcePolicy policy,
+    const BatchRouteHints& hints) {
+    return BatchQueryWithRouting(keys, tenant_id(), policy, hints);
+}
+
+StoreMetadataClient::Results<QueryResult> Client::BatchQueryWithRouting(
+    const std::vector<std::string>& object_keys, const std::string& tenant_id,
+    ReadSourcePolicy source_policy, const BatchRouteHints& hints) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response = metadata_client_->BatchGetReplicaList(
-        object_keys, tenant_id, source_policy);
+    auto response = metadata_client_->BatchGetReplicaListWithRouting(
+        object_keys, tenant_id, source_policy, hints);
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -3638,7 +3650,8 @@ void Client::healDanglingLocalDiskBatchStarts(
 }
 
 void Client::StartBatchPut(std::vector<PutOperation>& ops,
-                           const ReplicateConfig& base_config) {
+                           const ReplicateConfig& base_config,
+                           const BatchRouteContext* route) {
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -3685,8 +3698,26 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         active_config = base_config.ForKeySubset(active_indices);
     }
     const auto& config = active_config ? *active_config : base_config;
-    auto start_responses =
-        metadata_client_->BatchPutStart(keys, slice_lengths, config);
+    // Both positions and configuration now refer to the compact batch.
+    // Project the original runs even when there are no per-key Store hints.
+    auto start = [&](const ReplicateConfig& cfg) {
+        if (!route) {
+            return metadata_client_->BatchPutStart(keys, slice_lengths, cfg);
+        }
+        if (route->hints.empty() || active_indices.size() == ops.size()) {
+            return metadata_client_->BatchPutStartWithRouting(
+                keys, slice_lengths, cfg, *route);
+        }
+        auto subset =
+            ProjectBatchRouteHints(route->hints, ops.size(), active_indices);
+        if (!subset) {
+            return StoreMetadataClient::Results<StoreMetadataClient::Replicas>(
+                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        }
+        return metadata_client_->BatchPutStartWithRouting(
+            keys, slice_lengths, cfg, {*subset, route->snapshot});
+    };
+    auto start_responses = start(config);
 
     // Ensure response size matches request size
     if (start_responses.size() != active_indices.size()) {
@@ -5002,12 +5033,35 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
 }
 
 StoreMetadataClient::Results<void> StoreMetadataClient::SubmitDfsOnly(
-    const Keys& keys, const Buffers& slices, const ReplicateConfig& config) {
+    const Keys& keys, const Buffers& slices, const ReplicateConfig& config,
+    const BatchRouteContext& route) {
     auto ops = client_.CreatePutOperations(keys, slices, config);
-    client_.StartBatchPut(ops, config);
+    client_.StartBatchPut(ops, config, &route);
     client_.SubmitDfsWrites(ops);
     FinishStaging(ops);
     return client_.CollectResults(ops);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithRouting(
+    const std::vector<ObjectKey>& keys, StoreMetadataClient::Buffers& slices,
+    const ReplicateConfig& config, const BatchRouteHints& hints) {
+    return BatchPutWithRouting(keys, slices, config, {}, false, hints);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithRouting(
+    const std::vector<ObjectKey>& keys, StoreMetadataClient::Buffers& slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager, bool group,
+    const BatchRouteHints& hints) {
+    return metadata_client_->BatchPutWithRouting(keys, slices, config, stager,
+                                                 group, false, hints);
+}
+
+StoreMetadataClient::Results<void> Client::BatchPutWithPolicyAndRouting(
+    const std::vector<ObjectKey>& keys, StoreMetadataClient::Buffers& slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager, bool group,
+    const BatchRouteHints& hints) {
+    return metadata_client_->BatchPutWithRouting(keys, slices, config, stager,
+                                                 group, true, hints);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutImpl(
@@ -5718,11 +5772,18 @@ tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     const std::vector<std::string>& keys, ReadSourcePolicy source_policy) {
+    return BatchIsExistWithRouting(keys, source_policy, {});
+}
+
+std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExistWithRouting(
+    const std::vector<std::string>& keys, ReadSourcePolicy source_policy,
+    const BatchRouteHints& hints) {
     if (!IsValidReadSourcePolicy(source_policy)) {
         return std::vector<tl::expected<bool, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    auto response = metadata_client_->BatchExistKey(keys, source_policy);
+    auto response =
+        metadata_client_->BatchExistKeyWithRouting(keys, source_policy, hints);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {

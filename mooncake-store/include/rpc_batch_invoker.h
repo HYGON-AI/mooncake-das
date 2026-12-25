@@ -49,18 +49,20 @@ ExpiredBatchRequest() {
     co_return ExpiredBatchReply<Batch>();
 }
 
-// The caller owns admission and draining. Keep the selected pool alive and
-// finish both awaits before returning to the owner of the request arguments.
-template <auto Method, class T, class OnResponse, class... A>
-BatchRpcReply<T> SendBatchOnce(std::shared_ptr<RpcClientPool::ClientPool> pool,
-                               std::optional<BatchDeadline> deadline,
-                               OnResponse on_response, A&&... args) {
+// The caller owns admission and draining. Both native MoonIndex responses
+// and Store vectors share the same connection and single-send path.
+template <auto Method, class Response, class OnResponse, class... A>
+tl::expected<Response, coro_rpc::rpc_error> SendRpcOnce(
+    std::shared_ptr<RpcClientPool::ClientPool> pool,
+    std::optional<BatchDeadline> deadline, OnResponse on_response,
+    A&&... args) {
+    using Result = tl::expected<Response, coro_rpc::rpc_error>;
     if (!pool) {
         return tl::make_unexpected(
             coro_rpc::rpc_error{coro_rpc::errc::not_connected});
     }
     return async_simple::coro::syncAwait(
-        [&]() -> async_simple::coro::Lazy<BatchRpcReply<T>> {
+        [&]() -> async_simple::coro::Lazy<Result> {
             using Client = coro_rpc::coro_rpc_client;
             std::optional<Client::config> config;
             if (deadline) {
@@ -80,8 +82,7 @@ BatchRpcReply<T> SendBatchOnce(std::shared_ptr<RpcClientPool::ClientPool> pool,
                 auto left =
                     BatchBudget(*deadline, config->request_timeout_duration);
                 if (left.count() <= 0) {
-                    using Batch = typename BatchRpcReply<T>::value_type;
-                    return ExpiredBatchRequest<Batch>();
+                    return ExpiredBatchRequest<Response>();
                 }
                 coro_rpc::request_config_t cfg{};
                 cfg.request_timeout_duration = left;
@@ -109,6 +110,16 @@ BatchRpcReply<T> SendBatchOnce(std::shared_ptr<RpcClientPool::ClientPool> pool,
             on_response();
             co_return std::move(reply->result());
         }());
+}
+
+template <auto Method, class T, class OnResponse, class... A>
+BatchRpcReply<T> SendBatchOnce(std::shared_ptr<RpcClientPool::ClientPool> pool,
+                               std::optional<BatchDeadline> deadline,
+                               OnResponse on_response, A&&... args) {
+    using Batch = typename BatchRpcReply<T>::value_type;
+    return SendRpcOnce<Method, Batch>(std::move(pool), deadline,
+                                      std::move(on_response),
+                                      std::forward<A>(args)...);
 }
 
 }  // namespace mooncake::detail

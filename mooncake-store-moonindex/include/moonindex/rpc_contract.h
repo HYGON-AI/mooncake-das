@@ -12,7 +12,12 @@ struct MoonIndexRpcContract {
     BatchPutStartResponse BatchPutStart(const BatchPutStartRequest&) {
         return {};
     }
-    BatchPutEndResponse BatchPutEnd(const BatchPutEndRequest&) { return {}; }
+    BatchPutEndResponse BatchPutEndV2(const BatchPutEndV2Request&) {
+        return {};
+    }
+    BatchPutEndResponse BatchPutRevokeV2(const BatchPutRevokeV2Request&) {
+        return {};
+    }
     BatchGetReplicaListResponse BatchGetReplicaList(
         const BatchGetReplicaListRequest&) {
         return {};
