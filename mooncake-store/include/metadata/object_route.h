@@ -60,6 +60,7 @@
 #include <boost/intrusive/list.hpp>
 #include <glog/logging.h>
 
+#include "common/dfs_hash_stripe_count.h"
 #include "common/shrink_buckets.h"
 #include "common/transparent_string_hash.h"
 #include "metadata/group_index.h"
@@ -428,13 +429,9 @@ class ObjectRoute {
     // reader of the stripe, and a batch read touches every stripe. Many
     // small stripes keep each stall short. Every namespace allocates its
     // stripe table up front, and a larger table costs more memory.
-#ifndef MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT
-#define MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT 1024
-#endif
     static constexpr size_t kMinStripeCount = 2;
     static constexpr size_t kMaxStripeCount = 524288;
-    static constexpr size_t kDefaultStripeCount =
-        MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT;
+    static constexpr size_t kDefaultStripeCount = kDefaultDfsHashStripeCount;
     [[nodiscard]] static constexpr bool IsValidStripeCount(size_t count) {
         return count >= kMinStripeCount && count <= kMaxStripeCount &&
                (count & (count - 1)) == 0;

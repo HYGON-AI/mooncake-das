@@ -21,6 +21,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "common/dfs_hash_stripe_count.h"
 #include "common/shrink_buckets.h"
 #include "common/transparent_string_hash.h"
 #include "storage/distributed/bucket_entry_layout.h"
@@ -142,8 +143,8 @@ enum class BucketEntryState : int32_t {
  *      take `shared_lock`, copy `BucketPtr`, and unlock immediately)
  *   4. `BucketState::mutex` (per-bucket `std::shared_mutex`, guards `entries`
  *      map structure and non-atomic per-bucket fields)
- *   5. `ShardedKeyIndex::Shard::lock` (1024 independent `std::shared_mutex`
- *      shards; multi-key operations sort by shard index `0..1023` ascending)
+ *   5. `ShardedKeyIndex::Shard::lock` (one `std::shared_mutex` per shard;
+ *      multi-key operations sort by shard index ascending)
  *   6. `lru_mutex_` (leaf lock for `lru_list_` / `low_utilization_buckets_`;
  *      acquires no other lock)
  *
@@ -805,16 +806,15 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // recovery is disabled. Joined by StopBucketWorkers().
     std::thread legacy_cleanup_worker_;
     std::function<void()> before_bucket_preallocate_hook_for_testing_;
-    // Level 5: 1024-shard key index with per-shard shared_mutex. Keeps
-    // TransparentStringHash without per-node hash caching (~800MB saved at
-    // 100M keys) because 1024 shards cap single-shard rehashes to ms-scale.
+    // Level 5: Key index with a shared_mutex per shard. It uses the same
+    // build-time shard count as the master metadata route.
     class ShardedKeyIndex {
         friend class test::ImmutableBucketAllocatorTestPeer;
 
        public:
-        static constexpr size_t kShards = 1024;
-        static_assert((kShards & (kShards - 1)) == 0,
-                      "kShards must be a power of two");
+        static constexpr size_t kShards = kDefaultDfsHashStripeCount;
+        static_assert(kShards > 0 && (kShards & (kShards - 1)) == 0,
+                      "kShards must be a positive power of two");
 
         using ShardMap = std::unordered_map<std::string_view, int64_t,
                                             TransparentStringHash,
@@ -865,7 +865,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
             }
         }
 
-        void SwapOut(std::array<ShardMap, kShards>& out) {
+        void SwapOut(std::vector<ShardMap>& out) {
             for (size_t i = 0; i < kShards; ++i) {
                 std::unique_lock<std::shared_mutex> lock(shards_[i].lock);
                 out[i].swap(shards_[i].map);
@@ -965,7 +965,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
             return TransparentStringHash{}(key) & (kShards - 1);
         }
 
-        std::array<Shard, kShards> shards_;
+        std::vector<Shard> shards_ = std::vector<Shard>(kShards);
         std::atomic<size_t> shrink_cursor_{0};
     };
 
