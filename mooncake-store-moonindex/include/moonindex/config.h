@@ -5,21 +5,53 @@
 namespace mooncake::moonindex {
 
 struct ServerConfig {
+    // Cluster-wide bucket layout and write lanes.
     uint64_t bucket_capacity = 0;  // Required cluster-wide size in bytes.
     uint64_t alignment = 4096;
     uint32_t write_lanes_per_server = 2;
     uint32_t bucket_create_concurrency = 2;
     uint32_t bucket_rollover_wait_ms = 200;
 
-    uint32_t max_tx_keys_per_sub_batch = 256;
-    uint64_t max_tx_metadata_bytes = 256 * 1024;
-    uint32_t pending_ttl_ms = 30000;
-
+    // RPC threads, bounded queues, and batch limits.
+    uint32_t rpc_io_threads = 4;
+    uint32_t read_pool_threads = 32;
+    uint32_t read_pool_queue_size = 2048;
+    uint32_t write_lane_queue_size = 1024;
+    uint32_t write_end_pool_threads = 4;
+    uint32_t write_end_queue_size = 2048;
+    uint32_t invalidate_queue_size = 1024;
     uint32_t max_read_batch_keys = 4096;
-    uint32_t max_db_read_chunk_keys = 256;
+
+    // Registration lease and local fail-stop watchdog.
+    uint32_t server_lease_ttl_ms = 15000;
+    uint32_t keepalive_interval_ms = 5000;
+    uint32_t lease_safety_margin_ms = 3000;
+    uint32_t lease_watchdog_interval_ms = 100;
+    uint32_t server_exit_timeout_ms = 2000;
+
+    // Protection windows and pending TTL.
+    uint32_t pending_ttl_ms = 30000;
     uint32_t read_protection_window_ms = 25000;
+    uint32_t submission_protection_ms = 33000;
     uint32_t gc_retire_grace_period_ms = 30000;
-    uint32_t clock_skew_grace_ms = 3000;
+    uint32_t offline_epoch_grace_period_ms = 30000;
+
+    // Two-tier local memory self-protection (decimal GB budget).
+    uint64_t memory_budget_bytes = 200ULL * 1000 * 1000 * 1000;
+    uint8_t local_mem_low_watermark_pct = 75;
+    uint8_t local_mem_evict_watermark_pct = 85;
+    uint8_t local_mem_hard_reject_watermark_pct = 95;
+
+    // GC reporting, local reclaim, and two-tier reconciliation.
+    uint32_t summary_report_interval_ms = 5000;
+    uint32_t eviction_check_interval_ms = 30000;
+    uint32_t worker_reclaim_concurrency = 4;
+    uint32_t cleaning_retry_min_ms = 5000;
+    uint32_t cleaning_retry_max_ms = 300000;
+    uint32_t online_reconcile_interval_ms = 1800000;
+    uint32_t online_reconcile_max_actions_per_round = 32;
+    uint32_t online_reconcile_orphan_cooldown_ms = 1800000;
+    uint32_t server_missing_bucket_cooldown_ms = 10000;
 
     uint64_t ReadyBucketTarget() const { return 2ULL * write_lanes_per_server; }
     bool Validate() const;

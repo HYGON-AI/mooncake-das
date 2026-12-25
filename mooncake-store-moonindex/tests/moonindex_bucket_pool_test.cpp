@@ -29,16 +29,27 @@ using FatalError = BucketPool::FatalError;
 const auto kEpoch = *ParseServerEpoch("550e8400-e29b-41d4-a716-446655440000");
 
 TEST(BucketFileTest, CanonicalNames) {
-    EXPECT_EQ(BucketFileName({kEpoch, 1}),
-              "bucket_550e8400-e29b-41d4-a716-446655440000_000001.data");
-    EXPECT_EQ(BucketFileName({kEpoch, INT32_MAX}),
-              "bucket_550e8400-e29b-41d4-a716-446655440000_2147483647.data");
+    EXPECT_EQ(EpochDirName(kEpoch),
+              "epoch_550e8400-e29b-41d4-a716-446655440000");
+    EXPECT_FALSE(EpochDirName({}));
+
+    EXPECT_EQ(BucketFileName(1), "bucket_000001.data");
+    EXPECT_EQ(BucketFileName(INT32_MAX), "bucket_2147483647.data");
+    EXPECT_FALSE(BucketFileName(0));
+    EXPECT_FALSE(BucketFileName(uint32_t{INT32_MAX} + 1));
+
+    EXPECT_EQ(BucketRelativePath({kEpoch, 1}),
+              "epoch_550e8400-e29b-41d4-a716-446655440000/bucket_000001.data");
+    EXPECT_EQ(
+        BucketRelativePath({kEpoch, INT32_MAX}),
+        "epoch_550e8400-e29b-41d4-a716-446655440000/bucket_2147483647.data");
     auto other = kEpoch;
     ++other[0];
-    EXPECT_NE(BucketFileName({other, 1}), BucketFileName({kEpoch, 1}));
-    EXPECT_FALSE(BucketFileName({{}, 1}));
-    EXPECT_FALSE(BucketFileName({kEpoch, 0}));
-    EXPECT_FALSE(BucketFileName({kEpoch, uint32_t{INT32_MAX} + 1}));
+    EXPECT_NE(EpochDirName(other), EpochDirName(kEpoch));
+    EXPECT_NE(BucketRelativePath({other, 1}), BucketRelativePath({kEpoch, 1}));
+    EXPECT_FALSE(BucketRelativePath({{}, 1}));
+    EXPECT_FALSE(BucketRelativePath({kEpoch, 0}));
+    EXPECT_FALSE(BucketRelativePath({kEpoch, uint32_t{INT32_MAX} + 1}));
 }
 
 class BucketPoolTest : public ::testing::Test, public BucketFiles {
@@ -263,18 +274,58 @@ TEST_F(BucketPoolTest, StopWakesWaiterBeforeBlockedWorkerReturns) {
 }
 
 #ifndef _WIN32
+class ScopedTempDir {
+   public:
+    ScopedTempDir() {
+        char tmpl[] = "/tmp/moonindex-XXXXXX";
+        char* created = ::mkdtemp(tmpl);
+        if (created != nullptr) {
+            path_ = created;
+        }
+    }
+    ~ScopedTempDir() {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path_, ec);
+        }
+    }
+
+    const std::filesystem::path& path() const { return path_; }
+
+   private:
+    std::filesystem::path path_;
+};
+
 TEST(BucketFileTest, ExclusiveCreateAndGuardedRemoval) {
-    char temp[] = "/tmp/moonindex-XXXXXX";
-    ASSERT_NE(::mkdtemp(temp), nullptr);
-    const std::filesystem::path dir(temp);
-    PosixBucketFiles files(temp);
+    ScopedTempDir temp;
+    ASSERT_FALSE(temp.path().empty());
+    const auto& dir = temp.path();
+    PosixBucketFiles files(dir.string());
     const BucketKey key{kEpoch, 1};
-    const auto path = dir / *BucketFileName(key);
+    const auto epoch_dir = dir / *EpochDirName(kEpoch);
+    const auto path = dir / *BucketRelativePath(key);
+
+    EXPECT_EQ(files.Create(key, 0).error, EINVAL);
     EXPECT_EQ(files.Create(key, UINT64_MAX).error, EINVAL);
+    EXPECT_EQ(files.EnsureEpochDir({}), EINVAL);
+
     auto created = files.Create(key, 8192);
     ASSERT_EQ(created.error, 0);
     ASSERT_TRUE(created.owned);
+    EXPECT_TRUE(std::filesystem::is_directory(epoch_dir));
     EXPECT_EQ(std::filesystem::file_size(path), 8192u);
+    EXPECT_EQ(files.EnsureEpochDir(kEpoch), 0);
+
+    // Same bucket_id under a different epoch lives in an isolated directory.
+    auto other_epoch = kEpoch;
+    ++other_epoch[0];
+    const BucketKey other_key{other_epoch, 1};
+    auto other_created = files.Create(other_key, 4096);
+    ASSERT_EQ(other_created.error, 0);
+    ASSERT_TRUE(other_created.owned);
+    const auto other_path = dir / *BucketRelativePath(other_key);
+    EXPECT_EQ(std::filesystem::file_size(other_path), 4096u);
+
     std::ofstream(path, std::ios::in | std::ios::out) << "preserve";
     auto collision = files.Create(key, 4096);
     EXPECT_EQ(collision.error, EEXIST);
@@ -283,14 +334,137 @@ TEST(BucketFileTest, ExclusiveCreateAndGuardedRemoval) {
     std::string data(8, ' ');
     std::ifstream(path).read(data.data(), data.size());
     EXPECT_EQ(data, "preserve");
+
     EXPECT_EQ(files.Remove(*created.owned, [] { return false; }), ECANCELED);
-    std::filesystem::rename(path, dir / "original");
+    std::filesystem::rename(path, epoch_dir / "original");
     std::ofstream(path) << "other";
     EXPECT_EQ(files.Remove(*created.owned, [] { return true; }), ESTALE);
     EXPECT_TRUE(std::filesystem::remove(path));
-    std::filesystem::rename(dir / "original", path);
+    std::filesystem::rename(epoch_dir / "original", path);
     EXPECT_EQ(files.Remove(*created.owned, [] { return true; }), 0);
-    EXPECT_TRUE(std::filesystem::remove(dir));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::is_directory(epoch_dir));
+    EXPECT_EQ(files.Remove(*created.owned, [] { return true; }), ENOENT);
+    EXPECT_EQ(files.Remove(*other_created.owned, [] { return true; }), 0);
+}
+
+TEST(BucketFileTest, EpochDirSafetyAndTrailingSlashRoot) {
+    ScopedTempDir temp;
+    ASSERT_FALSE(temp.path().empty());
+    const auto& dir = temp.path();
+
+    // Missing mount root must never be synthesized by mkdir.
+    const auto missing_root = dir / "unmounted_root";
+    PosixBucketFiles missing_files(missing_root.string());
+    EXPECT_EQ(missing_files.EnsureEpochDir(kEpoch), ENOENT);
+    EXPECT_EQ(missing_files.Create({kEpoch, 1}, 4096).error, ENOENT);
+    EXPECT_FALSE(std::filesystem::exists(missing_root));
+
+    // A regular file at epoch_{uuid} must fail with ENOTDIR, never EEXIST.
+    PosixBucketFiles files(dir.string() + "/");
+    const auto epoch_entry = dir / *EpochDirName(kEpoch);
+    std::ofstream(epoch_entry) << "blocker";
+    EXPECT_EQ(files.EnsureEpochDir(kEpoch), ENOTDIR);
+    auto blocked = files.Create({kEpoch, 1}, 4096);
+    EXPECT_EQ(blocked.error, ENOTDIR);
+    EXPECT_FALSE(blocked.owned);
+    EXPECT_EQ(files.Remove(BucketFile{{kEpoch, 1}, 1, 1}, [] { return true; }),
+              ESTALE);
+    EXPECT_TRUE(std::filesystem::remove(epoch_entry));
+
+    // A symlink at epoch_{uuid} must never be followed or reported as EEXIST.
+    const auto symlink_target = dir / "elsewhere";
+    ASSERT_TRUE(std::filesystem::create_directory(symlink_target));
+    std::filesystem::create_directory_symlink(symlink_target, epoch_entry);
+    const int link_dir_err = files.EnsureEpochDir(kEpoch);
+    EXPECT_TRUE(link_dir_err == ELOOP || link_dir_err == ENOTDIR);
+    auto link_created = files.Create({kEpoch, 1}, 4096);
+    EXPECT_TRUE(link_created.error == ELOOP || link_created.error == ENOTDIR);
+    EXPECT_FALSE(link_created.owned);
+    EXPECT_TRUE(std::filesystem::is_empty(symlink_target));
+    EXPECT_EQ(files.Remove(BucketFile{{kEpoch, 1}, 1, 1}, [] { return true; }),
+              ESTALE);
+    EXPECT_TRUE(std::filesystem::remove(epoch_entry));
+
+    // Trailing slash on root works for creation and cleanup.
+    auto created = files.Create({kEpoch, 1}, 4096);
+    ASSERT_EQ(created.error, 0);
+    ASSERT_TRUE(created.owned);
+    const auto bucket_path = dir / *BucketRelativePath({kEpoch, 1});
+    EXPECT_EQ(std::filesystem::file_size(bucket_path), 4096u);
+    EXPECT_EQ(files.Remove(*created.owned, [] { return true; }), 0);
+}
+
+TEST(BucketPoolPosixTest, ConcurrentPoolCreatesInEpochDirAndCleansUnhanded) {
+    ScopedTempDir temp;
+    ASSERT_FALSE(temp.path().empty());
+    const auto& dir = temp.path();
+
+    ServerConfig config{.bucket_capacity = 4096};
+    PosixBucketFiles files(dir.string());
+    std::atomic<unsigned> fatal_calls{0};
+    BucketPool pool(
+        config, kEpoch, files,
+        {[] { return true; }, [] { return true; },
+         [&](FatalError) { ++fatal_calls; }});
+
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+
+    const auto epoch_dir = dir / *EpochDirName(kEpoch);
+    ASSERT_TRUE(std::filesystem::is_directory(epoch_dir));
+    BucketKey acquired;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 5s, acquired), ErrorCode::OK);
+    EXPECT_EQ(acquired.server_epoch, kEpoch);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+
+    pool.Stop();
+    EXPECT_EQ(fatal_calls.load(), 0u);
+    EXPECT_TRUE(std::filesystem::is_directory(epoch_dir));
+
+    const auto acquired_path = dir / *BucketRelativePath(acquired);
+    EXPECT_TRUE(std::filesystem::exists(acquired_path));
+    EXPECT_EQ(std::filesystem::file_size(acquired_path), 4096u);
+
+    size_t remaining_files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(epoch_dir)) {
+        EXPECT_EQ(entry.path(), acquired_path);
+        ++remaining_files;
+    }
+    EXPECT_EQ(remaining_files, 1u);
+}
+
+TEST(BucketPoolPosixTest, PreexistingBucketCollisionTriggersFatalAndPreserves) {
+    ScopedTempDir temp;
+    ASSERT_FALSE(temp.path().empty());
+    const auto& dir = temp.path();
+
+    PosixBucketFiles files(dir.string());
+    ASSERT_EQ(files.EnsureEpochDir(kEpoch), 0);
+    const auto existing_path = dir / *BucketRelativePath({kEpoch, 1});
+    std::ofstream(existing_path) << "existing";
+
+    ServerConfig config{.bucket_capacity = 4096,
+                        .bucket_create_concurrency = 1};
+    std::atomic<unsigned> fatal_calls{0};
+    std::atomic<FatalError> fatal_reason{};
+    BucketPool pool(
+        config, kEpoch, files,
+        {[] { return true; }, [] { return true; }, [&](FatalError reason) {
+             fatal_reason = reason;
+             ++fatal_calls;
+         }});
+
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    EXPECT_EQ(pool.WaitUntilReady(Clock::now() + 5s),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    pool.Stop();
+
+    EXPECT_EQ(fatal_calls.load(), 1u);
+    EXPECT_EQ(fatal_reason.load(), FatalError::NameCollision);
+    std::string content;
+    std::ifstream(existing_path) >> content;
+    EXPECT_EQ(content, "existing");
 }
 #endif
 

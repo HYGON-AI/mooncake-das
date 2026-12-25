@@ -1,5 +1,7 @@
 #include "moonindex/types.h"
 
+#include <random>
+
 namespace mooncake::moonindex {
 namespace {
 
@@ -54,6 +56,21 @@ std::optional<std::string> FormatServerEpoch(const ServerEpoch& epoch) {
         text.push_back(kHex[epoch[i] & 0xf]);
     }
     return text;
+}
+
+ServerEpoch GenerateServerEpoch() {
+    std::random_device rd;
+    ServerEpoch epoch{};
+    for (size_t i = 0; i < epoch.size(); i += 4) {
+        const uint32_t word = rd();
+        epoch[i] = static_cast<uint8_t>((word >> 24) & 0xff);
+        epoch[i + 1] = static_cast<uint8_t>((word >> 16) & 0xff);
+        epoch[i + 2] = static_cast<uint8_t>((word >> 8) & 0xff);
+        epoch[i + 3] = static_cast<uint8_t>(word & 0xff);
+    }
+    epoch[6] = static_cast<uint8_t>((epoch[6] & 0x0f) | 0x40);
+    epoch[8] = static_cast<uint8_t>((epoch[8] & 0x3f) | 0x80);
+    return epoch;
 }
 
 }  // namespace mooncake::moonindex
