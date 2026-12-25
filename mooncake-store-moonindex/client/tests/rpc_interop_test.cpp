@@ -2,12 +2,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <mutex>
 
 #include "moonindex/client.h"
 #include "moonindex/dfs_generation.h"
+#include "moonindex/route_plan.h"
 #include "moonindex/rpc_server.h"
+#include "route_peer.h"
 
 namespace mooncake::moonindex {
 namespace {
@@ -392,6 +395,88 @@ TEST_F(RpcInterop, SharedChannelUsesCallerLayoutAndIdentity) {
     EXPECT_TRUE(result[1]);
     EXPECT_EQ(result[2].error(), E::INVALID_PARAMS);
     EXPECT_EQ(calls.load(), 1);
+}
+
+using test::RoutePeer;
+
+TEST(RoutedRpc, ThreeWindowsUseTwoServersAndFinishOnOriginalOwners) {
+    RoutePeer first, second;
+    auto a = first.Listen(kFile);
+    auto b = second.Listen("550e8400-e29b-41d4-a716-446655440001");
+    auto router = std::make_shared<ServerRouter>(MakeRpcChannelFactory());
+    router->Update({a, b});
+    constexpr size_t capacity = 4096 * 256;
+    MoonIndexClient writer(router, kClient, capacity, 4096, 3000);
+    MoonIndexClient reader(router, {33, 44}, capacity, 4096, 3000);
+
+    // Ephemeral ports vary. Choose distinct heads for A, B, A.
+    const auto initial = router->Snapshot();
+    ASSERT_EQ(initial->ready.size(), 2u);
+    BatchRouteHints hints;
+    for (int i = 0; hints.size() < 3 && i < 128; ++i) {
+        auto head = "head-" + std::to_string(i);
+        auto plan = BuildRoutePlan(*initial, {head}, {}).value();
+        if (plan.front().target == initial->ready[hints.size() % 2].target) {
+            hints.push_back({128, std::move(head)});
+        }
+    }
+    ASSERT_EQ(hints.size(), 3u);
+    Keys input;
+    std::vector<std::vector<uint64_t>> lengths;
+    for (size_t i = 0; i < 384; ++i) {
+        input.push_back(i % 128 ? "key-" + std::to_string(i)
+                                : *hints[i / 128].head_key);
+        lengths.push_back({i + 1});
+    }
+    auto put =
+        writer.BatchPutStartWithRouting(input, lengths, DfsConfig(), hints);
+    ASSERT_EQ(put.size(), 384u);
+    std::vector<DistributedFSDescriptor> locations;
+    for (size_t i = 0; i < put.size(); ++i) {
+        ASSERT_TRUE(put[i]) << i;
+        auto& desc = put[i]->front().get_dfs_descriptor();
+        EXPECT_EQ(desc.object_size, i + 1);
+        EXPECT_EQ(desc.MasterEpoch(),
+                  StoreEpoch(i >= 128 && i < 256 ? b.epoch : a.epoch));
+        locations.push_back(desc);
+    }
+    // Drain B between reservation and completion. New traffic can only
+    // pick A, while the pending writes still have to complete on B.
+    b.state = Member::DRAINING;
+    router->Update({b, a});
+    MoonIndexClient::PutCompletion finish(writer, input, locations);
+    for (size_t i = 0; i < input.size(); ++i) {
+        const auto& d = locations[i];
+        finish.BatchPutEndV2({{input[i], {}, d.AllocationGeneration()}},
+                             ReplicaType::DFS, d.MasterEpoch());
+    }
+    ASSERT_EQ(finish.Flush(), E::OK);
+    b.state = Member::READY;
+    router->Update({b, a});
+    auto get = reader.BatchGetReplicaListWithRouting(
+        input, "default", ReadSourcePolicy::DFS_ONLY, hints);
+    auto hits = reader.BatchExistKeyWithRouting(
+        input, ReadSourcePolicy::DFS_ONLY, hints);
+    ASSERT_EQ(get.size(), 384u);
+    ASSERT_EQ(hits.size(), 384u);
+    for (size_t i = 0; i < input.size(); ++i) {
+        ASSERT_TRUE(hits[i] && *hits[i]) << i;
+        ASSERT_TRUE(get[i]) << i;
+        const auto& d = get[i]->replicas.front().get_dfs_descriptor();
+        EXPECT_EQ(d.object_size, i + 1);
+        EXPECT_EQ(d.AllocationGeneration(),
+                  locations[i].AllocationGeneration());
+        EXPECT_EQ(d.MasterEpoch(), locations[i].MasterEpoch());
+    }
+    for (auto* peer : {&first, &second}) {
+        std::lock_guard lock(peer->mutex);
+        EXPECT_EQ(peer->entries.size(), peer == &first ? 256u : 128u);
+        EXPECT_EQ(peer->starts, 1);
+        EXPECT_EQ(peer->ends, 1);
+        EXPECT_EQ(peer->gets, 1);
+        EXPECT_EQ(peer->exists, 1);
+    }
+    EXPECT_TRUE(router->Shutdown());
 }
 
 TEST_F(RpcInterop, AbsentHandlerNeverPretendsToMiss) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
@@ -17,7 +18,13 @@
 #include "moonindex/rpc_types.h"
 #include "rpc_client_io_context.h"
 
+namespace mooncake {
+class ThreadPool;
+}
+
 namespace mooncake::moonindex {
+
+struct RoutingSnapshot;
 
 // One channel per address and generation. Implementations must support
 // concurrent calls. A transport failure is distinct from a server status.
@@ -85,6 +92,7 @@ class ServerRouter {
     ~ServerRouter();
     // Call once at setup. All clients sharing a router share one poller.
     void Start(std::string cluster, ServiceDiscovery::Range range);
+    void StartWatching(std::string cluster, ServiceDiscovery::Source source);
     void Update(const std::vector<Member>& members);
     // Stop the shared router, not a single client. Timeout leaves admission
     // closed and outstanding calls alive. The owner can wait again.
@@ -92,6 +100,12 @@ class ServerRouter {
         std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
     Handle SelectTarget();
+    std::shared_ptr<const RoutingSnapshot> Snapshot();
+
+    // Synchronous join. Each slot is visited exactly once. A failed
+    // admission is reported to that slot without invoking its RPC.
+    void RunGroups(size_t count, Deadline deadline,
+                   const std::function<void(size_t, Reply<void>)>& run);
     bool BindOwner(const Handle& source, const UUID& epoch);
     Handle FindOwner(const UUID& epoch, bool report = false);
 
@@ -103,6 +117,9 @@ class ServerRouter {
         RpcDrainGuard::ScopedCall call(drain_);
         if (!call.ok() || !target) {
             return Result(tl::unexpected(RpcFailure::NoServer));
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Result(tl::unexpected(RpcFailure::Deadline));
         }
         try {
             auto reply =
@@ -147,14 +164,22 @@ class ServerRouter {
     // Pin each process identity to one address, never to a particular key.
     std::map<UUID, std::string> origins_;
     void Exclude(const Handle& target);
+    void PublishLocked();
+    void ProbeExcluded();
+    bool UpdateMembers(const std::vector<Member>& members, int64_t revision);
+    int64_t etcd_revision_ = 0;
     Factory factory_;
     RpcDrainGuard drain_;
     std::once_flag cleanup_;
+    std::mutex update_mutex_;
     std::mutex mutex_;
     bool stopping_ = false;
     std::vector<Handle> targets_;
-    std::vector<Handle> ready_;
-    std::unique_ptr<ServiceDiscovery> discovery_;
+    std::shared_ptr<const RoutingSnapshot> snapshot_;
+    std::condition_variable available_;
+    std::unique_ptr<ThreadPool> workers_;
+    size_t busy_ = 0;
+    std::shared_ptr<ServiceDiscovery> discovery_;
 };
 
 ServerRouter::Factory MakeRpcChannelFactory();

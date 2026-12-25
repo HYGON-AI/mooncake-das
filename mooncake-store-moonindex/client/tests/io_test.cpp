@@ -10,6 +10,7 @@
 #include "moonindex/client.h"
 #include "real_client.h"
 #include "test_location.h"
+#include "host_buffers.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 
@@ -384,6 +385,11 @@ void CheckRouting() {
     auto provider = connect(ports[0], {});
     auto client = connect(ports[1], Setup(dir, router));
     Check(segment && provider->MountSegment(segment.get(), size), "mount");
+    const auto unsupported = provider->BatchQueryWithRouting(
+        {"legacy"}, ReadSourcePolicy::DEFAULT, {{1, "head"}});
+    Check(!unsupported.at(0) &&
+              unsupported.at(0).error() == ErrorCode::NOT_SUPPORTED,
+          "plain Master silently accepted hints");
     client->SetUnifiedDfsBuffer(ClientBufferAllocator::create(size), size);
     {
         BadLocationServer bad;
@@ -655,37 +661,306 @@ void CheckLegacySwitch() {
     Check(read() && std::string(bytes) == "new", "stale legacy fd reused");
 }
 
-// CPU-only CI uses host storage for the pinned allocator, just like the
-// Store session tests. This process never issues DMA.
-class HostDevice final : public device::AcceleratorDevice {
+using mi::test::EnableHostBuffers;
+
+class PausedReadFs : public TestFs {
    public:
-    device::AcceleratorVendor Vendor() const override {
-        return device::AcceleratorVendor::kSunrise;
-    }
-    bool Available(bool = false) const override { return true; }
-    device::PointerInfo QueryPointer(const void*) const override {
-        return {device::MemoryKind::kHost, -1};
-    }
-    int32_t CurrentDeviceId() const override { return -1; }
-    void SetContext(int32_t) const override {}
-    bool Copy(void* dst, const void* src, size_t n,
-              device::CopyDirection) const override {
-        std::memcpy(dst, src, n);
-        return true;
-    }
-    PinnedHostBuffer AllocatePinnedHost(size_t size) const override {
-        void* p = nullptr;
-        if (posix_memalign(&p, 4096, size)) return {};
-        return {p, size, std::free};
+    std::atomic<bool> pause{false};
+    std::promise<void> blocked, release;
+
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int count,
+                                           int64_t offset) override {
+        auto result = TestFs::ReadAt(fd, iov, count, offset);
+        if (pause.exchange(false)) {
+            blocked.set_value();
+            if (release.get_future().wait_for(5s) !=
+                std::future_status::ready) {
+                return tl::unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+        }
+        return result;
     }
 };
 
-void CheckUnifiedBuffer() {
-    if (!PinnedBufferPool::AllocatePinned(4096).data) {
-        static HostDevice host;
-        device::AcceleratorDeviceRegistrar registration(host);
-        device::GetAcceleratorRegistry().RuntimeAccelerators(true);
+class RoutedBucket : public BucketServer {
+   public:
+    explicit RoutedBucket(const char* file) : file(file) {}
+    const char* file;
+    mi::Keys started;
+    mi::Keys checked;
+    std::atomic<int> gets{0};
+    std::atomic<bool> block_next{false};
+    std::promise<void> blocked, release;
+    bool stale = false;
+
+    mi::BatchReply<mi::Replicas> BatchPutStart(
+        mi::Deadline, const mi::ChannelContext&, const mi::Keys& keys,
+        const std::vector<uint64_t>& totals, const ReplicateConfig& config,
+        const std::string&) override {
+        started = keys;
+        Check(keys.size() == 1 && totals == std::vector<uint64_t>{3},
+              "unexpected routed put subset");
+        Check(config.session_ids && *config.session_ids == keys,
+              "per-key metadata lost");
+        return mi::Batch<mi::Replicas>{mi::test::Location(
+            file, 1, 0, 3, ReplicaStatus::PROCESSING, {}, 1ULL << 32)};
     }
+
+    mi::BatchReply<void> BatchPutEndV2(mi::Deadline, const mi::ChannelContext&,
+                                       const std::vector<ObjectMetaV2>& metas,
+                                       ReplicaType type, const std::string&,
+                                       const UUID& owner) override {
+        ++ends;
+        Check(type == ReplicaType::DFS && metas.size() == 1 &&
+                  owner == mi::StoreEpoch(*mi::ParseServerEpoch(file)) &&
+                  metas.front().key == started.front(),
+              "wrong completion owner");
+        completed.set_value(metas);
+        return mi::Batch<void>(metas.size());
+    }
+
+    mi::BatchReply<mi::QueryResponse> BatchGetReplicaList(
+        mi::Deadline, const mi::ChannelContext&, const mi::Keys& keys,
+        const std::string&, ReadSourcePolicy) override {
+        ++gets;
+        looked_up = keys;
+        if (block_next.exchange(false)) {
+            blocked.set_value();
+            Check(
+                release.get_future().wait_for(5s) == std::future_status::ready,
+                "blocked refresh timed out");
+        }
+        mi::Batch<mi::QueryResponse> result;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const uint64_t offset = stale ? 4096 : 0;
+            auto replica =
+                mi::test::Location(file, 1, offset, 3, ReplicaStatus::COMPLETE,
+                                   {}, (1ULL << 32) + offset / 4096);
+            result.emplace_back(tl::in_place, std::move(replica), 25000,
+                                std::nullopt);
+        }
+        return result;
+    }
+
+    mi::BatchReply<bool> BatchExistKey(mi::Deadline, const mi::ChannelContext&,
+                                       const mi::Keys& ids, const std::string&,
+                                       ReadSourcePolicy) override {
+        checked = ids;
+        mi::Batch<bool> result;
+        for (const auto& key : ids) {
+            result.emplace_back(key != "absent");
+        }
+        return result;
+    }
+};
+
+void CheckLatePrefetch(RealClient& real, PausedReadFs& io) {
+    const mi::Keys one{"K3"};
+    const auto disk = ReadSourcePolicy::DFS_ONLY;
+    // Both heads select the same physical descriptor. Only the local
+    // session revision distinguishes the new owner from the old read.
+    auto start = [&](const char* head) {
+        auto session =
+            real.batch_get_session_start_with_routing(one, disk, {{1, head}});
+        Check(session.codes.at(0) == 0, "prefetch session start");
+    };
+    start("K1");
+    io.pause = true;
+    auto blocked = io.blocked.get_future();
+    auto prefetch = std::async(std::launch::async, [&] {
+        return real.batch_get_session_prefetch(one);
+    });
+    Check(blocked.wait_for(2s) == std::future_status::ready,
+          "prefetch did not reach POSIX read");
+    Check(!real.batch_get_session_end(one), "end during prefetch");
+    start("K257");
+    io.release.set_value();
+    auto codes = prefetch.get();
+    Check(codes.at(0) == toInt(ErrorCode::INVALID_REPLICA) &&
+              real.get_session_prefetch_cache_.empty(),
+          "late read populated a replacement session");
+    Check(real.batch_get_session_prefetch(one).at(0) == 0 &&
+              real.get_session_prefetch_cache_.size() == 1,
+          "replacement prefetch did not complete");
+    Check(!real.batch_get_session_end(one), "release replacement prefetch");
+}
+
+void CheckRoutedSessions() {
+    EnableHostBuffers();
+    Directory dir;
+    auto left = std::make_shared<RoutedBucket>(kEpoch);
+    auto right = std::make_shared<RoutedBucket>(kOther);
+    auto router = std::make_shared<mi::ServerRouter>([&](const mi::Member& m) {
+        return m.epoch == *mi::ParseServerEpoch(kEpoch) ? left : right;
+    });
+    using M = mi::Member;
+    const M a{"10.0.0.1:50051", *mi::ParseServerEpoch(kEpoch), M::READY};
+    const M b{"10.0.0.2:50051", *mi::ParseServerEpoch(kOther), M::READY};
+    router->Update({a, b});
+
+    auto fs = std::make_unique<PausedReadFs>();
+    auto* io = fs.get();
+    auto opts = Setup(dir, router, std::move(fs));
+    DfsOptions dfs;
+    dfs.local_buffer_size = 1 << 20;
+    dfs.unified_buffer_size = 1 << 20;
+    dfs.read_chunk_size = dfs.write_chunk_size = 4096;
+    auto real = RealClient::create();
+    Check(real->setup_internal("127.0.0.1", "P2PHANDSHAKE", 16 << 20, 1 << 20,
+                               "tcp", "", "", nullptr, "", 50052, false, false,
+                               "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
+                               true, true, "", dfs, opts)
+              .has_value(),
+          "routed RealClient setup");
+    auto usage = real->file_storage_->UnifiedBufferUsageTracker();
+    Check(usage && real->dfs_prefetch_arena_available(), "no routed arena");
+
+    char data[] = "abcxyzmem";
+    char output[6]{};
+    Check(!real->register_buffer(data, sizeof(data)) &&
+              !real->register_buffer(output, sizeof(output)),
+          "register test buffers");
+    const auto normal = ReadSourcePolicy::DEFAULT;
+    const auto disk = ReadSourcePolicy::DFS_ONLY;
+    const auto memory = ReadSourcePolicy::MEMORY_ONLY;
+    const mi::Keys objects{"K3", "K130"};
+    const BatchRouteHints pair{{1, "K1"}, {1, "K129"}};
+    const std::vector<int> ok{0, 0};
+    ReplicateConfig config;
+    config.dfs_replica_num = 1;
+
+    // Reject a malformed dual write before memory or DFS gets an allocation.
+    auto bad = real->batch_put_from_multi_buffers_with_routing(
+        objects, {{data}, {data + 3}}, {{3}, {3}}, config, {{1, "K1"}});
+    Check(bad == std::vector<int>(2, toInt(ErrorCode::INVALID_PARAMS)) &&
+              left->started.empty() && right->started.empty(),
+          "invalid dual write reached DFS");
+    for (const auto& item : real->client_->BatchIsExist(objects, memory)) {
+        Check(item && !*item, "invalid dual write reached L3");
+    }
+
+    // Only the heads and K6 are in L3. K3 and K130 need different servers.
+    const mi::Keys hot{"K1", "K6", "K129"};
+    Check(real->batch_put_from_multi_buffers_with_routing(
+              hot, {{data + 6}, {data + 6}, {data + 6}}, {{3}, {3}, {3}},
+              ReplicateConfig{},
+              {{2, "K1"}, {1, "K129"}}) == std::vector<int>(3, 0),
+          "L3 publication");
+    config.replica_num = 0;
+    config.session_ids = objects;
+    auto done_a = left->completed.get_future();
+    auto done_b = right->completed.get_future();
+    auto put = real->batch_put_from_multi_buffers_with_policy_and_routing(
+        objects, {{data}, {data + 3}}, {{3}, {3}}, config, pair);
+    Check(put == ok && done_a.wait_for(5s) == std::future_status::ready &&
+              done_b.wait_for(5s) == std::future_status::ready &&
+              left->started == mi::Keys{"K3"} &&
+              right->started == mi::Keys{"K130"},
+          "DFS writes did not reach original owners");
+
+    const mi::Keys all{"K1", "K3", "K6", "K129", "K130"};
+    const BatchRouteHints hints{{3, "K1"}, {2, "K129"}};
+    auto flags = real->batchIsExistWithRouting(all, {}, hints);
+    Check(flags == std::vector<int>(5, 1) && left->checked == mi::Keys{"K3"} &&
+              right->checked == mi::Keys{"K130"},
+          "L3 existence filtering");
+    auto on_memory = real->client_->BatchQueryWithRouting(all, memory, hints);
+    Check(on_memory.at(0) && !on_memory.at(1) && on_memory.at(2) &&
+              on_memory.at(3) && !on_memory.at(4) && !left->gets &&
+              !right->gets,
+          "memory-only leaked to L4");
+    auto query = real->client_->BatchQueryWithRouting(
+        {"K3", "K1", "K130", "K3"}, normal,
+        {{2, "K1"}, {1, "K129"}, {1, "K1"}});
+    Check(query.size() == 4 && query[0] && query[1] && query[2] && query[3] &&
+              query[1]->replicas.front().is_memory_replica() &&
+              left->looked_up == mi::Keys{"K3", "K3"} &&
+              right->looked_up == mi::Keys{"K130"},
+          "duplicate slots or original ordering lost");
+    router->Update({});
+    auto empty = real->client_->BatchQueryWithRouting(all, normal, hints);
+    Check(empty.at(0) && empty.at(2) && empty.at(3) &&
+              empty.at(1).error() == ErrorCode::DFS_SERVICE_UNAVAILABLE &&
+              empty.at(4).error() == ErrorCode::DFS_SERVICE_UNAVAILABLE,
+          "no READY server masked L3 hits");
+    router->Update({b, a});
+
+    auto info = real->batch_get_session_start_with_routing(all, normal, hints);
+    Check(info.codes == std::vector<int>(5, 0) && !info.all_memory &&
+              left->looked_up == mi::Keys{"K3"} &&
+              right->looked_up == mi::Keys{"K130"},
+          "session start lost filtered heads");
+    const mi::Keys reordered{"K130", "missing", "K3", "K6", "K3"};
+    const auto invalid = toInt(ErrorCode::INVALID_PARAMS);
+    Check(real->batch_get_session_refresh(reordered, disk) ==
+                  std::vector<int>{0, invalid, 0, 0, 0} &&
+              left->looked_up == mi::Keys{"K3", "K6"} &&
+              right->looked_up == mi::Keys{"K130"},
+          "refresh lost L3 head, duplicate or missing position");
+    auto reads = io->reads.load();
+    auto calls = left->gets + right->gets;
+    Check(real->batch_get_session_prefetch_batch({{"K130"}, {"K3"}}) ==
+                  std::vector<std::vector<int>>{{0}, {0}} &&
+              io->reads > reads && left->gets + right->gets == calls,
+          "prefetch queried metadata");
+    reads = io->reads.load();
+    Check(real->batch_get_session_refresh({"K130", "K3"}, disk) == ok,
+          "refresh compatible prefetch");
+    calls = left->gets + right->gets;
+    Check(real->batch_get_into_multi_buffer_ranges(
+              objects, {{output}, {output + 3}}, {{3}, {3}}, {{0}, {0}}) ==
+                  std::vector<int>{3, 3} &&
+              std::string(output, 6) == "abcxyz" && io->reads == reads &&
+              left->gets + right->gets == calls,
+          "refresh did not reuse the two prefetched buckets");
+    right->stale = true;
+    Check(real->batch_get_session_refresh({"K130"}, disk) ==
+              std::vector<int>{toInt(ErrorCode::INVALID_REPLICA)},
+          "changed allocation reused stale bytes");
+    Check(real->batch_get_session_end(all) == 0 &&
+              usage->Snapshot().total_bytes == 0,
+          "prefetch leak");
+
+    // A delayed refresh cannot overwrite the same key's replacement.
+    const mi::Keys one{"K3"};
+    const BatchRouteHints head{{1, "K1"}};
+    Check(real->batch_get_session_start_with_routing(one, disk, head)
+                  .codes.front() == 0,
+          "race session start");
+    left->block_next = true;
+    auto waiting = left->blocked.get_future();
+    auto refresh = std::async(std::launch::async, [&] {
+        return real->batch_get_session_refresh(one, disk);
+    });
+    Check(waiting.wait_for(2s) == std::future_status::ready,
+          "refresh never entered");
+    Check(real->batch_get_session_end(one) == 0, "end during refresh");
+    Check(real->batch_get_session_start_with_routing(one, disk, {{1, "K257"}})
+                  .codes.front() == 0,
+          "replacement session");
+    left->release.set_value();
+    Check(refresh.get() == std::vector<int>{invalid} &&
+              real->get_sessions_.at("K3").head_key &&
+              *real->get_sessions_.at("K3").head_key == "K257",
+          "old refresh replaced newer session");
+    Check(!real->batch_get_session_end(one), "end replacement");
+    CheckLatePrefetch(*real, *io);
+    right->stale = false;
+    std::memset(output, 0, sizeof(output));
+    auto direct = real->batch_get_into_multi_buffers_with_routing(
+        objects, {{output}, {output + 3}}, {{3}, {3}}, false, pair);
+    Check(
+        direct == std::vector<int>{3, 3} && std::string(output, 6) == "abcxyz",
+        "direct routed read");
+    Check(!real->unregister_buffer(output) && !real->unregister_buffer(data),
+          "unregister test buffers");
+    Check(!real->tearDownAll(), "routed teardown");
+    std::cout << "Routed Store: L3 subset, two DFS owners, duplicate refresh, "
+                 "prefetch reuse and retirement passed\n";
+}
+
+void CheckUnifiedBuffer() {
+    EnableHostBuffers();
     Directory dir;
     auto server = std::make_shared<BucketServer>();
     auto router = std::make_shared<mi::ServerRouter>(
@@ -753,6 +1028,10 @@ void CheckUnifiedBuffer() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "routed") {
+        CheckRoutedSessions();
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "prefetch") {
         CheckUnifiedBuffer();
         return 0;

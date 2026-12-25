@@ -1,10 +1,13 @@
 #include "moonindex/router.h"
 
 #include <algorithm>
+#include <latch>
 #include <stdexcept>
 #include <glog/logging.h>
 
+#include "moonindex/route_plan.h"
 #include "random.h"
+#include "thread_pool.h"
 
 namespace mooncake::moonindex {
 
@@ -15,52 +18,57 @@ ServerRouter::ServerRouter(Factory factory) : factory_(std::move(factory)) {
 ServerRouter::~ServerRouter() { (void)Shutdown(); }
 
 bool ServerRouter::Shutdown(std::chrono::milliseconds timeout) {
+    const auto end = std::chrono::steady_clock::now() + timeout;
+    std::shared_ptr<ServiceDiscovery> discovery;
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
-        if (discovery_) discovery_->RequestStop();
+        discovery = discovery_;
     }
+    if (discovery) discovery->RequestStop();
+    available_.notify_all();
     // Includes retired handles, probes, and a Range already in progress.
-    if (!drain_.drain_for(timeout)) {
+    if (!drain_.drain_for(timeout) ||
+        (discovery && !discovery->WaitStopped(end))) {
         LOG(WARNING) << "MoonIndex router drain timed out after "
                      << timeout.count() << " ms";
         return false;
     }
     std::call_once(cleanup_, [this] {
-        std::unique_ptr<ServiceDiscovery> discovery;
         std::vector<Handle> retired;
         {
             std::lock_guard lock(mutex_);
-            discovery = std::move(discovery_);
+            discovery_.reset();
             retired.swap(targets_);
-            ready_.clear();
+            snapshot_.reset();
             origins_.clear();
         }
-        // Join and release channel references outside the routing lock.
-        discovery.reset();
+        // Channel and worker destruction must not hold the routing lock.
+        workers_.reset();
         factory_ = {};
     });
     return true;
 }
 
 void ServerRouter::Start(std::string cluster, ServiceDiscovery::Range range) {
-    if (!range) throw std::invalid_argument("Missing discovery range");
+    StartWatching(std::move(cluster),
+                  ServiceDiscovery::Polling(std::move(range)));
+}
+
+void ServerRouter::StartWatching(std::string cluster,
+                                 ServiceDiscovery::Source source) {
     RpcDrainGuard::ScopedCall setup(drain_);
     if (!setup.ok()) throw std::logic_error("Router stopped");
     {
         std::lock_guard lock(mutex_);
         if (discovery_) throw std::logic_error("Discovery already started");
     }
-    auto refresh = [this, range = std::move(range)](
-                       const auto& begin,
-                       const auto& end) -> std::optional<std::string> {
-        RpcDrainGuard::ScopedCall call(drain_);
-        if (!call.ok()) return std::nullopt;
-        return range(begin, end);
-    };
-    auto discovery = std::make_unique<ServiceDiscovery>(
-        std::move(cluster), std::move(refresh),
-        [this](const auto& members) { Update(members); });
+    auto discovery = std::make_shared<ServiceDiscovery>(
+        std::move(cluster), std::move(source),
+        [this](const auto& members, int64_t revision) {
+            UpdateMembers(members, revision);
+        },
+        [this] { ProbeExcluded(); });
     discovery->Start();
     std::lock_guard lock(mutex_);
     if (stopping_) return;
@@ -68,20 +76,26 @@ void ServerRouter::Start(std::string cluster, ServiceDiscovery::Range range) {
     discovery_ = std::move(discovery);
 }
 
-// Only the discovery worker calls Update. Channel construction and probing
-// are outside the lock used by business requests.
 void ServerRouter::Update(const std::vector<Member>& members) {
+    if (UpdateMembers(members, 0)) ProbeExcluded();
+}
+
+bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
+                                 int64_t revision) {
     RpcDrainGuard::ScopedCall call(drain_);
-    if (!call.ok()) return;
+    if (!call.ok()) return false;
+    std::lock_guard update(update_mutex_);
     std::vector<Handle> previous;
     {
         std::lock_guard lock(mutex_);
-        if (stopping_) return;
+        if (stopping_) return false;
         previous = targets_;
     }
     std::vector<Handle> next;
     std::vector<std::pair<Handle, Handle>> replacements;
+    std::vector<std::pair<Handle, uint32_t>> weights;
     for (const auto& member : members) {
+        if (!member.weight) return false;
         if (member.state == Member::STARTING) continue;
         auto it = std::find_if(
             previous.begin(), previous.end(), [&](const Handle& old) {
@@ -97,42 +111,143 @@ void ServerRouter::Update(const std::vector<Member>& members) {
             continue;
         }
         const auto& existing = *it;
-        bool excluded;
-        {
-            std::lock_guard lock(mutex_);
-            excluded = existing->excluded;
-        }
-        const bool recovered = excluded && member.state == Member::READY &&
-                               existing->channel->Probe();
-        if (recovered || member.state != existing->member.state) {
-            // A late error from a pre-probe call cannot undo recovery.
-            next.push_back(std::make_shared<Target>(
-                Target{member, existing->channel, excluded && !recovered}));
+        if (member.state != existing->member.state) {
+            next.push_back(
+                std::make_shared<Target>(Target{member, existing->channel}));
             replacements.emplace_back(existing, next.back());
         } else {
             next.push_back(existing);
+            weights.emplace_back(existing, member.weight);
         }
     }
-    std::vector<Handle> ready;
-    ready.reserve(next.size());
     std::lock_guard lock(mutex_);
-    if (stopping_) return;
+    if (stopping_) return false;
     for (const auto& [old, replacement] : replacements) {
         replacement->observed = old->observed;
+        replacement->excluded = old->excluded;
     }
-    for (const auto& target : next) {
-        if (!target->excluded && target->member.state == Member::READY) {
-            ready.push_back(target);
+    for (const auto& [target, weight] : weights) {
+        target->member.weight = weight;
+    }
+    etcd_revision_ = revision;
+    targets_.swap(next);
+    PublishLocked();
+    return true;
+}
+
+void ServerRouter::ProbeExcluded() {
+    RpcDrainGuard::ScopedCall call(drain_);
+    if (!call.ok()) return;
+    std::vector<Handle> failed;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& target : targets_) {
+            if (target->excluded && target->member.state == Member::READY) {
+                failed.push_back(target);
+            }
         }
     }
-    targets_.swap(next);
-    ready_.swap(ready);
+    for (const auto& target : failed) {
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_) return;
+        }
+        try {
+            if (!target->channel->Probe()) continue;
+        } catch (const std::exception&) {
+            continue;
+        }
+        // Watch can retire a target during Probe. Only the exact failed
+        // handle may recover. Delayed errors retain the old handle.
+        std::lock_guard update(update_mutex_);
+        std::lock_guard lock(mutex_);
+        if (stopping_) return;
+        auto it = std::find(targets_.begin(), targets_.end(), target);
+        if (it == targets_.end()) continue;
+        auto recovered = std::make_shared<Target>(*target);
+        recovered->excluded = false;
+        *it = std::move(recovered);
+        PublishLocked();
+    }
+}
+
+void ServerRouter::PublishLocked() {
+    auto next = std::make_shared<RoutingSnapshot>();
+    next->etcd_revision = etcd_revision_;
+    next->version = snapshot_ ? snapshot_->version + 1 : 1;
+    next->ready.reserve(targets_.size());
+    for (const auto& target : targets_) {
+        const auto& member = target->member;
+        if (target->excluded || member.state != Member::READY) continue;
+        const auto weight = member.weight;
+        next->ready.push_back({target, member.address, weight, 1.0 / weight});
+        next->all_weights_equal &= weight == next->ready.front().weight;
+    }
+    snapshot_ = std::move(next);
+}
+
+std::shared_ptr<const RoutingSnapshot> ServerRouter::Snapshot() {
+    std::lock_guard lock(mutex_);
+    return stopping_ ? nullptr : snapshot_;
 }
 
 ServerRouter::Handle ServerRouter::SelectTarget() {
-    std::lock_guard lock(mutex_);
-    if (stopping_ || ready_.empty()) return {};
-    return ready_[randomIndex(ready_.size())];
+    // Legacy keyless callers only. Data requests use BuildRoutePlan.
+    const auto snapshot = Snapshot();
+    if (!snapshot || snapshot->ready.empty()) return {};
+    return snapshot->ready[randomIndex(snapshot->ready.size())].target;
+}
+
+void ServerRouter::RunGroups(
+    size_t count, Deadline deadline,
+    const std::function<void(size_t, Reply<void>)>& run) {
+    // SendRpcOnce blocks its caller. Use a dedicated pool, never the RPC
+    // I/O threads or the Store workers waiting for DFS completion.
+    constexpr size_t limit = 20;
+    RpcDrainGuard::ScopedCall batch(drain_);
+    std::latch done(count);
+    auto invoke = [&](size_t i, Reply<void> admission) {
+        try {
+            run(i, admission);
+        } catch (...) {
+            // The caller initializes every group to InvalidResponse.
+            LOG(WARNING) << "MoonIndex group " << i << " failed locally";
+        }
+    };
+    for (size_t i = 0; i < count; ++i) {
+        std::unique_lock lock(mutex_);
+        available_.wait_until(lock, deadline,
+                              [&] { return stopping_ || busy_ < limit; });
+        if (!batch.ok() || stopping_ ||
+            std::chrono::steady_clock::now() >= deadline) {
+            const auto failure =
+                stopping_ ? RpcFailure::NoServer : RpcFailure::Deadline;
+            lock.unlock();
+            const auto unsent = count - i;
+            for (; i < count; ++i) invoke(i, tl::unexpected(failure));
+            done.count_down(unsent);
+            break;
+        }
+        try {
+            if (!workers_) workers_ = std::make_unique<ThreadPool>(limit);
+            workers_->enqueue([&, i] {
+                invoke(i, {});
+                {
+                    std::lock_guard release(mutex_);
+                    --busy_;
+                }
+                available_.notify_one();
+                done.count_down();
+            });
+            ++busy_;
+        } catch (const std::exception&) {
+            lock.unlock();
+            invoke(i, tl::unexpected(RpcFailure::NoServer));
+            done.count_down();
+        }
+    }
+    // No worker may reference the input batch after this method returns.
+    done.wait();
 }
 
 bool ServerRouter::BindOwner(const Handle& source, const UUID& epoch) {
@@ -198,8 +313,10 @@ ServerRouter::Handle ServerRouter::FindOwner(const UUID& epoch, bool report) {
 
 void ServerRouter::Exclude(const Handle& target) {
     std::lock_guard lock(mutex_);
+    if (target->excluded) return;
     target->excluded = true;
-    std::erase(ready_, target);
+    auto it = std::find(targets_.begin(), targets_.end(), target);
+    if (it != targets_.end()) PublishLocked();
 }
 
 }  // namespace mooncake::moonindex
