@@ -73,7 +73,9 @@ shard_idx = 1
 - **目录隔离收益**：单个 `epoch_{server_epoch}/` 子目录下仅含本进程创建的桶文件（稳态约 1.53 万个），避免 30 万级文件平铺在单一根目录，且使 GC Leader 每 30 秒扫描顶层目录即可毫秒级识别并整批清理崩溃节点的离线目录。
 - **排他创建与防串桶**：Server 启动先在 etcd 占住 `epochs/{uuid}` 后创建 `{root}/epoch_{local_epoch}/` 目录，再以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 排他创建桶文件。遇 `EEXIST` 同名冲突必须保留原文件并触发致命退出。Client 的 FD 缓存、I/O 区间合并与缺失上报均须同时核对 `file_path` 与 `shard_idx`，禁止仅凭 `shard_idx` 合并访问。
 - [服务端](../../../src/bucket_path.cpp)和[客户端](../../../client/src/bucket_files.cpp)
-  共用分层路径。仅当代际目录也缺失时，客户端才尝试同代同号的旧平铺路径。
+  只使用上述分层路径。Client 按副本中的创建进程 UUID 和桶号打开已有文件，
+  不向当前在线进程确认代际。冷打开时目录或文件缺失均返回 `FILE_NOT_FOUND`，
+  不尝试根目录下的平铺文件，也不创建目录或文件。
 
 ### 2.3 由位置计算 V2 分配代号
 

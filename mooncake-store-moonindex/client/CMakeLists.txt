@@ -90,12 +90,14 @@ if(BUILD_UNIT_TESTS)
            COMMAND ${CMAKE_COMMAND} -E env --unset=MOONCAKE_STORE_CHECKSUM
                    $<TARGET_FILE:moonindex_io_test> off)
   add_test(NAME moonindex_metadata_routing COMMAND moonindex_io_test routing)
-  add_test(NAME moonindex_legacy_layout COMMAND moonindex_io_test legacy)
+  add_test(NAME moonindex_bucket_paths COMMAND moonindex_io_test paths)
+  add_test(NAME moonindex_write_outcomes COMMAND moonindex_io_test writes)
   add_test(NAME moonindex_unified_buffer COMMAND moonindex_io_test prefetch)
   add_test(NAME moonindex_routed_sessions COMMAND moonindex_io_test routed)
   set_tests_properties(
-    moonindex_legacy_layout moonindex_unified_buffer moonindex_routed_sessions
-    PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0" TIMEOUT 45)
+    moonindex_bucket_paths moonindex_write_outcomes moonindex_unified_buffer
+    moonindex_routed_sessions PROPERTIES TIMEOUT 45 ENVIRONMENT
+                                         "MOONCAKE_STORE_CHECKSUM=0")
   set_tests_properties(moonindex_metadata_routing
                        PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
   foreach(value IN ITEMS 0 1)

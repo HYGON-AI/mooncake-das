@@ -11,6 +11,7 @@
 #include "moonindex/route_plan.h"
 #include "moonindex/rpc_server.h"
 #include "route_peer.h"
+#include "storage/distributed/bucket_entry_layout.h"
 
 namespace mooncake::moonindex {
 namespace {
@@ -50,9 +51,9 @@ class RpcInterop : public ::testing::Test {
     std::shared_ptr<Channel> channel;
     MoonIndexClient client{router, kClient, 12288, 4096, 3000};
 
-    void Start(uint64_t unit = 4096) {
+    void Start(uint64_t unit = 4096, uint64_t capacity = 0) {
         config.alignment = unit;
-        config.bucket_capacity = 3 * unit;
+        config.bucket_capacity = capacity ? capacity : 3 * unit;
         config.read_pool_threads = 2;
         server = std::make_unique<RpcServer>(
             config, ParseServerEpoch(kFile).value(),
@@ -267,10 +268,21 @@ TEST_F(RpcInterop, FencedCompletionAndOrderedFeedback) {
     EXPECT_EQ(checks.load(), 1);
     server->SetServingState(ServingState::DRAINING);
     const auto dfs = ReplicaType::DFS;
-    auto old = channel->BatchPutRevokeV2(deadline, kCaller, {{"a", kFirst}},
-                                         dfs, "default", kOld);
-    ASSERT_TRUE(old);
-    EXPECT_EQ(old->at(0).error(), E::INVALID_WRITE);
+    auto old = channel->BatchPutRevokeV2(deadline, kCaller,
+                                         {{"a", kFirst}, {"b", kSecond}}, dfs,
+                                         "default", kOld);
+    const std::vector<ObjectMetaV2> ends{{"a", 0, kFirst}, {"b", 0, kSecond}};
+    auto old_end =
+        channel->BatchPutEndV2(deadline, kCaller, ends, dfs, "default", kOld);
+    for (const auto* result : {&old, &old_end}) {
+        ASSERT_TRUE(*result);
+        ASSERT_EQ((*result)->size(), 2u);
+        for (const auto& status : **result) {
+            ASSERT_FALSE(status);
+            EXPECT_EQ(status.error(), E::INVALID_WRITE);
+        }
+    }
+    EXPECT_EQ(completions.load(), 0);
     auto result = channel->BatchPutEndV2(
         deadline, kCaller, {{"a", 0, kFirst}, {"b", 1ULL << 42, kSecond}}, dfs,
         "default", kOwner);
@@ -286,23 +298,42 @@ TEST_F(RpcInterop, LateEndAndRevokeCannotModifyNewSlot) {
     std::mutex stripe;
     uint32_t bucket = 7;
     uint64_t offset = 0;
+    uint64_t now = 100;
+    uint64_t reserved = 0;
+    auto phase = LocalBucketState::ACTIVE;
     BucketEntryState state = BucketEntryState::PENDING;
     int mutations = 0;
     handlers.batch_put_start = [&](const RpcCallContext&,
                                    const BatchPutStartRequest& req) {
         std::lock_guard lock(stripe);
         EXPECT_EQ(req.items.at(0).key, "a");
-        return BatchPutStartResponse{
-            ErrorCode::OK,
-            4096,
-            {ErrorCode::OK},
-            {{0, kFile, static_cast<int32_t>(bucket), offset, 9, 4096, 1}}};
+        if (reserved && phase == LocalBucketState::ACTIVE) {
+            if (now < reserved ||
+                now - reserved < config.pending_ttl_ms / 1000) {
+                const auto skip = ErrorCode::OBJECT_ALREADY_EXISTS;
+                return BatchPutStartResponse{ErrorCode::OK, 4096, {skip}, {}};
+            }
+            offset += 4096;
+        }
+        reserved = now;
+        return BatchPutStartResponse{ErrorCode::OK,
+                                     4096,
+                                     {ErrorCode::OK},
+                                     {{0, kFile, static_cast<int32_t>(bucket),
+                                       offset, 9, 4096, reserved}}};
     };
     handlers.batch_put_end = [&](const RpcCallContext&,
                                  const BatchPutEndRequest& req) {
         std::lock_guard lock(stripe);
         const auto& item = req.items.at(0);
         EXPECT_EQ(item.key, "a");
+        if (phase == LocalBucketState::SEALED) {
+            EXPECT_GT(now - reserved, config.pending_ttl_ms / 1000);
+        }
+        if (phase == LocalBucketState::RETIRING) {
+            return BatchPutEndResponse{ErrorCode::OK,
+                                       {ErrorCode::INVALID_WRITE}};
+        }
         const auto code = item.CheckPending(state, bucket, offset);
         if (code != ErrorCode::OK) {
             return BatchPutEndResponse{ErrorCode::OK, {code}};
@@ -311,20 +342,21 @@ TEST_F(RpcInterop, LateEndAndRevokeCannotModifyNewSlot) {
         if (item.action == PutAction::END) {
             state = BucketEntryState::COMMITTED;
         } else {
-            bucket = 0;
+            // A revoked allocation leaves a hole in the simulated Lane.
+            reserved = 0;
+            offset += config.alignment;
         }
         return BatchPutEndResponse{ErrorCode::OK, {ErrorCode::OK}};
     };
     ASSERT_NO_FATAL_FAILURE(Start());
-    auto reserve = [&] {
-        auto batch = client.BatchPutStart({"a"}, {{9}}, DfsConfig());
-        return batch.at(0)
-            .value()
-            .at(0)
-            .get_dfs_descriptor()
-            .AllocationGeneration();
+    auto reserve = [&](uint64_t time) {
+        {
+            std::lock_guard lock(stripe);
+            now = time;
+        }
+        return client.BatchPutStart({"a"}, {{9}}, DfsConfig()).at(0);
     };
-    auto reject = [&](uint64_t stale) {
+    auto reject = [&](uint64_t stale, int expected_mutations = 0) {
         auto end =
             client.BatchPutEndV2({{"a", 0, stale}}, ReplicaType::DFS, kOwner);
         auto revoke =
@@ -334,31 +366,160 @@ TEST_F(RpcInterop, LateEndAndRevokeCannotModifyNewSlot) {
         EXPECT_EQ(end.at(0).error(), E::INVALID_WRITE);
         EXPECT_EQ(revoke.at(0).error(), E::INVALID_WRITE);
         std::lock_guard lock(stripe);
-        EXPECT_EQ(mutations, 0);
+        EXPECT_EQ(mutations, expected_mutations);
         EXPECT_EQ(state, BucketEntryState::PENDING);
     };
-    const auto first = reserve();
-    ASSERT_EQ(first, kFirst);
+    auto first = reserve(100);
+    ASSERT_TRUE(first);
+    const auto old = first->at(0).get_dfs_descriptor().AllocationGeneration();
+    ASSERT_EQ(old, kFirst);
+    for (auto time : {99, 129}) {
+        auto skipped = reserve(time);
+        ASSERT_FALSE(skipped);
+        EXPECT_EQ(skipped.error(), E::OBJECT_ALREADY_EXISTS);
+    }
+    auto second = reserve(130);
+    ASSERT_TRUE(second);
+    const auto& d = second->at(0).get_dfs_descriptor();
+    const auto next = d.AllocationGeneration();
+    ASSERT_EQ(next, kSecond);
+    ASSERT_NO_FATAL_FAILURE(reject(old));
     {
         std::lock_guard lock(stripe);
-        offset = 4096;
+        phase = LocalBucketState::RETIRING;
     }
-    ASSERT_NO_FATAL_FAILURE(reject(first));
-    const auto second = reserve();
-    ASSERT_EQ(second, kSecond);
+    ASSERT_NO_FATAL_FAILURE(reject(next));
     {
+        // Another bucket can use the same offset. Keep the owner.
         std::lock_guard lock(stripe);
         bucket = 8;
+        reserved = 0;
+        phase = LocalBucketState::ACTIVE;
     }
-    ASSERT_NO_FATAL_FAILURE(reject(second));
-    const auto current = reserve();
+    auto third = reserve(131);
+    ASSERT_TRUE(third);
+    const auto current =
+        third->at(0).get_dfs_descriptor().AllocationGeneration();
     ASSERT_EQ(current, 34359738369ULL);
+    ASSERT_NO_FATAL_FAILURE(reject(next));
+    auto revoke =
+        client.BatchPutRevokeV2({{"a", current}}, ReplicaType::DFS, kOwner);
+    ASSERT_TRUE(revoke.at(0));
+    auto replacement = reserve(132);
+    ASSERT_TRUE(replacement);
+    const auto& location = replacement->at(0).get_dfs_descriptor();
+    ASSERT_EQ(location.shard_idx, 8);
+    ASSERT_EQ(location.offset, 8192u);
+    const auto final_gen = location.AllocationGeneration();
+    ASSERT_EQ(final_gen, current + 1);
+    ASSERT_NO_FATAL_FAILURE(reject(current, 1));
+    {
+        // An unreplaced pending write can finish after the bucket seals.
+        std::lock_guard lock(stripe);
+        now = 166;
+        phase = LocalBucketState::SEALED;
+    }
     auto end =
-        client.BatchPutEndV2({{"a", 0, current}}, ReplicaType::DFS, kOwner);
+        client.BatchPutEndV2({{"a", 0, final_gen}}, ReplicaType::DFS, kOwner);
     ASSERT_TRUE(end.at(0));
     std::lock_guard lock(stripe);
-    EXPECT_EQ(mutations, 1);
+    EXPECT_EQ(mutations, 2);
     EXPECT_EQ(state, BucketEntryState::COMMITTED);
+}
+
+// Start validation belongs to the allocation Lane. Inject its contract
+// here; the real channel must preserve sparse slots and validate replies.
+TEST_F(RpcInterop, StartBoundariesAndTruncatedSuffix) {
+    constexpr uint64_t capacity = uint64_t{1} << 32;
+    std::atomic<int> calls{0};
+    std::atomic<int> revokes{0};
+    handlers.batch_put_start = [&](const RpcCallContext&,
+                                   const BatchPutStartRequest& req) {
+        ++calls;
+        BatchPutStartResponse out{ErrorCode::OK, 4096, {}, {}};
+        uint64_t tail = 0;
+        bool truncated = false;
+        for (const auto& item : req.items) {
+            const auto layout =
+                ComputeBucketEntryLayout(tail, item.object_size, 4096);
+            const auto idx = static_cast<uint32_t>(out.key_status.size());
+            if (truncated || item.key.empty() ||
+                item.key.size() > kMaxObjectKeyLength ||
+                item.object_size > kMaxObjectSize || !layout ||
+                layout->end() > capacity) {
+                truncated = true;
+                out.key_status.push_back(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            out.key_status.push_back(ErrorCode::OK);
+            out.allocated_items.push_back({idx, kFile, 7, layout->offset,
+                                           item.object_size,
+                                           layout->aligned_size, 1});
+            tail = layout->end();
+        }
+        return out;
+    };
+    handlers.batch_put_end = [&](const RpcCallContext&,
+                                 const BatchPutEndRequest& req) {
+        ++revokes;
+        EXPECT_EQ(req.items.size(), 1u);
+        EXPECT_EQ(req.items.at(0).action, PutAction::REVOKE);
+        EXPECT_EQ(req.items.at(0).key.size(), 65535u);
+        return BatchPutEndResponse{ErrorCode::OK, {ErrorCode::OK}};
+    };
+    ASSERT_NO_FATAL_FAILURE(Start(4096, capacity));
+    MoonIndexClient large(router, kClient, capacity, 4096, 3000);
+    const auto cfg = DfsConfig();
+    auto shape = large.BatchPutStart({"a", "b"}, {{1}}, cfg);
+    ASSERT_EQ(shape.size(), 2u);
+    for (const auto& item : shape) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), E::INVALID_PARAMS);
+    }
+    auto sum = large.BatchPutStart({"a"}, {{UINT64_MAX, 1}}, cfg);
+    ASSERT_FALSE(sum.at(0));
+    EXPECT_EQ(sum[0].error(), E::INVALID_PARAMS);
+    EXPECT_EQ(calls, 0);
+
+    // Send only lengths. No multi-GiB test buffers are needed.
+    const std::string longest(65535, 'x');
+    auto max = large.BatchPutStart({longest}, {{UINT32_MAX}}, cfg);
+    ASSERT_TRUE(max.at(0));
+    const auto& d = max[0]->at(0).get_dfs_descriptor();
+    EXPECT_EQ(d.object_size, UINT32_MAX);
+    EXPECT_EQ(d.aligned_size, capacity);
+    // V2 performs its own key validation before sending the valid subset.
+    const auto gen = d.AllocationGeneration();
+    auto result = large.BatchPutRevokeV2(
+        {{"", gen}, {longest, gen}, {longest + "x", gen}}, ReplicaType::DFS,
+        kOwner);
+    ASSERT_EQ(result.size(), 3u);
+    EXPECT_TRUE(result[1]);
+    for (auto i : {0, 2}) {
+        ASSERT_FALSE(result[i]);
+        EXPECT_EQ(result[i].error(), E::INVALID_PARAMS);
+    }
+    EXPECT_EQ(revokes, 1);
+    auto truncated = [&](const std::string& key, uint64_t size) {
+        auto result =
+            large.BatchPutStart({"a", key, "c"}, {{1}, {size}, {1}}, cfg);
+        ASSERT_EQ(result.size(), 3u);
+        EXPECT_TRUE(result[0]);
+        for (const auto i : {1, 2}) {
+            ASSERT_FALSE(result[i]);
+            EXPECT_EQ(result[i].error(), E::INVALID_PARAMS);
+        }
+    };
+    truncated("", 1);
+    truncated(longest + "x", 1);
+    truncated("zero", 0);
+    truncated("oversize", capacity);
+    EXPECT_EQ(calls, 5);
+
+    // The test service grants 16 KiB, but this caller has a 12 KiB bucket.
+    auto beyond = client.BatchPutStart({"too-large"}, {{12289}}, cfg);
+    ASSERT_FALSE(beyond.at(0));
+    EXPECT_EQ(beyond[0].error(), E::RPC_FAIL);
 }
 
 TEST_F(RpcInterop, SharedChannelUsesCallerLayoutAndIdentity) {
