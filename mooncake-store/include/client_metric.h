@@ -19,6 +19,7 @@
 #include "service_metrics.h"
 #include "utils.h"
 #include "master_heartbeat_metric.h"
+#include "posix_write_metric.h"
 #include "common/byte_size.h"
 
 namespace mooncake {
@@ -932,7 +933,8 @@ struct DfsMetric {
               "mooncake_dfs_posix_write_bytes_total",
               "Bytes requested by DFS positional write calls by adapter path",
               labels, io_path_label_names),
-          start_time_(std::chrono::steady_clock::now()) {}
+          start_time_(std::chrono::steady_clock::now()),
+          posix_writes_(labels) {}
 
     ylt::metric::counter_t dfs_read_bytes;
     ylt::metric::counter_t dfs_write_bytes;
@@ -1023,6 +1025,12 @@ struct DfsMetric {
     // recorded there to avoid inventing an error name for that dimension.
     void ObservePosixIo(bool write, const char* path, uint64_t bytes,
                         uint64_t latency_us, bool success) {
+        ObservePosixIo(write, path, bytes, latency_us, success, std::nullopt);
+    }
+
+    void ObservePosixIo(bool write, const char* path, uint64_t bytes,
+                        uint64_t latency_us, bool success,
+                        std::optional<bool> unaligned_512k) {
         const std::array<std::string, 2> label = {
             path, success ? "success" : "failure"};
         if (write) {
@@ -1030,6 +1038,10 @@ struct DfsMetric {
             dfs_posix_write_bytes.inc(label, static_cast<int64_t>(bytes));
             dfs_posix_write_latency_us.observe(
                 label, static_cast<int64_t>(latency_us));
+            if (unaligned_512k.has_value()) {
+                posix_writes_.Observe(label[0], success, *unaligned_512k,
+                                      bytes);
+            }
         } else {
             dfs_posix_read_ops.inc(label);
             dfs_posix_read_bytes.inc(label, static_cast<int64_t>(bytes));
@@ -1057,6 +1069,7 @@ struct DfsMetric {
         dfs_posix_read_bytes.serialize(str);
         dfs_posix_write_ops.serialize(str);
         dfs_posix_write_bytes.serialize(str);
+        posix_writes_.serialize(str);
     }
 
     std::string summary_metrics() {
@@ -1092,6 +1105,7 @@ struct DfsMetric {
     std::mutex observed_errors_mutex_;
     std::unordered_set<std::string> observed_read_errors_;
     std::unordered_set<std::string> observed_write_errors_;
+    PosixWriteMetric posix_writes_;
 
     // Reads the label values seen so far so the text summary can enumerate the
     // hybrid counter, mirroring TransferOperationMetric::snapshot_operations.
