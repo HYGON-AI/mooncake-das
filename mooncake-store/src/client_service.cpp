@@ -5931,7 +5931,7 @@ void Client::SetDfsStorageBackend(
                 [metric = std::move(metric)](const FsIoObservation& o) {
                     metric->dfs_metric.ObservePosixIo(
                         o.write, FsIoPathName(o.path), o.bytes, o.latency_us,
-                        o.success);
+                        o.success, o.unaligned_512k);
                 });
         }
     }

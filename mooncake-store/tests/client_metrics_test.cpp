@@ -284,6 +284,75 @@ TEST_F(ClientMetricsTest, PosixIoMetricsSeparatePathAndResult) {
         "1");
 }
 
+TEST_F(ClientMetricsTest, PosixWriteDistributionUsesStrictMiBThresholds) {
+    constexpr uint64_t mib = 1ULL << 20;
+    ClientMetric metrics(0, {{"cluster_id", "test"}});
+    auto& dfs = metrics.dfs_metric;
+    for (uint64_t n = 1; n <= 4; ++n) {
+        dfs.ObservePosixIo(true, "direct", n * mib - 1, 1, true, false);
+        dfs.ObservePosixIo(true, "direct", n * mib, 1, true, true);
+        dfs.ObservePosixIo(true, "direct", n * mib + 1, 1, true, false);
+    }
+    dfs.ObservePosixIo(true, "buffered", 4 * mib, 5, false, true);
+    std::string text;
+    metrics.serialize(text);
+    const auto expect = [&](const std::string& name, uint64_t count) {
+        const std::string family =
+            "mooncake_dfs_posix_write_" + name + "_ops_total";
+        EXPECT_EQ(CountOccurrences(text, "# TYPE " + family + " counter\n"),
+                  1u);
+        EXPECT_EQ(CountOccurrences(text, "\n" + family + "{"), 4u);
+        EXPECT_NE(text.find(family +
+                            "{cluster_id=\"test\",path=\"direct\","
+                            "result=\"success\"} " +
+                            std::to_string(count) + "\n"),
+                  std::string::npos)
+            << family;
+    };
+    expect("lt_1m", 1);
+    expect("lt_2m", 4);
+    expect("lt_3m", 7);
+    expect("lt_4m", 10);
+    expect("4m", 1);
+    expect("gt_4m", 1);
+    expect("unaligned_512k", 4);
+    EXPECT_NE(
+        text.find("mooncake_dfs_posix_write_4m_ops_total{cluster_id=\"test\","
+                  "path=\"buffered\",result=\"failure\"} 1\n"),
+        std::string::npos);
+    EXPECT_NE(
+        text.find(
+            "mooncake_dfs_posix_write_unaligned_512k_ops_total{"
+            "cluster_id=\"test\",path=\"buffered\",result=\"failure\"} 1\n"),
+        std::string::npos);
+    EXPECT_EQ(dfs.dfs_posix_write_ops.value({"direct", "success"}), 12);
+    EXPECT_EQ(dfs.dfs_posix_write_bytes.value({"direct", "success"}), 30 * mib);
+}
+
+TEST_F(ClientMetricsTest, PosixWriteDistributionIgnoresUnobservedAndStagedIo) {
+    DfsMetric dfs;
+    const FsIoObservation legacy{true, FsIoPath::kBuffered, 4096, 7, true};
+    EXPECT_FALSE(legacy.unaligned_512k.has_value());
+    dfs.ObservePosixIo(legacy.write, FsIoPathName(legacy.path), legacy.bytes,
+                       legacy.latency_us, legacy.success);
+    dfs.ObservePosixIo(true, "staged", 4096, 5, true, true);
+    dfs.ObservePosixIo(false, "direct", 4096, 5, true, true);
+    EXPECT_EQ(dfs.dfs_posix_write_ops.value({"buffered", "success"}), 1);
+    EXPECT_EQ(dfs.dfs_posix_write_ops.value({"staged", "success"}), 1);
+    EXPECT_EQ(dfs.dfs_posix_read_ops.value({"direct", "success"}), 1);
+    std::string text;
+    dfs.serialize(text);
+    EXPECT_EQ(
+        text.find("mooncake_dfs_posix_write_lt_1m_ops_total{path=\"staged\""),
+        std::string::npos);
+    EXPECT_NE(text.find("mooncake_dfs_posix_write_lt_1m_ops_total{"
+                        "path=\"buffered\",result=\"success\"} 0\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("mooncake_dfs_posix_write_unaligned_512k_ops_total{"
+                        "path=\"direct\",result=\"success\"} 0\n"),
+              std::string::npos);
+}
+
 TEST_F(ClientMetricsTest, PosixIoPathLabelsAreStable) {
     // Scrape queries key off these spellings, so they must not drift.
     EXPECT_STREQ(FsIoPathName(FsIoPath::kDirect), "direct");

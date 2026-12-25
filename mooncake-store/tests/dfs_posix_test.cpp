@@ -281,6 +281,51 @@ TEST_F(FsAdapterFdTest, WriteAtReadAt) {
     adapter_->CloseFile(*fd);
 }
 
+TEST_F(FsAdapterFdTest, WriteObservationReportsOffsetAlignmentAndIovSum) {
+    constexpr size_t boundary = 512u << 10;
+    const auto path = tmp_->file("write_alignment.data");
+    ASSERT_TRUE(adapter_->PreallocateFile(path, 2 * boundary).has_value());
+    AlignedBuffer buffer(4096);
+    ASSERT_NE(buffer.data(), nullptr);
+    buffer.Fill('W');
+    iovec parts[] = {{buffer.data(), 4096}, {buffer.data(), 4096}};
+    std::vector<FsIoObservation> seen;
+    adapter_->SetIoObserver(
+        [&](const FsIoObservation& io) { seen.push_back(io); });
+
+    // An ordinary fd lets us exercise both methods even on filesystems that
+    // cannot open O_DIRECT. The direct method still validates 4 KiB alignment.
+    auto fd = adapter_->OpenFile(path);
+    ASSERT_TRUE(fd.has_value());
+    EXPECT_TRUE(adapter_->WriteAt(*fd, parts, 2, boundary).has_value());
+    EXPECT_TRUE(adapter_->WriteAt(*fd, parts, 1, boundary - 1).has_value());
+    EXPECT_TRUE(adapter_->DirectWriteAt(*fd, parts, 1, 0).has_value());
+    EXPECT_TRUE(adapter_->DirectWriteAt(*fd, parts, 2, 4096).has_value());
+    EXPECT_FALSE(adapter_->DirectWriteAt(*fd, parts, 1, 1).has_value());
+    EXPECT_TRUE(adapter_->ReadAt(*fd, parts, 1, 4096).has_value());
+    EXPECT_TRUE(adapter_->CloseFile(*fd).has_value());
+
+    auto ro = adapter_->OpenFileReadOnly(path);
+    ASSERT_TRUE(ro.has_value());
+    EXPECT_FALSE(adapter_->WriteAt(*ro, parts, 1, 4096).has_value());
+    EXPECT_TRUE(adapter_->CloseFile(*ro).has_value());
+    adapter_->SetIoObserver(nullptr);
+
+    ASSERT_EQ(seen.size(),
+              6u);  // Invalid direct offset rejected before IoScope.
+    EXPECT_EQ(seen[0].path, FsIoPath::kBuffered);
+    EXPECT_EQ(seen[0].bytes, 8192u);
+    EXPECT_EQ(seen[0].unaligned_512k, false);
+    EXPECT_EQ(seen[1].unaligned_512k, true);
+    EXPECT_EQ(seen[2].path, FsIoPath::kDirect);
+    EXPECT_EQ(seen[2].unaligned_512k, false);
+    EXPECT_EQ(seen[3].bytes, 8192u);
+    EXPECT_EQ(seen[3].unaligned_512k, true);
+    EXPECT_FALSE(seen[4].unaligned_512k.has_value());
+    EXPECT_FALSE(seen[5].success);
+    EXPECT_EQ(seen[5].unaligned_512k, true);
+}
+
 TEST_F(FsAdapterFdTest, DirectReadUsesCallerBufferWhenFullyAligned) {
     const std::string path = tmp_->file("direct_aligned.data");
     TrackingDirectPosixFsAdapter adapter;

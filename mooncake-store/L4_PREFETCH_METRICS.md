@@ -81,7 +81,7 @@ SGLang 的 `sglang:waiting_queue_prefetch_*` 队列事件、任务结果与提�
 
 上面所有指标的最小单位是 **一次 `BatchGet`**。一次 `BatchGet` 在 DFS 后端会展开成若干次
 adapter positional I/O；这些调用内部可能使用 `preadv`/`pwritev`/`pread`，写 run 上限为
-4 MiB，读侧单请求 run 不设该上限。要直接观察 adapter 调用延迟和每次 I/O 的实际字节数，
+4 MiB，读侧单请求 run 不设该上限。要直接观察 adapter 调用延迟和每次 I/O 的请求字节数，
 用客户端本地指标：
 
 | 指标 | 标签 | 含义 |
@@ -140,6 +140,34 @@ rate(mooncake_dfs_posix_read_bytes_total{path="direct",result="success"}[5m])
 上的非零计数可能来自原始 slice 未对齐，也可能来自 DFE 的 iovec 分块或短传输续接，
 因此不能仅凭它判定存在未对齐的 slice；真正的 slice 未对齐属于可优化的性能损失
 （对齐告警只在首次打印一次，容易漏看）。
+
+## POSIX 写入大小和 512 KiB 对齐
+
+以下 7 个 Counter 复用 `path="direct|buffered"` 和 `result="success|failure"` 两个维度。
+每个客户端在 `/metrics` 和 `get_client_metrics()` 中导出 28 条序列，初始值为 0。
+
+| 指标 | 每次 `WriteAt` 或 `DirectWriteAt` 的统计条件 |
+| --- | --- |
+| `mooncake_dfs_posix_write_4m_ops_total` | 请求长度等于 4 MiB |
+| `mooncake_dfs_posix_write_lt_4m_ops_total` | 请求长度小于 4 MiB |
+| `mooncake_dfs_posix_write_lt_3m_ops_total` | 请求长度小于 3 MiB |
+| `mooncake_dfs_posix_write_lt_2m_ops_total` | 请求长度小于 2 MiB |
+| `mooncake_dfs_posix_write_lt_1m_ops_total` | 请求长度小于 1 MiB |
+| `mooncake_dfs_posix_write_gt_4m_ops_total` | 请求长度大于 4 MiB |
+| `mooncake_dfs_posix_write_unaligned_512k_ops_total` | 文件起始偏移不是 524288 字节的整数倍 |
+
+长度为本次请求的全部 iovec 字节之和。短写按原请求长度计数，续写另计一次。
+每次写只更新一个互斥区间，导出时再生成累计计数。一次 768 KiB 写会计入四个 `lt_` 指标，
+这些值不可直接相加。所有经过上述接口的写入都计入，包括 DFE、基线、回退和直接写健康探针。
+参数校验提前返回、读请求、其他适配器以及未提供对齐信息的旧调用不增加这些计数。
+
+按路径查询最近 5 分钟成功返回的写调用中，4 MiB 请求所占的百分比。灰度升级时，
+分母和分子应筛选同一组已升级客户端，避免把旧版本缺少新指标当成 0 次。
+
+```promql
+100 * sum by (path) (rate(mooncake_dfs_posix_write_4m_ops_total{result="success"}[5m]))
+  / sum by (path) (rate(mooncake_dfs_posix_write_ops_total{path=~"direct|buffered",result="success"}[5m]))
+```
 
 ## `result` 标签的真实含义
 

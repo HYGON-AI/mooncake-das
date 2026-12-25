@@ -30,6 +30,11 @@ namespace {
 // adapter contract uses the common 4 KiB alignment.
 constexpr uint64_t kDirectIoAlignment = kDfsDirectIoAlignment;
 
+// Fixed observation boundary, independent of the configured DFS alignment.
+constexpr bool IsUnaligned512KiB(int64_t offset) noexcept {
+    return (static_cast<uint64_t>(offset) & (512ULL * 1024 - 1)) != 0;
+}
+
 // Single pread chunk cap so a large window never overflows ssize_t.
 constexpr uint64_t kDirectIoMaxChunk = 1ULL << 30;
 
@@ -300,7 +305,7 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::WriteAt(int fd,
     // pwritev on a cached fd goes to the page cache, so this is the buffered
     // path. Shard writes always land here; bucket writes use the same call.
     IoScope scope(this, /*write=*/true, FsIoPath::kBuffered,
-                  TotalIovBytes(iov, iovcnt));
+                  TotalIovBytes(iov, iovcnt), IsUnaligned512KiB(offset));
     ssize_t ret;
     do {
         ret = ::pwritev(fd, iov, iovcnt, static_cast<off_t>(offset));
@@ -380,7 +385,8 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectWriteAt(
     }
     if (total_length == 0) return size_t{0};
 
-    IoScope scope(this, /*write=*/true, FsIoPath::kDirect, total_length);
+    IoScope scope(this, /*write=*/true, FsIoPath::kDirect, total_length,
+                  IsUnaligned512KiB(offset));
     ssize_t ret;
     do {
         ret = ::pwritev(fd, iov, iovcnt, static_cast<off_t>(offset));
