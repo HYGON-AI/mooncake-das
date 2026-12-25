@@ -31,6 +31,7 @@ class ServiceDiscovery {
 
     // Initial refresh is synchronous. Failed reads retain the last snapshot.
     void Start();
+    void RequestStop();
     bool Refresh();
 
    private:

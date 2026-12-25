@@ -35,8 +35,8 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     using Replicas = std::vector<Replica::Descriptor>;
 
     MoonIndexClient(std::shared_ptr<moonindex::ServerRouter> router,
-                    std::string client_id, uint64_t capacity,
-                    uint64_t alignment, uint32_t timeout_ms);
+                    UUID client_id, uint64_t capacity, uint64_t alignment,
+                    uint32_t timeout_ms);
 
     Results<Replicas> BatchPutStart(
         const Keys& keys,
@@ -48,8 +48,15 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     Results<bool> BatchExistKey(
         const Keys& keys,
         ReadSourcePolicy policy = ReadSourcePolicy::DFS_ONLY);
+    [[nodiscard]] Results<void> BatchPutEndV2(
+        const std::vector<ObjectMetaV2>& items, ReplicaType type,
+        const UUID& dfs_epoch);
+    [[nodiscard]] Results<void> BatchPutRevokeV2(
+        const std::vector<RevokeObjectMetaV2>& items, ReplicaType type,
+        const UUID& dfs_epoch);
+
     // One instance per allocation batch. Stage the same V2 groups as
-    // MasterClient. Only Flush sends a request and reports its status.
+    // MasterClient. The first Flush or Finish sends the staged actions.
     class PutCompletion {
        public:
         PutCompletion(const MoonIndexClient& client, const Keys& keys,
@@ -58,27 +65,46 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
         PutCompletion& operator=(const PutCompletion&) = delete;
 
         void BatchPutEndV2(const std::vector<ObjectMetaV2>& metas,
-                           ReplicaType type, const UUID& epoch = {});
+                           ReplicaType type, const UUID& epoch);
         void BatchPutRevokeV2(const std::vector<RevokeObjectMetaV2>& metas,
-                              ReplicaType type, const UUID& epoch = {});
+                              ReplicaType type, const UUID& epoch);
+        // The result order is the allocation order, not the callback order.
+        enum class State { NotSent, Confirmed, Unknown };
+        struct Outcome {
+            ErrorCode error = ErrorCode::INVALID_PARAMS;
+            State state = State::NotSent;
+        };
+        const std::vector<Outcome>& outcomes() const { return outcomes_; }
         [[nodiscard]] ErrorCode Flush();
         void Finish(size_t& end_ok, size_t& revoke_ok, size_t& end_failed,
                     size_t& revoke_failed);
 
        private:
+        ErrorCode SendGroups();
         void Add(const std::string& key, uint64_t generation, ReplicaType type,
                  const UUID& epoch, moonindex::PutAction action,
                  std::optional<uint64_t> checksum);
 
         std::shared_ptr<moonindex::ServerRouter> router_;
-        moonindex::BatchPutEndRequest request_;
-        // Views refer to stable keys owned by request_.
+        struct Item {
+            std::string key;
+            UUID owner;
+            uint64_t generation;
+            std::optional<moonindex::PutAction> action;
+            std::optional<uint64_t> checksum;
+        };
+        UUID client_id_;
+        uint32_t timeout_ms_;
+        std::vector<Item> items_;
+        std::vector<Outcome> outcomes_;
+        // Views remain stable after construction.
         std::unordered_map<std::string_view, size_t> pending_;
-        size_t published_ = 0;
         bool valid_ = true;
+        std::atomic<bool> sealed_{false};
     };
-    ErrorCode BatchInvalidateDfsBuckets(
-        std::vector<moonindex::DfsMissingBucketReport> reports);
+
+    [[nodiscard]] Results<moonindex::Verify> BatchInvalidateDfsBucketsV2(
+        const moonindex::Reports& reports, const UUID& dfs_epoch);
 
     Results<GetReplicaListResponse> Query(MasterClient& master,
                                           const Keys& keys,
@@ -109,7 +135,7 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     void Revoke(Keys keys, std::vector<DistributedFSDescriptor> locations,
                 ThreadPool& pool);
     std::shared_ptr<moonindex::ServerRouter> router_;
-    std::string client_id_;
+    UUID client_id_;
     uint64_t capacity_;
     uint64_t alignment_;
     uint32_t timeout_ms_;

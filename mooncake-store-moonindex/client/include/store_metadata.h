@@ -54,6 +54,9 @@ class StoreMetadataClient {
                                     std::optional<uint64_t> expected);
     virtual void ChecksumWrites(const std::vector<DfsWriteRequest>&,
                                 Checksums&) {}
+    // Only adapt the backend's copy. Query results and asynchronous
+    // completion contexts retain the original allocation credentials.
+    virtual bool PrepareDfsIo(DistributedFSDescriptor&) const { return true; }
 
     // One writer per allocation batch. A provider can defer the per-group
     // response until Finish, without retrying partially published work.

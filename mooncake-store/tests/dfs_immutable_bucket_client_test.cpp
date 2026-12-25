@@ -3053,6 +3053,76 @@ TEST_F(DfsBucketClientTest, ExplicitWriteBackfillsMissingL3OrL4Replicas) {
     EXPECT_TRUE(q3->replicas[0].is_dfs_replica());
 }
 
+TEST_F(DfsBucketClientTest, BatchV2FallsBackOnlyForAllZeroGenerations) {
+    MasterClientMetric metrics;
+    MasterClient client(generate_uuid(), &metrics);
+    ASSERT_EQ(client.Connect(master_.master_address()), ErrorCode::OK);
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.dfs_replica_num = 1;
+    const std::vector<std::string> keys = {"end_old", "revoke_old", "end_zero",
+                                           "end_v2",  "rev_zero",   "rev_v2"};
+    std::vector<std::vector<uint64_t>> lengths(keys.size(), {17, 47});
+    auto starts = client.BatchPutStart(keys, lengths, config);
+    ASSERT_EQ(starts.size(), keys.size());
+    std::vector<DistributedFSDescriptor> locations;
+    for (const auto& start : starts) {
+        ASSERT_TRUE(start);
+        ASSERT_EQ(start->size(), 1u);
+        ASSERT_TRUE(start->front().is_dfs_replica());
+        locations.push_back(start->front().get_dfs_descriptor());
+        EXPECT_EQ(locations.back().object_size, 64u);
+        ASSERT_NE(locations.back().AllocationGeneration(), 0u);
+    }
+
+    const auto epoch = locations.front().MasterEpoch();
+    const auto dfs = ReplicaType::DFS;
+    const ObjectMetaV2 legacy{keys[0], std::nullopt, 0};
+    auto ended = client.BatchPutEndV2({legacy}, dfs, epoch);
+    auto revoked = client.BatchPutRevokeV2({{keys[1], 0}}, dfs, epoch);
+    ASSERT_EQ(ended.size(), 1u);
+    ASSERT_EQ(revoked.size(), 1u);
+    EXPECT_TRUE(ended[0]);
+    EXPECT_TRUE(revoked[0]);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutEnd"}), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutRevoke"}), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutEndV2"}), 0);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutRevokeV2"}), 0);
+
+    ended = client.BatchPutEndV2(
+        {{keys[2], std::nullopt, 0},
+         {keys[3], std::nullopt, locations[3].AllocationGeneration()}},
+        dfs, epoch);
+    revoked = client.BatchPutRevokeV2(
+        {{keys[4], 0}, {keys[5], locations[5].AllocationGeneration()}}, dfs,
+        epoch);
+    ASSERT_EQ(ended.size(), 2u);
+    ASSERT_EQ(revoked.size(), 2u);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_TRUE(ended[i]);
+        EXPECT_TRUE(revoked[i]);
+    }
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutEnd"}), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutRevoke"}), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutEndV2"}), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchPutRevokeV2"}), 1);
+
+    const std::vector<std::string> query{keys[3], keys[5]};
+    auto hits = client.BatchExistKey(query, ReadSourcePolicy::DFS_ONLY);
+    ASSERT_EQ(hits.size(), 2u);
+    ASSERT_TRUE(hits[0]);
+    ASSERT_TRUE(hits[1]);
+    EXPECT_TRUE(*hits[0]);
+    EXPECT_FALSE(*hits[1]);
+    auto replicas =
+        client.BatchGetReplicaList(query, ReadSourcePolicy::DFS_ONLY);
+    ASSERT_EQ(replicas.size(), 2u);
+    EXPECT_TRUE(replicas[0]);
+    EXPECT_FALSE(replicas[1]);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchExistKeyWithPolicy"}), 1);
+    EXPECT_EQ(metrics.rpc_count.value({"BatchGetReplicaListWithPolicy"}), 1);
+}
+
 TEST_F(DfsBucketClientTest,
        BatchV2KeepsPerKeyGenerationFencingAndImmediateRevoke) {
     MasterClient client(generate_uuid());
