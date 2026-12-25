@@ -85,6 +85,38 @@ auto StoreMetadataClient::BatchPut(const Keys& keys, Buffers& slices,
     return client_.BatchPutImpl(keys, slices, config, stager, group);
 }
 
+// A caller explicitly supplying hints must not accidentally fall through
+// to an ordinary Master. Keep the unhinted virtual entry points intact.
+auto StoreMetadataClient::BatchGetReplicaListWithRouting(
+    const Keys& keys, const std::string& tenant, ReadSourcePolicy policy,
+    const BatchRouteHints& hints) -> Results<GetReplicaListResponse> {
+    if (hints.empty()) return BatchGetReplicaList(keys, tenant, policy);
+    return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+}
+
+auto StoreMetadataClient::BatchExistKeyWithRouting(
+    const Keys& keys, ReadSourcePolicy policy, const BatchRouteHints& routes)
+    -> Results<bool> {
+    if (routes.empty()) return BatchExistKey(keys, policy);
+    return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+}
+
+auto StoreMetadataClient::BatchPutWithRouting(
+    const Keys& keys, Buffers& slices, const ReplicateConfig& config,
+    const Client::WriteBufferStager& stager, bool group, bool explicit_policy,
+    const BatchRouteHints& hints) -> Results<void> {
+    if (hints.empty()) {
+        return BatchPut(keys, slices, config, stager, group, explicit_policy);
+    }
+    return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+}
+
+auto StoreMetadataClient::BatchPutStartWithRouting(
+    const Keys& keys, const std::vector<std::vector<uint64_t>>&,
+    const ReplicateConfig&, const BatchRouteContext&) -> Results<Replicas> {
+    return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+}
+
 bool StoreMetadataClient::WriteReady() const {
     return client_.DfsWriteAllowed() && client_.unified_buffer_allocator_;
 }

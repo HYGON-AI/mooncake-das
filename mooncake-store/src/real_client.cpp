@@ -359,7 +359,8 @@ std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config,
     const std::shared_ptr<ClientBufferAllocator> &allocator,
-    bool stage_nonlocal, BatchWriteMethod write) {
+    bool stage_nonlocal, BatchWriteMethod write,
+    const BatchRouteHints &hints = {}) {
     if (!client) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -382,6 +383,17 @@ std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
     }
     const bool group_by_target = GroupMultiBufferTransfers(
         client->GetProtocol(), config.prefer_alloc_in_same_node);
+    if (!hints.empty()) {
+        if (write == &Client::BatchPutWithPolicy) {
+            return client->BatchPutWithPolicyAndRouting(
+                keys, *batched_slices, config, stager, group_by_target, hints);
+        }
+        if (write == static_cast<BatchWriteMethod>(&Client::BatchPut)) {
+            return client->BatchPutWithRouting(keys, *batched_slices, config,
+                                               stager, group_by_target, hints);
+        }
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     return ((*client).*write)(keys, batched_slices.value(), config, stager,
                               group_by_target);
 }
@@ -3401,8 +3413,14 @@ std::vector<int> RealClient::batchIsExist(
 
 std::vector<int> RealClient::batchIsExist(const std::vector<std::string> &keys,
                                           const ExistOptions &options) {
+    return batchIsExistWithRouting(keys, options, {});
+}
+
+std::vector<int> RealClient::batchIsExistWithRouting(
+    const std::vector<std::string> &keys, const ExistOptions &options,
+    const BatchRouteHints &hints) {
     auto internal_results =
-        batchIsExistWithPolicy_internal(keys, options.read_policy);
+        batchIsExistWithPolicy_internal(keys, options.read_policy, hints);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
@@ -7415,8 +7433,9 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
 }
 
 std::vector<tl::expected<bool, ErrorCode>>
-RealClient::batchIsExistWithPolicy_internal(const std::vector<std::string> &keys,
-                                            ReadSourcePolicy source_policy) {
+RealClient::batchIsExistWithPolicy_internal(
+    const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
+    const BatchRouteHints &hints) {
     std::shared_lock<std::shared_mutex> dfs_read_lock(
         dfs_read_lifecycle_mutex_);
     if (closed_.load(std::memory_order_acquire) ||
@@ -7436,7 +7455,13 @@ RealClient::batchIsExistWithPolicy_internal(const std::vector<std::string> &keys
         return std::vector<tl::expected<bool, ErrorCode>>();
     }
 
+    if (!hints.empty() && !client_->GetDedicatedDfsBackend()) {
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     if (!client_->DfsReadAllowed()) {
+        if (!ValidateBatchRouteHints(keys, hints)) {
+            return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+        }
         if (source_policy == ReadSourcePolicy::DFS_ONLY) {
             return std::vector<tl::expected<bool, ErrorCode>>(keys.size(),
                                                               false);
@@ -7446,7 +7471,7 @@ RealClient::batchIsExistWithPolicy_internal(const std::vector<std::string> &keys
         }
     }
 
-    return client_->BatchIsExist(keys, source_policy);
+    return client_->BatchIsExistWithRouting(keys, source_policy, hints);
 }
 
 tl::expected<bool, ErrorCode> RealClient::probeKey_internal(
@@ -7528,11 +7553,23 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
+    return batch_put_from_multi_buffers_with_routing(
+        keys, all_buffers, sizes, config, {}, stage_nonlocal);
+}
+
+std::vector<int> RealClient::batch_put_from_multi_buffers_with_routing(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &sizes,
+    const ReplicateConfig &config, const BatchRouteHints &hints,
+    bool stage_nonlocal) {
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
-                return batch_put_from_multi_buffers_internal(
-                    keys, all_buffers, sizes, config, stage_nonlocal);
+                constexpr BatchWriteMethod put = &Client::BatchPut;
+                return BatchWriteFromMultiBuffers(
+                    client_, keys, all_buffers, sizes, config,
+                    client_buffer_allocator_, stage_nonlocal, put, hints);
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
@@ -7554,12 +7591,22 @@ std::vector<int> RealClient::batch_put_from_multi_buffers_with_policy(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config) {
+    return batch_put_from_multi_buffers_with_policy_and_routing(
+        keys, all_buffers, sizes, config, {});
+}
+
+std::vector<int>
+RealClient::batch_put_from_multi_buffers_with_policy_and_routing(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &sizes,
+    const ReplicateConfig &config, const BatchRouteHints &hints) {
     return execute_timed_operation<std::vector<int>>(
         [&] {
             return ToPyResults(BatchWriteFromMultiBuffers(
                 client_, keys, all_buffers, sizes, config,
-                client_buffer_allocator_, false,
-                &Client::BatchPutWithPolicy));
+                client_buffer_allocator_, false, &Client::BatchPutWithPolicy,
+                hints));
         },
         [this](const auto &) { return client_ != nullptr; },
         [&](uint64_t latency_us, const auto &results) {
@@ -7583,26 +7630,39 @@ RealClient::batch_get_session_start_with_sources(
 
 GetSessionStartResult RealClient::batch_get_session_start_with_policy(
     const std::vector<std::string> &keys, ReadSourcePolicy source_policy) {
+    return batch_get_session_start_with_routing(keys, source_policy, {});
+}
+
+GetSessionStartResult RealClient::batch_get_session_start_with_routing(
+    const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
+    const BatchRouteHints &hints) {
+    std::shared_lock lifecycle(dfs_read_lifecycle_mutex_);
     GetSessionStartResult result{
         std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS))),
         std::vector<std::string>(keys.size(), "unknown"), false};
-    if (!client_) {
+    if (!client_ || closed_.load() || dfs_read_shutting_down_) {
         LOG(ERROR) << "Client is not initialized";
         return result;
     }
-    if (keys.empty() || !IsValidReadSourcePolicy(source_policy)) {
+    if (keys.empty() || !IsValidReadSourcePolicy(source_policy) ||
+        !ValidateBatchRouteHints(keys, hints)) {
+        return result;
+    }
+    if (!hints.empty() && !client_->GetDedicatedDfsBackend()) {
+        result.codes.assign(keys.size(), toInt(ErrorCode::NOT_SUPPORTED));
         return result;
     }
 
     const auto query_results =
-        client_->BatchQuery(keys, client_->tenant_id(), source_policy);
-    return StartGetSessions(keys, source_policy, query_results);
+        client_->BatchQueryWithRouting(keys, source_policy, hints);
+    return StartGetSessions(keys, source_policy, query_results, hints);
 }
 
 GetSessionStartResult RealClient::StartGetSessions(
     const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
-    const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results) {
+    const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
+    const BatchRouteHints &hints) {
     GetSessionStartResult result{
         std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)),
         std::vector<std::string>(keys.size(), "unknown"), false};
@@ -7622,8 +7682,18 @@ GetSessionStartResult RealClient::StartGetSessions(
     if (prefetch_cache_enabled) {
         detached_prefetch_buffers.reserve(keys.size());
     }
+    auto window = hints.begin();
+    size_t end = 0;
+    std::shared_ptr<const std::string> head;
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
+        if (i == end && window != hints.end()) {
+            end += window->count;
+            head = window->head_key
+                       ? std::make_shared<const std::string>(*window->head_key)
+                       : nullptr;
+            ++window;
+        }
         if (record_access) {
             get_session_access_records_.erase(keys[i]);
         }
@@ -7664,8 +7734,9 @@ GetSessionStartResult RealClient::StartGetSessions(
         result.all_memory &= replica->is_memory_replica();
 
         get_sessions_.erase(keys[i]);
-        get_sessions_.emplace(keys[i],
-                              FilterQueryResult(query_result, *replica));
+        get_sessions_.try_emplace(keys[i],
+                                  FilterQueryResult(query_result, *replica),
+                                  head, ++session_revision_);
         result.sources[i] = DirectSourceForReplica(*replica);
         result.codes[i] = 0;
     }
@@ -7846,7 +7917,7 @@ RealClient::prepare_session_range_read_requests(
             std::vector<void *>(buffers.begin(), buffers.end()),
             std::vector<size_t>(sizes.begin(), sizes.end()),
             std::vector<size_t>(offsets.begin(), offsets.end()),
-            query_result.lease_timeout});
+            query_result.lease_timeout, 0, query_result.revision});
     }
     for (auto &request : requests) {
         request.transferred_bytes = std::accumulate(request.sizes.begin(), request.sizes.end(), size_t{0});
@@ -7937,7 +8008,11 @@ void RealClient::execute_session_memory_range_reads(
                 toInt(transfer_results[request_index].error()));
         } else if (completion_time >= request.lease_deadline) {
             results[request.original_idx] = static_cast<int>(toInt(ErrorCode::SESSION_MEMORY_TRANSFER_LEASE_EXPIRED));
-            get_sessions_.erase(request.key);
+            auto current = get_sessions_.find(request.key);
+            if (current != get_sessions_.end() &&
+                current->second.revision == request.session_revision) {
+                get_sessions_.erase(current);
+            }
         } else {
             results[request.original_idx] =
                 static_cast<int>(transfer_results[request_index].value());
@@ -8276,7 +8351,11 @@ void RealClient::mark_get_session_lease_expired_locked(
     const SessionRangeReadRequest &request, std::vector<int> &results) {
     results[request.original_idx] =
         static_cast<int>(toInt(ErrorCode::SESSION_RANGE_LEASE_EXPIRED));
-    get_sessions_.erase(request.key);
+    auto current = get_sessions_.find(request.key);
+    if (current != get_sessions_.end() &&
+        current->second.revision == request.session_revision) {
+        get_sessions_.erase(current);
+    }
 }
 
 void RealClient::fail_file_backed_requests_for_key(
@@ -8909,11 +8988,20 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    return batch_get_into_multi_buffers_with_routing(
+        keys, all_buffers, all_sizes, prefer_alloc_in_same_node, {});
+}
+
+std::vector<int> RealClient::batch_get_into_multi_buffers_with_routing(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    bool prefer_alloc_in_same_node, const BatchRouteHints &hints) {
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {
-                return batch_get_into_multi_buffers_internal(
-                    keys, all_buffers, all_sizes, prefer_alloc_in_same_node);
+                return GetMultiBuffersImpl(keys, all_buffers, all_sizes,
+                                           prefer_alloc_in_same_node, hints);
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
@@ -8971,6 +9059,15 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    return GetMultiBuffersImpl(keys, all_buffers, all_sizes,
+                               prefer_alloc_in_same_node, {});
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>> RealClient::GetMultiBuffersImpl(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    bool prefer_alloc_in_same_node, const BatchRouteHints &hints) {
     // Validate preconditions
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -8995,7 +9092,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
     // Query metadata for all keys
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results =
+        client_->BatchQueryWithRouting(keys, ReadSourcePolicy::DEFAULT, hints);
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;

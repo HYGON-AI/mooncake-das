@@ -6,6 +6,16 @@ namespace mooncake {
 
 struct DfsReadRequest;
 struct DfsWriteRequest;
+namespace moonindex {
+struct RoutingSnapshot;
+}
+
+// Synchronous metadata phase only. DFS workers retain the allocated
+// descriptors, never this view of the caller's hints.
+struct BatchRouteContext {
+    const BatchRouteHints& hints;
+    std::shared_ptr<const moonindex::RoutingSnapshot> snapshot;
+};
 
 // Per-client data-path interface. The default implementation forwards to
 // MasterClient. Mount, HA and administrative RPCs remain on MasterClient.
@@ -48,6 +58,19 @@ class StoreMetadataClient {
                                    const ReplicateConfig& config,
                                    const Client::WriteBufferStager& stager,
                                    bool group, bool explicit_policy);
+    virtual Results<GetReplicaListResponse> BatchGetReplicaListWithRouting(
+        const Keys& keys, const std::string& tenant, ReadSourcePolicy policy,
+        const BatchRouteHints& hints);
+    virtual Results<bool> BatchExistKeyWithRouting(
+        const Keys& keys, ReadSourcePolicy policy,
+        const BatchRouteHints& hints);
+    virtual Results<void> BatchPutWithRouting(
+        const Keys& keys, Buffers& slices, const ReplicateConfig& config,
+        const Client::WriteBufferStager& stager, bool group,
+        bool explicit_policy, const BatchRouteHints& hints);
+    virtual Results<Replicas> BatchPutStartWithRouting(
+        const Keys& keys, const std::vector<std::vector<uint64_t>>& lengths,
+        const ReplicateConfig& config, const BatchRouteContext& route);
     virtual void ReportMissing(const std::vector<DfsReadRequest>& requests,
                                const Results<void>& results);
     virtual Result<void> VerifyRead(const DfsReadRequest& request,
@@ -115,7 +138,8 @@ class StoreMetadataClient {
     bool ForceDfs() const;
     ThreadPool& Workers();
     Results<void> SubmitDfsOnly(const Keys& keys, const Buffers& slices,
-                                const ReplicateConfig& config);
+                                const ReplicateConfig& config,
+                                const BatchRouteContext& route);
     virtual void Revoke(Keys, Locations) {}
     bool ChecksumEnabled() const;
 

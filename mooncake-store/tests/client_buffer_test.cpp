@@ -699,6 +699,23 @@ TEST_F(ClientBufferTest, AllocateSlicesMemoryReplica) {
     EXPECT_EQ(slices[0].ptr, handle.ptr());
 }
 
+TEST_F(ClientBufferTest, DfsSlicesStayWithinLogicalBuffer) {
+    Replica::Descriptor replica;
+    DistributedFSDescriptor desc;
+    desc.object_size = 3;
+    desc.aligned_size = 4096;
+    replica.descriptor_variant = desc;
+    replica.status = ReplicaStatus::COMPLETE;
+
+    std::array<char, 3> buffer{};
+    ASSERT_EQ(calculate_total_size(replica), buffer.size());
+    std::vector<Slice> slices;
+    ASSERT_EQ(allocateSlices(slices, replica, buffer.data()), 0);
+    ASSERT_EQ(slices.size(), 1u);
+    EXPECT_EQ(slices[0].ptr, buffer.data());
+    EXPECT_EQ(slices[0].size, buffer.size());
+}
+
 // Test allocateSlices function with disk replica
 TEST_F(ClientBufferTest, AllocateSlicesDiskReplica) {
     const size_t buffer_size = 1024 * 1024;  // 1MB

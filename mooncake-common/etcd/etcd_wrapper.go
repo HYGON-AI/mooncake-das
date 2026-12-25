@@ -1407,8 +1407,88 @@ func EtcdStoreDeleteRangeWrapper(startKey *C.char, startKeySize C.int, endKey *C
 	return 0
 }
 
+// A range at R followed by a watch at R+1 must publish all changes in
+// one transaction together. The response header can be newer than the
+// last replayed event, so it is not a safe cursor for this API.
+type prefixChange struct {
+	Key   string  `json:"key"`
+	Value *string `json:"value"`
+}
+
+func deliverRevisions(events []*clientv3.Event,
+	deliver func(int64, []byte)) bool {
+	var changes []prefixChange
+	var revision int64
+	flush := func() bool {
+		if len(changes) == 0 {
+			return true
+		}
+		payload, err := json.Marshal(changes)
+		if err != nil {
+			return false
+		}
+		deliver(revision, payload)
+		changes = changes[:0]
+		return true
+	}
+	for _, event := range events {
+		if event == nil || event.Kv == nil || event.Kv.ModRevision <= 0 {
+			return false
+		}
+		if event.Kv.ModRevision != revision {
+			if event.Kv.ModRevision < revision || !flush() {
+				return false
+			}
+			revision = event.Kv.ModRevision
+		}
+		change := prefixChange{Key: string(event.Kv.Key)}
+		switch event.Type {
+		case clientv3.EventTypePut:
+			value := string(event.Kv.Value)
+			change.Value = &value
+		case clientv3.EventTypeDelete:
+			// A JSON null denotes a deletion, distinct from an empty PUT.
+		default:
+			return false
+		}
+		changes = append(changes, change)
+	}
+	return flush()
+}
+
+// A broken stream may already have released its prefix. Never cancel a
+// new subscriber that acquired the same prefix before this cleanup ran.
+//
+//export EtcdStoreStopBatchWatch
+func EtcdStoreStopBatchWatch(prefix *C.char, size C.int, ctx unsafe.Pointer) {
+	stopBatchWatch(C.GoStringN(prefix, size), ctx)
+}
+
+func stopBatchWatch(p string, ctx unsafe.Pointer) {
+	storePrefixWatchMutex.Lock()
+	info, ok := storePrefixWatchCtx[p]
+	storePrefixWatchMutex.Unlock()
+	if ok && info.callbackContext == ctx {
+		info.cancel()
+		<-info.done
+	}
+}
+
+//export EtcdStoreWatchBatches
+func EtcdStoreWatchBatches(prefix *C.char, size C.int, start C.longlong,
+	ctx, callback unsafe.Pointer, errMsg **C.char) int {
+	return watchStorePrefix(prefix, size, start, ctx, callback, errMsg, true)
+}
+
 //export EtcdStoreWatchWithPrefixFromRevisionWrapper
 func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.int, startRevision C.longlong, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
+	return watchStorePrefix(prefix, prefixSize, startRevision,
+		callbackContext, callbackFunc, errMsg, false)
+}
+
+func watchStorePrefix(prefix *C.char, prefixSize C.int,
+	startRevision C.longlong, callbackContext, callbackFunc unsafe.Pointer,
+	errMsg **C.char, batched bool) int {
 	cli := getStoreClient()
 	if cli == nil {
 		*errMsg = C.CString("etcd client not initialized")
@@ -1508,6 +1588,22 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 						notifyStorePrefixWatchBrokenOnce(p, callbackContext, callbackFunc, true)
 						return
 					}
+				}
+
+				if batched {
+					send := func(rev int64, payload []byte) {
+						data := C.CBytes(payload)
+						C.call_watch_cb(callbackFunc, callbackContext,
+							nil, 0, (*C.char)(data), C.size_t(len(payload)),
+							3, C.longlong(rev))
+						C.free(data)
+					}
+					if !deliverRevisions(watchResp.Events, send) {
+						notifyStorePrefixWatchBrokenOnce(p,
+							callbackContext, callbackFunc, true)
+						return
+					}
+					continue
 				}
 
 				// Use response-level revision as a more stable resume point.
