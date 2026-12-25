@@ -99,19 +99,8 @@ MoonIndexClient::BucketFiles::Resolve(const DistributedFSDescriptor& desc,
     const auto path = moonindex::BucketRelativePath(
         {*epoch, static_cast<uint32_t>(desc.shard_idx)});
     if (!path) return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    auto result = Open(*path, read, direct);
-    if (result || result.error() != ErrorCode::FILE_NOT_FOUND) return result;
-
-    // A missing file in a live epoch may already have been reclaimed.
-    // Only a missing epoch directory permits the old flat layout.
-    const auto dir = backend.canonical_root_dir_ + "/" +
-                     moonindex::EpochDirName(*epoch).value();
-    auto exists = backend.fs_adapter_->FileExists(dir);
-    if (!exists) return tl::unexpected(exists.error());
-    if (*exists) return result;
-    auto id = std::to_string(desc.shard_idx);
-    if (id.size() < 6) id.insert(0, 6 - id.size(), '0');
-    return Open("bucket_" + desc.file_path + "_" + id + ".data", read, direct);
+    // The replica names its creator. A missing epoch or bucket is final.
+    return Open(*path, read, direct);
 }
 
 tl::expected<MoonIndexClient::BucketFiles::ResolvedTarget, ErrorCode>
