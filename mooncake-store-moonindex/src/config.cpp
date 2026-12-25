@@ -1,5 +1,6 @@
 #include "moonindex/config.h"
 
+#include <bit>
 #include <limits>
 
 #include "moonindex/dfs_generation.h"
@@ -12,6 +13,11 @@ bool ServerConfig::Validate() const {
         bucket_rollover_wait_ms == 0 ||
         ReadyBucketTarget() + write_lanes_per_server >
             static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    if (object_index_shards == 0 ||
+        object_index_shards > kMaxObjectIndexShards ||
+        !std::has_single_bit(object_index_shards)) {
         return false;
     }
     if (rpc_io_threads == 0 || read_pool_threads == 0 ||

@@ -24,6 +24,9 @@ DEFINE_uint32(rpc_io_threads, 4, "Number of coro_rpc IO threads");
 DEFINE_uint32(read_pool_threads, 32, "Number of read worker pool threads");
 DEFINE_uint32(read_pool_queue_size, 2048, "Read worker pool queue capacity");
 DEFINE_uint32(write_lanes, 2, "Number of write allocation lanes per server");
+DEFINE_uint32(object_index_shards,
+              mooncake::moonindex::kDefaultObjectIndexShards,
+              "Number of ObjectIndex shards (power of two in [1, 131072])");
 DEFINE_uint32(write_lane_queue_size, 1024, "Per-lane write queue capacity");
 DEFINE_uint32(write_end_pool_threads, 4, "Number of BatchPutEnd pool threads");
 DEFINE_uint32(write_end_queue_size, 2048, "BatchPutEnd pool queue capacity");
@@ -46,6 +49,7 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.read_pool_threads = FLAGS_read_pool_threads;
     config.read_pool_queue_size = FLAGS_read_pool_queue_size;
     config.write_lanes_per_server = FLAGS_write_lanes;
+    config.object_index_shards = FLAGS_object_index_shards;
     config.write_lane_queue_size = FLAGS_write_lane_queue_size;
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;

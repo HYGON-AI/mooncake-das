@@ -4,6 +4,9 @@
 
 namespace mooncake::moonindex {
 
+constexpr uint32_t kDefaultObjectIndexShards = 16384;
+constexpr uint32_t kMaxObjectIndexShards = 131072;
+
 struct ServerConfig {
     // Cluster-wide bucket layout and write lanes.
     uint64_t bucket_capacity = 0;  // Required cluster-wide size in bytes.
@@ -11,6 +14,9 @@ struct ServerConfig {
     uint32_t write_lanes_per_server = 2;
     uint32_t bucket_create_concurrency = 2;
     uint32_t bucket_rollover_wait_ms = 200;
+    // Fixed-at-startup sharded ObjectIndex stripe count (power of two in
+    // [1, 131072]).
+    uint32_t object_index_shards = kDefaultObjectIndexShards;
 
     // RPC threads, bounded queues, and batch limits.
     uint32_t rpc_io_threads = 4;

@@ -19,6 +19,11 @@ target_link_libraries(moonindex_bucket_arena_test PRIVATE moonindex_index
                                                           gtest_main)
 add_test(NAME moonindex_bucket_arena_test COMMAND moonindex_bucket_arena_test)
 
+add_executable(moonindex_object_index_test moonindex_object_index_test.cpp)
+target_link_libraries(moonindex_object_index_test PRIVATE moonindex_index
+                                                          gtest_main)
+add_test(NAME moonindex_object_index_test COMMAND moonindex_object_index_test)
+
 add_test(NAME moonindex_check COMMAND moonindex_server --check)
 
 add_test(NAME moonindex_start_unavailable COMMAND moonindex_server)

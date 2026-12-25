@@ -1,0 +1,780 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "moonindex/object_index.h"
+
+namespace mooncake::moonindex {
+namespace {
+
+using namespace std::chrono_literals;
+
+constexpr uint64_t kAlign = 4096;
+constexpr uint64_t kBucketCap = 64ULL * 1024 * 1024;
+constexpr uint32_t kPendingTtlMs = 30000;
+constexpr ServerEpoch kEpoch{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
+                             0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00};
+
+size_t TestSlabSize(size_t min_bytes = 128 * 1024) {
+    const size_t page = BucketSlabPool::SystemPageSize();
+    const size_t target = std::max(min_bytes, kMinBucketSlabSize);
+    return ((target + page - 1) / page) * page;
+}
+
+BatchPutEndItem MakeEndItem(std::string key, uint32_t bucket_id,
+                            uint64_t offset,
+                            std::optional<uint64_t> checksum = std::nullopt) {
+    return BatchPutEndItem{
+        .key = std::move(key),
+        .server_epoch = kEpoch,
+        .bucket_id = bucket_id,
+        .offset = offset,
+        .action = PutAction::END,
+        .object_checksum = checksum,
+    };
+}
+
+BatchPutEndItem MakeRevokeItem(std::string key, uint32_t bucket_id,
+                               uint64_t offset) {
+    return BatchPutEndItem{
+        .key = std::move(key),
+        .server_epoch = kEpoch,
+        .bucket_id = bucket_id,
+        .offset = offset,
+        .action = PutAction::REVOKE,
+        .object_checksum = std::nullopt,
+    };
+}
+
+TEST(ObjectIndexTest, ShardCountNormalizationAndBounds) {
+    for (size_t valid : {size_t{1}, size_t{2}, size_t{64}, size_t{4096},
+                         size_t{16384}, size_t{131072}}) {
+        EXPECT_TRUE(ObjectIndex::IsValidShardCount(valid)) << valid;
+    }
+    for (size_t invalid : {size_t{0}, size_t{3}, size_t{16385}, size_t{131073},
+                           size_t{262144}}) {
+        EXPECT_FALSE(ObjectIndex::IsValidShardCount(invalid)) << invalid;
+    }
+
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 4);
+
+    ObjectIndex default_idx(table, 0);
+    EXPECT_EQ(default_idx.ShardCount(), kDefaultObjectIndexShards);
+    EXPECT_EQ(default_idx.EntryCount(), 0u);
+    EXPECT_GT(default_idx.DirectoryBytes(), 0u);
+
+    ObjectIndex rounded_idx(table, 3);
+    EXPECT_EQ(rounded_idx.ShardCount(), 4u);
+
+    ObjectIndex clamped_idx(table, 262144);
+    EXPECT_EQ(clamped_idx.ShardCount(), kMaxObjectIndexShards);
+}
+
+TEST(ObjectIndexTest, LifecyclePendingCommitLookupExistAndHeat) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 4);
+    ObjectIndex index(table, 16);
+
+    auto b1 = table.RegisterActive(1, kBucketCap, /*now_s=*/100);
+    ASSERT_NE(b1, nullptr);
+
+    const auto r_none =
+        index.ReservePending("k_none", 1000, kAlign, 105, kPendingTtlMs, b1);
+    ASSERT_EQ(r_none.status, ReserveStatus::kOk);
+    EXPECT_EQ(r_none.bucket_id, 1u);
+    EXPECT_EQ(r_none.offset, 0u);
+    EXPECT_EQ(r_none.object_size, 1000u);
+    EXPECT_EQ(r_none.aligned_size, 4096u);
+    EXPECT_EQ(r_none.put_start_time_s, 105u);
+    EXPECT_EQ(b1->AppendTail(), 4096u);
+    EXPECT_EQ(index.EntryCount(), 1u);
+
+    // PENDING entries are invisible to reads and never update bucket heat.
+    EXPECT_FALSE(index.Lookup("k_none", 200).has_value());
+    EXPECT_FALSE(index.Exists("k_none"));
+    EXPECT_EQ(b1->LastHitSec(), 100u);
+
+    // Checksum exceeding uint32_t max must be rejected before mutating state.
+    EXPECT_EQ(
+        index.CompletePending(MakeEndItem("k_none", 1, 0, uint64_t{1} << 32)),
+        ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(index.Exists("k_none"));
+
+    // Commit without checksum.
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k_none", 1, 0, std::nullopt)),
+              ErrorCode::OK);
+    EXPECT_EQ(b1->ValidBytes(), 1000u);
+
+    // Exists must see COMMITTED object without updating last_hit_sec.
+    EXPECT_TRUE(index.Exists("k_none"));
+    EXPECT_EQ(b1->LastHitSec(), 100u);
+
+    // Lookup copies values out and updates last_hit_sec monotonically.
+    const auto hit_none = index.Lookup("k_none", 250);
+    ASSERT_TRUE(hit_none.has_value());
+    EXPECT_EQ(hit_none->bucket_id, 1u);
+    EXPECT_EQ(hit_none->offset, 0u);
+    EXPECT_EQ(hit_none->object_size, 1000u);
+    EXPECT_FALSE(hit_none->checksum.has_value());
+    EXPECT_EQ(b1->LastHitSec(), 250u);
+
+    // Smaller timestamp must not move last_hit_sec backwards.
+    EXPECT_TRUE(index.Lookup("k_none", 150).has_value());
+    EXPECT_EQ(b1->LastHitSec(), 250u);
+
+    // Zero CRC-32C is valid and distinct from std::nullopt.
+    const auto r_zero =
+        index.ReservePending("k_zero", 5000, kAlign, 106, kPendingTtlMs, b1);
+    ASSERT_EQ(r_zero.status, ReserveStatus::kOk);
+    EXPECT_EQ(r_zero.offset, 4096u);
+    EXPECT_EQ(r_zero.aligned_size, 8192u);
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k_zero", 1, 4096, 0ULL)),
+              ErrorCode::OK);
+    const auto hit_zero = index.Lookup("k_zero", 300);
+    ASSERT_TRUE(hit_zero.has_value());
+    ASSERT_TRUE(hit_zero->checksum.has_value());
+    EXPECT_EQ(*hit_zero->checksum, 0u);
+    EXPECT_EQ(b1->ValidBytes(), 6000u);
+    EXPECT_EQ(b1->LastHitSec(), 300u);
+
+    // In-flight END still succeeds after the bucket transitions to SEALED.
+    const auto r_sealed =
+        index.ReservePending("k_sealed", 777, kAlign, 107, kPendingTtlMs, b1);
+    ASSERT_EQ(r_sealed.status, ReserveStatus::kOk);
+    ASSERT_TRUE(table.Seal(1, 108, LocalBucket::Clock::now(), false));
+    EXPECT_EQ(index.CompletePending(
+                  MakeEndItem("k_sealed", 1, r_sealed.offset, 0xabcdef12ULL)),
+              ErrorCode::OK);
+    const auto hit_sealed = index.Lookup("k_sealed", 350);
+    ASSERT_TRUE(hit_sealed.has_value());
+    EXPECT_EQ(hit_sealed->checksum, 0xabcdef12u);
+    EXPECT_EQ(b1->ValidBytes(), 6777u);
+    EXPECT_EQ(b1->LastHitSec(), 350u);
+}
+
+TEST(ObjectIndexTest, PendingTtlOverwriteClockRollbackAndStaleV2Fence) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 4);
+    ObjectIndex index(table, 8);
+
+    auto b1 = table.RegisterActive(1, kBucketCap, 1000);
+    auto b2 = table.RegisterActive(2, kBucketCap, 1000);
+    ASSERT_NE(b1, nullptr);
+    ASSERT_NE(b2, nullptr);
+
+    const auto first =
+        index.ReservePending("k_ttl", 1024, kAlign, 1000, kPendingTtlMs, b1);
+    ASSERT_EQ(first.status, ReserveStatus::kOk);
+    EXPECT_EQ(first.bucket_id, 1u);
+    EXPECT_EQ(first.offset, 0u);
+
+    // Wall-clock rollback must never trigger overwrite.
+    EXPECT_EQ(
+        index.ReservePending("k_ttl", 1024, kAlign, 995, kPendingTtlMs, b1)
+            .status,
+        ReserveStatus::kAlreadyExists);
+    // 29 seconds elapsed is still below 30s TTL.
+    EXPECT_EQ(
+        index.ReservePending("k_ttl", 1024, kAlign, 1029, kPendingTtlMs, b1)
+            .status,
+        ReserveStatus::kAlreadyExists);
+    EXPECT_EQ(b1->AppendTail(), 4096u);
+
+    // 30 seconds elapsed allows overwrite at a new offset in the same bucket.
+    const auto second =
+        index.ReservePending("k_ttl", 2048, kAlign, 1030, kPendingTtlMs, b1);
+    ASSERT_EQ(second.status, ReserveStatus::kOk);
+    EXPECT_EQ(second.bucket_id, 1u);
+    EXPECT_EQ(second.offset, 4096u);
+    EXPECT_EQ(index.EntryCount(), 1u);
+
+    // Late END/REVOKE for old offset in bucket 1 must fail with INVALID_WRITE.
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k_ttl", 1, 0, 123ULL)),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(index.CompletePending(MakeRevokeItem("k_ttl", 1, 0)),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_FALSE(index.Exists("k_ttl"));
+
+    // Overwrite again at +30s into a different bucket (bucket 2).
+    const auto third =
+        index.ReservePending("k_ttl", 3072, kAlign, 1060, kPendingTtlMs, b2);
+    ASSERT_EQ(third.status, ReserveStatus::kOk);
+    EXPECT_EQ(third.bucket_id, 2u);
+    EXPECT_EQ(third.offset, 0u);
+    EXPECT_EQ(index.EntryCount(), 1u);
+
+    // Late END/REVOKE for bucket 1's superseded slot must also be rejected.
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k_ttl", 1, 4096, 456ULL)),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(index.CompletePending(MakeRevokeItem("k_ttl", 1, 4096)),
+              ErrorCode::INVALID_WRITE);
+
+    // Matching END for bucket 2 commits cleanly.
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k_ttl", 2, 0, 789ULL)),
+              ErrorCode::OK);
+    const auto hit = index.Lookup("k_ttl", 1065);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->bucket_id, 2u);
+    EXPECT_EQ(hit->offset, 0u);
+    EXPECT_EQ(hit->object_size, 3072u);
+    EXPECT_EQ(hit->checksum, 789u);
+
+    // Already-COMMITTED key rejects duplicate END, REVOKE, and PutStart.
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k_ttl", 2, 0, 789ULL)),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(index.CompletePending(MakeRevokeItem("k_ttl", 2, 0)),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(
+        index.ReservePending("k_ttl", 1024, kAlign, 2000, kPendingTtlMs, b2)
+            .status,
+        ReserveStatus::kAlreadyExists);
+}
+
+TEST(ObjectIndexTest, RevokeAndRetiringBucketSemantics) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 4);
+    ObjectIndex index(table, 8);
+
+    auto b1 = table.RegisterActive(1, kBucketCap, 500);
+    auto b2 = table.RegisterActive(2, kBucketCap, 500);
+    ASSERT_NE(b1, nullptr);
+    ASSERT_NE(b2, nullptr);
+
+    // Missing key returns INVALID_WRITE.
+    EXPECT_EQ(index.CompletePending(MakeEndItem("missing", 1, 0)),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(index.CompletePending(MakeRevokeItem("missing", 1, 0)),
+              ErrorCode::INVALID_WRITE);
+
+    // Revoke removes forward mapping without rewinding bucket append_tail.
+    const auto r1 =
+        index.ReservePending("k_rev", 512, kAlign, 501, kPendingTtlMs, b1);
+    ASSERT_EQ(r1.status, ReserveStatus::kOk);
+    EXPECT_EQ(index.CompletePending(MakeRevokeItem("k_rev", 1, r1.offset)),
+              ErrorCode::OK);
+    EXPECT_EQ(index.EntryCount(), 0u);
+    EXPECT_EQ(b1->AppendTail(), 4096u);
+
+    const auto r1_again =
+        index.ReservePending("k_rev", 512, kAlign, 502, kPendingTtlMs, b1);
+    ASSERT_EQ(r1_again.status, ReserveStatus::kOk);
+    EXPECT_EQ(r1_again.offset, 4096u);
+
+    // Create one COMMITTED and one PENDING key in b1, then retire b1.
+    const auto r_comm =
+        index.ReservePending("k_comm", 1024, kAlign, 503, kPendingTtlMs, b1);
+    ASSERT_EQ(r_comm.status, ReserveStatus::kOk);
+    ASSERT_EQ(index.CompletePending(MakeEndItem("k_comm", 1, r_comm.offset)),
+              ErrorCode::OK);
+    ASSERT_TRUE(index.Exists("k_comm"));
+
+    RetireRequest retire_req;
+    retire_req.allow_active = true;
+    retire_req.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(1, retire_req), RetireResult::kRetired);
+
+    // Immediately invisible even before Path A cleanup runs.
+    EXPECT_FALSE(index.Lookup("k_comm", 600).has_value());
+    EXPECT_FALSE(index.Exists("k_comm"));
+    EXPECT_EQ(b1->LastHitSec(), 500u);
+
+    // Terminal END and REVOKE on a RETIRING bucket both fail with INVALID_WRITE
+    // and never touch valid_bytes or forward mappings.
+    const uint64_t valid_before = b1->ValidBytes();
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k_rev", 1, r1_again.offset)),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(
+        index.CompletePending(MakeRevokeItem("k_rev", 1, r1_again.offset)),
+        ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(b1->ValidBytes(), valid_before);
+    EXPECT_EQ(index.EntryCount(), 2u);
+
+    // Both keys can be immediately rewritten into active bucket b2.
+    const auto rw_comm =
+        index.ReservePending("k_comm", 2048, kAlign, 601, kPendingTtlMs, b2);
+    ASSERT_EQ(rw_comm.status, ReserveStatus::kOk);
+    EXPECT_EQ(rw_comm.bucket_id, 2u);
+    ASSERT_EQ(index.CompletePending(MakeEndItem("k_comm", 2, rw_comm.offset)),
+              ErrorCode::OK);
+    const auto hit = index.Lookup("k_comm", 602);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->bucket_id, 2u);
+    EXPECT_EQ(hit->object_size, 2048u);
+    EXPECT_EQ(index.EntryCount(), 2u);
+}
+
+TEST(ObjectIndexTest, InvalidParamsNeedBucketAndBinaryMaxKeys) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 4);
+    ObjectIndex index(table, 8);
+
+    auto small_bucket = table.RegisterActive(1, 8192, 100);
+    ASSERT_NE(small_bucket, nullptr);
+
+    // Invalid parameters must be rejected upfront.
+    EXPECT_EQ(index.ReservePending("", 100, kAlign, 101, kPendingTtlMs,
+                                   small_bucket)
+                  .status,
+              ReserveStatus::kInvalidParams);
+    const std::string over_max_key(kMaxObjectKeyLength + 1, 'x');
+    EXPECT_EQ(index.ReservePending(over_max_key, 100, kAlign, 101,
+                                   kPendingTtlMs, small_bucket)
+                  .status,
+              ReserveStatus::kInvalidParams);
+    EXPECT_EQ(index.ReservePending("k", 0, kAlign, 101, kPendingTtlMs,
+                                   small_bucket)
+                  .status,
+              ReserveStatus::kInvalidParams);
+    EXPECT_EQ(index.ReservePending("k", kMaxObjectSize + 1, kAlign, 101,
+                                   kPendingTtlMs, small_bucket)
+                  .status,
+              ReserveStatus::kInvalidParams);
+    EXPECT_EQ(
+        index.ReservePending("k", 100, 2048, 101, kPendingTtlMs, small_bucket)
+            .status,
+        ReserveStatus::kInvalidParams);
+    // Exceeds bucket capacity even at offset 0 -> kInvalidParams.
+    EXPECT_EQ(index.ReservePending("k", 8193, kAlign, 101, kPendingTtlMs,
+                                   small_bucket)
+                  .status,
+              ReserveStatus::kInvalidParams);
+
+    EXPECT_EQ(index.CompletePending(MakeEndItem("", 1, 0)),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(index.CompletePending(MakeEndItem(over_max_key, 1, 0)),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(index.CompletePending(MakeEndItem("k", 0, 0)),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(index.Lookup("", 101).has_value());
+    EXPECT_FALSE(index.Lookup(over_max_key, 101).has_value());
+    EXPECT_FALSE(index.Exists(""));
+    EXPECT_FALSE(index.Exists(over_max_key));
+
+    // Null active bucket asks caller to allocate/roll over.
+    EXPECT_EQ(
+        index.ReservePending("k_null", 100, kAlign, 101, kPendingTtlMs, nullptr)
+            .status,
+        ReserveStatus::kNeedBucket);
+
+    // Binary keys with embedded NUL bytes stay distinct.
+    const std::string bin1("a\0b", 3);
+    const std::string bin2("a\0c", 3);
+    const auto r1 = index.ReservePending(bin1, 100, kAlign, 101, kPendingTtlMs,
+                                         small_bucket);
+    ASSERT_EQ(r1.status, ReserveStatus::kOk);
+    const auto r2 = index.ReservePending(bin2, 200, kAlign, 101, kPendingTtlMs,
+                                         small_bucket);
+    ASSERT_EQ(r2.status, ReserveStatus::kOk);
+    // Bucket (8192 B) is now full; next new key returns kNeedBucket, whereas an
+    // existing key still returns kAlreadyExists even with nullptr bucket.
+    EXPECT_EQ(index.ReservePending("k_full", 100, kAlign, 101, kPendingTtlMs,
+                                   small_bucket)
+                  .status,
+              ReserveStatus::kNeedBucket);
+    EXPECT_EQ(
+        index.ReservePending(bin1, 100, kAlign, 101, kPendingTtlMs, nullptr)
+            .status,
+        ReserveStatus::kAlreadyExists);
+
+    ASSERT_EQ(index.CompletePending(MakeEndItem(bin1, 1, r1.offset, 11ULL)),
+              ErrorCode::OK);
+    ASSERT_EQ(index.CompletePending(MakeEndItem(bin2, 1, r2.offset, 22ULL)),
+              ErrorCode::OK);
+    EXPECT_EQ(index.Lookup(bin1, 102)->checksum, 11u);
+    EXPECT_EQ(index.Lookup(bin2, 102)->checksum, 22u);
+
+    // Maximum key_len (65,535 B) is accepted.
+    auto b2 = table.RegisterActive(2, kBucketCap, 100);
+    const std::string max_key(kMaxObjectKeyLength, 'm');
+    const auto r_max =
+        index.ReservePending(max_key, 4096, kAlign, 101, kPendingTtlMs, b2);
+    ASSERT_EQ(r_max.status, ReserveStatus::kOk);
+    ASSERT_EQ(index.CompletePending(MakeEndItem(max_key, 2, r_max.offset)),
+              ErrorCode::OK);
+    EXPECT_TRUE(index.Exists(max_key));
+
+    // Invalid slab pool triggers kArenaAllocFailed without mutating tail/index.
+    BucketSlabPool bad_pool(BucketSlabPool::Options{.slab_size = 1024});
+    ASSERT_FALSE(bad_pool.IsValid());
+    LocalBucketTable bad_table(bad_pool, 2);
+    ObjectIndex bad_index(bad_table, 4);
+    auto bad_bucket = bad_table.RegisterActive(1, kBucketCap, 100);
+    EXPECT_EQ(bad_index
+                  .ReservePending("k_oom", 4096, kAlign, 101, kPendingTtlMs,
+                                  bad_bucket)
+                  .status,
+              ReserveStatus::kArenaAllocFailed);
+    EXPECT_EQ(bad_bucket->AppendTail(), 0u);
+    EXPECT_EQ(bad_index.EntryCount(), 0u);
+}
+
+TEST(ObjectIndexTest, SingleShardBackwardShiftGrowAndShrink) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 4);
+    // Force all keys into shard 0 to exercise probing, wrap-around, and resize.
+    ObjectIndex index(table, /*shard_count=*/1);
+    ASSERT_EQ(index.ShardCount(), 1u);
+
+    auto b1 = table.RegisterActive(1, kBucketCap, 100);
+    const uint64_t base_bytes = index.DirectoryBytes();
+    constexpr int kCount = 600;
+
+    std::vector<uint64_t> offsets(kCount, 0);
+    for (int i = 0; i < kCount; ++i) {
+        const std::string key = "probe-key-" + std::to_string(i);
+        const auto res =
+            index.ReservePending(key, 4096, kAlign, 101, kPendingTtlMs, b1);
+        ASSERT_EQ(res.status, ReserveStatus::kOk) << i;
+        offsets[i] = res.offset;
+    }
+    EXPECT_EQ(index.EntryCount(), static_cast<uint64_t>(kCount));
+    const uint64_t peak_bytes = index.DirectoryBytes();
+    EXPECT_GT(peak_bytes, base_bytes);
+
+    // Revoke every odd key while committing every even key.
+    for (int i = 0; i < kCount; ++i) {
+        const std::string key = "probe-key-" + std::to_string(i);
+        if (i % 2 == 1) {
+            ASSERT_EQ(index.CompletePending(MakeRevokeItem(key, 1, offsets[i])),
+                      ErrorCode::OK);
+        } else {
+            ASSERT_EQ(index.CompletePending(MakeEndItem(
+                          key, 1, offsets[i], static_cast<uint64_t>(i))),
+                      ErrorCode::OK);
+        }
+    }
+    EXPECT_EQ(index.EntryCount(), static_cast<uint64_t>(kCount / 2));
+
+    // Verify backward-shift preserved reachability of every remaining key.
+    for (int i = 0; i < kCount; ++i) {
+        const std::string key = "probe-key-" + std::to_string(i);
+        if (i % 2 == 1) {
+            EXPECT_FALSE(index.Exists(key));
+        } else {
+            const auto hit = index.Lookup(key, 200);
+            ASSERT_TRUE(hit.has_value()) << i;
+            EXPECT_EQ(hit->offset, offsets[i]);
+            EXPECT_EQ(hit->checksum, static_cast<uint32_t>(i));
+        }
+    }
+
+    // Retire and clean up bucket 1; directory must shrink and drop entry count.
+    RetireRequest retire_req;
+    retire_req.allow_active = true;
+    retire_req.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(1, retire_req), RetireResult::kRetired);
+
+    const auto stats = index.CleanupRetiredBucket(*b1);
+    EXPECT_TRUE(stats.valid_state);
+    EXPECT_EQ(stats.scanned, static_cast<uint64_t>(kCount));
+    EXPECT_EQ(stats.removed, static_cast<uint64_t>(kCount / 2));
+    EXPECT_EQ(stats.skipped_superseded, static_cast<uint64_t>(kCount / 2));
+    EXPECT_EQ(index.EntryCount(), 0u);
+    EXPECT_LT(index.DirectoryBytes(), peak_bytes);
+}
+
+TEST(ObjectIndexTest, CleanupGuardsStateAndPreservesSupersededEntries) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 0});
+    LocalBucketTable table(pool, 4);
+    ObjectIndex index(table, 16);
+
+    auto pre = table.RegisterPrecreated(10, kBucketCap);
+    EXPECT_FALSE(index.CleanupRetiredBucket(*pre).valid_state);
+
+    auto b1 = table.RegisterActive(1, kBucketCap, 100);
+    auto b2 = table.RegisterActive(2, kBucketCap, 100);
+
+    const auto r_old =
+        index.ReservePending("k_old", 1024, kAlign, 100, kPendingTtlMs, b1);
+    ASSERT_EQ(index.CompletePending(MakeEndItem("k_old", 1, r_old.offset)),
+              ErrorCode::OK);
+
+    const auto r_rev =
+        index.ReservePending("k_rev", 1024, kAlign, 100, kPendingTtlMs, b1);
+    ASSERT_EQ(index.CompletePending(MakeRevokeItem("k_rev", 1, r_rev.offset)),
+              ErrorCode::OK);
+
+    // Same-bucket 30s overwrite leaves 2 Arena records for k_over in b1.
+    ASSERT_EQ(
+        index.ReservePending("k_over", 1024, kAlign, 100, kPendingTtlMs, b1)
+            .status,
+        ReserveStatus::kOk);
+    const auto r_over2 =
+        index.ReservePending("k_over", 2048, kAlign, 130, kPendingTtlMs, b1);
+    ASSERT_EQ(r_over2.status, ReserveStatus::kOk);
+    ASSERT_EQ(index.CompletePending(MakeEndItem("k_over", 1, r_over2.offset)),
+              ErrorCode::OK);
+
+    const auto r_rew =
+        index.ReservePending("k_rew", 1024, kAlign, 100, kPendingTtlMs, b1);
+    ASSERT_EQ(index.CompletePending(MakeEndItem("k_rew", 1, r_rew.offset)),
+              ErrorCode::OK);
+
+    // ACTIVE and SEALED buckets must refuse cleanup.
+    EXPECT_FALSE(index.CleanupRetiredBucket(*b1).valid_state);
+    ASSERT_TRUE(table.Seal(1, 140, LocalBucket::Clock::now(), false));
+    EXPECT_FALSE(index.CleanupRetiredBucket(*b1).valid_state);
+
+    // Hold an in-flight admission so RETIRING stays undrained; cleanup must
+    // refuse until all admissions drain to zero.
+    auto guard =
+        table.AcquireAdmission(1, BucketAdmissionMode::kActiveOrSealed);
+    ASSERT_TRUE(static_cast<bool>(guard));
+    RetireRequest retire_req;
+    retire_req.check_submission_protection = false;
+    RetireResult retire_res = RetireResult::kNotEligible;
+    std::thread retirer(
+        [&]() { retire_res = table.TryRetire(1, retire_req); });
+    while (b1->State() != LocalBucketState::RETIRING) {
+        std::this_thread::yield();
+    }
+    EXPECT_GT(b1->InFlightCount(), 0u);
+    EXPECT_FALSE(index.CleanupRetiredBucket(*b1).valid_state);
+    guard.Release();
+    retirer.join();
+    ASSERT_EQ(retire_res, RetireResult::kRetired);
+
+    // Rewrite k_rew into b2 before b1 Path A cleanup runs.
+    const auto r_rew2 =
+        index.ReservePending("k_rew", 4096, kAlign, 150, kPendingTtlMs, b2);
+    ASSERT_EQ(r_rew2.status, ReserveStatus::kOk);
+    ASSERT_EQ(
+        index.CompletePending(MakeEndItem("k_rew", 2, r_rew2.offset, 42ULL)),
+        ErrorCode::OK);
+
+    const auto stats = index.CleanupRetiredBucket(*b1);
+    EXPECT_TRUE(stats.valid_state);
+    EXPECT_EQ(stats.scanned, 5u);
+    EXPECT_EQ(stats.removed, 2u);
+    EXPECT_EQ(stats.skipped_superseded, 3u);
+    EXPECT_EQ(index.EntryCount(), 1u);
+
+    // Immediately unmap b1's slabs; k_rew in b2 must remain intact.
+    EXPECT_GT(b1->Arena().ReleaseAll(), 0u);
+    const auto hit = index.Lookup("k_rew", 200);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->bucket_id, 2u);
+    EXPECT_EQ(hit->offset, r_rew2.offset);
+    EXPECT_EQ(hit->object_size, 4096u);
+    EXPECT_EQ(hit->checksum, 42u);
+}
+
+TEST(ObjectIndexTest, ConcurrentReadWriteRetireCleanupZeroDanglingPointers) {
+    // max_cached_slabs = 0 forces immediate munmap on ReleaseAll(), turning
+    // any dangling BucketRecordHeader* dereference into an immediate fault.
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 0});
+    ASSERT_TRUE(pool.IsValid());
+
+    LocalBucketTable table(pool, 16);
+    ObjectIndex index(table, 16);
+
+    constexpr uint64_t kSmallCap = 64 * 1024;  // 16 aligned 4 KiB objects/bkt
+    constexpr int kKeySpace = 96;
+    constexpr int kWriters = 2;
+    constexpr int kReaders = 4;
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> next_bucket_id{1};
+    std::atomic<uint64_t> logical_sec{1000};
+    std::atomic<uint64_t> reads_hit{0};
+    std::atomic<uint64_t> commits_ok{0};
+    std::atomic<uint64_t> buckets_reclaimed{0};
+    std::atomic<bool> data_corrupted{false};
+
+    std::mutex sealed_mu;
+    std::vector<uint32_t> sealed_ids;
+
+    auto expected_size = [](int k) -> uint32_t {
+        return static_cast<uint32_t>(512 + (k % 17) * 128);
+    };
+    auto expected_crc = [](int k, uint32_t bucket_id) -> uint32_t {
+        return static_cast<uint32_t>((bucket_id * 2654435761ULL) ^
+                                     static_cast<uint32_t>(k));
+    };
+
+    // Writers simulate two AllocationLanes with rollover, END, REVOKE, and
+    // stale V2 terminal calls under heavy contention.
+    std::vector<std::thread> writers;
+    for (int w = 0; w < kWriters; ++w) {
+        writers.emplace_back([&, w]() {
+            std::shared_ptr<LocalBucket> active;
+            uint32_t iter = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                ++iter;
+                const int k = static_cast<int>((iter * 7 + w * 31) % kKeySpace);
+                const std::string key = "hot-key-" + std::to_string(k);
+                const uint32_t sz = expected_size(k);
+                const uint64_t now_s =
+                    logical_sec.fetch_add(1, std::memory_order_relaxed);
+
+                ReservePendingResult res = index.ReservePending(
+                    key, sz, kAlign, now_s, kPendingTtlMs, active);
+                if (res.status == ReserveStatus::kNeedBucket) {
+                    if (active != nullptr) {
+                        const uint32_t old_id = active->BucketId();
+                        if (table.Seal(old_id, now_s, LocalBucket::Clock::now(),
+                                       false)) {
+                            std::lock_guard<std::mutex> lk(sealed_mu);
+                            sealed_ids.push_back(old_id);
+                        }
+                    }
+                    const uint32_t new_id =
+                        next_bucket_id.fetch_add(1, std::memory_order_relaxed);
+                    active = table.RegisterActive(new_id, kSmallCap, now_s);
+                    if (active == nullptr) {
+                        continue;
+                    }
+                    res = index.ReservePending(key, sz, kAlign, now_s,
+                                               kPendingTtlMs, active);
+                }
+                if (res.status != ReserveStatus::kOk) {
+                    continue;
+                }
+
+                // Inject a bogus stale offset completion to exercise fencing.
+                const ErrorCode stale_rc = index.CompletePending(
+                    MakeEndItem(key, res.bucket_id, res.offset + kAlign, 99u));
+                if (stale_rc == ErrorCode::OK) {
+                    data_corrupted.store(true, std::memory_order_relaxed);
+                }
+
+                if ((iter & 3u) == 0u) {
+                    (void)index.CompletePending(
+                        MakeRevokeItem(key, res.bucket_id, res.offset));
+                } else {
+                    const uint32_t crc = expected_crc(k, res.bucket_id);
+                    const ErrorCode rc = index.CompletePending(
+                        MakeEndItem(key, res.bucket_id, res.offset, crc));
+                    if (rc == ErrorCode::OK) {
+                        commits_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (active != nullptr) {
+                const uint32_t old_id = active->BucketId();
+                if (table.Seal(old_id, logical_sec.load(),
+                               LocalBucket::Clock::now(), false)) {
+                    std::lock_guard<std::mutex> lk(sealed_mu);
+                    sealed_ids.push_back(old_id);
+                }
+            }
+        });
+    }
+
+    // Readers continuously Lookup and Exists while buckets retire and unmap.
+    std::vector<std::thread> readers;
+    for (int r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&, r]() {
+            uint32_t iter = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                ++iter;
+                const int k = static_cast<int>((iter + r * 19) % kKeySpace);
+                const std::string key = "hot-key-" + std::to_string(k);
+                const uint64_t now_s =
+                    logical_sec.load(std::memory_order_relaxed);
+                if (const auto snap = index.Lookup(key, now_s); snap) {
+                    if (!IsValidBucketId(snap->bucket_id) ||
+                        snap->offset % kAlign != 0 ||
+                        snap->object_size != expected_size(k) ||
+                        !snap->checksum.has_value() ||
+                        *snap->checksum != expected_crc(k, snap->bucket_id)) {
+                        data_corrupted.store(true, std::memory_order_relaxed);
+                    }
+                    reads_hit.fetch_add(1, std::memory_order_relaxed);
+                }
+                (void)index.Exists(key);
+            }
+        });
+    }
+
+    // Background reclaimer retires sealed buckets, cleans ObjectIndex, and
+    // immediately unmaps slabs while readers/writers hammer the same keys.
+    std::thread reclaimer([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::vector<uint32_t> batch;
+            {
+                std::lock_guard<std::mutex> lk(sealed_mu);
+                batch.swap(sealed_ids);
+            }
+            if (batch.empty()) {
+                std::this_thread::yield();
+                continue;
+            }
+            for (uint32_t id : batch) {
+                auto bucket = table.Find(id);
+                if (!bucket) {
+                    continue;
+                }
+                RetireRequest req;
+                req.check_submission_protection = false;
+                if (bucket->TryRetire(req) == RetireResult::kRetired) {
+                    const auto stats = index.CleanupRetiredBucket(*bucket);
+                    if (!stats.valid_state) {
+                        data_corrupted.store(true, std::memory_order_relaxed);
+                    }
+                    bucket->Arena().ReleaseAll();
+                    bucket->MarkArenaCleaned();
+                    bucket->MarkDiskUnlinked();
+                    table.Remove(id);
+                    buckets_reclaimed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    });
+
+    std::this_thread::sleep_for(150ms);
+    stop.store(true, std::memory_order_release);
+
+    for (auto& t : writers) {
+        t.join();
+    }
+    for (auto& t : readers) {
+        t.join();
+    }
+    reclaimer.join();
+
+    // Drain any remaining buckets and verify zero leaked entries or slabs.
+    for (const auto& snap : table.SnapshotAll()) {
+        auto bucket = table.Find(snap.bucket_id);
+        ASSERT_NE(bucket, nullptr);
+        RetireRequest req;
+        req.allow_active = true;
+        req.check_submission_protection = false;
+        const auto rc = bucket->TryRetire(req);
+        ASSERT_TRUE(rc == RetireResult::kRetired ||
+                    rc == RetireResult::kAlreadyRetiring);
+        const auto stats = index.CleanupRetiredBucket(*bucket);
+        ASSERT_TRUE(stats.valid_state);
+        bucket->Arena().ReleaseAll();
+        table.Remove(snap.bucket_id);
+    }
+
+    EXPECT_FALSE(data_corrupted.load());
+    EXPECT_GT(commits_ok.load(), 0u);
+    EXPECT_GT(reads_hit.load(), 0u);
+    EXPECT_GT(buckets_reclaimed.load(), 0u);
+    EXPECT_EQ(index.EntryCount(), 0u);
+    EXPECT_EQ(table.Size(), 0u);
+    EXPECT_EQ(pool.ActiveSlabBytes(), 0u);
+}
+
+}  // namespace
+}  // namespace mooncake::moonindex
