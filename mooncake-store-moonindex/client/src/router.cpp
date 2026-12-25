@@ -8,25 +8,6 @@
 
 namespace mooncake::moonindex {
 
-// The canonical UUID is a big-endian pair, unlike Store client ID text.
-UUID StoreEpoch(const ServerEpoch& bytes) {
-    UUID epoch{};
-    for (size_t i = 0; i < 8; ++i) {
-        epoch.first = (epoch.first << 8) | bytes[i];
-        epoch.second = (epoch.second << 8) | bytes[i + 8];
-    }
-    return epoch;
-}
-
-ServerEpoch ServerEpochBytes(const UUID& epoch) {
-    ServerEpoch bytes{};
-    for (size_t i = 0; i < 8; ++i) {
-        bytes[7 - i] = static_cast<uint8_t>(epoch.first >> (8 * i));
-        bytes[15 - i] = static_cast<uint8_t>(epoch.second >> (8 * i));
-    }
-    return bytes;
-}
-
 ServerRouter::ServerRouter(Factory factory) : factory_(std::move(factory)) {
     if (!factory_) throw std::invalid_argument("Missing channel factory");
 }

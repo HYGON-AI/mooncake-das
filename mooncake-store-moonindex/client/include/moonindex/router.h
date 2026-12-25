@@ -12,6 +12,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "moonindex/discovery.h"
+#include "moonindex/dfs_generation.h"
 #include "moonindex/rpc_service.h"
 #include "moonindex/rpc_types.h"
 #include "rpc_client_io_context.h"
@@ -30,40 +31,46 @@ enum class RpcFailure {
 
 using Deadline = std::chrono::steady_clock::time_point;
 
-UUID StoreEpoch(const ServerEpoch& bytes);
-ServerEpoch ServerEpochBytes(const UUID& epoch);
-
 template <class T>
 using Reply = tl::expected<T, RpcFailure>;
 
 template <class T>
 using BatchReply = Reply<Batch<T>>;
 
+// A shared router can serve different clients. Never cache the caller's
+// identity or bucket layout on a pooled connection.
+struct ChannelContext {
+    UUID client_id;
+    DfsLayout layout;
+};
+
 class Channel {
    public:
     virtual ~Channel() = default;
     virtual bool Probe() = 0;
-    virtual BatchReply<Replicas> BatchPutStart(Deadline, const UUID&,
+    virtual BatchReply<Replicas> BatchPutStart(Deadline, const ChannelContext&,
                                                const Keys&,
                                                const std::vector<uint64_t>&,
                                                const ReplicateConfig&,
                                                const std::string& tenant) = 0;
     virtual BatchReply<QueryResponse> BatchGetReplicaList(
-        Deadline deadline, const Keys& keys, const std::string& tenant,
-        ReadSourcePolicy policy) = 0;
-    virtual BatchReply<bool> BatchExistKey(Deadline, const Keys&,
+        Deadline deadline, const ChannelContext&, const Keys& keys,
+        const std::string& tenant, ReadSourcePolicy policy) = 0;
+    virtual BatchReply<bool> BatchExistKey(Deadline, const ChannelContext&,
+                                           const Keys&,
                                            const std::string& tenant,
                                            ReadSourcePolicy) = 0;
 
     virtual BatchReply<void> BatchPutEndV2(
-        Deadline, const UUID& client, const std::vector<ObjectMetaV2>& items,
-        ReplicaType, const std::string& tenant, const UUID& epoch) = 0;
+        Deadline, const ChannelContext& client,
+        const std::vector<ObjectMetaV2>& items, ReplicaType,
+        const std::string& tenant, const UUID& epoch) = 0;
     virtual BatchReply<void> BatchPutRevokeV2(
-        Deadline, const UUID& client,
+        Deadline, const ChannelContext& client,
         const std::vector<RevokeObjectMetaV2>& items, ReplicaType,
         const std::string& tenant, const UUID& epoch) = 0;
     virtual BatchReply<Verify> BatchInvalidateDfsBucketsV2(
-        Deadline, const UUID& client, const Reports& reports,
+        Deadline, const ChannelContext& client, const Reports& reports,
         const std::string& tenant, const UUID& epoch) = 0;
 };
 

@@ -16,6 +16,7 @@ class QueryResult;
 class DistributedStorageBackend;
 struct DfsReadRequest;
 struct DfsWriteRequest;
+struct EffectiveDfsConfig;
 
 // Each client binds its own initialized POSIX backend at construction.
 struct MoonIndexOptions {
@@ -93,7 +94,7 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
             std::optional<moonindex::PutAction> action;
             std::optional<uint64_t> checksum;
         };
-        UUID client_id_;
+        moonindex::ChannelContext context_;
         uint32_t timeout_ms_;
         std::vector<Item> items_;
         std::vector<Outcome> outcomes_;
@@ -115,7 +116,8 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     Results<void> BatchPut(
         ReplicateConfig config, size_t count, bool ready,
         const std::function<Results<void>(const ReplicateConfig&)>& put);
-    bool AttachStorage(DistributedStorageBackend& backend);
+    bool AttachStorage(DistributedStorageBackend& backend,
+                       EffectiveDfsConfig* effective = nullptr);
     static bool SameBucketCreator(const DistributedFSDescriptor& left,
                                   const DistributedFSDescriptor& right);
     static bool OnlyDfs(const std::vector<QueryResult>& queries);
@@ -127,7 +129,7 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
 
     void ReportMissing(const std::vector<DfsReadRequest>& requests,
                        const Results<void>& results, ThreadPool& pool);
-    uint64_t alignment() const { return alignment_; }
+    uint64_t alignment() const { return context_.layout.alignment; }
 
    private:
     friend class MoonIndexMetadataClient;
@@ -135,9 +137,7 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     void Revoke(Keys keys, std::vector<DistributedFSDescriptor> locations,
                 ThreadPool& pool);
     std::shared_ptr<moonindex::ServerRouter> router_;
-    UUID client_id_;
-    uint64_t capacity_;
-    uint64_t alignment_;
+    moonindex::ChannelContext context_;
     uint32_t timeout_ms_;
     std::atomic<bool> reporting_{false};
 };

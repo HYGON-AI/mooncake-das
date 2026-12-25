@@ -52,12 +52,14 @@ flowchart LR
 MoonIndex 沿用 `DistributedFSDescriptor` 的字段语义，在 `mooncake::moonindex` 中独立定义 RPC 结构。`BatchPutStart` 分配结果与 `BatchGetReplicaList` 命中结果均按统一规则填充：
 **`file_path` 仅填本进程 `server_epoch` 的 36 字符规范 UUID v4 文本，`shard_idx` 仅填本地 `bucket_id`**，响应不携带挂载根目录或文件名。
 
-| 内部字段 | 副本描述符字段 | 示例 |
+| 原生字段 | RpcChannel 转成的 Store 描述符字段 | 示例 |
 | --- | --- | --- |
 | `local_epoch`（进程级常量） | `file_path` | `"550e8400-e29b-41d4-a716-446655440000"` |
 | `bucket_id` | `shard_idx` | `1` → `1` |
 | `offset` | `offset` | `1048576` |
 | `object_size` | `object_size` | `4096` |
+| 进程级 `local_epoch` | `master_epoch` | 同一 UUID 的大端整数对 |
+| 桶号和对齐块号 | `allocation_generation` | 4 KiB 对齐时为 `4294967552` |
 
 Client 与 Server 均按本地配置的 DFS 根目录和如下**两级目录模板**拼接物理路径（Server 预建、Client 直读写、缺失桶 `stat` 复核及 GC 删盘/对账使用同一规则）：
 
@@ -70,7 +72,40 @@ shard_idx = 1
 
 - **目录隔离收益**：单个 `epoch_{server_epoch}/` 子目录下仅含本进程创建的桶文件（稳态约 1.53 万个），避免 30 万级文件平铺在单一根目录，且使 GC Leader 每 30 秒扫描顶层目录即可毫秒级识别并整批清理崩溃节点的离线目录。
 - **排他创建与防串桶**：Server 启动先在 etcd 占住 `epochs/{uuid}` 后创建 `{root}/epoch_{local_epoch}/` 目录，再以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 排他创建桶文件。遇 `EEXIST` 同名冲突必须保留原文件并触发致命退出。Client 的 FD 缓存、I/O 区间合并与缺失上报均须同时核对 `file_path` 与 `shard_idx`，禁止仅凭 `shard_idx` 合并访问。
-- **代码衔接**：现有 [src/bucket_file.cpp](../../../src/bucket_file.cpp) 与 [client/src/bucket_files.cpp](../../../client/src/bucket_files.cpp) 仍拼接单层文件名，落地单副本时同步切换为 `epoch_{server_epoch}/bucket_{bucket_id:06d}.data`。
+- [服务端](../../../src/bucket_path.cpp)和[客户端](../../../client/src/bucket_files.cpp)
+  共用分层路径。仅当代际目录也缺失时，客户端才尝试同代同号的旧平铺路径。
+
+### 2.3 由位置计算 V2 分配代号
+
+一个进程内，每个有效位置只分配一次。桶号单调递增且不回绕，桶内只追加，
+撤销、超时覆盖、退役和清表都不能把旧位置重新交给新占位。
+同代内 alignment 固定。由此可以在现有字段上计算一一对应的 64 位代号。
+
+```cpp
+const uint64_t block = offset / alignment;
+const uint64_t generation = (uint64_t{bucket_id} << 32) | block;
+```
+
+[公共实现](../../../include/moonindex/dfs_generation.h) 在编码前检查以下约束。
+
+- 高 32 位为桶号，取值 1～INT32_MAX。低 32 位为从 0 开始的块号。
+  offset 必须对齐且小于桶容量。即使 offset 为 0，代号也非零。
+- 单桶最多包含 2³² 个对齐块。4 KiB 对齐时容量上限为 16 TiB。
+  上限对应的最后一个块号为 UINT32_MAX。超限配置在启动时拒绝，禁止截断。
+- 代号只在进程代际内唯一。同址重启后相同位置可以产生相同代号，
+  因此必须先校验原进程 dfs_epoch，再核对完整 key 和当前占位。
+
+例如，同一 key 的旧位置为桶 7、偏移 0，代号为 30064771072。
+满 30 秒后若换到桶 7、偏移 4096，代号为 30064771073。
+若换到桶 8、偏移 0，代号为 34359738368。上述示例均按 4096 B 对齐。
+两个新位置都必须拒绝旧代号的 End 和 Revoke。
+
+Start 和 Get 返回实际位置。RpcChannel 在客户端计算代号并填入 Store 描述符。
+两个 V2 终态方法独立发送。客户端还原桶号和字节偏移，服务端在 key 条带锁内
+调用 item.CheckPending 直接核对当前槽位，校验和修改共用一次加锁。
+代号不进入 MoonIndex 网络报文。32 B 紧凑头保持原样，
+正向目录、反向记录和已提交对象都不增加代号字段，也不维护额外映射或计数器。
+若未来允许同代位置复用，需先重新设计分配身份。
 
 ## 3. 紧凑记录布局与操作语义
 
@@ -99,8 +134,8 @@ shard_idx = 1
 | 操作 | `ObjectIndex`（正向目录） | `BucketArena`（桶内记录） | `local_buckets`（本机桶表） |
 | --- | --- | --- | --- |
 | `BatchPutStart` | 条带锁内判重：缺失、满 30 秒 `PENDING` 或旧桶已 `RETIRING` 时，将指针指向新槽位 | 在当前 Lane `ACTIVE` 桶追加一条 `PENDING` 记录（含 `put_start_time_s`） | 推进该 Lane `ACTIVE` 桶 64 位 `append_tail` |
-| `BatchPutEnd (END)` | 条带锁内核对槽位仍为 `PENDING` 且匹配 `(bucket_id, offset)` | 原地翻转为 `COMMITTED`，写入可选 `crc32c` 与 `has_checksum` | 确认桶非 `RETIRING`；累加该桶 `valid_bytes += object_size` |
-| `BatchPutEnd (REVOKE)` | 条带锁内核对匹配 `PENDING` 后摘除正向映射 | 原槽位留在 Arena 中随整桶清表释放（物理偏移不回退） | 确认桶非 `RETIRING` |
+| `BatchPutEndV2` | 锁内核对完整 key、PENDING、桶号和偏移 | 原地翻转为 `COMMITTED`，写入可选 `crc32c` 与 `has_checksum` | 确认桶非 `RETIRING`；累加该桶 `valid_bytes += object_size` |
+| `BatchPutRevokeV2` | 同样核对位置与 PENDING 后摘除正向映射 | 原槽位留在 Arena 中随整桶清表释放（物理偏移不回退） | 确认桶非 `RETIRING` |
 | `BatchGetReplicaList` | 条带锁内匹配完整 key 与 `COMMITTED` | 锁内读取槽位并拷出位置、长度与可选校验值 | 核验桶为 `ACTIVE`/`SEALED`；原子刷新 `last_hit_sec = max(last_hit_sec, now_s)` |
 | `BatchExistKey` | 条带锁内匹配完整 key 与 `COMMITTED` | 仅判存在，不拷位置 | 核验桶为 `ACTIVE`/`SEALED`；**不更新热度** |
 | 后台清表（路径 A） | 逐条拿 key 条带锁，**仅当正向指针仍指向当前旧槽位指针**时摘除 | 顺序遍历全部 Slab，遍历结束整块归还内存池 | 清表前已置不可逆 `RETIRING`，清表期间不持桶锁 |
@@ -186,6 +221,7 @@ effective_mem = max(
 
 | 验证场景 | 验收要点 |
 | --- | --- |
+| 同代旧终态隔离 | 分别换偏移和换桶，旧 End、Revoke 返回 -700，新占位保持不变 |
 | 32 B 紧凑头与边界值 | 静态断言 `sizeof(RecordHeader) == 32`；验证 `crc32c == 0` 且 `has_checksum == true` 正常校验；验证单对象 `4 GiB − 1` 及超 `key_len` 拦截 |
 | 分层路径与同号跨代隔离 | 验证两进程同为 `bucket_id = 1` 时分别位于不同 `epoch_{uuid}/` 子目录，Client FD 缓存与缺失上报互不串桶 |
 | 并发退役、读取与同名重写 | 高并发压测 `Get` + `BatchPutStart` + `BatchPutEnd` + `RETIRING` 交错，验证无死锁、无 UAF（ASAN/TSAN）、旧桶清表零误删新桶同名 key |

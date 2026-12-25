@@ -25,6 +25,13 @@ target_compile_definitions(mooncake_store PUBLIC MOONCAKE_WITH_MOONINDEX)
 target_link_libraries(mooncake_store PUBLIC moonindex_types)
 
 if(BUILD_UNIT_TESTS)
+  add_executable(moonindex_rpc_interop_test tests/rpc_interop_test.cpp)
+  target_link_libraries(moonindex_rpc_interop_test
+                        PRIVATE mooncake_store moonindex_rpc gtest_main)
+  add_test(NAME moonindex_rpc_interop_test COMMAND moonindex_rpc_interop_test)
+  set_tests_properties(moonindex_rpc_interop_test
+                       PROPERTIES ENVIRONMENT "MC_RPC_PROTOCOL=tcp" TIMEOUT 45)
+
   add_executable(moonindex_rpc_channel_test tests/rpc_channel_test.cpp)
   target_link_libraries(moonindex_rpc_channel_test PRIVATE mooncake_store
                                                            gtest_main)
@@ -48,11 +55,17 @@ if(BUILD_UNIT_TESTS)
   add_test(NAME moonindex_client_test COMMAND moonindex_client_test)
 
   add_executable(moonindex_io_test tests/io_test.cpp)
-  target_link_libraries(moonindex_io_test PRIVATE mooncake_store)
+  target_link_libraries(moonindex_io_test PRIVATE mooncake_store
+                                                  moonindex_bucket_pool)
   add_test(NAME moonindex_io_test
            COMMAND ${CMAKE_COMMAND} -E env --unset=MOONCAKE_STORE_CHECKSUM
                    $<TARGET_FILE:moonindex_io_test> off)
   add_test(NAME moonindex_metadata_routing COMMAND moonindex_io_test routing)
+  add_test(NAME moonindex_legacy_layout COMMAND moonindex_io_test legacy)
+  add_test(NAME moonindex_unified_buffer COMMAND moonindex_io_test prefetch)
+  set_tests_properties(
+    moonindex_legacy_layout moonindex_unified_buffer
+    PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0" TIMEOUT 45)
   set_tests_properties(moonindex_metadata_routing
                        PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
   foreach(value IN ITEMS 0 1)

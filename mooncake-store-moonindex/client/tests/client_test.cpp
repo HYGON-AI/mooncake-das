@@ -44,17 +44,17 @@ class Fake final : public mi::Channel {
         return healthy;
     }
     mi::BatchReply<mi::Replicas> BatchPutStart(
-        mi::Deadline deadline, const mooncake::UUID& id, const mi::Keys& keys,
-        const std::vector<uint64_t>& totals, const mooncake::ReplicateConfig&,
-        const std::string& tenant) override {
+        mi::Deadline deadline, const mi::ChannelContext& id,
+        const mi::Keys& keys, const std::vector<uint64_t>& totals,
+        const mooncake::ReplicateConfig&, const std::string& tenant) override {
         if (keys.size() != 4 || totals.at(0) != 9 || keys[0] != keys[1] ||
-            id != mooncake::UUID{11, 22} || tenant != "default" ||
+            id.client_id != mooncake::UUID{11, 22} || tenant != "default" ||
             deadline <= std::chrono::steady_clock::now()) {
             return tl::unexpected(mi::RpcFailure::InvalidResponse);
         }
         return start;
     }
-    mi::BatchReply<void> BatchPutEndV2(mi::Deadline, const UUID&,
+    mi::BatchReply<void> BatchPutEndV2(mi::Deadline, const mi::ChannelContext&,
                                        const std::vector<ObjectMetaV2>& metas,
                                        ReplicaType, const std::string&,
                                        const UUID&) override {
@@ -64,7 +64,7 @@ class Fake final : public mi::Channel {
         return mi::Batch<void>(metas.size());
     }
     mi::BatchReply<void> BatchPutRevokeV2(
-        mi::Deadline, const UUID& client,
+        mi::Deadline, const mi::ChannelContext& client,
         const std::vector<RevokeObjectMetaV2>& metas, ReplicaType,
         const std::string&, const UUID&) override {
         ++completions;
@@ -73,12 +73,12 @@ class Fake final : public mi::Channel {
         return mi::Batch<void>(metas.size());
     }
     mi::BatchReply<mi::QueryResponse> BatchGetReplicaList(
-        mi::Deadline, const mi::Keys&, const std::string&,
-        mooncake::ReadSourcePolicy) override {
+        mi::Deadline, const mi::ChannelContext&, const mi::Keys&,
+        const std::string&, mooncake::ReadSourcePolicy) override {
         return read;
     }
-    mi::BatchReply<bool> BatchExistKey(mi::Deadline, const mi::Keys&,
-                                       const std::string&,
+    mi::BatchReply<bool> BatchExistKey(mi::Deadline, const mi::ChannelContext&,
+                                       const mi::Keys&, const std::string&,
                                        mooncake::ReadSourcePolicy) override {
         ++exists_calls;
         if (on_exist) on_exist();
@@ -86,7 +86,7 @@ class Fake final : public mi::Channel {
         return exist;
     }
     mi::BatchReply<mi::Verify> BatchInvalidateDfsBucketsV2(
-        mi::Deadline, const UUID&, const mi::Reports& reports,
+        mi::Deadline, const mi::ChannelContext&, const mi::Reports& reports,
         const std::string&, const UUID&) override {
         invalidations = reports;
         return mi::Batch<mi::Verify>(reports.size(),

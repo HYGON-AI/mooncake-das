@@ -31,14 +31,14 @@ ErrorCode ToStore(mi::RpcFailure error) {
 }
 
 bool ValidLocation(const mi::Replicas& replicas, ReplicaStatus status,
-                   uint64_t alignment, uint64_t capacity, UUID& owner) {
+                   mi::DfsLayout geometry, UUID& owner) {
     if (replicas.size() != 1 || !replicas[0].is_dfs_replica() ||
         replicas[0].status != status) {
         return false;
     }
     const auto& desc = replicas[0].get_dfs_descriptor();
-    auto layout =
-        RebuildBucketEntryLayout(desc.offset, desc.object_size, alignment);
+    auto layout = RebuildBucketEntryLayout(desc.offset, desc.object_size,
+                                           geometry.alignment);
     const auto epoch = mi::ParseServerEpoch(desc.file_path);
     if (!epoch || mi::StoreEpoch(*epoch) != desc.MasterEpoch() ||
         !desc.AllocationGeneration() ||
@@ -47,7 +47,7 @@ bool ValidLocation(const mi::Replicas& replicas, ReplicaStatus status,
     }
     owner = desc.MasterEpoch();
     return layout && layout->aligned_size == desc.aligned_size &&
-           layout->end() <= capacity && desc.shard_idx > 0;
+           layout->end() <= geometry.bucket_capacity && desc.shard_idx > 0;
 }
 
 mi::Deadline DeadlineAfter(uint32_t timeout_ms) {
@@ -59,19 +59,21 @@ mi::Deadline DeadlineAfter(uint32_t timeout_ms) {
 // an owner can retire while we wait for the other reply.
 template <auto Method, class Meta>
 mi::BatchReply<void> SendCompletionOnce(mi::ServerRouter& router,
-                                        const UUID& id, uint32_t timeout_ms,
+                                        const mi::ChannelContext& caller,
+                                        uint32_t timeout_ms,
                                         const std::vector<Meta>& items,
                                         const UUID& owner) {
     const auto deadline = DeadlineAfter(timeout_ms);
     auto target = router.FindOwner(owner);
-    return router.CallBatch<Method>(target, items.size(), deadline, id, items,
-                                    ReplicaType::DFS, "default", owner);
+    return router.CallBatch<Method>(target, items.size(), deadline, caller,
+                                    items, ReplicaType::DFS, "default", owner);
 }
 
 // The direct API accepts one owner, with no classic fallback. Staged writes
 // already validated the metadata against the allocation in PutCompletion.
 template <auto Method, class Meta>
-mi::Batch<void> CompleteDirect(mi::ServerRouter& router, const UUID& id,
+mi::Batch<void> CompleteDirect(mi::ServerRouter& router,
+                               const mi::ChannelContext& caller,
                                uint32_t timeout_ms,
                                const std::vector<Meta>& items,
                                ReplicaType replica_type, const UUID& epoch) {
@@ -88,7 +90,7 @@ mi::Batch<void> CompleteDirect(mi::ServerRouter& router, const UUID& id,
     }
     if (valid.empty()) return results;
     auto reply =
-        SendCompletionOnce<Method>(router, id, timeout_ms, valid, epoch);
+        SendCompletionOnce<Method>(router, caller, timeout_ms, valid, epoch);
     for (size_t i = 0; i < indices.size(); ++i) {
         if (reply) {
             results[indices[i]] = (*reply)[i];
@@ -105,13 +107,10 @@ MoonIndexClient::MoonIndexClient(std::shared_ptr<mi::ServerRouter> router,
                                  UUID client_id, uint64_t capacity,
                                  uint64_t alignment, uint32_t timeout_ms)
     : router_(std::move(router)),
-      client_id_(std::move(client_id)),
-      capacity_(capacity),
-      alignment_(alignment),
+      context_{client_id, {capacity, alignment}},
       timeout_ms_(timeout_ms) {
-    if (!router_ || client_id_ == UUID{} || !timeout_ms_ ||
-        !IsValidBucketAlignment(alignment_) || !capacity_ ||
-        capacity_ > INT64_MAX || capacity_ % alignment_) {
+    if (!router_ || client_id == UUID{} || !timeout_ms_ ||
+        !mi::IsEncodableLayout(context_.layout)) {
         throw std::invalid_argument("Invalid MoonIndex client options");
     }
 }
@@ -134,14 +133,14 @@ MoonIndexClient::BatchPutStart(
     }
     const auto target = router_->SelectTarget();
     auto reply = router_->CallBatch<&mi::Channel::BatchPutStart>(
-        target, n, deadline, client_id_, keys, totals, config, "default");
+        target, n, deadline, context_, keys, totals, config, "default");
     UUID owner{};
     if (!reply) return Errors<Replicas>(n, ToStore(reply.error()));
     for (size_t i = 0; i < n; ++i) {
         const auto& item = (*reply)[i];
         if (!item) continue;
-        if (!ValidLocation(*item, ReplicaStatus::PROCESSING, alignment_,
-                           capacity_, owner) ||
+        if (!ValidLocation(*item, ReplicaStatus::PROCESSING, context_.layout,
+                           owner) ||
             item->front().get_dfs_descriptor().object_size != totals[i]) {
             return Errors<Replicas>(n, ErrorCode::RPC_FAIL);
         }
@@ -166,14 +165,14 @@ MoonIndexClient::BatchGetReplicaList(const Keys& keys,
     const auto deadline = DeadlineAfter(timeout_ms_);
     const auto target = router_->SelectTarget();
     auto reply = router_->CallBatch<&mi::Channel::BatchGetReplicaList>(
-        target, n, deadline, keys, "default", policy);
+        target, n, deadline, context_, keys, "default", policy);
     UUID owner{};
     if (!reply) return Errors<Response>(n, ToStore(reply.error()));
     for (const auto& item : *reply) {
         if (!item) continue;
         if (!item->lease_ttl_ms || item->lease_ttl_ms > UINT32_MAX ||
-            !ValidLocation(item->replicas, ReplicaStatus::COMPLETE, alignment_,
-                           capacity_, owner)) {
+            !ValidLocation(item->replicas, ReplicaStatus::COMPLETE,
+                           context_.layout, owner)) {
             return Errors<Response>(n, ErrorCode::RPC_FAIL);
         }
     }
@@ -192,7 +191,8 @@ MoonIndexClient::Results<bool> MoonIndexClient::BatchExistKey(
     if (!n) return {};
     const auto deadline = DeadlineAfter(timeout_ms_);
     auto reply = router_->CallBatch<&mi::Channel::BatchExistKey>(
-        router_->SelectTarget(), n, deadline, keys, "default", policy);
+        router_->SelectTarget(), n, deadline, context_, keys, "default",
+        policy);
     if (!reply) return Errors<bool>(n, ToStore(reply.error()));
     return std::move(*reply);
 }
@@ -201,21 +201,21 @@ MoonIndexClient::Results<void> MoonIndexClient::BatchPutEndV2(
     const std::vector<ObjectMetaV2>& items, ReplicaType type,
     const UUID& dfs_epoch) {
     return CompleteDirect<&mi::Channel::BatchPutEndV2>(
-        *router_, client_id_, timeout_ms_, items, type, dfs_epoch);
+        *router_, context_, timeout_ms_, items, type, dfs_epoch);
 }
 
 MoonIndexClient::Results<void> MoonIndexClient::BatchPutRevokeV2(
     const std::vector<RevokeObjectMetaV2>& items, ReplicaType type,
     const UUID& dfs_epoch) {
     return CompleteDirect<&mi::Channel::BatchPutRevokeV2>(
-        *router_, client_id_, timeout_ms_, items, type, dfs_epoch);
+        *router_, context_, timeout_ms_, items, type, dfs_epoch);
 }
 
 MoonIndexClient::PutCompletion::PutCompletion(
     const MoonIndexClient& client, const Keys& keys,
     const std::vector<DistributedFSDescriptor>& locations)
     : router_(client.router_),
-      client_id_(client.client_id_),
+      context_(client.context_),
       timeout_ms_(client.timeout_ms_),
       outcomes_(keys.size()) {
     if (keys.size() != locations.size()) {
@@ -311,7 +311,7 @@ ErrorCode MoonIndexClient::PutCompletion::SendGroups() {
         auto send = [&]<auto Method>(const auto& metas,
                                      const std::vector<size_t>& indices) {
             if (metas.empty()) return;
-            auto reply = SendCompletionOnce<Method>(*router_, client_id_,
+            auto reply = SendCompletionOnce<Method>(*router_, context_,
                                                     timeout_ms_, metas, epoch);
             if (!reply) {
                 const auto reason = reply.error();
@@ -382,7 +382,7 @@ MoonIndexClient::BatchInvalidateDfsBucketsV2(const mi::Reports& reports,
     if (unique.empty()) return results;
     auto target = router_->FindOwner(dfs_epoch, true);
     auto reply = router_->CallBatch<&mi::Channel::BatchInvalidateDfsBucketsV2>(
-        target, unique.size(), DeadlineAfter(timeout_ms_), client_id_, unique,
+        target, unique.size(), DeadlineAfter(timeout_ms_), context_, unique,
         "default", dfs_epoch);
     for (size_t i = 0; i < reports.size(); ++i) {
         auto it = positions.find(reports[i].bucket_id);
