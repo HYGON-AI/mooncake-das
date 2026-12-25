@@ -174,7 +174,7 @@ stateDiagram-v2
 
 ### 4.2 条带锁内值拷贝与单向无死锁协议
 
-`ObjectIndex` 按完整 key 哈希分为固定数量分片（如 4,096～65,536 分片），每分片配独立条带锁；`local_buckets` 中每个桶维护独立桶准入控制（轻量桶读写锁或原子 `state` + `in_flight` 计数）。所有并发交互遵守两条铁律：
+`ObjectIndex` 按完整 key 哈希分片，分片数支持通过启动参数配置调整（如 `object_index_shards`，默认 16,384，须为 2 的幂且满足 `1 <= object_index_shards <= 131,072`；进程启动初始化后运行期保持固定，不做动态扩缩分片），每分片配独立条带锁；`local_buckets` 中每个桶维护独立桶准入控制（轻量桶读写锁或原子 `state` + `in_flight` 计数）。所有并发交互遵守两条铁律：
 
 1. **条带锁内值拷贝，`BucketArena` 指针绝不逃逸。**
    - `Get`、`Exist`、`BatchPutStart` 与 `BatchPutEnd` 都在持有对应 `key 条带锁` 期间读取或修改 `BucketArena` 槽位，并将所需位置元数据（`bucket_id`、`offset`、`object_size`、`crc32c`、`has_checksum`，约 28 B）按值拷贝到栈/响应缓冲后即刻解锁，**绝不将 `BucketArena` 原始指针带出条带锁**。

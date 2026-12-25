@@ -1,0 +1,456 @@
+#include "moonindex/object_index.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <utility>
+
+#include "moonindex/bucket_entry_layout.h"
+
+namespace mooncake::moonindex {
+
+BucketRecordHeader* ObjectIndex::FlatSlotTable::Find(
+    uint32_t hash_tag, std::string_view key) const {
+    if (capacity_ == 0) {
+        return nullptr;
+    }
+    const size_t mask = capacity_ - 1;
+    const uint8_t tag = MakeTag(hash_tag);
+    size_t pos = static_cast<size_t>(hash_tag) & mask;
+    while (tags_[pos] != 0) {
+        if (tags_[pos] == tag) {
+            BucketRecordHeader* record = slots_[pos];
+            if (record->hash_tag == hash_tag && record->KeyView() == key) {
+                return record;
+            }
+        }
+        pos = (pos + 1) & mask;
+    }
+    return nullptr;
+}
+
+bool ObjectIndex::FlatSlotTable::Rehash(size_t new_capacity,
+                                        int64_t* delta_bytes_out) {
+    std::unique_ptr<BucketRecordHeader*[]> new_slots(
+        new (std::nothrow) BucketRecordHeader*[new_capacity]());
+    std::unique_ptr<uint8_t[]> new_tags(new (std::nothrow)
+                                            uint8_t[new_capacity]());
+    if (!new_slots || !new_tags) {
+        return false;
+    }
+
+    const int64_t old_bytes = static_cast<int64_t>(AllocatedBytes());
+    const size_t new_mask = new_capacity - 1;
+    for (size_t i = 0; i < capacity_; ++i) {
+        if (tags_[i] == 0) {
+            continue;
+        }
+        BucketRecordHeader* record = slots_[i];
+        size_t pos = static_cast<size_t>(record->hash_tag) & new_mask;
+        while (new_tags[pos] != 0) {
+            pos = (pos + 1) & new_mask;
+        }
+        new_slots[pos] = record;
+        new_tags[pos] = tags_[i];
+    }
+
+    slots_ = std::move(new_slots);
+    tags_ = std::move(new_tags);
+    capacity_ = new_capacity;
+    if (delta_bytes_out != nullptr) {
+        *delta_bytes_out += static_cast<int64_t>(AllocatedBytes()) - old_bytes;
+    }
+    return true;
+}
+
+void ObjectIndex::FlatSlotTable::MaybeShrink(int64_t* delta_bytes_out) {
+    if (capacity_ <= kMinCapacity || size_ * 8 >= capacity_) {
+        return;
+    }
+    const size_t desired =
+        std::max(kMinCapacity, std::bit_ceil(std::max<size_t>(1, size_ * 2)));
+    if (desired < capacity_) {
+        (void)Rehash(desired, delta_bytes_out);
+    }
+}
+
+bool ObjectIndex::FlatSlotTable::EnsureInsertCapacity(
+    int64_t* delta_bytes_out) {
+    if (capacity_ == 0) {
+        return Rehash(kMinCapacity, delta_bytes_out);
+    }
+    if ((size_ + 1) * 4 <= capacity_ * 3) {
+        return true;
+    }
+    if (capacity_ >= kMaxCapacity) {
+        return false;
+    }
+    return Rehash(capacity_ * 2, delta_bytes_out);
+}
+
+bool ObjectIndex::FlatSlotTable::UpsertNoThrow(uint32_t hash_tag,
+                                               std::string_view key,
+                                               BucketRecordHeader* record) {
+    const size_t mask = capacity_ - 1;
+    const uint8_t tag = MakeTag(hash_tag);
+    size_t pos = static_cast<size_t>(hash_tag) & mask;
+    while (tags_[pos] != 0) {
+        if (tags_[pos] == tag) {
+            BucketRecordHeader* cur = slots_[pos];
+            if (cur->hash_tag == hash_tag && cur->KeyView() == key) {
+                slots_[pos] = record;
+                return false;
+            }
+        }
+        pos = (pos + 1) & mask;
+    }
+    slots_[pos] = record;
+    tags_[pos] = tag;
+    ++size_;
+    return true;
+}
+
+bool ObjectIndex::FlatSlotTable::EraseExact(uint32_t hash_tag,
+                                            const BucketRecordHeader* expected,
+                                            int64_t* delta_bytes_out) {
+    if (capacity_ == 0 || expected == nullptr) {
+        return false;
+    }
+    const size_t mask = capacity_ - 1;
+    size_t hole = static_cast<size_t>(hash_tag) & mask;
+    while (tags_[hole] != 0) {
+        if (slots_[hole] == expected) {
+            break;
+        }
+        hole = (hole + 1) & mask;
+    }
+    if (tags_[hole] == 0) {
+        return false;
+    }
+
+    // Backward-shift subsequent displaced entries so no tombstones accumulate.
+    size_t curr = (hole + 1) & mask;
+    while (tags_[curr] != 0) {
+        const size_t home = static_cast<size_t>(slots_[curr]->hash_tag) & mask;
+        if (((hole - home) & mask) < ((curr - home) & mask)) {
+            slots_[hole] = slots_[curr];
+            tags_[hole] = tags_[curr];
+            hole = curr;
+        }
+        curr = (curr + 1) & mask;
+    }
+    slots_[hole] = nullptr;
+    tags_[hole] = 0;
+    --size_;
+    MaybeShrink(delta_bytes_out);
+    return true;
+}
+
+bool ObjectIndex::IsValidShardCount(size_t shard_count) {
+    return shard_count >= 1 && shard_count <= kMaxObjectIndexShards &&
+           std::has_single_bit(shard_count);
+}
+
+size_t ObjectIndex::NormalizeShardCount(size_t requested) {
+    if (requested == 0) {
+        return kDefaultObjectIndexShards;
+    }
+    const size_t clamped =
+        std::clamp<size_t>(requested, 1, kMaxObjectIndexShards);
+    return std::bit_ceil(clamped);
+}
+
+uint64_t ObjectIndex::HashKey64(std::string_view key) {
+    constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
+    constexpr int kShift = 47;
+    constexpr uint64_t kSeed = 0x9e3779b97f4a7c15ULL;
+
+    uint64_t h = kSeed ^ (static_cast<uint64_t>(key.size()) * kMul);
+    if (!key.empty()) {
+        const char* data = key.data();
+        const size_t blocks = key.size() / sizeof(uint64_t);
+        for (size_t i = 0; i < blocks; ++i) {
+            uint64_t k = 0;
+            std::memcpy(&k, data + i * sizeof(uint64_t), sizeof(uint64_t));
+            k *= kMul;
+            k ^= k >> kShift;
+            k *= kMul;
+            h ^= k;
+            h *= kMul;
+        }
+        const auto* tail = reinterpret_cast<const unsigned char*>(
+            data + blocks * sizeof(uint64_t));
+        switch (key.size() & 7u) {
+            case 7:
+                h ^= static_cast<uint64_t>(tail[6]) << 48;
+                [[fallthrough]];
+            case 6:
+                h ^= static_cast<uint64_t>(tail[5]) << 40;
+                [[fallthrough]];
+            case 5:
+                h ^= static_cast<uint64_t>(tail[4]) << 32;
+                [[fallthrough]];
+            case 4:
+                h ^= static_cast<uint64_t>(tail[3]) << 24;
+                [[fallthrough]];
+            case 3:
+                h ^= static_cast<uint64_t>(tail[2]) << 16;
+                [[fallthrough]];
+            case 2:
+                h ^= static_cast<uint64_t>(tail[1]) << 8;
+                [[fallthrough]];
+            case 1:
+                h ^= static_cast<uint64_t>(tail[0]);
+                h *= kMul;
+                break;
+            default:
+                break;
+        }
+    }
+    h ^= h >> kShift;
+    h *= kMul;
+    h ^= h >> kShift;
+    return h;
+}
+
+ObjectIndex::ObjectIndex(LocalBucketTable& bucket_table, size_t shard_count)
+    : bucket_table_(bucket_table),
+      shard_count_(NormalizeShardCount(shard_count)),
+      shard_mask_(shard_count_ - 1),
+      shards_(std::make_unique<Shard[]>(shard_count_)) {}
+
+void ObjectIndex::AdjustDirectoryBytes(int64_t delta) {
+    if (delta > 0) {
+        directory_bytes_.fetch_add(static_cast<uint64_t>(delta),
+                                   std::memory_order_relaxed);
+    } else if (delta < 0) {
+        directory_bytes_.fetch_sub(static_cast<uint64_t>(-delta),
+                                   std::memory_order_relaxed);
+    }
+}
+
+ReservePendingResult ObjectIndex::ReservePending(
+    std::string_view key, uint64_t object_size, uint64_t alignment,
+    uint64_t now_s, uint32_t pending_ttl_ms,
+    const std::shared_ptr<LocalBucket>& active_bucket) {
+    if (key.empty() || key.size() > kMaxObjectKeyLength || object_size == 0 ||
+        object_size > kMaxObjectSize || !IsValidBucketAlignment(alignment)) {
+        return ReservePendingResult{.status = ReserveStatus::kInvalidParams};
+    }
+    const auto base_layout =
+        ComputeBucketEntryLayout(0, object_size, alignment);
+    if (!base_layout) {
+        return ReservePendingResult{.status = ReserveStatus::kInvalidParams};
+    }
+    if (active_bucket != nullptr &&
+        !FitsInBucket(*base_layout, active_bucket->Capacity())) {
+        return ReservePendingResult{.status = ReserveStatus::kInvalidParams};
+    }
+
+    const uint64_t h64 = HashKey64(key);
+    const uint32_t hash_tag = HashTag(h64);
+    Shard& shard = shards_[ShardIndex(h64)];
+    const uint64_t pending_ttl_s = (uint64_t{pending_ttl_ms} + 999ULL) / 1000;
+
+    std::unique_lock<std::shared_mutex> lock(shard.mutex);
+    if (BucketRecordHeader* existing = shard.table.Find(hash_tag, key);
+        existing != nullptr) {
+        BucketAdmissionGuard existing_guard = bucket_table_.AcquireAdmission(
+            existing->bucket_id, BucketAdmissionMode::kActiveOrSealed);
+        if (existing_guard) {
+            if (existing->IsCommitted()) {
+                return ReservePendingResult{
+                    .status = ReserveStatus::kAlreadyExists};
+            }
+            const uint64_t started_at = existing->PutStartTimeSec();
+            // Never overwrite when wall clock moves backwards.
+            const bool expired =
+                now_s >= started_at && (now_s - started_at) >= pending_ttl_s;
+            if (!expired) {
+                return ReservePendingResult{
+                    .status = ReserveStatus::kAlreadyExists};
+            }
+        }
+        // Release old bucket admission before acquiring target bucket admission
+        // so at most one bucket admission is held at a time.
+        existing_guard.Release();
+    }
+
+    if (!active_bucket) {
+        return ReservePendingResult{.status = ReserveStatus::kNeedBucket};
+    }
+    BucketAdmissionGuard active_guard = BucketAdmissionGuard::Acquire(
+        active_bucket, BucketAdmissionMode::kActiveOnly);
+    if (!active_guard) {
+        return ReservePendingResult{.status = ReserveStatus::kNeedBucket};
+    }
+    const auto layout = ComputeBucketEntryLayout(active_bucket->AppendTail(),
+                                                 object_size, alignment);
+    if (!layout || !FitsInBucket(*layout, active_bucket->Capacity())) {
+        return ReservePendingResult{.status = ReserveStatus::kNeedBucket};
+    }
+
+    // Grow directory before mutating BucketArena or append_tail so OOM leaves
+    // bucket state untouched.
+    int64_t delta_bytes = 0;
+    const bool has_room = shard.table.EnsureInsertCapacity(&delta_bytes);
+    AdjustDirectoryBytes(delta_bytes);
+    if (!has_room) {
+        return ReservePendingResult{.status = ReserveStatus::kArenaAllocFailed};
+    }
+
+    BucketRecordHeader* slot = active_bucket->Arena().AppendPending(
+        active_bucket->BucketId(), layout->offset,
+        static_cast<uint32_t>(object_size), now_s, hash_tag, key);
+    if (slot == nullptr) {
+        return ReservePendingResult{.status = ReserveStatus::kArenaAllocFailed};
+    }
+    if (!active_bucket->AdvanceAppendTail(layout->end())) {
+        return ReservePendingResult{.status = ReserveStatus::kArenaAllocFailed};
+    }
+
+    if (shard.table.UpsertNoThrow(hash_tag, key, slot)) {
+        entry_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return ReservePendingResult{
+        .status = ReserveStatus::kOk,
+        .bucket_id = slot->bucket_id,
+        .offset = slot->offset,
+        .object_size = slot->object_size,
+        .aligned_size = layout->aligned_size,
+        .put_start_time_s = now_s,
+    };
+}
+
+ErrorCode ObjectIndex::CompletePending(const BatchPutEndItem& item) {
+    if (item.key.empty() || item.key.size() > kMaxObjectKeyLength ||
+        !IsValidBucketId(item.bucket_id)) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    std::optional<uint32_t> crc32;
+    if (item.action == PutAction::END) {
+        if (item.object_checksum.has_value()) {
+            if (*item.object_checksum > std::numeric_limits<uint32_t>::max()) {
+                return ErrorCode::INVALID_PARAMS;
+            }
+            crc32 = static_cast<uint32_t>(*item.object_checksum);
+        }
+    } else if (item.action != PutAction::REVOKE) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    const uint64_t h64 = HashKey64(item.key);
+    const uint32_t hash_tag = HashTag(h64);
+    Shard& shard = shards_[ShardIndex(h64)];
+
+    std::unique_lock<std::shared_mutex> lock(shard.mutex);
+    BucketRecordHeader* slot = shard.table.Find(hash_tag, item.key);
+    if (slot == nullptr) {
+        return ErrorCode::INVALID_WRITE;
+    }
+    const ErrorCode check =
+        item.CheckPending(slot->State(), slot->bucket_id, slot->offset);
+    if (check != ErrorCode::OK) {
+        return check;
+    }
+    BucketAdmissionGuard guard = bucket_table_.AcquireAdmission(
+        slot->bucket_id, BucketAdmissionMode::kActiveOrSealed);
+    if (!guard) {
+        return ErrorCode::INVALID_WRITE;
+    }
+
+    if (item.action == PutAction::END) {
+        slot->MarkCommitted(crc32);
+        guard->AddValidBytes(slot->object_size);
+        return ErrorCode::OK;
+    }
+    int64_t delta_bytes = 0;
+    if (shard.table.EraseExact(slot->hash_tag, slot, &delta_bytes)) {
+        entry_count_.fetch_sub(1, std::memory_order_relaxed);
+        AdjustDirectoryBytes(delta_bytes);
+    }
+    return ErrorCode::OK;
+}
+
+std::optional<ObjectValueSnapshot> ObjectIndex::Lookup(std::string_view key,
+                                                       uint64_t now_s) const {
+    if (key.empty() || key.size() > kMaxObjectKeyLength) {
+        return std::nullopt;
+    }
+    const uint64_t h64 = HashKey64(key);
+    const uint32_t hash_tag = HashTag(h64);
+    const Shard& shard = shards_[ShardIndex(h64)];
+
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    const BucketRecordHeader* slot = shard.table.Find(hash_tag, key);
+    if (slot == nullptr || !slot->IsCommitted()) {
+        return std::nullopt;
+    }
+    BucketAdmissionGuard guard = bucket_table_.AcquireAdmission(
+        slot->bucket_id, BucketAdmissionMode::kActiveOrSealed);
+    if (!guard) {
+        return std::nullopt;
+    }
+    ObjectValueSnapshot snapshot{
+        .bucket_id = slot->bucket_id,
+        .offset = slot->offset,
+        .object_size = slot->object_size,
+        .checksum = slot->Checksum(),
+    };
+    guard->TouchHit(now_s);
+    return snapshot;
+}
+
+bool ObjectIndex::Exists(std::string_view key) const {
+    if (key.empty() || key.size() > kMaxObjectKeyLength) {
+        return false;
+    }
+    const uint64_t h64 = HashKey64(key);
+    const uint32_t hash_tag = HashTag(h64);
+    const Shard& shard = shards_[ShardIndex(h64)];
+
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    const BucketRecordHeader* slot = shard.table.Find(hash_tag, key);
+    if (slot == nullptr || !slot->IsCommitted()) {
+        return false;
+    }
+    BucketAdmissionGuard guard = bucket_table_.AcquireAdmission(
+        slot->bucket_id, BucketAdmissionMode::kActiveOrSealed);
+    return static_cast<bool>(guard);
+}
+
+BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
+    const LocalBucket& bucket) {
+    BucketCleanupStats stats;
+    const LocalBucketState state = bucket.State();
+    if ((state != LocalBucketState::RETIRING &&
+         state != LocalBucketState::CLEANING) ||
+        bucket.InFlightCount() != 0) {
+        return stats;
+    }
+    stats.valid_state = true;
+    bucket.Arena().ForEachRecord([&](const BucketRecordHeader* record) {
+        ++stats.scanned;
+        const uint64_t h64 = HashKey64(record->KeyView());
+        Shard& shard = shards_[ShardIndex(h64)];
+        int64_t delta_bytes = 0;
+        bool erased = false;
+        {
+            std::unique_lock<std::shared_mutex> lock(shard.mutex);
+            erased =
+                shard.table.EraseExact(record->hash_tag, record, &delta_bytes);
+        }
+        if (erased) {
+            ++stats.removed;
+            entry_count_.fetch_sub(1, std::memory_order_relaxed);
+            AdjustDirectoryBytes(delta_bytes);
+        } else {
+            ++stats.skipped_superseded;
+        }
+    });
+    return stats;
+}
+
+}  // namespace mooncake::moonindex

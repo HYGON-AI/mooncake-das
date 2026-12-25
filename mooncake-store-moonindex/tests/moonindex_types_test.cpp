@@ -190,6 +190,18 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
     bad = config;
     bad.max_read_batch_keys = 0;
     EXPECT_FALSE(bad.Validate());
+
+    EXPECT_EQ(config.object_index_shards, kDefaultObjectIndexShards);
+    for (uint32_t valid : {1u, 64u, 4096u, 16384u, 131072u}) {
+        auto ok = config;
+        ok.object_index_shards = valid;
+        EXPECT_TRUE(ok.Validate()) << valid;
+    }
+    for (uint32_t invalid : {0u, 3u, 4097u, 16385u, 131073u, 262144u}) {
+        auto err = config;
+        err.object_index_shards = invalid;
+        EXPECT_FALSE(err.Validate()) << invalid;
+    }
 }
 
 TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {

@@ -9,6 +9,13 @@ target_link_libraries(
   PUBLIC moonindex_types Threads::Threads
   PRIVATE glog::glog)
 
+add_library(moonindex_index STATIC bucket_arena.cpp local_bucket_table.cpp
+                                   object_index.cpp allocation_lane.cpp)
+target_link_libraries(
+  moonindex_index
+  PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
+  PRIVATE glog::glog)
+
 add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp
                                  rpc_server.cpp)
 target_link_libraries(
