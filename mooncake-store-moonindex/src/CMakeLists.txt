@@ -14,7 +14,7 @@ add_library(moonindex_index STATIC bucket_arena.cpp local_bucket_table.cpp
 target_link_libraries(
   moonindex_index
   PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
-  PRIVATE glog::glog)
+  PRIVATE moonindex_bucket_pool glog::glog)
 
 add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp
                                  rpc_server.cpp)
@@ -22,6 +22,12 @@ target_link_libraries(
   moonindex_rpc
   PUBLIC moonindex_types asio_shared yalantinglibs::yalantinglibs
          Threads::Threads
+  PRIVATE glog::glog)
+
+add_library(moonindex_lifecycle STATIC server_lifecycle.cpp)
+target_link_libraries(
+  moonindex_lifecycle
+  PUBLIC moonindex_rpc moonindex_index moonindex_bucket_pool
   PRIVATE glog::glog)
 
 add_executable(moonindex_server server.cpp)

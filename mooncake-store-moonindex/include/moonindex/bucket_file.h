@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -31,6 +32,14 @@ class BucketFiles {
    public:
     virtual ~BucketFiles() = default;
     virtual BucketCreation Create(const BucketKey& key, uint64_t capacity) = 0;
+    // Multi-step backends must recheck before each filesystem mutation.
+    // The guard is synchronous and must not be retained by the backend.
+    virtual BucketCreation CreateGuarded(
+        const BucketKey& key, uint64_t capacity,
+        const std::function<bool()>& can_create) {
+        if (!can_create || !can_create()) return {ECANCELED, std::nullopt};
+        return Create(key, capacity);
+    }
     virtual int Remove(const BucketFile& file,
                        const std::function<bool()>& can_remove) = 0;
 };
@@ -41,6 +50,9 @@ class PosixBucketFiles final : public BucketFiles {
     explicit PosixBucketFiles(std::string root) : root_(std::move(root)) {}
     int EnsureEpochDir(const ServerEpoch& epoch) const;
     BucketCreation Create(const BucketKey& key, uint64_t capacity) override;
+    BucketCreation CreateGuarded(
+        const BucketKey& key, uint64_t capacity,
+        const std::function<bool()>& can_create) override;
     int Remove(const BucketFile& file,
                const std::function<bool()>& can_remove) override;
 

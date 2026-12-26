@@ -63,13 +63,18 @@ ScopedFd OpenEpochDir(const std::string& path, int& out_error) {
     return ScopedFd(fd);
 }
 
-ScopedFd OpenOrCreateEpochDir(const std::string& path, int& out_error) {
+ScopedFd OpenOrCreateEpochDir(const std::string& path, int& out_error,
+                              const std::function<bool()>& can_create) {
     auto dir = OpenEpochDir(path, out_error);
     if (dir.get() >= 0 || out_error != ENOENT) {
         return dir;
     }
     // Create only the epoch directory; never synthesize a missing mount root.
     // Tolerate EEXIST from a concurrent creator, then verify it is a real dir.
+    if (!can_create()) {
+        out_error = ECANCELED;
+        return ScopedFd();
+    }
     if (::mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) {
         out_error = errno;
         return ScopedFd();
@@ -85,7 +90,8 @@ int PosixBucketFiles::EnsureEpochDir(const ServerEpoch& epoch) const {
         return EINVAL;
     }
     int error = 0;
-    auto dir = OpenOrCreateEpochDir(JoinPath(root_, *epoch_dir), error);
+    auto dir = OpenOrCreateEpochDir(JoinPath(root_, *epoch_dir), error,
+                                    [] { return true; });
     if (dir.get() < 0) {
         return error;
     }
@@ -94,6 +100,13 @@ int PosixBucketFiles::EnsureEpochDir(const ServerEpoch& epoch) const {
 
 BucketCreation PosixBucketFiles::Create(const BucketKey& key,
                                         uint64_t capacity) {
+    return CreateGuarded(key, capacity, [] { return true; });
+}
+
+BucketCreation PosixBucketFiles::CreateGuarded(
+    const BucketKey& key, uint64_t capacity,
+    const std::function<bool()>& can_create) {
+    if (!can_create) return {ECANCELED, std::nullopt};
     const auto epoch_dir = EpochDirName(key.server_epoch);
     const auto file_name = BucketFileName(key.bucket_id);
     if (!epoch_dir || !file_name || !IsValidRoot(root_) || capacity == 0 ||
@@ -102,11 +115,13 @@ BucketCreation PosixBucketFiles::Create(const BucketKey& key,
     }
 
     int dir_error = 0;
-    auto dir = OpenOrCreateEpochDir(JoinPath(root_, *epoch_dir), dir_error);
+    auto dir = OpenOrCreateEpochDir(JoinPath(root_, *epoch_dir), dir_error,
+                                    can_create);
     if (dir.get() < 0) {
         return {dir_error, std::nullopt};
     }
 
+    if (!can_create()) return {ECANCELED, std::nullopt};
     const int fd = ::openat(dir.get(), file_name->c_str(),
                             O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) {
@@ -122,7 +137,9 @@ BucketCreation PosixBucketFiles::Create(const BucketKey& key,
     } else {
         result.owned = BucketFile{key, static_cast<uint64_t>(st.st_dev),
                                   static_cast<uint64_t>(st.st_ino)};
-        if (::ftruncate(fd, static_cast<off_t>(capacity)) != 0) {
+        if (!can_create()) {
+            result.error = ECANCELED;
+        } else if (::ftruncate(fd, static_cast<off_t>(capacity)) != 0) {
             result.error = errno;
         }
     }

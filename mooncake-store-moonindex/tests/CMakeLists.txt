@@ -31,6 +31,21 @@ target_link_libraries(moonindex_allocation_lane_test PRIVATE moonindex_index
 add_test(NAME moonindex_allocation_lane_test
          COMMAND moonindex_allocation_lane_test)
 
+if(NOT WIN32)
+  add_executable(moonindex_pooled_lane_test moonindex_pooled_lane_test.cpp)
+  target_link_libraries(
+    moonindex_pooled_lane_test PRIVATE moonindex_index moonindex_bucket_pool
+                                       gtest_main)
+  add_test(NAME moonindex_pooled_lane_test COMMAND moonindex_pooled_lane_test)
+
+  add_executable(moonindex_server_lifecycle_test
+                 moonindex_server_lifecycle_test.cpp)
+  target_link_libraries(moonindex_server_lifecycle_test
+                        PRIVATE moonindex_lifecycle gtest_main)
+  add_test(NAME moonindex_server_lifecycle_test
+           COMMAND moonindex_server_lifecycle_test)
+endif()
+
 add_test(NAME moonindex_check COMMAND moonindex_server --check)
 
 add_test(NAME moonindex_start_unavailable COMMAND moonindex_server)
