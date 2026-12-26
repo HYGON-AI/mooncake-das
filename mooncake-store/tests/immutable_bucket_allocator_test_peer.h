@@ -11,6 +11,17 @@
 namespace mooncake::test {
 class ImmutableBucketAllocatorTestPeer {
    public:
+    using RetirementAllocation = ImmutableBucketAllocator::RetirementAllocation;
+    using RetirementAllocationHook =
+        ImmutableBucketAllocator::RetirementAllocationHook;
+
+    static void SetRetirementAllocationHook(
+        ImmutableBucketAllocator& allocator,
+        const RetirementAllocationHook* hook) {
+        allocator.retirement_allocation_hook_for_testing_.store(
+            hook, std::memory_order_release);
+    }
+
     static auto Bucket(ImmutableBucketAllocator& allocator, int64_t id) {
         return allocator.FindRequestBucket(id);
     }

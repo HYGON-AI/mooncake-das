@@ -7115,6 +7115,74 @@ TEST_F(MasterServiceTest,
     }
 }
 
+TEST_F(MasterServiceTest, DfsRootGuardRetriesAfterRetirementAllocationFailure) {
+    using Allocation = ImmutableBucketAllocatorTestPeer::RetirementAllocation;
+    for (const auto fail_at :
+         {Allocation::kRetiredKeyShards, Allocation::kReplacement}) {
+        SCOPED_TRACE(fail_at == Allocation::kRetiredKeyShards
+                         ? "retired key shards"
+                         : "replacement allocator");
+        const auto root = MakeDfsTestRoot("root_guard_allocation_failure");
+        const auto old_root = root + "_old";
+        ScopedBucketDfsEnv env(root, "1048576", "16");
+        ScopedEnvVar guard_interval("MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS",
+                                    "1");
+        std::atomic<bool> inject_failure{true};
+        std::atomic<bool> saw_failure{false};
+        const ImmutableBucketAllocatorTestPeer::RetirementAllocationHook hook =
+            [&](Allocation allocation) {
+                if (allocation == fail_at && inject_failure.load()) {
+                    saw_failure.store(true);
+                    throw std::bad_alloc();
+                }
+            };
+        {
+            MasterService service;
+            const UUID old_epoch = service.GetDfsMasterEpoch();
+            ASSERT_NE(old_epoch, UUID{});
+            auto& old_allocator =
+                MasterServiceTestPeer::BucketAllocator(service);
+            ImmutableBucketAllocatorTestPeer::SetRetirementAllocationHook(
+                old_allocator, &hook);
+
+            // Keep the old inode alive so the guard observes a new generation.
+            std::filesystem::rename(root, old_root);
+            ASSERT_TRUE(std::filesystem::create_directory(root));
+
+            WaitUntil(
+                [&] {
+                    return saw_failure.load() &&
+                           !MasterServiceTestPeer::IsDfsRootRecoveryInProgress(
+                               service);
+                },
+                std::chrono::seconds(8));
+            EXPECT_TRUE(
+                MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service));
+            EXPECT_FALSE(MasterServiceTestPeer::IsDfsEnabled(service));
+            EXPECT_TRUE(old_allocator.IsInitialized());
+            EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service),
+                      &old_allocator);
+
+            inject_failure.store(false);
+            WaitUntil(
+                [&] {
+                    const auto epoch = service.GetDfsMasterEpoch();
+                    return epoch != UUID{} && epoch != old_epoch &&
+                           !MasterServiceTestPeer::IsDfsRootRecoveryInProgress(
+                               service);
+                },
+                std::chrono::seconds(8));
+            EXPECT_FALSE(
+                MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service));
+            EXPECT_TRUE(MasterServiceTestPeer::IsDfsEnabled(service));
+            EXPECT_NE(&MasterServiceTestPeer::BucketAllocator(service),
+                      &old_allocator);
+        }
+        std::filesystem::remove_all(root);
+        std::filesystem::remove_all(old_root);
+    }
+}
+
 TEST_F(MasterServiceTest,
        DfsRootGuardTransientStatFailureDoesNotTriggerRecovery) {
     const auto root = MakeDfsTestRoot("root_guard_transient_stat_failure");

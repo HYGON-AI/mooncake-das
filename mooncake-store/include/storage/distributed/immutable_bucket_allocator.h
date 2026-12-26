@@ -806,6 +806,13 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // recovery is disabled. Joined by StopBucketWorkers().
     std::thread legacy_cleanup_worker_;
     std::function<void()> before_bucket_preallocate_hook_for_testing_;
+
+    enum class RetirementAllocation { kRetiredKeyShards, kReplacement };
+    using RetirementAllocationHook = std::function<void(RetirementAllocation)>;
+    // The test owns the hook and keeps it alive until recovery has stopped.
+    std::atomic<const RetirementAllocationHook*>
+        retirement_allocation_hook_for_testing_{nullptr};
+
     // Level 5: Key index with a shared_mutex per shard. It uses the same
     // build-time shard count as the master metadata route.
     class ShardedKeyIndex {

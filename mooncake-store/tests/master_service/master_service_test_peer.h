@@ -96,6 +96,11 @@ class MasterServiceTestPeer {
         return service.dfs_root_recovery_needed_;
     }
 
+    static bool IsDfsRootRecoveryInProgress(const MasterService& service) {
+        return service.dfs_root_recovery_in_progress_.load(
+            std::memory_order_acquire);
+    }
+
     static void RequestMemoryEviction(MasterService& service) {
         service.need_mem_eviction_ = true;
     }

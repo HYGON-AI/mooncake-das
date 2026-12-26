@@ -547,16 +547,27 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
 
 std::unique_ptr<ImmutableBucketAllocator>
 ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
-    auto replacement = std::make_unique<ImmutableBucketAllocator>();
+    const auto* allocation_hook =
+        retirement_allocation_hook_for_testing_.load(std::memory_order_acquire);
 
     // Swap out heavy containers under locks and destroy them outside all locks.
     // Declare `retired_buckets` before `retired_key_shards` so the non-owning
     // `string_view` keys in `retired_key_shards` are destroyed first.
     std::unordered_map<int64_t, BucketPtr> retired_buckets;
+    if (allocation_hook) {
+        (*allocation_hook)(RetirementAllocation::kRetiredKeyShards);
+    }
     std::vector<ShardedKeyIndex::ShardMap> retired_key_shards(
         ShardedKeyIndex::kShards);
     std::deque<EvictedBucket> retired_delete_queue;
     std::vector<RecoveredReplica> retired_recovered;
+
+    // Prepare the scratch containers first so a failure leaves the live
+    // allocator untouched and avoids running a replacement's shutdown path.
+    if (allocation_hook) {
+        (*allocation_hook)(RetirementAllocation::kReplacement);
+    }
+    auto replacement = std::make_unique<ImmutableBucketAllocator>();
 
     initialized_.store(false, std::memory_order_release);
     StopBucketWorkers();
