@@ -91,7 +91,7 @@ bool BucketPool::CheckHealthLocked(Lock& lock) {
     // Sample outside the pool lock. Recheck the lease even on a bad
     // mount: unlike a mount outage, losing the lease is irreversible.
     lock.unlock();
-    const bool mounted = hooks_.mount_healthy();
+    const bool mounted = MountHealthy();
     lock.lock();
     return CheckLeaseLocked(lock) && mounted;
 }

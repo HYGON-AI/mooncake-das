@@ -103,6 +103,24 @@ if(BUILD_UNIT_TESTS)
   target_link_libraries(moonindex_client_test PRIVATE mooncake_store)
   add_test(NAME moonindex_client_test COMMAND moonindex_client_test)
 
+  if(STORE_USE_ETCD AND TARGET moonindex_registration)
+    add_executable(moonindex_dfs_process_client tests/dfs_process_client.cpp)
+    target_link_libraries(moonindex_dfs_process_client PRIVATE mooncake_store)
+    if(ETCD_TEST_EXECUTABLE AND MOONINDEX_TEST_PYTHON)
+      add_test(
+        NAME moonindex_dfs_process
+        COMMAND
+          "${MOONINDEX_TEST_PYTHON}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/dfs_process_test.py"
+          "${ETCD_TEST_EXECUTABLE}" $<TARGET_FILE:moonindex_server>
+          $<TARGET_FILE:moonindex_dfs_process_client>)
+      set_tests_properties(
+        moonindex_dfs_process
+        PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 ENVIRONMENT
+                   "PYTHONDONTWRITEBYTECODE=1")
+    endif()
+  endif()
+
   add_executable(moonindex_io_test tests/io_test.cpp)
   target_link_libraries(moonindex_io_test PRIVATE mooncake_store
                                                   moonindex_bucket_pool)

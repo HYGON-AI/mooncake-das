@@ -39,6 +39,10 @@ class BucketPool {
     const ServerEpoch& Epoch() const { return epoch_; }
     // Also fences lanes with free space, which need not call Acquire.
     bool LeaseValidForAllocation();
+    // Read the same nonblocking snapshot used for bucket handoff.
+    bool MountHealthy() const {
+        return hooks_.mount_healthy && hooks_.mount_healthy();
+    }
     bool Failed() const { return state_ == State::Failed; }
 
     ErrorCode Start();

@@ -69,6 +69,9 @@ class AllocationLane {
 
     uint32_t ActiveBucketId() const;
     bool UsesPool(const BucketPool& pool) const { return pool_ == &pool; }
+    bool UsesIndex(const ObjectIndex& index) const {
+        return &object_index_ == &index;
+    }
     uint64_t RolloverCount() const {
         return rollover_count_.load(std::memory_order_relaxed);
     }

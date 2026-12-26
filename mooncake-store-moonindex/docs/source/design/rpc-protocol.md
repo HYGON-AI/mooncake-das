@@ -85,13 +85,18 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 桶文件缺失时异步上报，与查询时间无关。reason 使用 `dfs_read_missing`。
 跨代返回 VERIFY_UNAVAILABLE，不查盘。保留独立低优先级队列和四个复核枚举。
 
-[网络互测](../../../client/tests/rpc_interop_test.cpp) 连接真实 RpcChannel
-和 RpcServer，测试注入索引和桶处理器。生产启动仍需注入实际 Lane、索引、
-租约及复核回调。有效请求没有处理器时返回 -1010，不能解释成未命中。
+[业务处理器](../../../src/data_handlers.cpp) 将 Start 按工作队列选定的 Lane
+和原始截止时间交给分配器。两个 V2 终态使用同一份本机索引。Get 和 Exist
+分别按完整 key 去重查表，在原位置展开结果。只有 Get 命中更新热度。
+查询失败保留批错误，不能解释成未命中。
+
+[网络互测](../../../client/tests/rpc_interop_test.cpp) 验证 RpcChannel
+与 RpcServer 的报文兼容性。[处理器测试](../../../tests/moonindex_data_handlers_test.cpp)
+覆盖真实通道和本机索引。缺桶复核与 GC 仍需独立注入处理器。
 
 ```sh
 ctest --test-dir "$build" --output-on-failure --no-tests=error \
-  -R '^moonindex_(types|rpc_server|rpc_interop|rpc_channel)_test$'
+  -R '^moonindex_(types|data_handlers|rpc_(server|interop|channel))_test$'
 ```
 
-独立构建关闭 WITH_STORE 时只包含前两项。
+Linux 独立构建关闭 WITH_STORE 时只包含前三项。
