@@ -37,8 +37,8 @@ target_link_libraries(
 
 add_library(
   moonindex_data_handlers STATIC
-  data_handlers.cpp gc_coordinator.cpp local_memory_guard.cpp
-  local_reclaim_executor.cpp missing_bucket_verifier.cpp)
+  data_handlers.cpp directory_reconciler.cpp gc_coordinator.cpp
+  local_memory_guard.cpp local_reclaim_executor.cpp missing_bucket_verifier.cpp)
 target_link_libraries(
   moonindex_data_handlers
   PUBLIC moonindex_rpc moonindex_index moonindex_gc_policy

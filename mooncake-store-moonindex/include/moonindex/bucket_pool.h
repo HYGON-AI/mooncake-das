@@ -47,6 +47,8 @@ class BucketPool {
     uint64_t ReadyCount() const {
         return ready_count_.load(std::memory_order_relaxed);
     }
+    // Snapshot of PRECREATED bucket IDs currently buffered in the pool.
+    std::vector<uint32_t> PrecreatedBucketIds() const;
 
     ErrorCode Start();
     // Startup barrier for the shared reserve, separate from Lane activation.
@@ -79,7 +81,7 @@ class BucketPool {
     BucketFiles& files_;
     const Hooks hooks_;
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     // Transitions are serialized by mutex_. Active lanes only need a
     // snapshot and must not contend on the shared pool for every batch.

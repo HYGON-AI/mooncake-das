@@ -75,6 +75,16 @@ bool BucketPool::LeaseValidForAllocation() {
     return state_.load(std::memory_order_acquire) == State::Running;
 }
 
+std::vector<uint32_t> BucketPool::PrecreatedBucketIds() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<uint32_t> ids;
+    ids.reserve(ready_.size());
+    for (const auto& file : ready_) {
+        ids.push_back(file.key.bucket_id);
+    }
+    return ids;
+}
+
 bool BucketPool::CheckLeaseLocked(Lock& lock) {
     if (state_ == State::Failed || state_ == State::Stopped) {
         return false;

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "moonindex/bucket_file.h"
 #include "moonindex/types.h"
@@ -30,6 +31,15 @@ class ServerMount {
     // Fresh synchronous mount + root-identity check followed by unlinkat.
     // Treats ENOENT as idempotent kUnlinked.
     BucketUnlinkResult UnlinkBucketFile(const BucketKey& key) const noexcept;
+    // Fresh synchronous mount + root-identity verification.
+    bool VerifyNow() const noexcept;
+    // Scans canonical epoch_{uuid} subdirectories under the verified root.
+    bool ScanTopLevelEpochs(std::vector<ServerEpoch>& out) const noexcept;
+    // Scans canonical bucket_{id:06d}.data regular files under epoch_{uuid}.
+    bool ScanEpochBucketFiles(const ServerEpoch& epoch,
+                              std::vector<uint32_t>& out) const noexcept;
+    // Removes an empty canonical epoch_{uuid} directory after mount recheck.
+    bool RemoveOfflineEpochDir(const ServerEpoch& epoch) const noexcept;
 
    private:
     friend class ServerMountTestPeer;

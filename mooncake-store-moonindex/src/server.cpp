@@ -23,6 +23,7 @@
 #include "moonindex/allocation_lane.h"
 #include "moonindex/bucket_pool.h"
 #include "moonindex/data_handlers.h"
+#include "moonindex/directory_reconciler.h"
 #include "moonindex/etcd_gc_backend.h"
 #include "moonindex/etcd_registration.h"
 #include "moonindex/gc_coordinator.h"
@@ -271,18 +272,101 @@ int Serve(const ServerConfig& config, const std::string& address,
                           ? address
                           : "[" + address + "]";
     const std::string server_id = host + ":" + std::to_string(rpc.port());
+    std::atomic<DirectoryReconciler*> reconciler_ptr{nullptr};
     GcCoordinator::Hooks gc_hooks;
     gc_hooks.lease_valid = [&] { return pool.LeaseValidForAllocation(); };
     gc_hooks.serving_ready = [&] {
         return rpc.GetServingState() == ServingState::READY;
     };
     gc_hooks.unregistered_precreated_count = [&] { return pool.ReadyCount(); };
+    gc_hooks.on_leader_acquired = [&reconciler_ptr](uint64_t) {
+        if (auto* r = reconciler_ptr.load(std::memory_order_acquire)) {
+            r->ResetOfflineTimers();
+        }
+    };
+    gc_hooks.on_leader_lost = [&reconciler_ptr] {
+        if (auto* r = reconciler_ptr.load(std::memory_order_acquire)) {
+            r->ResetOfflineTimers();
+        }
+    };
     gc_backend.BindCoordinatorHooks(gc_hooks);
     GcCoordinator gc(config, server_id, epoch, table, reclaim,
                      std::move(gc_hooks));
+    DirectoryReconciler::Hooks rec_hooks;
+    rec_hooks.is_leader = [&gc] { return gc.IsLeader(); };
+    rec_hooks.leader_term = [&gc] { return gc.LeaderTerm(); };
+    rec_hooks.verify_mount_and_root = [&mount] { return mount.VerifyNow(); };
+    rec_hooks.scan_top_level_epochs = [&mount](std::vector<ServerEpoch>& out) {
+        return mount.ScanTopLevelEpochs(out);
+    };
+    rec_hooks.scan_epoch_bucket_files = [&mount](const ServerEpoch& ep,
+                                                 std::vector<uint32_t>& out) {
+        return mount.ScanEpochBucketFiles(ep, out);
+    };
+    rec_hooks.probe_bucket_file = [&mount](const BucketKey& key) {
+        return mount.ProbeBucketFile(key);
+    };
+    rec_hooks.unlink_bucket_file = [&mount](const BucketKey& key) {
+        return mount.UnlinkBucketFile(key);
+    };
+    rec_hooks.remove_offline_epoch_dir = [&mount](const ServerEpoch& ep) {
+        return mount.RemoveOfflineEpochDir(ep);
+    };
+    rec_hooks.list_online_epochs =
+        [&gc_backend](std::unordered_set<ServerEpoch>& out) {
+            return gc_backend.ListOnlineEpochs(out);
+        };
+    rec_hooks.check_epoch_exists = [&gc_backend](const ServerEpoch& ep,
+                                                 bool& exists) {
+        return gc_backend.CheckEpochExists(ep, exists);
+    };
+    rec_hooks.fetch_online_inventories =
+        [epoch, &table, &pool](std::vector<OnlineOwnerBucketInventory>& out) {
+            out.clear();
+            OnlineOwnerBucketInventory self_inv;
+            self_inv.server_epoch = epoch;
+            for (uint32_t id : pool.PrecreatedBucketIds()) {
+                self_inv.precreated.insert(id);
+            }
+            for (const auto& b : table.SnapshotAll()) {
+                switch (b.state) {
+                    case LocalBucketState::ACTIVE:
+                    case LocalBucketState::SEALED:
+                        self_inv.active_or_sealed.insert(b.bucket_id);
+                        break;
+                    case LocalBucketState::PRECREATED:
+                        self_inv.precreated.insert(b.bucket_id);
+                        break;
+                    case LocalBucketState::RETIRING:
+                    case LocalBucketState::CLEANING:
+                        self_inv.reclaiming.insert(b.bucket_id);
+                        break;
+                }
+            }
+            out.push_back(std::move(self_inv));
+            return true;
+        };
+    rec_hooks.retire_missing_bucket = [epoch, &reclaim](const ServerEpoch& ep,
+                                                        uint32_t bucket_id) {
+        if (ep != epoch) {
+            return false;
+        }
+        RetireRequest req;
+        req.allow_active = true;
+        req.check_submission_protection = false;
+        return reclaim.RetireAndReclaim(bucket_id, req,
+                                        ReclaimTrigger::kOnlineReconcile, 0,
+                                        /*skip_disk_unlink=*/true) ==
+               RetireResult::kRetired;
+    };
+    DirectoryReconciler reconciler(config, epoch, std::move(rec_hooks));
+    reconciler_ptr.store(&reconciler, std::memory_order_release);
     gc_ptr.store(&gc, std::memory_order_release);
     if (gc.Start() != ErrorCode::OK) {
         LOG(WARNING) << "Failed to start GcCoordinator, epoch=" << *uuid;
+    }
+    if (reconciler.Start() != ErrorCode::OK) {
+        LOG(WARNING) << "Failed to start DirectoryReconciler, epoch=" << *uuid;
     }
     // Joins after service.Stop(), while the drained dispatcher is alive.
     RpcMetricsWriter metrics(rpc, FLAGS_rpc_metrics_file,
@@ -294,6 +378,8 @@ int Serve(const ServerConfig& config, const std::string& address,
     while (!stop_requested.load() && !watch.Failed()) {
         std::this_thread::sleep_for(Ms(20));
     }
+    reconciler.Stop();
+    reconciler_ptr.store(nullptr, std::memory_order_release);
     gc.Stop();
     gc_ptr.store(nullptr, std::memory_order_release);
     const Ms grace(FLAGS_terminal_grace_ms);

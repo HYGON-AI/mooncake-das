@@ -111,6 +111,18 @@ if(NOT WIN32)
                                           moonindex_lifecycle gtest_main)
   add_test(NAME moonindex_gc_coordinator_test
            COMMAND moonindex_gc_coordinator_test)
+
+  add_executable(moonindex_directory_reconciler_test
+                 moonindex_directory_reconciler_test.cpp)
+  target_link_libraries(
+    moonindex_directory_reconciler_test PRIVATE moonindex_data_handlers
+                                                moonindex_lifecycle gtest_main)
+  if(TARGET moonindex_mount)
+    target_link_libraries(moonindex_directory_reconciler_test
+                          PRIVATE moonindex_mount)
+  endif()
+  add_test(NAME moonindex_directory_reconciler_test
+           COMMAND moonindex_directory_reconciler_test)
 endif()
 
 if(TARGET moonindex_mount)

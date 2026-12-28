@@ -1,5 +1,6 @@
 #include "moonindex/server_mount.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -256,6 +257,159 @@ BucketUnlinkResult ServerMount::UnlinkBucketFile(
         return BucketUnlinkResult::kIoError;
     } catch (...) {
         return BucketUnlinkResult::kIoError;
+    }
+}
+
+bool ServerMount::VerifyNow() const noexcept {
+    try {
+        std::shared_ptr<const Binding> expected;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !original_) return false;
+            expected = original_;
+        }
+        return Binding{}.Probe(root_, cluster_id_, expected.get());
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ServerMount::ScanTopLevelEpochs(
+    std::vector<ServerEpoch>& out) const noexcept {
+    try {
+        out.clear();
+        std::shared_ptr<const Binding> expected;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !original_) return false;
+            expected = original_;
+        }
+        Binding live;
+        if (!live.Probe(root_, cluster_id_, expected.get())) {
+            return false;
+        }
+        const int dup_fd = ::dup(live.root.value);
+        if (dup_fd < 0) return false;
+        DIR* dir = ::fdopendir(dup_fd);
+        if (!dir) {
+            ::close(dup_fd);
+            return false;
+        }
+        struct DirGuard {
+            DIR* d;
+            ~DirGuard() {
+                if (d) ::closedir(d);
+            }
+        } guard{dir};
+
+        errno = 0;
+        while (const struct dirent* ent = ::readdir(dir)) {
+            const std::string_view name(ent->d_name);
+            const auto parsed = ParseEpochDirName(name);
+            if (!parsed) {
+                errno = 0;
+                continue;
+            }
+            struct stat st{};
+            if (::fstatat(live.root.value, ent->d_name, &st,
+                          AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISDIR(st.st_mode)) {
+                out.push_back(*parsed);
+            }
+            errno = 0;
+        }
+        return errno == 0;
+    } catch (...) {
+        out.clear();
+        return false;
+    }
+}
+
+bool ServerMount::ScanEpochBucketFiles(
+    const ServerEpoch& epoch, std::vector<uint32_t>& out) const noexcept {
+    try {
+        out.clear();
+        std::shared_ptr<const Binding> expected;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !original_) return false;
+            expected = original_;
+        }
+        const auto epoch_dir = EpochDirName(epoch);
+        if (!epoch_dir) return false;
+
+        Binding live;
+        if (!live.Probe(root_, cluster_id_, expected.get())) {
+            return false;
+        }
+        const int dir_fd =
+            ::openat(live.root.value, epoch_dir->c_str(), kDirFlags);
+        if (dir_fd < 0) {
+            if (errno == ENOENT) {
+                return Binding{}.Probe(root_, cluster_id_, expected.get());
+            }
+            return false;
+        }
+        DIR* dir = ::fdopendir(dir_fd);
+        if (!dir) {
+            ::close(dir_fd);
+            return false;
+        }
+        struct DirGuard {
+            DIR* d;
+            ~DirGuard() {
+                if (d) ::closedir(d);
+            }
+        } guard{dir};
+
+        errno = 0;
+        while (const struct dirent* ent = ::readdir(dir)) {
+            const std::string_view name(ent->d_name);
+            const auto bucket_id = ParseBucketFileName(name);
+            if (!bucket_id) {
+                errno = 0;
+                continue;
+            }
+            struct stat st{};
+            if (::fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISREG(st.st_mode)) {
+                out.push_back(*bucket_id);
+            }
+            errno = 0;
+        }
+        return errno == 0;
+    } catch (...) {
+        out.clear();
+        return false;
+    }
+}
+
+bool ServerMount::RemoveOfflineEpochDir(
+    const ServerEpoch& epoch) const noexcept {
+    try {
+        std::shared_ptr<const Binding> expected;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !original_) return false;
+            expected = original_;
+        }
+        const auto epoch_dir = EpochDirName(epoch);
+        if (!epoch_dir) return false;
+
+        Binding live;
+        if (!live.Probe(root_, cluster_id_, expected.get())) {
+            return false;
+        }
+        if (::unlinkat(live.root.value, epoch_dir->c_str(), AT_REMOVEDIR) ==
+            0) {
+            return true;
+        }
+        if (errno == ENOENT) {
+            return Binding{}.Probe(root_, cluster_id_, expected.get());
+        }
+        return false;
+    } catch (...) {
+        return false;
     }
 }
 
