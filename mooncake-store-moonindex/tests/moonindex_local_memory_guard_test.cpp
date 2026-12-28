@@ -1,0 +1,314 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <ylt/coro_rpc/coro_rpc_client.hpp>
+
+#include "moonindex/bucket_arena.h"
+#include "moonindex/config.h"
+#include "moonindex/local_bucket_table.h"
+#include "moonindex/local_memory_guard.h"
+#include "moonindex/local_reclaim_executor.h"
+#include "moonindex/object_index.h"
+#include "moonindex/rpc_contract.h"
+#include "moonindex/rpc_server.h"
+#include "moonindex/types.h"
+
+namespace mooncake::moonindex {
+namespace {
+
+using namespace std::chrono_literals;
+using Clock = LocalMemoryGuard::Clock;
+
+constexpr uint64_t kBucketCapacity = 64 * 1024;
+constexpr uint64_t kAlignment = 4096;
+constexpr uint64_t kBudgetBytes = 1000;
+
+ServerEpoch MakeEpoch(const char* text) {
+    auto parsed = ParseServerEpoch(text);
+    EXPECT_TRUE(parsed.has_value());
+    return parsed.value_or(ServerEpoch{});
+}
+
+const ServerEpoch kLocalEpoch =
+    MakeEpoch("44444444-4444-4444-8444-444444444444");
+
+ServerConfig MakeTestConfig() {
+    ServerConfig config;
+    config.bucket_capacity = kBucketCapacity;
+    config.alignment = kAlignment;
+    config.write_lanes_per_server = 1;
+    config.object_index_shards = 16;
+    config.rpc_io_threads = 1;
+    config.read_pool_threads = 2;
+    config.read_pool_queue_size = 32;
+    config.write_lane_queue_size = 32;
+    config.write_end_pool_threads = 2;
+    config.write_end_queue_size = 32;
+    config.invalidate_queue_size = 32;
+    config.memory_budget_bytes = kBudgetBytes;
+    config.local_mem_low_watermark_pct = 75;
+    config.local_mem_evict_watermark_pct = 85;
+    config.local_mem_hard_reject_watermark_pct = 95;
+    config.local_mem_self_evict_batch_size = 2;
+    config.low_utilization_threshold_pct = 50;
+    config.worker_reclaim_concurrency = 1;
+    return config;
+}
+
+class FakeClock {
+   public:
+    Clock::time_point Now() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return now_;
+    }
+
+    void Advance(std::chrono::milliseconds delta) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        now_ += delta;
+    }
+
+   private:
+    mutable std::mutex mutex_;
+    Clock::time_point now_{Clock::time_point(2000s)};
+};
+
+template <auto Method, typename Req>
+auto CallRpc(uint16_t port, const Req& req) {
+    coro_rpc::coro_rpc_client client;
+    auto ec = async_simple::coro::syncAwait(
+        client.connect("127.0.0.1", std::to_string(port)));
+    EXPECT_EQ(ec, coro_rpc::errc::ok);
+    return async_simple::coro::syncAwait(client.call<Method>(req));
+}
+
+TEST(LocalMemoryGuardTest, LowUtilizationClassificationAndRefresh) {
+    EXPECT_FALSE(IsLowUtilizationBucket(0, kBucketCapacity, 0));
+    EXPECT_FALSE(IsLowUtilizationBucket(0, 0, 50));
+    EXPECT_TRUE(IsLowUtilizationBucket(32767, kBucketCapacity, 50));
+    EXPECT_FALSE(IsLowUtilizationBucket(32768, kBucketCapacity, 50));
+    EXPECT_TRUE(IsLowUtilizationBucket(
+        (uint64_t{4} << 30) / 2 - 1, uint64_t{4} << 30, 50));
+    EXPECT_FALSE(
+        IsLowUtilizationBucket(uint64_t{4} << 30, uint64_t{4} << 30, 100));
+
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    FakeClock clock;
+
+    auto b1 = table.RegisterActive(1, kBucketCapacity, 100);
+    auto b2 = table.RegisterActive(2, kBucketCapacity, 100);
+    auto b3 = table.RegisterActive(3, kBucketCapacity, 100);
+    b1->AddValidBytes(4096);   // 6.25% -> low util once >= 33s.
+    b2->AddValidBytes(49152);  // 75% -> normal.
+    b3->AddValidBytes(4096);   // sealed < 33s -> not evaluated yet.
+    ASSERT_TRUE(table.Seal(1, 101, clock.Now(), false));
+    ASSERT_TRUE(table.Seal(2, 101, clock.Now(), false));
+    clock.Advance(30000ms);
+    ASSERT_TRUE(table.Seal(3, 131, clock.Now(), false));
+    clock.Advance(3000ms);  // b1/b2 at 33s, b3 at 3s.
+
+    auto snaps = table.SnapshotAll();
+    RefreshLowUtilizationSnapshots(table, snaps, 50, clock.Now(), 33000ms);
+    EXPECT_TRUE(table.Find(1)->Snapshot().low_utilization);
+    EXPECT_FALSE(table.Find(2)->Snapshot().low_utilization);
+    EXPECT_FALSE(table.Find(3)->Snapshot().low_utilization);
+}
+
+TEST(LocalMemoryGuardTest, Hysteresis85Start75StopAnd33sProtection) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    auto config = MakeTestConfig();
+
+    LocalReclaimExecutor reclaim(
+        config, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    // Register 5 buckets:
+    // 1: ACTIVE (must never be self-evicted)
+    // 2: SEALED < 33s (must never be self-evicted)
+    // 3: SEALED >= 33s, low util (valid=4096), hit=300 (priority #1)
+    // 4: SEALED >= 33s, normal util (valid=40000), hit=100 (priority #2)
+    // 5: SEALED >= 33s, normal util (valid=40000), hit=200 (priority #3)
+    auto b1 = table.RegisterActive(1, kBucketCapacity, 100);
+    auto b2 = table.RegisterActive(2, kBucketCapacity, 100);
+    auto b3 = table.RegisterActive(3, kBucketCapacity, 100);
+    auto b4 = table.RegisterActive(4, kBucketCapacity, 100);
+    auto b5 = table.RegisterActive(5, kBucketCapacity, 100);
+    ASSERT_NE(b1, nullptr);
+    b3->AddValidBytes(4096);
+    b3->TouchHit(300);
+    b4->AddValidBytes(40000);
+    b4->TouchHit(100);
+    b5->AddValidBytes(40000);
+    b5->TouchHit(200);
+    ASSERT_TRUE(table.Seal(3, 101, clock.Now(), false));
+    ASSERT_TRUE(table.Seal(4, 101, clock.Now(), false));
+    ASSERT_TRUE(table.Seal(5, 101, clock.Now(), false));
+    clock.Advance(32000ms);
+    b2->AddValidBytes(4096);
+    ASSERT_TRUE(table.Seal(2, 133, clock.Now(), false));
+    clock.Advance(1000ms);  // b3/b4/b5 at 33s, b2 at 1s.
+
+    std::atomic<uint64_t> rss{840};
+    std::atomic<uint64_t> logical{500};
+    LocalMemoryGuard guard(
+        config, slabs, table, index, reclaim,
+        {.read_rss_bytes = [&] { return rss.load(); },
+         .read_logical_bytes = [&] { return logical.load(); },
+         .now_mono = [&] { return clock.Now(); }});
+
+    // 84% -> below 85% high watermark, no self-eviction.
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    EXPECT_FALSE(guard.SelfEvictActive());
+    EXPECT_FALSE(guard.HardMemoryRejected());
+
+    // 85% via logical metric (max(rss=500, logical=850) = 850) -> activates
+    // self-eviction and retires batch_size=2 buckets: b3 (low-util) and b4
+    // (coldest normal LRU).
+    rss.store(500);
+    logical.store(850);
+    EXPECT_EQ(guard.EvaluateOnce(), 2u);
+    EXPECT_TRUE(guard.SelfEvictActive());
+    EXPECT_FALSE(guard.HardMemoryRejected());
+    EXPECT_EQ(table.Find(3)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(4)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(5)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(2)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::ACTIVE);
+
+    // 80% -> still above 75% low watermark, hysteresis keeps self-eviction on,
+    // retiring b5 while still skipping ACTIVE b1 and <33s SEALED b2.
+    logical.store(800);
+    EXPECT_EQ(guard.EvaluateOnce(), 1u);
+    EXPECT_TRUE(guard.SelfEvictActive());
+    EXPECT_EQ(table.Find(5)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(2)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::ACTIVE);
+
+    // 75% -> reaches low watermark, stops self-eviction.
+    logical.store(750);
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    EXPECT_FALSE(guard.SelfEvictActive());
+
+    const auto snap = guard.Snapshot();
+    EXPECT_EQ(snap.effective_bytes, 750u);
+    EXPECT_EQ(snap.self_evict_retired_total, 3u);
+
+    reclaim.Stop();
+}
+
+TEST(LocalMemoryGuardTest, HardLimit95RejectsOnlyPutStartThroughRpcServer) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    auto config = MakeTestConfig();
+
+    LocalReclaimExecutor reclaim(
+        config, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    std::atomic<uint64_t> rss{950};
+    std::atomic<uint64_t> logical{100};
+    LocalMemoryGuard guard(
+        config, slabs, table, index, reclaim,
+        {.read_rss_bytes = [&] { return rss.load(); },
+         .read_logical_bytes = [&] { return logical.load(); },
+         .now_mono = [&] { return clock.Now(); }});
+    guard.EvaluateOnce();
+    ASSERT_TRUE(guard.HardMemoryRejected());
+
+    RpcServiceHandlers handlers;
+    handlers.batch_put_start = [](const RpcCallContext&,
+                                  const BatchPutStartRequest& req) {
+        return BatchPutStartResponse{
+            ErrorCode::OK, kAlignment,
+            std::vector<ErrorCode>(req.items.size(), ErrorCode::OK), {}};
+    };
+    handlers.batch_put_end = [](const RpcCallContext&,
+                                const BatchPutEndRequest& req) {
+        return BatchPutEndResponse{
+            ErrorCode::OK,
+            std::vector<ErrorCode>(req.items.size(), ErrorCode::OK)};
+    };
+    handlers.batch_get_replica_list = [](const RpcCallContext&,
+                                         const BatchGetReplicaListRequest& r) {
+        BatchGetReplicaListResponse resp;
+        resp.status = ErrorCode::OK;
+        resp.read_protection_window_ms = 25000;
+        resp.items.resize(r.keys.size());
+        return resp;
+    };
+    handlers.batch_exist_key = [](const RpcCallContext&,
+                                  const BatchExistKeyRequest& r) {
+        return BatchExistKeyResponse{ErrorCode::OK,
+                                     std::vector<uint8_t>(r.keys.size(), 1)};
+    };
+
+    RpcServer server(config, kLocalEpoch, {"127.0.0.1", 0}, std::move(handlers),
+                     {.hard_memory_rejected = [&] {
+                         return guard.HardMemoryRejected();
+                     }});
+    ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
+    const uint16_t port = server.port();
+
+    // At 95%: BatchPutStart returns NO_AVAILABLE_HANDLE; reads & V2 continue.
+    auto start_rej = CallRpc<&MoonIndexRpcContract::BatchPutStart>(
+        port, BatchPutStartRequest{"c1", {{"k1", 64}}, 5000});
+    ASSERT_TRUE(start_rej.has_value());
+    EXPECT_EQ(start_rej->status, ErrorCode::NO_AVAILABLE_HANDLE);
+
+    EXPECT_EQ(CallRpc<&MoonIndexRpcContract::BatchGetReplicaList>(
+                  port, BatchGetReplicaListRequest{"c1", {"k1"}, 5000})
+                  ->status,
+              ErrorCode::OK);
+    EXPECT_EQ(CallRpc<&MoonIndexRpcContract::BatchExistKey>(
+                  port, BatchExistKeyRequest{"c1", {"k1"}, 5000})
+                  ->status,
+              ErrorCode::OK);
+    EXPECT_EQ(
+        CallRpc<&MoonIndexRpcContract::BatchPutEndV2>(
+            port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"k1", 1, 0, 0}}})
+            ->status,
+        ErrorCode::OK);
+    EXPECT_EQ(
+        CallRpc<&MoonIndexRpcContract::BatchPutRevokeV2>(
+            port, BatchPutRevokeV2Request{"c1", kLocalEpoch, {{"k1", 1, 0}}})
+            ->status,
+        ErrorCode::OK);
+
+    // Below 95%: BatchPutStart recovers automatically.
+    rss.store(940);
+    guard.EvaluateOnce();
+    EXPECT_FALSE(guard.HardMemoryRejected());
+    auto start_ok = CallRpc<&MoonIndexRpcContract::BatchPutStart>(
+        port, BatchPutStartRequest{"c1", {{"k1", 64}}, 5000});
+    ASSERT_TRUE(start_ok.has_value());
+    EXPECT_EQ(start_ok->status, ErrorCode::OK);
+
+    server.Stop();
+    reclaim.Stop();
+}
+
+#ifdef __linux__
+TEST(LocalMemoryGuardTest, LinuxReadProcessRssBytesPositive) {
+    EXPECT_GT(ReadProcessRssBytes(), 0u);
+}
+#endif
+
+}  // namespace
+}  // namespace mooncake::moonindex

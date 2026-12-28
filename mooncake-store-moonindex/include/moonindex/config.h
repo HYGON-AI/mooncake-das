@@ -49,9 +49,15 @@ struct ServerConfig {
 
     // Two-tier local memory self-protection (decimal GB budget).
     uint64_t memory_budget_bytes = 200ULL * 1000 * 1000 * 1000;
+    uint64_t local_mem_base_overhead_bytes = 0;
     uint8_t local_mem_low_watermark_pct = 75;
     uint8_t local_mem_evict_watermark_pct = 85;
     uint8_t local_mem_hard_reject_watermark_pct = 95;
+    uint32_t local_mem_check_interval_ms = 1000;
+    uint32_t local_mem_self_evict_batch_size = 8;
+    // Sealed buckets past 33s protection with valid_bytes < pct% of capacity
+    // are prioritized as low-utilization candidates (0 disables marking).
+    uint8_t low_utilization_threshold_pct = 50;
 
     // GC reporting, local reclaim, and two-tier reconciliation.
     uint32_t summary_report_interval_ms = 5000;

@@ -95,6 +95,14 @@ if(NOT WIN32)
   endif()
   add_test(NAME moonindex_local_reclaim_executor_test
            COMMAND moonindex_local_reclaim_executor_test)
+
+  add_executable(moonindex_local_memory_guard_test
+                 moonindex_local_memory_guard_test.cpp)
+  target_link_libraries(
+    moonindex_local_memory_guard_test PRIVATE moonindex_data_handlers
+                                              moonindex_lifecycle gtest_main)
+  add_test(NAME moonindex_local_memory_guard_test
+           COMMAND moonindex_local_memory_guard_test)
 endif()
 
 if(TARGET moonindex_mount)

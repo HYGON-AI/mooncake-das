@@ -24,6 +24,7 @@
 #include "moonindex/bucket_pool.h"
 #include "moonindex/data_handlers.h"
 #include "moonindex/etcd_registration.h"
+#include "moonindex/local_memory_guard.h"
 #include "moonindex/local_reclaim_executor.h"
 #include "moonindex/missing_bucket_verifier.h"
 #include "moonindex/server_lifecycle.h"
@@ -188,6 +189,13 @@ int Serve(const ServerConfig& config, const std::string& address,
         LOG(ERROR) << "Failed to start LocalReclaimExecutor";
         return EXIT_FAILURE;
     }
+    LocalMemoryGuard memory_guard(
+        config, slabs, table, index, reclaim,
+        {.lease_valid = [&] { return pool.LeaseValidForAllocation(); }});
+    if (memory_guard.Start() != ErrorCode::OK) {
+        LOG(ERROR) << "Failed to start LocalMemoryGuard";
+        return EXIT_FAILURE;
+    }
     MissingBucketVerifier verifier(
         config, epoch, table,
         {.lease_valid = [&] { return pool.LeaseValidForAllocation(); },
@@ -210,7 +218,8 @@ int Serve(const ServerConfig& config, const std::string& address,
         };
     const auto port = static_cast<uint16_t>(FLAGS_listen_port);
     RpcServer rpc(config, epoch, {address, port}, std::move(handlers),
-                  {[&] { return pool.LeaseValidForAllocation(); }, {}});
+                  {[&] { return pool.LeaseValidForAllocation(); },
+                   [&] { return memory_guard.HardMemoryRejected(); }});
     ServerLifecycle service(rpc, pool, lanes, registration.Hooks(rpc));
 
     // This monitor also runs while Start or Stop is blocked. The pool's

@@ -36,8 +36,9 @@ target_link_libraries(
   PRIVATE glog::glog)
 
 add_library(
-  moonindex_data_handlers STATIC data_handlers.cpp local_reclaim_executor.cpp
-                                 missing_bucket_verifier.cpp)
+  moonindex_data_handlers STATIC
+  data_handlers.cpp local_memory_guard.cpp local_reclaim_executor.cpp
+  missing_bucket_verifier.cpp)
 target_link_libraries(
   moonindex_data_handlers
   PUBLIC moonindex_rpc moonindex_index
