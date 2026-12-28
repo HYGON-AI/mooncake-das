@@ -284,6 +284,32 @@ TEST_F(ClientMetricsTest, PosixIoMetricsSeparatePathAndResult) {
         "1");
 }
 
+TEST_F(ClientMetricsTest, PosixMetricsReservePathAndResultLabels) {
+    ClientMetric metrics(
+        0, {{"path", "cache"}, {"result", "x"}, {"cluster_id", "test"}});
+    const auto check_labels = [&] {
+        std::string text;
+        metrics.serialize(text);
+        std::istringstream samples(text);
+        size_t count = 0;
+        for (std::string line; std::getline(samples, line);) {
+            if (!line.starts_with("mooncake_dfs_posix_")) continue;
+            EXPECT_EQ(CountOccurrences(line, "path=\""), 1u) << line;
+            EXPECT_EQ(CountOccurrences(line, "result=\""), 1u) << line;
+            EXPECT_NE(line.find("cluster_id=\"test\""), std::string::npos)
+                << line;
+            EXPECT_EQ(line.find("path=\"cache\""), std::string::npos) << line;
+            EXPECT_EQ(line.find("result=\"x\""), std::string::npos) << line;
+            ++count;
+        }
+        return count;
+    };
+    EXPECT_EQ(check_labels(), 28u);
+    metrics.dfs_metric.ObservePosixIo(true, "buffered", 4096, 1, true, false);
+    metrics.dfs_metric.ObservePosixIo(false, "direct", 4096, 1, true);
+    EXPECT_GT(check_labels(), 28u);
+}
+
 TEST_F(ClientMetricsTest, PosixWriteDistributionUsesStrictMiBThresholds) {
     constexpr uint64_t mib = 1ULL << 20;
     ClientMetric metrics(0, {{"cluster_id", "test"}});

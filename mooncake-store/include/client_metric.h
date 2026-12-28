@@ -871,6 +871,19 @@ struct DfsMetric {
     std::array<std::string, 2> io_path_label_names = {"path", "result"};
 
     explicit DfsMetric(std::map<std::string, std::string> labels = {})
+        : DfsMetric(labels, PosixLabels(labels)) {}
+
+   private:
+    using Labels = std::map<std::string, std::string>;
+
+    // Only POSIX metrics reserve these labels for each adapter call.
+    static Labels PosixLabels(Labels labels) {
+        labels.erase("path");
+        labels.erase("result");
+        return labels;
+    }
+
+    DfsMetric(const Labels& labels, const Labels& posix_labels)
         : dfs_read_bytes("mooncake_dfs_read_bytes_total",
                          "Total bytes read from DFS", labels),
           dfs_write_bytes("mooncake_dfs_write_bytes_total",
@@ -913,29 +926,30 @@ struct DfsMetric {
               "mooncake_dfs_posix_read_latency_us",
               "Per-call DFS positional read latency (us), one sample per "
               "adapter call",
-              kSsdLatencyBucket, labels, io_path_label_names),
+              kSsdLatencyBucket, posix_labels, io_path_label_names),
           dfs_posix_write_latency_us(
               "mooncake_dfs_posix_write_latency_us",
               "Per-call DFS positional write latency (us), one sample per "
               "adapter call",
-              kSsdLatencyBucket, labels, io_path_label_names),
+              kSsdLatencyBucket, posix_labels, io_path_label_names),
           dfs_posix_read_ops("mooncake_dfs_posix_read_ops_total",
                              "DFS positional read calls by adapter path",
-                             labels, io_path_label_names),
+                             posix_labels, io_path_label_names),
           dfs_posix_read_bytes(
               "mooncake_dfs_posix_read_bytes_total",
               "Bytes requested by DFS positional read calls by adapter path",
-              labels, io_path_label_names),
+              posix_labels, io_path_label_names),
           dfs_posix_write_ops("mooncake_dfs_posix_write_ops_total",
                               "DFS positional write calls by adapter path",
-                              labels, io_path_label_names),
+                              posix_labels, io_path_label_names),
           dfs_posix_write_bytes(
               "mooncake_dfs_posix_write_bytes_total",
               "Bytes requested by DFS positional write calls by adapter path",
-              labels, io_path_label_names),
+              posix_labels, io_path_label_names),
           start_time_(std::chrono::steady_clock::now()),
-          posix_writes_(labels) {}
+          posix_writes_(posix_labels) {}
 
+   public:
     ylt::metric::counter_t dfs_read_bytes;
     ylt::metric::counter_t dfs_write_bytes;
     ylt::metric::counter_t dfs_read_ops;
