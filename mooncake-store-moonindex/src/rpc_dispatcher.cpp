@@ -233,7 +233,7 @@ ErrorCode RpcDispatcher::Start() {
     auto invalidate_pool = std::make_unique<BoundedWorkerPool>(
         1, config_.invalidate_queue_size);
     auto control_pool = std::make_unique<BoundedWorkerPool>(
-        1, config_.invalidate_queue_size);
+        1, config_.control_queue_size);
 
     auto rollback = [&]() {
         control_pool->Stop();

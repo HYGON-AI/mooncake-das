@@ -27,10 +27,11 @@ struct ServerConfig {
     uint32_t read_pool_threads = 32;
     uint32_t read_pool_queue_size = 2048;
     // Shared bounded BatchPutStart queue capacity.
-    uint32_t write_lane_queue_size = 1024;
+    uint32_t write_lane_queue_size = 2048;
     uint32_t write_end_pool_threads = 4;
     uint32_t write_end_queue_size = 2048;
-    uint32_t invalidate_queue_size = 1024;
+    uint32_t invalidate_queue_size = 512;
+    uint32_t control_queue_size = 256;
     // Ignored. Retained for callers built with the former read limit.
     uint32_t max_read_batch_keys = 0;
 

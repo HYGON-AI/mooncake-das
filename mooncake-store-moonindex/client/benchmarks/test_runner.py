@@ -73,9 +73,9 @@ class RunnerTest(unittest.TestCase):
 
     def test_only_the_target_queue_defaults_to_one(self):
         for scenario, kind, read, start in (
-            ("mixed", "normal", 2048, 1024),
-            ("revoke", "revoke", 2048, 1024),
-            ("read_full", "queue_pressure", 1, 1024),
+            ("mixed", "normal", 2048, 2048),
+            ("revoke", "revoke", 2048, 2048),
+            ("read_full", "queue_pressure", 1, 2048),
             ("start_full", "queue_pressure", 2048, 1),
         ):
             with self.subTest(scenario=scenario):

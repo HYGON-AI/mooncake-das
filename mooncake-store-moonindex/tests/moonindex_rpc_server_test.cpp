@@ -78,6 +78,7 @@ ServerConfig MakeTestConfig() {
     config.write_end_pool_threads = 2;
     config.write_end_queue_size = 8;
     config.invalidate_queue_size = 8;
+    config.control_queue_size = 8;
     return config;
 }
 
@@ -868,7 +869,7 @@ TEST(MoonIndexRpcServer, RejectsMalformedControlMessagesBeforeHandlers) {
 
 TEST(MoonIndexRpcServer, FullControlQueueAndLeaseLossBeforeDequeue) {
     auto config = MakeTestConfig();
-    config.invalidate_queue_size = 1;  // Also bounds the control queue.
+    config.control_queue_size = 1;
     std::promise<void> entered;
     std::promise<void> release;
     const auto gate = release.get_future().share();
