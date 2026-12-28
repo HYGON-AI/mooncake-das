@@ -16,6 +16,7 @@ BUILD_VARIANT="standard"
 USE_HYLINK=OFF
 USE_HIP=OFF
 USE_ETCD=OFF
+WITH_MOONINDEX=OFF
 PYPROJECT_BACKUP=""
 BUILD_TYPE="Release"
 BUNDLE_PRIVATE_EXT=0
@@ -28,7 +29,7 @@ Without feature flags, build for a normal RDMA NIC with HIP and HyLink disabled.
 HyLink depends on HIP, so --hylink also enables USE_HIP.
 HIP also builds and enables the Store host-to-device copy path.
 
-USE_ETCD and STORE_USE_ETCD default to OFF; --etcd enables both.
+USE_ETCD and STORE_USE_ETCD default to OFF. --etcd or --moonindex enables both.
 HIP or HyLink additionally enables ENABLE_MULTI_PROTOCOL.
 
 Options:
@@ -36,6 +37,8 @@ Options:
   --hylink      Enable USE_HYLINK (also enables USE_HIP)
   --hip         Enable USE_HIP without requiring HyLink
   --etcd        Enable USE_ETCD and STORE_USE_ETCD together
+  --moonindex   Enable etcd and bundle moonindex_server and the
+                MoonIndex-enabled mooncake_client in the same wheel
   --bundle-private-ext
                 Include plugins/ in an internal HIP wheel
   --skip-deps   Skip `bash dependencies.sh`
@@ -46,7 +49,7 @@ Options:
 Build directory: build (shared by all configurations)
 Wheel output: mooncake-wheel/dist
 Package names depend only on the NIC: mooncake-transfer-engine for standard,
-mooncake-transfer-engine-shca for SHCA, regardless of HIP/HyLink/etcd flags.
+mooncake-transfer-engine-shca for SHCA, including MoonIndex builds.
 
 Examples:
   bash scripts/variant_build.sh
@@ -56,6 +59,7 @@ Examples:
   bash scripts/variant_build.sh --hip
   bash scripts/variant_build.sh --shca --hip
   bash scripts/variant_build.sh --shca --hip --etcd
+  bash scripts/variant_build.sh --shca --hip --moonindex --bundle-private-ext
   bash scripts/variant_build.sh --hylink --etcd
 EOF
 }
@@ -135,6 +139,7 @@ run_wheel_build() {
         cd "${REPO_ROOT}"
         run_cmd env BUILD_DIR="${BUILD_DIR}" OUTPUT_DIR=dist \
             BUNDLE_PRIVATE_EXT="${BUNDLE_PRIVATE_EXT}" \
+            WITH_MOONINDEX="${WITH_MOONINDEX}" \
             bash "${REPO_ROOT}/scripts/build_wheel.sh"
     )
 }
@@ -179,8 +184,13 @@ build_variant() {
     local use_shca=OFF
     # HIP/HyLink share the segment with RDMA and need multi-protocol routing.
     local -a cmake_args=(-DUSE_ETCD="${USE_ETCD}" -DSTORE_USE_ETCD="${USE_ETCD}"
+                         -DWITH_MOONINDEX="${WITH_MOONINDEX}"
                          -DBUILD_UNIT_TESTS=OFF
                          -DENABLE_MULTI_PROTOCOL="${USE_HIP}")
+    if [ "${WITH_MOONINDEX}" = ON ]; then
+        # A previous server-only build may have disabled these targets.
+        cmake_args+=(-DWITH_STORE=ON -DWITH_TE=ON -DBUILD_EXAMPLES=ON)
+    fi
 
     case "${nic_type}" in
         standard)
@@ -244,6 +254,10 @@ while [ $# -gt 0 ]; do
             USE_HIP=ON
             ;;
         --etcd)
+            USE_ETCD=ON
+            ;;
+        --moonindex)
+            WITH_MOONINDEX=ON
             USE_ETCD=ON
             ;;
         --bundle-private-ext)

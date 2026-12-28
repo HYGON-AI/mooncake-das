@@ -444,6 +444,19 @@ TEST_F(FileStorageConfigTest,
     EXPECT_FALSE(config.Validate());
 }
 
+TEST_F(FileStorageConfigTest, AttachedBackendIgnoresOnlyLocalPath) {
+    FileStorageConfig config;
+    config.storage_backend_type = StorageBackendType::kDistributed;
+    config.storage_filepath = "relative/path";
+    EXPECT_FALSE(config.Validate());
+    EXPECT_TRUE(config.ValidateWithoutLocalPath());
+    config.unified_buffer_size = -1;
+    EXPECT_FALSE(config.ValidateWithoutLocalPath());
+    config.unified_buffer_size = 0;
+    config.read_protection_chunks = 0;
+    EXPECT_FALSE(config.ValidateWithoutLocalPath());
+}
+
 TEST_F(FileStorageConfigTest,
        DistributedDoesNotRejectNonWritableStoragePathAtStartup) {
     std::filesystem::permissions(

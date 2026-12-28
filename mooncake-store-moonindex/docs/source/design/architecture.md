@@ -135,6 +135,20 @@ End 和 Revoke 仍向原进程尝试一次，故障期间可跳过缺桶反馈�
 Client 对 READY 成员计算 WRH，内置注册默认等权。每个路由键只选一个目标。
 同目标请求合并，Server 只见完整 key。详细示例见[服务发现与请求路由](routing.md)。
 
+### 2.5 双机测试部署
+
+编译机兼作 SSH 跳板。本机分别经编译机进入两台测试机的
+`moonindex-test` 容器。三台机器共享 `/stortest`，编译机将同一份
+wheel 放在共享目录，两台测试机校验后分别安装。跳板只用于运维连接，
+业务 RPC 由 Client 直接发往 etcd 注册的 Server。
+
+使用 `scripts/variant_build.sh --moonindex` 同时打包
+`moonindex_server` 和 `mooncake_client`，自动启用 etcd 支持。
+两台机器使用相同集群 ID、etcd 地址、桶容量、对齐值和专用 DFS 根目录。
+根标识仅初始化一次，安装包和日志放在桶目录外。
+待 Server 注册 READY 后，从一台机器写入，另一台等待发布后读回，
+逐项核对长度和内容，再反向验证。纯 MoonIndex 模式无需启动 Master。
+
 ## 3. 写入路径
 
 ```mermaid

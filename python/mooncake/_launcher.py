@@ -38,18 +38,22 @@ def locate(name: str) -> str:
     return file_path
 
 
-def _exec_store_rs_binary(name: str) -> None:
+def _exec_binary(name: str) -> None:
     path = locate(name)
     os.execv(path, [path, *sys.argv[1:]])
 
 
+def moonindex_server() -> None:
+    _exec_binary("moonindex_server")
+
+
 def store_rs_client() -> None:
-    _exec_store_rs_binary("mooncake-store-rs-client")
+    _exec_binary("mooncake-store-rs-client")
 
 
 def store_rs_admin() -> None:
-    _exec_store_rs_binary("mooncake-store-rs-admin")
+    _exec_binary("mooncake-store-rs-admin")
 
 
 def store_rs_bench() -> None:
-    _exec_store_rs_binary("mooncake-store-rs-bench")
+    _exec_binary("mooncake-store-rs-bench")

@@ -281,6 +281,18 @@ bool FileStorageConfig::ValidatePath(std::string path,
 }
 
 bool FileStorageConfig::Validate() const {
+    if (!ValidateWithoutLocalPath()) return false;
+    const bool distributed =
+        storage_backend_type == StorageBackendType::kDistributed;
+    const bool uses_kvcs =
+        distributed &&
+        (distributed_storage_config
+             ? distributed_storage_config->UsesKvcs()
+             : DistributedStorageConfig::FromEnvironment().UsesKvcs());
+    return uses_kvcs || ValidatePath(storage_filepath, !distributed);
+}
+
+bool FileStorageConfig::ValidateWithoutLocalPath() const {
     if (distributed_storage_config &&
         storage_backend_type != StorageBackendType::kDistributed) {
         LOG(ERROR)
@@ -290,17 +302,6 @@ bool FileStorageConfig::Validate() const {
     }
     if (dfs_read_arena_wait_ms < 0) {
         LOG(ERROR) << "FileStorageConfig: dfs_read_arena_wait_ms must be >= 0";
-        return false;
-    }
-    const bool require_storage_path_available =
-        storage_backend_type != StorageBackendType::kDistributed;
-    const bool uses_kvcs =
-        storage_backend_type == StorageBackendType::kDistributed &&
-        (distributed_storage_config
-             ? distributed_storage_config->UsesKvcs()
-             : DistributedStorageConfig::FromEnvironment().UsesKvcs());
-    if (!uses_kvcs &&
-        !ValidatePath(storage_filepath, require_storage_path_available)) {
         return false;
     }
     if (total_keys_limit <= 0) {
