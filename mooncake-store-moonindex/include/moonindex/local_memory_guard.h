@@ -64,7 +64,10 @@ class LocalMemoryGuard {
 
     LocalMemoryGuard(const ServerConfig& config, BucketSlabPool& slab_pool,
                      LocalBucketTable& bucket_table, ObjectIndex& object_index,
-                     LocalReclaimExecutor& reclaim_executor, Hooks hooks = {});
+                     LocalReclaimExecutor& reclaim_executor);
+    LocalMemoryGuard(const ServerConfig& config, BucketSlabPool& slab_pool,
+                     LocalBucketTable& bucket_table, ObjectIndex& object_index,
+                     LocalReclaimExecutor& reclaim_executor, Hooks hooks);
     ~LocalMemoryGuard();
 
     LocalMemoryGuard(const LocalMemoryGuard&) = delete;

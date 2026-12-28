@@ -626,10 +626,10 @@ TEST_F(PosixMissingBucketTest, RpcServerEndToEndRetiresActiveAndRollsLane) {
             return verifier.HandleBatch(ctx, req);
         };
 
+    RpcRuntimeHooks rpc_hooks;
+    rpc_hooks.lease_valid = [&] { return pool.LeaseValidForAllocation(); };
     RpcServer server(config, kLocalEpoch, {"127.0.0.1", 0}, std::move(handlers),
-                     {.lease_valid = [&] {
-                         return pool.LeaseValidForAllocation();
-                     }});
+                     std::move(rpc_hooks));
     ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
     const uint16_t port = server.port();
 

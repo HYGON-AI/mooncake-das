@@ -259,10 +259,10 @@ TEST(LocalMemoryGuardTest, HardLimit95RejectsOnlyPutStartThroughRpcServer) {
                                      std::vector<uint8_t>(r.keys.size(), 1)};
     };
 
+    RpcRuntimeHooks rpc_hooks;
+    rpc_hooks.hard_memory_rejected = [&] { return guard.HardMemoryRejected(); };
     RpcServer server(config, kLocalEpoch, {"127.0.0.1", 0}, std::move(handlers),
-                     {.hard_memory_rejected = [&] {
-                         return guard.HardMemoryRejected();
-                     }});
+                     std::move(rpc_hooks));
     ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
     const uint16_t port = server.port();
 

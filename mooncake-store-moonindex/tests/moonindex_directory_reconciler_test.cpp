@@ -104,8 +104,7 @@ TEST(DirectoryReconcilerTest,
     std::atomic<bool> mount_ok{true};
     bool etcd_ok = true;
 
-    std::unordered_set<ServerEpoch> live_epochs = {kLeaderEpoch,
-                                                   kSlowStartEpoch};
+    std::set<ServerEpoch> live_epochs = {kLeaderEpoch, kSlowStartEpoch};
     std::map<ServerEpoch, std::set<uint32_t>> disk;
     disk[kLeaderEpoch] = {1, 2};
     disk[kSlowStartEpoch] = {1};  // Slow-start process already in epochs/.
@@ -147,7 +146,7 @@ TEST(DirectoryReconcilerTest,
         }
         return false;
     };
-    hooks.list_online_epochs = [&](std::unordered_set<ServerEpoch>& out) {
+    hooks.list_online_epochs = [&](std::set<ServerEpoch>& out) {
         if (!etcd_ok) return false;
         out = live_epochs;
         return true;

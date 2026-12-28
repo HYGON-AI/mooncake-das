@@ -373,27 +373,11 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
             continue;
         }
 
-        if (res == BucketUnlinkResult::kMountUnhealthy) {
-            unlink_failures_mount_total_.fetch_add(1,
-                                                   std::memory_order_relaxed);
-        } else {
-            unlink_failures_io_total_.fetch_add(1, std::memory_order_relaxed);
-        }
         if (!task.in_cleaning) {
             (void)bucket->MarkCleaning();
             task.in_cleaning = true;
             cleaning_backlog_.fetch_add(1, std::memory_order_relaxed);
         }
-        EmitEvent(ReclaimEvent{
-            .bucket_id = task.bucket_id,
-            .trigger = task.trigger,
-            .round_id = task.round_id,
-            .stage = ReclaimEventStage::kUnlinkFailed,
-        });
-        LOG(WARNING) << "Bucket unlink failed, scheduling CLEANING retry, "
-                        "epoch="
-                     << local_epoch_str_ << " bucket_id=" << task.bucket_id
-                     << " retry_ms=" << task.retry_delay_ms;
 
         const uint32_t delay_ms = task.retry_delay_ms;
         const uint64_t doubled = uint64_t{delay_ms} * 2;
@@ -411,6 +395,22 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
             disk_pending_backlog_.store(delay_heap_.size(),
                                         std::memory_order_relaxed);
         }
+        if (res == BucketUnlinkResult::kMountUnhealthy) {
+            unlink_failures_mount_total_.fetch_add(1,
+                                                   std::memory_order_relaxed);
+        } else {
+            unlink_failures_io_total_.fetch_add(1, std::memory_order_relaxed);
+        }
+        EmitEvent(ReclaimEvent{
+            .bucket_id = task.bucket_id,
+            .trigger = task.trigger,
+            .round_id = task.round_id,
+            .stage = ReclaimEventStage::kUnlinkFailed,
+        });
+        LOG(WARNING) << "Bucket unlink failed, scheduling CLEANING retry, "
+                        "epoch="
+                     << local_epoch_str_ << " bucket_id=" << task.bucket_id
+                     << " retry_ms=" << delay_ms;
         disk_cv_.notify_all();
     }
 }

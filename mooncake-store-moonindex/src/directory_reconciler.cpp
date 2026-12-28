@@ -113,7 +113,7 @@ bool DirectoryReconciler::RunOfflineSweepOnce() {
     }
 
     // Step 2: linearizable etcd epochs/ prefix read with strong trust check.
-    std::unordered_set<ServerEpoch> live_epochs;
+    std::set<ServerEpoch> live_epochs;
     if (!hooks_.list_online_epochs(live_epochs) || live_epochs.empty() ||
         !live_epochs.contains(local_epoch_)) {
         offline_aborts_untrusted_etcd_total_.fetch_add(
@@ -132,8 +132,7 @@ bool DirectoryReconciler::RunOfflineSweepOnce() {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         // Prune epochs that are live or no longer present on disk.
-        std::unordered_set<ServerEpoch> disk_set(disk_epochs.begin(),
-                                                 disk_epochs.end());
+        std::set<ServerEpoch> disk_set(disk_epochs.begin(), disk_epochs.end());
         for (auto it = offline_first_seen_.begin();
              it != offline_first_seen_.end();) {
             if (live_epochs.contains(it->first) ||

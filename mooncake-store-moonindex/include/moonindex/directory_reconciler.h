@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -78,8 +79,7 @@ class DirectoryReconciler {
             remove_offline_epoch_dir = {};
 
         // Linearizable etcd hooks.
-        std::function<bool(std::unordered_set<ServerEpoch>& out)>
-            list_online_epochs = {};
+        std::function<bool(std::set<ServerEpoch>& out)> list_online_epochs = {};
         std::function<bool(const ServerEpoch& epoch, bool& exists_out)>
             check_epoch_exists = {};
 

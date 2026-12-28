@@ -83,7 +83,7 @@ Resp InvokePeerRpc(const std::string& target_server_id, const Req& request) {
             async_simple::coro::syncAwait(client.connect(host, port));
         if (ec != coro_rpc::errc::ok) {
             Resp resp{};
-            resp.status = ErrorCode::RPC_FAIL;
+            resp.status = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             return resp;
         }
         auto reply = async_simple::coro::syncAwait(
@@ -92,7 +92,7 @@ Resp InvokePeerRpc(const std::string& target_server_id, const Req& request) {
             Resp resp{};
             resp.status = reply.error().code == coro_rpc::errc::timed_out
                               ? ErrorCode::DFS_NETWORK_TIMEOUT
-                              : ErrorCode::RPC_FAIL;
+                              : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             return resp;
         }
         return std::move(reply.value());
@@ -100,7 +100,7 @@ Resp InvokePeerRpc(const std::string& target_server_id, const Req& request) {
         LOG(WARNING) << "MoonIndex GC peer RPC failed, target="
                      << target_server_id << " error=" << e.what();
         Resp resp{};
-        resp.status = ErrorCode::RPC_FAIL;
+        resp.status = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         return resp;
     }
 }
@@ -122,7 +122,7 @@ EtcdGcBackend::~EtcdGcBackend() { ReleaseLeader(); }
 std::optional<GcLeaderInfo> EtcdGcBackend::GetLeader() const {
     char* raw_val = nullptr;
     int val_size = 0;
-    int64_t create_rev = 0;
+    GoInt64 create_rev = 0;
     char* err = nullptr;
     const int rc = EtcdStoreGetWrapper(
         const_cast<char*>(leader_key_.data()),
@@ -180,7 +180,7 @@ std::optional<uint64_t> EtcdGcBackend::TryAcquireLeader(
     writer["indentation"] = "";
     std::string value = Json::writeString(writer, payload);
 
-    int64_t create_rev = 0;
+    GoInt64 create_rev = 0;
     char* err = nullptr;
     const int rc = EtcdStoreCreateWithLeaseWrapper(
         const_cast<char*>(leader_key_.data()),
@@ -297,8 +297,7 @@ bool EtcdGcBackend::ListOnlineMembers(std::vector<GcOnlineMember>& out) const {
     return true;
 }
 
-bool EtcdGcBackend::ListOnlineEpochs(
-    std::unordered_set<ServerEpoch>& out) const {
+bool EtcdGcBackend::ListOnlineEpochs(std::set<ServerEpoch>& out) const {
     out.clear();
     const std::string end = PrefixRangeEnd(epochs_prefix_);
     char* json_raw = nullptr;
@@ -348,7 +347,7 @@ bool EtcdGcBackend::CheckEpochExists(const ServerEpoch& epoch,
     const std::string key = epochs_prefix_ + *uuid;
     char* val = nullptr;
     int val_size = 0;
-    int64_t rev = 0;
+    GoInt64 rev = 0;
     char* err = nullptr;
     const int rc = EtcdStoreGetWrapper(const_cast<char*>(key.data()),
                                        static_cast<int>(key.size()), &val,

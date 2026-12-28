@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "moonindex/config.h"
@@ -31,7 +31,7 @@ class EtcdGcBackend {
     void ReleaseLeader();
 
     bool ListOnlineMembers(std::vector<GcOnlineMember>& out) const;
-    bool ListOnlineEpochs(std::unordered_set<ServerEpoch>& out) const;
+    bool ListOnlineEpochs(std::set<ServerEpoch>& out) const;
     // Returns true if the linearizable point check succeeded; exists_out is set
     // to true iff epochs/{uuid} currently exists.
     bool CheckEpochExists(const ServerEpoch& epoch, bool& exists_out) const;

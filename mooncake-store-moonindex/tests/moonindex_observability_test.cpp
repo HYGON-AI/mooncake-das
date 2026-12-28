@@ -173,11 +173,11 @@ TEST(MoonIndexObservabilityTest,
     reclaim.NotifyClockChanged();
     ASSERT_TRUE(WaitUntil([&] { return table.Find(1) == nullptr; }));
 
-    writer.RecordStatusSnapshot(ServerStatusEventSnapshot{
-        .serving_state = ServingState::READY,
-        .reclaim = reclaim.MetricsSnapshot(),
-        .gc = gc.MetricsSnapshot(),
-    });
+    ServerStatusEventSnapshot status_snap;
+    status_snap.serving_state = ServingState::READY;
+    status_snap.reclaim = reclaim.MetricsSnapshot();
+    status_snap.gc = gc.MetricsSnapshot();
+    writer.RecordStatusSnapshot(status_snap);
 
     gc.Stop();
     reclaim.Stop();
@@ -288,8 +288,10 @@ TEST(MoonIndexObservabilityPosixTest,
                                   const BatchPutStartRequest&) {
         return BatchPutStartResponse{ErrorCode::OK, kAlignment, {}, {}};
     };
+    RpcRuntimeHooks rpc_hooks;
+    rpc_hooks.lease_valid = [&] { return !collision_seen.load(); };
     RpcServer rpc(config, kLocalEpoch, {"127.0.0.1", 0}, std::move(handlers),
-                  {.lease_valid = [&] { return !collision_seen.load(); }});
+                  std::move(rpc_hooks));
     ASSERT_EQ(rpc.Start(/*mark_ready=*/true), ErrorCode::OK);
 
     PosixBucketFiles files(root.string());

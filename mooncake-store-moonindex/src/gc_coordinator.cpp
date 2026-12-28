@@ -140,7 +140,10 @@ ReportBucketSummaryResponse GcCoordinator::HandleReportBucketSummary(
     }
 
     const auto received_at =
-        ctx.received_at == Clock::time_point{} ? NowMono() : ctx.received_at;
+        hooks_.now_mono
+            ? NowMono()
+            : (ctx.received_at == Clock::time_point{} ? NowMono()
+                                                      : ctx.received_at);
     const ErrorCode rc = report_cache_.Accept(request, received_at);
     if (rc == ErrorCode::OK) {
         reports_accepted_total_.fetch_add(1, std::memory_order_relaxed);
@@ -292,12 +295,34 @@ bool GcCoordinator::TickElectionOnce() {
         return false;
     }
 
+    std::vector<GcOnlineMember> initial_members;
+    if (hooks_.list_online_members) {
+        (void)hooks_.list_online_members(initial_members);
+    } else {
+        initial_members.push_back(
+            GcOnlineMember{server_id_, local_epoch_, true});
+    }
+    std::vector<HeatReportOwner> initial_owners;
+    initial_owners.reserve(initial_members.size());
+    for (const auto& m : initial_members) {
+        if (m.ready && !m.server_id.empty() &&
+            FormatServerEpoch(m.server_epoch)) {
+            initial_owners.push_back(
+                HeatReportOwner{m.server_id, m.server_epoch});
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(leader_mutex_);
         leader_term_.store(*maybe_term, std::memory_order_release);
         is_leader_.store(true, std::memory_order_release);
         round_id_ = 0;
         report_cache_ = HeatReportCache{};
+        if (!initial_owners.empty()) {
+            const HeatReportContext ctx{*maybe_term, local_epoch_,
+                                        config_.group_size};
+            (void)report_cache_.Configure(ctx, initial_owners);
+        }
         leader_elections_won_total_.fetch_add(1, std::memory_order_relaxed);
         notify_acquired = true;
         acquired_term = *maybe_term;

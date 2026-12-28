@@ -287,11 +287,10 @@ TEST(LocalReclaimExecutorTest,
     // Attempt 1 at +30s -> mount failure -> enters CLEANING.
     clock.Advance(30000ms);
     executor.NotifyClockChanged();
-    ASSERT_TRUE(WaitUntil([&] { return attempt.load() == 1; }));
     ASSERT_TRUE(WaitUntil([&] {
-        return table.Find(1) != nullptr &&
-               table.Find(1)->State() == LocalBucketState::CLEANING;
+        return executor.MetricsSnapshot().unlink_failures_mount_total == 1u;
     }));
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::CLEANING);
     EXPECT_EQ(executor.MetricsSnapshot().cleaning_backlog, 1u);
 
     // Expected backoff sequence: 5s, 10s, 20s, 40s, 80s, 160s, 300s, 300s.
@@ -306,8 +305,18 @@ TEST(LocalReclaimExecutorTest,
 
         clock.Advance(1ms);
         executor.NotifyClockChanged();
-        ASSERT_TRUE(WaitUntil([&] { return attempt.load() == target_attempt; }))
-            << "step=" << i;
+        if (target_attempt <= 8) {
+            const uint64_t expected_io_fails =
+                static_cast<uint64_t>(target_attempt - 1);
+            ASSERT_TRUE(WaitUntil([&] {
+                return executor.MetricsSnapshot().unlink_failures_io_total ==
+                       expected_io_fails;
+            })) << "step=" << i;
+        } else {
+            ASSERT_TRUE(WaitUntil([&] {
+                return attempt.load() == target_attempt;
+            })) << "step=" << i;
+        }
     }
 
     // Attempt 9 succeeded -> CLEANING backlog returns to 0 and bucket removed.

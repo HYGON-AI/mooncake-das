@@ -328,10 +328,9 @@ int Serve(const ServerConfig& config, const std::string& address,
     rec_hooks.remove_offline_epoch_dir = [&mount](const ServerEpoch& ep) {
         return mount.RemoveOfflineEpochDir(ep);
     };
-    rec_hooks.list_online_epochs =
-        [&gc_backend](std::unordered_set<ServerEpoch>& out) {
-            return gc_backend.ListOnlineEpochs(out);
-        };
+    rec_hooks.list_online_epochs = [&gc_backend](std::set<ServerEpoch>& out) {
+        return gc_backend.ListOnlineEpochs(out);
+    };
     rec_hooks.check_epoch_exists = [&gc_backend](const ServerEpoch& ep,
                                                  bool& exists) {
         return gc_backend.CheckEpochExists(ep, exists);

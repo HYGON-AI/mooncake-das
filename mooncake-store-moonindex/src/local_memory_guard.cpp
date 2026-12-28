@@ -85,6 +85,14 @@ LocalMemoryGuard::LocalMemoryGuard(const ServerConfig& config,
                                    BucketSlabPool& slab_pool,
                                    LocalBucketTable& bucket_table,
                                    ObjectIndex& object_index,
+                                   LocalReclaimExecutor& reclaim_executor)
+    : LocalMemoryGuard(config, slab_pool, bucket_table, object_index,
+                       reclaim_executor, Hooks{}) {}
+
+LocalMemoryGuard::LocalMemoryGuard(const ServerConfig& config,
+                                   BucketSlabPool& slab_pool,
+                                   LocalBucketTable& bucket_table,
+                                   ObjectIndex& object_index,
                                    LocalReclaimExecutor& reclaim_executor,
                                    Hooks hooks)
     : config_(config),
