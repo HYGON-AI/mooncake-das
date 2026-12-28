@@ -818,7 +818,10 @@ Client::Client(const std::string& local_hostname,
     }
 }
 
+void Client::StopMissingReports() { metadata_client_->StopMissingReports(); }
+
 Client::~Client() {
+    StopMissingReports();
     StopDfsWritesAndBufferLogging();
 
     // The I/O observer holds the metric by value, not `this`, so a late
@@ -1848,10 +1851,10 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     if (!result) {
         return tl::unexpected(result.error());
     }
+    const auto expiry = metadata_client_->LeaseTimeout(start_time, *result);
     return tl::expected<QueryResult, ErrorCode>(
-        tl::in_place, std::move(result.value().replicas),
-        start_time + std::chrono::milliseconds(result.value().lease_ttl_ms),
-        result.value().object_checksum, result.value().resolved_tenant_id);
+        tl::in_place, std::move(result->replicas), expiry,
+        result->object_checksum, result->resolved_tenant_id);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
@@ -1910,12 +1913,12 @@ StoreMetadataClient::Results<QueryResult> Client::BatchQueryWithRouting(
     results.reserve(response.size());
     for (size_t i = 0; i < response.size(); ++i) {
         if (response[i]) {
-            results.emplace_back(
-                tl::in_place, std::move(response[i].value().replicas),
-                start_time +
-                    std::chrono::milliseconds(response[i].value().lease_ttl_ms),
-                response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id);
+            auto& reply = *response[i];
+            const auto expiry =
+                metadata_client_->LeaseTimeout(start_time, reply);
+            results.emplace_back(tl::in_place, std::move(reply.replicas),
+                                 expiry, reply.object_checksum,
+                                 reply.resolved_tenant_id);
         } else {
             results.emplace_back(tl::unexpected(response[i].error()));
         }
@@ -2583,12 +2586,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
                 results[i] = tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
                 continue;
             }
-            const auto deadline = plan.Deadline(query_result);
-            if (!deadline) {
-                results[i] =
-                    tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-                continue;
-            }
             const auto& desc = replica.get_dfs_descriptor();
             std::shared_ptr<void> buffer_owner;
             if (dfs_buffer_owners != nullptr) {
@@ -2604,7 +2601,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
                 results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
-            dfs_read_requests.back().read_deadline = *deadline;
             dfs_read_indices.push_back(i);
             dfs_read_replicas.push_back(replica);
             continue;
@@ -2820,8 +2816,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
     }
     // Only validated reads from an initialized immutable bucket survive expiry.
     const bool immutable_bucket =
-        !plan.enforce_lease && dfs_storage_backend_ &&
-        dfs_storage_backend_->IsInitialized() &&
+        dfs_storage_backend_ && dfs_storage_backend_->IsInitialized() &&
         dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
     for (size_t index : dfs_read_indices) {
         if (results[index].has_value() && !immutable_bucket &&

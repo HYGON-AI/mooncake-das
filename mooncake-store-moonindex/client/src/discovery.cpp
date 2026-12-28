@@ -3,8 +3,6 @@
 #include <arpa/inet.h>
 #include <algorithm>
 #include <charconv>
-#include <deque>
-#include <limits>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -14,8 +12,6 @@
 #else
 #include <json/json.h>
 #endif
-
-#include "random.h"
 
 namespace mooncake::moonindex {
 namespace {
@@ -87,27 +83,14 @@ std::optional<Member> Decode(const std::string& address,
 
 }  // namespace
 
-// Callbacks only copy data into this bounded mailbox. Never run a probe
-// or wait for cancellation inside the Go watch goroutine.
-struct ServiceDiscovery::Inbox {
-    std::mutex mutex;
-    std::condition_variable wake;
-    std::deque<Batch> pending;
-    uint64_t generation = 0;
-    bool broken = false;
-    bool stopping = false;
-    size_t active = 0;
-};
-
 ServiceDiscovery::Source ServiceDiscovery::Polling(Range range) {
     if (!range) throw std::invalid_argument("Missing discovery range");
     return {[range = std::move(range)](
                 const auto& begin, const auto& end) -> std::optional<Batch> {
-                auto rows = range(begin, end);
-                if (!rows) return std::nullopt;
-                return Batch{0, std::move(*rows)};
-            },
-            {}};
+        auto rows = range(begin, end);
+        if (!rows) return std::nullopt;
+        return Batch{0, std::move(*rows)};
+    }};
 }
 
 ServiceDiscovery::ServiceDiscovery(std::string cluster, Range range,
@@ -119,13 +102,10 @@ ServiceDiscovery::ServiceDiscovery(std::string cluster, Range range,
 }
 
 ServiceDiscovery::ServiceDiscovery(std::string cluster, Source source,
-                                   Commit commit,
-                                   std::function<void()> reconciled)
+                                   Commit commit)
     : prefix_("/moonindex/" + cluster + "/servers/"),
       source_(std::move(source)),
-      commit_(std::move(commit)),
-      reconciled_(std::move(reconciled)),
-      inbox_(std::make_shared<Inbox>()) {
+      commit_(std::move(commit)) {
     if (!source_.read || !commit_ || source_.period.count() <= 0 ||
         cluster.empty() || cluster.find('/') != cluster.npos) {
         throw std::invalid_argument("Invalid MoonIndex discovery options");
@@ -138,198 +118,82 @@ bool ServiceDiscovery::Refresh() {
     auto end = prefix_;
     ++end.back();
     auto batch = source_.read(prefix_, end);
-    if (!batch || !Apply(*batch, true)) return false;
-    // Probes may block. Do not hold the state lock needed by Watch.
-    if (reconciled_) reconciled_();
-    return true;
-}
-
-bool ServiceDiscovery::Apply(const Batch& batch, bool full) {
-    std::lock_guard lock(state_mutex_);
-    if (source_.watch) {
-        if (batch.revision <= 0) return false;
-        if (batch.revision < revision_ ||
-            (!full && batch.revision == revision_)) {
-            return true;
-        }
-    }
-
+    if (!batch || batch->revision < revision_) return false;
     Json::Value rows;
-    if (!Parse(batch.rows, rows) || !rows.isArray()) return false;
-    // Keep raw etcd keys for deletes, but validate uniqueness after
-    // canonicalization and after all changes in this revision are applied.
-    std::map<std::string, Member> next;
-    if (!full) next = members_;
+    if (!Parse(batch->rows, rows) || !rows.isArray()) return false;
+    std::vector<Member> members;
+    std::set<ServerEpoch> epochs;
+    members.reserve(rows.size());
     for (const auto& row : rows) {
         if (!row.isObject() || !row["key"].isString() ||
-            !row.isMember("value")) {
+            !row["value"].isString()) {
             return false;
         }
         auto key = row["key"].asString();
         if (!key.starts_with(prefix_)) return false;
-        if (!full && row["value"].isNull()) {
-            next.erase(key);
-            continue;
-        }
         auto address = Address(key.substr(prefix_.size()));
-        if (!address || !row["value"].isString()) return false;
+        if (!address) return false;
         auto member = Decode(*address, row["value"].asString());
-        if (!member || (full && next.contains(key))) return false;
-        next.insert_or_assign(std::move(key), std::move(*member));
-    }
-    std::vector<Member> members;
-    std::set<ServerEpoch> epochs;
-    std::set<std::string> addresses;
-    for (const auto& [key, member] : next) {
-        if (!epochs.insert(member.epoch).second ||
-            !addresses.insert(member.address).second) {
-            return false;
-        }
-        members.push_back(member);
+        if (!member || !epochs.insert(member->epoch).second) return false;
+        members.push_back(std::move(*member));
     }
     std::sort(members.begin(), members.end(),
               [](auto& a, auto& b) { return a.address < b.address; });
-    commit_(members, batch.revision);
-    members_.swap(next);
-    revision_ = batch.revision;
+    auto same = [](const Member& a, const Member& b) {
+        return a.address == b.address;
+    };
+    if (std::adjacent_find(members.begin(), members.end(), same) !=
+        members.end()) {
+        return false;
+    }
+    commit_(members, batch->revision);
+    revision_ = batch->revision;
     return true;
 }
 
-ServiceDiscovery::Cancel ServiceDiscovery::Subscribe() {
-    const auto revision = revision_.load();
-    if (revision <= 0 || revision == std::numeric_limits<int64_t>::max()) {
-        return {};
-    }
-    std::weak_ptr<Inbox> weak = inbox_;
-    uint64_t generation;
-    {
-        std::lock_guard lock(inbox_->mutex);
-        generation = ++inbox_->generation;
-        inbox_->pending.clear();
-        inbox_->broken = false;
-    }
-    auto notify = [weak, generation](std::optional<Batch> batch) {
-        auto q = weak.lock();
-        if (!q) return;
-        std::lock_guard lock(q->mutex);
-        if (q->generation != generation || q->stopping || q->broken) return;
-        if (!batch || q->pending.size() >= 256) {
-            q->broken = true;
-        } else {
-            q->pending.push_back(std::move(*batch));
-        }
-        q->wake.notify_all();
-    };
-    return source_.watch(prefix_, revision + 1, std::move(notify));
-}
-
-// Range can block on the metadata service. Keep it independent from the
-// watch consumer, and discard stale replies under the publication lock.
 void ServiceDiscovery::Poll() {
     using namespace std::chrono;
-    auto& q = *inbox_;
-    const auto period = source_.period;
-    const auto jitter = milliseconds(randomIndex(period.count()) + 1);
-    auto next = steady_clock::now() + jitter;
-    std::unique_lock lock(q.mutex);
-    while (!q.wake.wait_until(lock, next, [&] { return q.stopping; })) {
+    auto next = steady_clock::now() + source_.period;
+    std::unique_lock lock(mutex_);
+    while (!wake_.wait_until(lock, next, [this] { return stopping_; })) {
         lock.unlock();
         try {
             Refresh();
         } catch (const std::exception&) {
-            // Failed reads retain the last successful snapshot.
+            // Keep the last complete snapshot until the next regular tick.
         }
         do {
-            next += period;
+            next += source_.period;
         } while (next <= steady_clock::now());
         lock.lock();
     }
-    --q.active;
-    q.wake.notify_all();
-}
-
-void ServiceDiscovery::WatchLoop() {
-    using namespace std::chrono;
-    auto& q = *inbox_;
-    auto delay = milliseconds(50);
-    bool reload = false;
-    std::unique_lock lock(q.mutex);
-    while (!q.stopping) {
-        lock.unlock();
-        Cancel cancel;
-        try {
-            if (!reload || Refresh()) cancel = Subscribe();
-        } catch (const std::exception&) {
-            // Failed registration follows the same backoff as a broken stream.
-        }
-        lock.lock();
-        while (cancel && !q.stopping && !q.broken) {
-            q.wake.wait(lock, [&] {
-                return q.stopping || q.broken || !q.pending.empty();
-            });
-            if (q.stopping || q.broken) break;
-            auto batch = std::move(q.pending.front());
-            q.pending.pop_front();
-            lock.unlock();
-            bool valid = false;
-            try {
-                valid = Apply(batch, false);
-            } catch (const std::exception&) {
-                // A dropped delta requires a full resync.
-            }
-            lock.lock();
-            if (!valid) break;
-            delay = milliseconds(50);
-        }
-        // Fence the old stream before releasing the callback context.
-        ++q.generation;
-        q.pending.clear();
-        if (cancel) {
-            lock.unlock();
-            cancel();
-            lock.lock();
-        }
-        if (q.stopping) break;
-        // A broken stream can also mean compaction. Always re-read before
-        // resubscribing. Repeated failures back off even on quiet clusters.
-        reload = true;
-        const auto jitter = milliseconds(randomIndex(delay.count()));
-        q.wake.wait_for(lock, delay + jitter, [&] { return q.stopping; });
-        delay = std::min(delay * 2, milliseconds(2000));
-    }
-    --q.active;
-    q.wake.notify_all();
+    running_ = false;
+    wake_.notify_all();
 }
 
 void ServiceDiscovery::Start() {
     if (poller_.joinable()) return;
     Refresh();
-    std::lock_guard lock(inbox_->mutex);
-    if (inbox_->stopping) return;
+    std::lock_guard lock(mutex_);
+    if (stopping_) return;
     poller_ = std::thread([this] { Poll(); });
-    ++inbox_->active;
-    if (source_.watch) {
-        watcher_ = std::thread([this] { WatchLoop(); });
-        ++inbox_->active;
-    }
+    running_ = true;
 }
 
 void ServiceDiscovery::RequestStop() {
-    std::lock_guard lock(inbox_->mutex);
-    inbox_->stopping = true;
-    inbox_->wake.notify_all();
+    std::lock_guard lock(mutex_);
+    stopping_ = true;
+    wake_.notify_all();
 }
 
 bool ServiceDiscovery::WaitStopped(std::chrono::steady_clock::time_point end) {
-    std::unique_lock lock(inbox_->mutex);
-    return inbox_->wake.wait_until(lock, end,
-                                   [&] { return inbox_->active == 0; });
+    std::unique_lock lock(mutex_);
+    return wake_.wait_until(lock, end, [this] { return !running_; });
 }
 
 ServiceDiscovery::~ServiceDiscovery() {
     RequestStop();
     if (poller_.joinable()) poller_.join();
-    if (watcher_.joinable()) watcher_.join();
 }
 
 }  // namespace mooncake::moonindex

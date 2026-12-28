@@ -40,18 +40,23 @@ EPOCHS = [f"550e8400-e29b-41d4-a716-44665544000{i}" for i in range(2)]
 def test_engine_windows():
     chain = [f"K{i}" for i in range(1, 261)]
     assert build_route_hints(chain, range(2, 260)) == [
-        (126, "K1"),
-        (128, "K129"),
-        (4, "K257"),
+        ("K1", 0, 126),
+        ("K129", 126, 254),
+        ("K257", 254, 258),
     ]
     chain[128] = None
     chain[256] = b"k\0\xff"
     assert build_route_hints(chain, [257, 129, 2, 2, 259]) == [
-        (1, b"k\0\xff"),
-        (1, None),
-        (2, "K1"),
-        (1, b"k\0\xff"),
+        (b"k\0\xff", 0, 1),
+        ("K1", 2, 4),
+        (b"k\0\xff", 4, 5),
     ]
+    assert build_route_hints(chain) == [
+        ("K1", 0, 128),
+        (b"k\0\xff", 256, 260),
+    ]
+    assert build_route_hints(chain, iter([128, 1, 5, 129])) == [("K1", 1, 3)]
+    assert build_route_hints(chain, [129, 128]) == []
     assert build_route_hints(chain, []) == []
     assert build_route_hints([]) == []
     with pytest.raises(ValueError):
@@ -62,17 +67,31 @@ def test_engine_windows():
 
 @pytest.mark.parametrize(
     "bad",
-    ["x", {}, [None], [("x",)], [(True, "k")], [(1.0, None)], [(1, 2)]],
+    [
+        "x",
+        {},
+        [None],
+        [("x",)],
+        [(1, "k")],
+        [(1, None)],
+        [(None, 0, 1)],
+        [(1, 0, 1)],
+        [("k", True, 1)],
+        [("k", 0, 1.0)],
+        [("k", 0, False)],
+        [("k", 0, 1), (1, "k")],
+    ],
 )
 def test_invalid_type(bad):
     with pytest.raises(TypeError):
         Store().batch_is_exist(["k"], route_hints=bad)
 
 
-@pytest.mark.parametrize("count", [-1, 2**32, 2**128])
-def test_count_rejected_before_narrowing(count):
-    with pytest.raises(ValueError):
-        Store().batch_is_exist(["k"], route_hints=[(count, "k")])
+@pytest.mark.parametrize("index", [-1, 2**64, 2**128])
+def test_index_rejected_before_narrowing(index):
+    for bounds in [(0, index), (index, 1)]:
+        with pytest.raises(ValueError):
+            Store().batch_is_exist(["k"], route_hints=[("k", *bounds)])
 
 
 def calls(store):
@@ -94,16 +113,16 @@ def assert_unsupported(store):
     assert not store.moonindex_enabled()
     for call, args in calls(store):
         with pytest.raises(RuntimeError, match="MoonIndex"):
-            call(*args, route_hints=[(1, b"head")])
+            call(*args, route_hints=[(b"head", 0, 1)])
         with pytest.raises(TypeError):
-            call(*args, [(1, "head")])
+            call(*args, [("head", 0, 1)])
 
 
 def test_uninitialized_and_dummy():
     store = Store()
     assert_unsupported(store)
     with pytest.raises(ValueError):
-        store.batch_is_exist([], route_hints=[(1, None)])
+        store.batch_is_exist([], route_hints=[("k", 0, 1)])
     daemon = os.getenv("MOONINDEX_TEST_DAEMON")
     if daemon:
         assert store.setup_dummy(0, 0, daemon) == 0
@@ -277,7 +296,7 @@ def pick_heads(store, peers):
         head = b"\xff\0" + str(i).encode()
         before = [p.counts()[3] for p in peers]
         flags = store.batch_is_exist(
-            ["probe"], ExistOptions(False, 2), route_hints=[(1, head)]
+            ["probe"], ExistOptions(False, 2), route_hints=[(head, 0, 1)]
         )
         assert flags == [0]
         changed = [p.counts()[3] - n for p, n in zip(peers, before)]
@@ -303,7 +322,14 @@ def check_data_path(writer, reader, peers):
     ok = [0, 0]
     with buffers(writer) as (src, _, _out), buffers(reader) as (_, dst, out):
         before = [p.counts() for p in peers]
-        for bad in ([(0, left)], [(2, "")], [(1, left)], [(3, right)]):
+        for bad in (
+            [(left, 0, 0)],
+            [("", 0, 2)],
+            [(left, 1, 0)],
+            [(right, 0, 3)],
+            [(left, 0, 2), (right, 1, 2)],
+            [(right, 1, 2), (left, 0, 1)],
+        ):
             assert (
                 writer.batch_put_from_multi_buffers(
                     keys, src, sizes, cfg, route_hints=bad
@@ -331,7 +357,7 @@ def check_data_path(writer, reader, peers):
         assert [p.counts()[:2] for p in peers] == [(1, 1), (1, 1)]
         assert reader.batch_is_exist(keys, route_hints=hints) == [1, 1]
         assert reader.batch_is_exist(keys) == reader.batch_is_exist(
-            keys, route_hints=[(2, None)]
+            keys, route_hints=[]
         )
         # Both objects occupy 4096-byte slots on disk, but only three
         # bytes each in the generic temporary buffer allocator.
@@ -364,7 +390,7 @@ def check_data_path(writer, reader, peers):
 
         # A missing window head falls back to the full binary-safe key.
         extra = ["K5", "K131"]
-        partial = [(1, left), (1, None)]
+        partial = [(left, 0, 1)]
         assert (
             writer.batch_put_from_multi_buffers(
                 extra, src, sizes, cfg, route_hints=partial
@@ -378,12 +404,19 @@ def check_data_path(writer, reader, peers):
         else:
             pytest.fail("ordinary routed put never became visible")
         assert reader.batch_is_exist(["K131"]) == [1]
+        mixed = ["K3", "K131", "K130"]
+        ranges = [(left, 0, 1), (right, 2, 3)]
+        assert reader.batch_is_exist(mixed, route_hints=ranges) == [1] * 3
+        codes = reader.batch_get_session_start(mixed, route_hints=ranges)
+        assert codes == [0] * 3
+        assert reader.batch_get_session_refresh(mixed[::-1], 2) == [0] * 3
+        assert reader.batch_get_session_end(mixed) == 0
 
 
 def check_namespace(first, second, peers):
     def owner(store, head):
         before = peers[0].counts()[3]
-        hints = [(1, head)]
+        hints = [(head, 0, 1)]
         assert store.batch_is_exist(["probe"], route_hints=hints) == [0]
         return peers[0].counts()[3] - before
 
@@ -394,6 +427,40 @@ def check_namespace(first, second, peers):
             assert owner(first, head) == node
             return
     pytest.fail("routing namespace was ignored")
+
+
+def check_partial_read(reader, peers):
+    # Three windows with a genuine miss alongside the healthy tail.
+    # K3 and K5 were both published on the first server.
+    left, right = pick_heads(reader, peers)
+    keys = ["K3", "K130", "K5", "not-written"]
+    hints = [(left, 0, 1), (right, 1, 2), (left, 2, 4)]
+    options = ExistOptions(False, 2)
+    exists = reader.batch_is_exist
+    assert exists(keys, options, route_hints=hints) == [1, 1, 1, 0]
+    peers[1].stop()
+    failed = -900
+    missed = -704
+    assert exists(keys, options, route_hints=hints) == [1, failed, 1, 0]
+    codes, sources = reader.batch_get_session_start_with_policy(
+        keys, 2, route_hints=hints
+    )
+    assert codes == [0, failed, 0, missed]
+    assert sources == ["dfs", "unknown", "dfs", "unknown"]
+    assert reader.batch_get_session_end(keys) == 0
+
+    out = ctypes.create_string_buffer(b"?" * 12, 12)
+    base = ctypes.addressof(out)
+    assert reader.register_buffer(base, 12) == 0
+    try:
+        dst = [[base + 3 * i] for i in range(len(keys))]
+        lengths = reader.batch_get_into_multi_buffers(
+            keys, dst, [[3]] * len(keys), route_hints=hints
+        )
+        assert lengths == [3, failed, 3, missed]
+        assert out.raw == b"abc???abc???"
+    finally:
+        reader.unregister_buffer(base)
 
 
 @pytest.mark.skipif(
@@ -445,7 +512,7 @@ def test_two_servers(tmp_path):
                     # Use a known head for the physical owner in "default".
                     a, b = pick_heads(probe, peers)
                     head = a if "K131" in peers[0].published() else b
-                    hints = [(2, head)]
+                    hints = [(head, 0, 2)]
                     sizes = [[3], [3]]
                     got = direct(keys, dst, sizes, route_hints=hints)
                     assert got == [3, 3]
@@ -453,6 +520,7 @@ def test_two_servers(tmp_path):
                 assert reader.batch_is_exist(["K131"]) == [1]
             finally:
                 probe.close()
+            check_partial_read(reader, peers)
             assert not rpc.failed()
         finally:
             reader.close()

@@ -1,0 +1,39 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace mooncake::moonindex {
+
+// The owner serializes Start and Stop. Once bound, a monitor never adopts
+// another root, even if an outage temporarily hides the original one.
+class ServerMount {
+   public:
+    ServerMount(std::string root, std::string cluster_id);
+    ~ServerMount();
+
+    bool Start();
+    void Stop();
+    // Hot path for the pool and RPC admission. Never calls into DFS.
+    bool Healthy() const noexcept;
+
+   private:
+    friend class ServerMountTestPeer;
+    using Clock = std::chrono::steady_clock;
+
+    const std::string root_;
+    const std::string cluster_id_;
+    std::chrono::milliseconds period_{1000};
+    std::chrono::milliseconds max_age_{3000};
+    std::atomic<Clock::time_point> valid_until_{Clock::time_point::min()};
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    bool stopping_ = false;
+    std::thread worker_;
+};
+
+}  // namespace mooncake::moonindex

@@ -38,6 +38,11 @@ class RpcServer {
     ErrorCode Start(bool mark_ready = false);
     void Stop();
 
+    // Called by the lifecycle owner, never by a worker. Keep the listener
+    // alive while admitted requests finish and their RPC contexts reply.
+    bool BeginDraining() { return dispatcher_.BeginDraining(); }
+    void FinishDraining() { dispatcher_.FinishDraining(); }
+
     void SetServingState(ServingState state);
     ServingState GetServingState() const;
 
@@ -48,6 +53,7 @@ class RpcServer {
         return options_.listen_address;
     }
     const ServerEpoch& local_epoch() const { return local_epoch_; }
+    const ServerConfig& Config() const { return config_; }
     RpcMetricsSnapshot MetricsSnapshot() const;
 
    private:

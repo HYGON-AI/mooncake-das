@@ -2004,6 +2004,11 @@ void FileStorage::DfsHeartbeatThreadFunc() {
 
 void FileStorage::ClientBufferGCThreadFunc() {
     LOG(INFO) << "action=client_buffer_gc_thread_started";
+    const auto period =
+        std::chrono::seconds(config_.client_buffer_gc_interval_seconds);
+    auto* buckets = distributed_backend_
+                        ? distributed_backend_->bucket_resolver_.get()
+                        : nullptr;
     while (client_buffer_gc_running_) {
         {
             MutexLocker locker(&client_buffer_mutex_);
@@ -2021,9 +2026,11 @@ void FileStorage::ClientBufferGCThreadFunc() {
                 }
             }
         }
-        std::this_thread::sleep_for(
-            std::chrono::seconds(config_.client_buffer_gc_interval_seconds));
+        // Never close files while holding the buffer lease mutex.
+        if (buckets && period.count()) buckets->BufferGc(period);
+        std::this_thread::sleep_for(period);
     }
+    if (buckets) buckets->BufferGc(std::chrono::milliseconds::zero());
     LOG(INFO) << "action=client_buffer_gc_thread_stopped";
 }
 

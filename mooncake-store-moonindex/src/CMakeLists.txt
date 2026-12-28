@@ -14,7 +14,7 @@ add_library(moonindex_index STATIC bucket_arena.cpp local_bucket_table.cpp
 target_link_libraries(
   moonindex_index
   PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
-  PRIVATE glog::glog)
+  PRIVATE moonindex_bucket_pool glog::glog)
 
 add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp
                                  rpc_server.cpp)
@@ -24,6 +24,42 @@ target_link_libraries(
          Threads::Threads
   PRIVATE glog::glog)
 
+add_library(moonindex_lifecycle STATIC server_lifecycle.cpp)
+target_link_libraries(
+  moonindex_lifecycle
+  PUBLIC moonindex_rpc moonindex_index moonindex_bucket_pool
+  PRIVATE glog::glog)
+
+add_library(moonindex_data_handlers STATIC data_handlers.cpp)
+target_link_libraries(
+  moonindex_data_handlers
+  PUBLIC moonindex_rpc moonindex_index
+  PRIVATE moonindex_bucket_pool)
+
 add_executable(moonindex_server server.cpp)
 target_link_libraries(moonindex_server PRIVATE moonindex_rpc gflags::gflags
                                                glog::glog)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_library(moonindex_mount STATIC
+              server_mount.cpp ../../mooncake-common/src/dfs_mount_health.cpp)
+  target_link_libraries(
+    moonindex_mount
+    PUBLIC moonindex_types
+    PRIVATE Threads::Threads)
+  if(TARGET build_etcd_wrapper)
+    set(etcd_dir "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    add_library(moonindex_registration STATIC etcd_registration.cpp)
+    add_dependencies(moonindex_registration build_etcd_wrapper)
+    target_include_directories(moonindex_registration BEFORE
+                               PRIVATE "${etcd_dir}")
+    target_link_libraries(
+      moonindex_registration
+      PUBLIC moonindex_lifecycle
+      PRIVATE "${etcd_dir}/libetcd_wrapper.so" glog::glog)
+    target_compile_definitions(moonindex_server PRIVATE MOONINDEX_WITH_ETCD)
+    target_link_libraries(
+      moonindex_server PRIVATE moonindex_registration moonindex_mount
+                               moonindex_data_handlers)
+  endif()
+endif()

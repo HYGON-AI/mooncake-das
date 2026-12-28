@@ -44,7 +44,6 @@ ServerConfig MakeTestConfig() {
     config.write_end_pool_threads = 2;
     config.write_end_queue_size = 8;
     config.invalidate_queue_size = 8;
-    config.max_read_batch_keys = 16;
     return config;
 }
 
@@ -747,10 +746,12 @@ TEST(MoonIndexRpcServer, ParameterValidationAndQueueTimeoutPruning) {
                   port, BatchGetReplicaListRequest{"c1", {""}, 5000})
                   ->status,
               ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(CallRpc<&MoonIndexRpcContract::BatchGetReplicaList>(
-                  port, BatchGetReplicaListRequest{"c1", {"a", "b", "c"}, 5000})
-                  ->status,
-              ErrorCode::INVALID_PARAMS);
+    // A legacy configured limit of two must not reject larger batches.
+    auto flags = CallRpc<&MoonIndexRpcContract::BatchExistKey>(
+        port, BatchExistKeyRequest{"c1", {"a", "b", "c"}, 5000});
+    ASSERT_TRUE(flags.has_value());
+    EXPECT_EQ(flags->status, ErrorCode::OK);
+    EXPECT_EQ(flags->exists.size(), 3u);
     EXPECT_EQ(CallRpc<&MoonIndexRpcContract::BatchExistKey>(
                   port,
                   BatchExistKeyRequest{
@@ -773,7 +774,7 @@ TEST(MoonIndexRpcServer, ParameterValidationAndQueueTimeoutPruning) {
     // Block single read worker, queue a short-budget request, let it expire.
     auto first = std::async(std::launch::async, [port]() {
         return CallRpc<&MoonIndexRpcContract::BatchGetReplicaList>(
-            port, BatchGetReplicaListRequest{"c1", {"k1"}, 0});
+            port, BatchGetReplicaListRequest{"c1", {"a", "b", "c"}, 0});
     });
     ASSERT_TRUE(read_gate.WaitUntilEntered(1, 5000ms));
 
@@ -792,6 +793,7 @@ TEST(MoonIndexRpcServer, ParameterValidationAndQueueTimeoutPruning) {
     ASSERT_TRUE(r1.has_value());
     ASSERT_TRUE(r2.has_value());
     EXPECT_EQ(r1->status, ErrorCode::OK);
+    EXPECT_EQ(r1->items.size(), 3u);
     EXPECT_EQ(r2->status, ErrorCode::DFS_NETWORK_TIMEOUT);
     EXPECT_EQ(get_handler_calls.load(), 1);
 
@@ -799,10 +801,9 @@ TEST(MoonIndexRpcServer, ParameterValidationAndQueueTimeoutPruning) {
     EXPECT_EQ(
         snap.Method(RpcMethod::kBatchGetReplicaList).expired_in_queue_total,
         1u);
-    EXPECT_EQ(
-        snap.Method(RpcMethod::kBatchGetReplicaList)
-            .rejected_invalid_params_total,
-        3u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchGetReplicaList)
+                  .rejected_invalid_params_total,
+              2u);
     EXPECT_GT(snap.Method(RpcMethod::kBatchGetReplicaList).queue_wait.max_us,
               0u);
     server.Stop();

@@ -26,7 +26,7 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     storage/distributed/distributed_storage_backend.cpp
     l4/distributed_storage_backend_l4.cpp
     storage/distributed/posix_fs_adapter.cpp
-    storage/distributed/dfs_mount_health.cpp
+    ../../mooncake-common/src/dfs_mount_health.cpp
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp
@@ -760,8 +760,13 @@ target_link_libraries(
          transfer_engine
          mooncake_nof_core
          yalantinglibs::yalantinglibs
-  PRIVATE gflags::gflags JsonCpp::JsonCpp yaml-cpp Mooncake::xxhash
-          OpenSSL::Crypto ${CMAKE_DL_LIBS} $<$<PLATFORM_ID:Linux>:numa>)
+  PRIVATE gflags::gflags
+          JsonCpp::JsonCpp
+          yaml-cpp
+          Mooncake::xxhash
+          OpenSSL::Crypto
+          ${CMAKE_DL_LIBS}
+          $<$<PLATFORM_ID:Linux>:numa>)
 if(USE_NOF)
   # SPDK/DPDK stay confined to mooncake_nof_spdk (PRIVATE) instead of
   # propagating to every mooncake_store consumer.

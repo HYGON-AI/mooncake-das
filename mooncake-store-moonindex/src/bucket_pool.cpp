@@ -30,7 +30,7 @@ ErrorCode BucketPool::Start() {
         !hooks_.lease_valid || !hooks_.mount_healthy || !hooks_.on_fatal) {
         return ErrorCode::INVALID_PARAMS;
     }
-    if (!CheckLeaseLocked(lock)) {
+    if (!CheckHealthLocked(lock) || state_ != State::Idle) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
     state_ = State::Running;
@@ -39,7 +39,7 @@ ErrorCode BucketPool::Start() {
             workers_.emplace_back(&BucketPool::Worker, this);
         }
     } catch (const std::system_error&) {
-        state_ = State::Stopped;
+        state_ = State::Stopping;
         lock.unlock();
         Stop();
         return ErrorCode::INTERNAL_ERROR;
@@ -54,12 +54,29 @@ void BucketPool::FailLocked(Lock& lock, FatalError reason) {
     state_ = State::Failed;
     cv_.notify_all();
     lock.unlock();
-    hooks_.on_fatal(reason);
+    if (hooks_.on_fatal) hooks_.on_fatal(reason);
     lock.lock();
 }
 
+void BucketPool::NotifyLeaseLost() {
+    Lock lock(mutex_);
+    // Start can be sampling the mount while the pool is still idle.
+    if (state_ != State::Stopped) {
+        FailLocked(lock, FatalError::LeaseLost);
+    }
+}
+
+bool BucketPool::LeaseValidForAllocation() {
+    if (state_.load(std::memory_order_acquire) != State::Running) return false;
+    if (!hooks_.lease_valid()) {
+        NotifyLeaseLost();
+        return false;
+    }
+    return state_.load(std::memory_order_acquire) == State::Running;
+}
+
 bool BucketPool::CheckLeaseLocked(Lock& lock) {
-    if (state_ == State::Failed) {
+    if (state_ == State::Failed || state_ == State::Stopped) {
         return false;
     }
     if (!hooks_.lease_valid()) {
@@ -69,10 +86,26 @@ bool BucketPool::CheckLeaseLocked(Lock& lock) {
     return true;
 }
 
+bool BucketPool::CheckHealthLocked(Lock& lock) {
+    if (!CheckLeaseLocked(lock)) return false;
+    // Sample outside the pool lock. Recheck the lease even on a bad
+    // mount: unlike a mount outage, losing the lease is irreversible.
+    lock.unlock();
+    const bool mounted = MountHealthy();
+    lock.lock();
+    return CheckLeaseLocked(lock) && mounted;
+}
+
+BucketPool::Clock::time_point BucketPool::NextCheck() const {
+    return Clock::now() +
+           std::chrono::milliseconds(config_.lease_watchdog_interval_ms);
+}
+
 ErrorCode BucketPool::WaitLocked(Lock& lock, uint64_t count,
                                  Clock::time_point deadline) {
     const auto failures = failure_sequence_;
-    while (state_ == State::Running && CheckLeaseLocked(lock)) {
+    while (state_ == State::Running) {
+        if (!CheckHealthLocked(lock) || state_ != State::Running) break;
         const auto now = Clock::now();
         if (now >= deadline) {
             return ErrorCode::NO_AVAILABLE_HANDLE;
@@ -89,7 +122,9 @@ ErrorCode BucketPool::WaitLocked(Lock& lock, uint64_t count,
                 return ErrorCode::NO_AVAILABLE_HANDLE;
             }
         }
-        cv_.wait_until(lock, deadline);
+        // All workers may be blocked in DFS. Neither a lost lease nor
+        // a mount outage necessarily signals the pool.
+        cv_.wait_until(lock, std::min(deadline, NextCheck()));
     }
     return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
 }
@@ -116,43 +151,58 @@ ErrorCode BucketPool::Acquire(Clock::time_point rpc_deadline, BucketKey& out) {
 void BucketPool::Worker() {
     Lock lock(mutex_);
     while (state_ == State::Running) {
-        if (!IsValidBucketId(next_id_) ||
-            ready_.size() + in_flight_ >= config_.ReadyBucketTarget()) {
-            cv_.wait(lock);
+        const bool healthy = CheckHealthLocked(lock);
+        if (state_ != State::Running) return;
+        if (!healthy || !IsValidBucketId(next_id_) ||
+            ready_.size() + in_flight_ >= config_.ReadyBucketTarget() ||
+            (retry_delay_ > 1s && in_flight_ != 0)) {
+            cv_.wait_until(lock, NextCheck());
             continue;
         }
         if (Clock::now() < retry_after_) {
-            const auto deadline = retry_after_;
-            cv_.wait_until(lock, deadline);
+            cv_.wait_until(lock, std::min(retry_after_, NextCheck()));
             continue;
-        }
-        if (!CheckLeaseLocked(lock)) {
-            return;
         }
 
         // Reserve a slot before dropping the lock. Failed IDs stay consumed.
         const BucketKey key{epoch_, next_id_++};
         ++in_flight_;
-        if (retry_delay_ > 1s) {
-            // Permit only one probe when the backoff expires.
-            retry_after_ = Clock::now() + retry_delay_;
-        }
+        const auto sequence = failure_sequence_;
         lock.unlock();
-        auto result = files_.Create(key, config_.bucket_capacity);
+        // A brief outage can end before CreateGuarded returns. Remember
+        // it for this attempt so we neither unlink nor back off on recovery.
+        bool unsafe = false;
+        const auto can_create = [this, &unsafe] {
+            Lock guard(mutex_);
+            if (unsafe || state_ != State::Running) return false;
+            unsafe = !CheckHealthLocked(guard);
+            return !unsafe && state_ == State::Running;
+        };
+        auto result =
+            files_.CreateGuarded(key, config_.bucket_capacity, can_create);
         lock.lock();
-        --in_flight_;
 
         if (result.error == EEXIST) {
+            --in_flight_;
             FailLocked(lock, FatalError::NameCollision);
             return;
         }
-        if (!CheckLeaseLocked(lock)) {
-            return;
+        // Keep the reservation until the unlocked health check finishes.
+        const bool safe = !unsafe && CheckHealthLocked(lock);
+        --in_flight_;
+        if (!safe) {
+            // The file may belong to a different mount. Leave it for
+            // reconciliation, even if the mount recovers later.
+            cv_.notify_all();
+            continue;
         }
         if (state_ == State::Running && !result.error && result.owned) {
             ready_.push_back(*result.owned);
-            retry_after_ = {};
-            retry_delay_ = 1s;
+            // An older concurrent success cannot cancel a newer backoff.
+            if (sequence == failure_sequence_) {
+                retry_after_ = {};
+                retry_delay_ = 1s;
+            }
             cv_.notify_all();
             continue;
         }
@@ -161,9 +211,13 @@ void BucketPool::Worker() {
             retry_after_ = Clock::now() + retry_delay_;
             retry_delay_ = std::min(2 * retry_delay_, 30s);
         }
+        // Stop can cancel a refill between two filesystem operations.
+        // Still clean any owned file, but do not report an I/O failure.
+        const bool cancelled =
+            result.error == ECANCELED && state_ == State::Stopping;
         cv_.notify_all();
         lock.unlock();
-        if (result.error) {
+        if (result.error && !cancelled) {
             LOG(WARNING) << "Bucket creation failed, id=" << key.bucket_id
                          << ", errno=" << result.error;
         }
@@ -179,11 +233,9 @@ void BucketPool::Cleanup(const BucketFile& file) {
     // epoch leaves its files for reconciliation, never for a new pool.
     const auto can_remove = [this] {
         Lock lock(mutex_);
-        return CheckLeaseLocked(lock);
+        return CheckHealthLocked(lock);
     };
-    if (!can_remove() || !hooks_.mount_healthy()) {
-        return;
-    }
+    if (!can_remove()) return;
     const int error = files_.Remove(file, can_remove);
     if (error && error != ENOENT) {
         LOG(WARNING) << "Bucket cleanup failed, id=" << file.key.bucket_id
@@ -194,8 +246,10 @@ void BucketPool::Cleanup(const BucketFile& file) {
 void BucketPool::Stop() {
     {
         Lock lock(mutex_);
+        if (state_ == State::Stopped) return;
+        if (state_ == State::Running) CheckLeaseLocked(lock);
         if (state_ != State::Failed) {
-            state_ = State::Stopped;
+            state_ = State::Stopping;
         }
         cv_.notify_all();
     }
@@ -208,6 +262,8 @@ void BucketPool::Stop() {
         Cleanup(ready_.front());
         ready_.pop_front();
     }
+    Lock lock(mutex_);
+    if (state_ == State::Stopping) state_ = State::Stopped;
 }
 
 }  // namespace mooncake::moonindex

@@ -103,7 +103,7 @@ stateDiagram-v2
 ### 4.2 阶段二：Server Write Pool、Lane 调度与本机内存占位
 
 1. **入口守门**：`RpcDispatcher` 在 I/O 线程核验本机处于 `READY`、未超 12 秒本地租约安全截止点及报文合法性。随后检查两道本地过载保护：
-   - 若单机双口径内存达到 **95% 硬上限（默认 190 GB）**，立即返回 `NO_AVAILABLE_HANDLE` 快速失败防 OOM（不返回 `UNAVAILABLE_IN_CURRENT_STATUS`，避免触发 Client 将该节点从 HRW 候选摘除而误伤读路径与 `BatchPutEnd`）；
+   - 若单机双口径内存达到 **95% 硬上限（默认 190 GB）**，立即返回 `NO_AVAILABLE_HANDLE` 快速失败防 OOM，不影响 Client 的选址与网络状态；
    - 所有 Lane 队列饱和返回 -1010。按请求中的 rpc_timeout_ms 检查排队预算，出队过期返回 -1600。
 2. **最短排队 Lane 调度**：整个目标子批交给**当前排队最短的 1 条 Allocation Lane**（Least-Queued，相同时轮询兜底），确保同子批连续对象顺序落入同一 `ACTIVE` 桶的连续偏移；不同 Lane 并行执行，通过 `ObjectIndex` 的 key 条带锁协调同 key 互斥。
 3. **排重、空间布局与切桶**：
@@ -126,7 +126,7 @@ stateDiagram-v2
 
 1. **25 秒写盘预算**：从 Client 发起 `BatchPutStart` 前记录本地单调时钟 `t_start`，默认 25 秒（`batch_write_deadline_ms = 25000`）覆盖 RPC、暂存、排队与文件写入。到期后停止启动新 DFS I/O，未完成项统一标为 `REVOKE`。
 2. **可选 CRC-32C**：仅当开启 `MOONCAKE_STORE_CHECKSUM` 时，在暂存 Host Buffer 上对每个对象的 `object_size` 有效字节（不含对齐填充）计算 32 位 CRC-32C；关闭时 `object_checksum` 置 `std::nullopt`。
-3. **分层路径打开与写 fd 缓存**：按 `(file_path, shard_idx)` 索引写 fd 缓存（LRU + 空闲 TTL 自动关闭，避免久持已 `unlink` 的文件）；冷打开时按 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 打开**已有文件，严禁携带 `O_CREAT`**。
+3. **分层路径打开与写 fd 缓存**：按 `(file_path, shard_idx)` 索引独立的写句柄 LRU。冷打开时按 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 打开**已有文件，严禁携带 `O_CREAT`**。
 4. **相邻区间合并与跨客户端可见性**：
    - 按同 `(server_epoch, bucket_id)` 且 `offset` 连续合并对齐写段（遵守 `IOV_MAX = 1024`），循环处理 `EINTR` 与合法短写；
    - **默认强制 `O_DIRECT` + `pwritev` 直写，严禁静默降级为 Buffered**（遇到未对齐或 `EINVAL`/`EOPNOTSUPP` 直接放弃受影响项并告警）；仅当部署配置显式关闭 `direct_write_enabled` 时才允许走 Buffered 写入并强制执行 `fdatasync` 保证跨节点可见（注：当前 [client/src/bucket_files.cpp](../../../client/src/bucket_files.cpp) 仅开放 `direct_write_enabled = true`，后续按需放开配置）；
@@ -188,15 +188,42 @@ flowchart LR
     QEND --> IDX
 ```
 
-共享预建桶池直接复用并适配现有 [src/bucket_pool.cpp](../../../src/bucket_pool.cpp) 实现：
+[AllocationLane](../../../src/allocation_lane.cpp) 可直接绑定本代共享的
+[BucketPool](../../../src/bucket_pool.cpp)、本机桶表和对象索引。
+所有 Lane 使用池的配置、代际和本地租约检查。首桶激活与切桶沿用同一取桶入口，
+原样传入截止时间。取桶成功即转移文件归属，激活失败也不还池，未确认归属的文件保留待核对。
+池、桶表和索引须比 Lane 存活更久。
+
+桶恰好写满时保留当前桶，下一次需要分配且空间不足时才封桶。
+切桶失败后旧桶保持封存，已分配项仍可提交或撤销。后续请求可以再取新桶。
+若发放位置前失租，整批不返回位置。即使活动桶仍有空间，也须复查本代是否有效。
+相关用例见[写入通道与真实桶池组合测试](../../../tests/moonindex_pooled_lane_test.cpp)。
 
 1. **目录与排他预建**：启动先在 etcd 占住 `epochs/{local_epoch}` 并创建 `{root}/epoch_{local_epoch}/` 目录后启动 `BucketPool`。后台线程（默认并发 2）原子递增本机 `bucket_id`（上限 `INT32_MAX`），以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 创建 `bucket_{bucket_id:06d}.data`，保持目标储备 `ready_bucket_target = 2 × write_lanes_per_server`（默认 4）。每条 Lane 激活首桶并备足共享预建池后才写入 `servers/{ip:port} = READY`。
 2. **致命错误与指数退避**：
    - `O_EXCL` 返回 `EEXIST` 视为路径冲突，触发 `FatalError::NameCollision`，保留原文件并退出进程；
-   - 创建/扩容期间及入池前检查本地 12 秒租约，失租触发 `FatalError::LeaseLost` 停止补桶并退出；
-   - 其他 I/O 错误（如 `ENOSPC`）按 1 秒起指数退避至 30 秒，递增 `failure_sequence_`；半成品文件仅在租约仍有效、挂载健康且 `lstat` 核对 `st_dev`/`st_ino` 一致时清理。
+   - 启动、创建目录、排他打开、定长、入池和交付前检查挂载健康及本地租约安全截止点。
+     `mount_healthy` 在池锁外读取原挂载和根身份的健康快照，实际探测由外部完成。
+     挂载异常时不建桶、不交付、不删除，等待就绪或取桶返回 `UNAVAILABLE_IN_CURRENT_STATUS`。
+     启动被拒后可在恢复时重试，运行中恢复后继续补池。状态不明的创建结果留给对账，桶号不复用。
+   - 等待线程与空闲工作线程按 `lease_watchdog_interval_ms`（默认 100 ms）复查本地状态。
+     所有工作线程都阻塞在 DFS 时，外部租约监控可调用 [BucketPool::NotifyLeaseLost](../../../include/moonindex/bucket_pool.h)。
+     失租触发一次 `FatalError::LeaseLost`，唤醒等待者并永久停用该代。正在执行的系统调用可返回，结果不得入池。
+     进程退出仍由 Server 负责，致命回调只通知，不能在建桶线程内等待自身退出。
+   - 其他 I/O 错误（如 `ENOSPC`）按 1、2、4、8、16、30 秒退避，30 秒封顶。退避结束后只允许一个试建，较早发起的建桶迟到成功不能取消新退避。
+     对于半成品和未交付的空桶，先核对租约与挂载，使用 `fstatat` 核对普通文件及 `st_dev`、`st_ino`，在 `unlinkat` 前再核对租约与挂载。
 3. **切桶耗尽有界等待与前缀截断**：Lane 切桶调用 `BucketPool::Acquire` 时，若共享池为空且无在途建桶（处于失败退避期或桶号耗尽），立即快速失败返回 `NO_AVAILABLE_HANDLE`；否则最多等待 `min(bucket_rollover_wait_ms, 剩余 RPC 预算)`（默认 200 ms），超时仍无可用桶则保留旧桶已分配前缀，触发切桶的对象及同子批后续项全部截断。
-4. **优雅下线清理**：`DRAINING` 阶段调用 `BucketPool::Stop()` 停止补桶，逐一核对租约、挂载及 `st_dev`/`st_ino` 后删除尚未交付给任何 Lane 的空预建文件；已激活的桶封存为 `SEALED`。
+4. **启动与下线**由 [ServerLifecycle](../../../src/server_lifecycle.cpp)
+   协调，注册事务见[服务发现](routing.md)。
+   - 先监听并关闭业务准入。占代确认后启动预建池，先等共享储备建好，再逐条激活
+     Lane，最后等共享储备重新补满。确认注册为 `READY` 并复核保护条件后才开放准入。
+     写注册结果不明时只回查归属，不重发。激活失败或无法确认归属时停止本次启动。
+   - 正常下线先确认 `DRAINING`，拒绝新分配和读取。等已接收的 Start 完成后，
+     给仍在写 DFS 的客户端保留终态提交窗口。即使队列暂时为空，也不能提前关闭
+     EndV2 和 RevokeV2。窗口结束后关闭入队，排空已接收的终态，复核注册归属。
+   - 封存活动桶，停止补桶，只清理身份相符且未移交的预建文件，按归属注销双键再撤租。
+     确认失租或无法确认归属时停止服务，保留文件，不以旧身份注销。
+     运行中的文件系统调用可能阻塞，失租强制退出由进程级监控负责。
 
 ## 6. 异常场景汇总矩阵
 
@@ -208,7 +235,7 @@ flowchart LR
 | | 4 | Buffer 耗尽或 D2H 拷贝失败 | 暂存等待超时 / 拷贝错 | 保留已暂存前缀，失败及未暂存项标 `REVOKE` | 守住 I1 |
 | | 5 | Client 崩溃或无法入队 | 无显式通知 / 队列满 | 释放未用 Buffer；未提交占位满 30 秒可覆盖或随整桶回收 | 守住 I1、I7 |
 | **网络与路由** | 6 | 无可用 `READY` 候选 | `ServerRouter` 候选为空 | 立即返回 `DFS_SERVICE_UNAVAILABLE`，不阻塞等 etcd | 保护前台延迟 |
-| | 7 | `BatchPutStart` 断连、超时或返回 `UNAVAILABLE_IN_CURRENT_STATUS` | RPC 结果 | 触发 Client 本地 `Exclude` 摘除；当次直接失败不重试 | 守住 I6，防重试风暴 |
+| | 7 | `BatchPutStart` 断连、超时或返回 `UNAVAILABLE_IN_CURRENT_STATUS` | RPC 结果 | 当次直返不重试，仅断连或网络超时触发限流，End 和 Revoke 仍向原进程尝试一次 | 守住 I6，防重试风暴 |
 | | 8 | `BatchPutEnd` 目标已崩溃、断连或重启换代 | RPC 失败或服务端代际拒收 | 不重试、不改投其他节点；崩溃节点旧目录 30 秒后整批清理 | 守住 I6、I8 |
 | | 9 | `BatchPutEnd` 超时（结果未知） | RPC 超时 | 不重发、不补发 `REVOKE`；已翻转项生效，未翻转项满 30 秒可覆盖 | 守住 I6 |
 | **Server 与内存防线** | 10 | 两条 Lane 并发写同 key | `key 条带锁` 互斥 | 本机最多一个有效占位，后到项返回 `-705` | 守住 I4 |
@@ -219,7 +246,7 @@ flowchart LR
 | | 15 | 占位满 30 秒被新写覆盖后旧 `End` 晚到 | 核对完整 key、桶号和偏移 | 位置不匹配返回 INVALID_WRITE，保护新占位 | 守住 I4、I8 |
 | | 16 | 桶置 `RETIRING` 后迟到 `BatchPutEnd` 到达 | 桶共享准入校验 | 见 `RETIRING` 跳过不发布，避免向已失效桶发布新可读项 | 守住 I8 |
 | | 17 | 跨节点或本机墙钟回退 | `now_s >= put_start_time_s` 预检 | 负时间差不触发 30 秒覆盖，防止无符号下溢 | 守住 I4 |
-| **DFS 文件系统** | 18 | 冷打开遇 `ENOENT` / `ESTALE` | `open` 报错 | 清理本地写 fd 缓存，相关项标 `REVOKE`，严禁 `O_CREAT` | 守住 I1 |
+| **DFS 文件系统** | 18 | 冷打开遇 `ENOENT` / `ESTALE` | `open` 报错 | 相关项标 `REVOKE`，严禁 `O_CREAT`，不清理并发打开的句柄 | 守住 I1 |
 | | 19 | `O_DIRECT` 遇 `EINVAL`/`EOPNOTSUPP` | `pwritev` 报错 | 放弃受影响写段标 `REVOKE` 并告警，禁止静默降级 Buffered | 守住 I1 |
 | | 20 | 写入报错、异常短写、刷盘失败或超 25 秒预算 | I/O 结果 / 单调时钟 | 受影响项标 `REVOKE`，迟到完成不改状态，其他独立成功写段照常 `END` | 守住 I1、I7 |
 
@@ -236,7 +263,14 @@ flowchart LR
 | 内存防线 | `local_mem_evict_watermark` / `hard_reject_watermark` | `85%`（170 GB）/ `95%`（190 GB） | 双口径取大值；95% 仅拒新 `BatchPutStart` |
 | 占位与写盘 | `pending_ttl_ms` / `batch_write_deadline_ms` | `30000 ms` / `25000 ms` | 30 秒允许覆盖；25 秒单调时钟写盘预算 |
 | 数据面 | `direct_write_enabled` / `MOONCAKE_STORE_CHECKSUM` | `true` / 可选 | 默认 `O_DIRECT` 禁静默降级；CRC-32C 0 值合法 |
-| Client fd 缓存 | 写 fd LRU 上限 / 空闲 TTL | `256～512` / `30～120 s` | 按 `(file_path, shard_idx)` 索引（现有 `bucket_files.cpp` 为 256 / 30 s） |
+| Client 写句柄 | `MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY` | 1024 项 | 新写集中在 ACTIVE 桶。容量不足时仅淘汰写句柄，不影响读缓存 |
+| 空闲超时 | `MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS` | 60000 ms | 从实际取用写句柄开始计时，独立于写入超时 |
+
+Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空闲时间淘汰。
+已开始的写入持有自己的引用，淘汰缓存不会中断写入或触发撤销。
+直接写或 DFE 合并写遇到 `ENOENT` 或 `ESTALE`，仅移除仍指向本次失败对象的写缓存项。
+对外保留写失败和原分配撤销语义。普通写失败、超时和对齐错误不触发句柄失效。
+配置校验与清理周期见[读路径第 7.1 节](read-path.md)。
 
 ### 7.2 核心可观测性指标
 
@@ -252,6 +286,6 @@ flowchart LR
 3. **30 秒覆盖边界与迟到 `End`（I4、I8）**：占位 29 秒新写返 `-705`，满 30 秒新写换新偏移后注入旧 `End` 和旧 `Revoke`，验证均被安全跳过不改变新占位。
 4. **切桶、封存提交与预建池耗尽（I2、I5）**：切桶时让已发放在途 `End` 落到 `SEALED` 桶验证发布成功；注入 `ENOSPC` 耗尽预建池验证前桶前缀可读、后续截断返 `NO_AVAILABLE_HANDLE`。
 5. **同址重启与代际拒收（I8）**：`BatchPutStart` 后重启同址 Server，验证旧代提交和撤销均被新进程以 `INVALID_WRITE` 逐项拒绝，绝不污染新代际索引。
-6. **95% 内存硬上限与不误摘节点**：构造 95% 内存水位，验证新 `BatchPutStart` 快速返回 `NO_AVAILABLE_HANDLE` 且 Client 不触发 `Exclude`，同时该节点在途 `BatchPutEnd` 与 `BatchGet` 保持正常。
+6. **95% 内存硬上限与不误摘节点**：构造 95% 内存水位，验证新 `BatchPutStart` 快速返回 `NO_AVAILABLE_HANDLE` 且 Client 不限流、不调整选址，同时该节点在途 `BatchPutEnd` 与 `BatchGet` 保持正常。
 7. **退役并发与可选 CRC-32C**：在 `BatchPutEnd` 到达瞬间将目标桶置 `RETIRING`，验证跳过不发布且无死锁/UAF；分别验证 `MOONCAKE_STORE_CHECKSUM` 开启（含 `crc32c == 0` 边界）与关闭场景。
 8. **100 ms 写基线压测**：模拟 4,000 Client 并发混合读写回填，分别验收 `BatchPutStart`、`BatchPutEnd` 均值 ≤ 100 ms 及 P99/P99.9，并与 Client 异步写 DFS 耗时分开统计。

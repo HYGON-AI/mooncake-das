@@ -72,12 +72,6 @@ struct DfsReadRequest {
     // value_offset. Otherwise slices must cover the whole object.
     uint64_t value_offset = 0;
     bool range_read = false;
-    using Clock = std::chrono::steady_clock;
-    Clock::time_point read_deadline = Clock::time_point::max();
-    bool Expired() const {
-        return read_deadline != Clock::time_point::max() &&
-               Clock::now() >= read_deadline;
-    }
 };
 
 /**
@@ -176,6 +170,15 @@ class DistributedStorageBackend
     std::vector<tl::expected<void, ErrorCode>> BatchWrite(
         const std::vector<DfsWriteRequest>& requests,
         DfsWriteStageTimings* timings);
+
+    // The async writer already owns this deadline. In particular, a short
+    // direct write must not start a fresh I/O after the budget runs out.
+    std::vector<tl::expected<void, ErrorCode>> BatchWriteUntil(
+        const std::vector<DfsWriteRequest>& requests,
+        DfsWriteStageTimings* timings,
+        std::chrono::steady_clock::time_point deadline) {
+        return BatchWriteBlocking(requests, timings, deadline);
+    }
 
     std::vector<tl::expected<void, ErrorCode>> BatchRead(
         const std::vector<DfsReadRequest>& requests);
@@ -307,8 +310,22 @@ class DistributedStorageBackend
     };
 
     friend class MoonIndexClient;
-    std::function<tl::expected<ResolvedTarget, ErrorCode>(
-        const DistributedFSDescriptor&, bool, bool)> bucket_resolver_;
+    friend class FileStorage;
+    struct BucketResolver {
+        virtual ~BucketResolver() = default;
+        virtual tl::expected<ResolvedTarget, ErrorCode> Resolve(
+            const DistributedFSDescriptor&, bool read, bool direct) = 0;
+        virtual void Invalidate(const ResolvedTarget& target) = 0;
+        // A zero period detaches a stopping FileStorage GC loop.
+        virtual void BufferGc(std::chrono::milliseconds period) = 0;
+    };
+    std::unique_ptr<BucketResolver> bucket_resolver_;
+
+    void CheckBucketError(const ResolvedTarget& target, ErrorCode error) {
+        if (bucket_resolver_ && error == ErrorCode::FILE_NOT_FOUND) {
+            bucket_resolver_->Invalidate(target);
+        }
+    }
 
     // Both batch entry points validate a single epoch before resolving keys.
     // Only failed RPCs are shared. Every new fd needs its own post-open check.
@@ -335,11 +352,14 @@ class DistributedStorageBackend
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
         const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
+        DfsWriteStageTimings* timings,
+        std::chrono::steady_clock::time_point deadline);
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBlocking(
         const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
+        DfsWriteStageTimings* timings,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
         int64_t bucket_id, BucketOpenBatch& batch);

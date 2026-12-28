@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "moonindex/bucket_entry_layout.h"
+#include "moonindex/bucket_pool.h"
 
 namespace mooncake::moonindex {
 namespace {
@@ -26,6 +27,19 @@ BatchPutStartResponse MakeStartBatchError(ErrorCode status,
 }
 
 }  // namespace
+
+AllocationLane::AllocationLane(BucketPool& pool, LocalBucketTable& table,
+                               ObjectIndex& index)
+    : AllocationLane(
+          pool.Config(), pool.Epoch(), table, index,
+          Hooks{.acquire_bucket =
+                    [&pool](Clock::time_point deadline, BucketKey& key) {
+                        return pool.Acquire(deadline, key);
+                    },
+                .lease_valid =
+                    [&pool] { return pool.LeaseValidForAllocation(); }}) {
+    pool_ = &pool;
+}
 
 AllocationLane::AllocationLane(const ServerConfig& config,
                                const ServerEpoch& local_epoch,

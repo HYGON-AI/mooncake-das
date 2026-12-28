@@ -46,6 +46,13 @@ if(BUILD_UNIT_TESTS)
                                                   gtest)
   endif()
 
+  add_executable(moonindex_fd_cache_test tests/bucket_fd_cache_test.cpp)
+  target_include_directories(moonindex_fd_cache_test PRIVATE src)
+  target_link_libraries(moonindex_fd_cache_test PRIVATE mooncake_store
+                                                        gtest_main)
+  add_test(NAME moonindex_fd_cache_test COMMAND moonindex_fd_cache_test)
+  set_tests_properties(moonindex_fd_cache_test PROPERTIES TIMEOUT 30)
+
   add_executable(moonindex_route_plan_test tests/route_plan_test.cpp
                                            tests/discovery_test.cpp)
   target_include_directories(moonindex_route_plan_test PRIVATE src)
@@ -69,7 +76,20 @@ if(BUILD_UNIT_TESTS)
                        PROPERTIES ENVIRONMENT "MC_RPC_PROTOCOL=tcp" TIMEOUT 45)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Wrap only the adapter in the test executable, including shared builds.
+    add_executable(
+      moonindex_posix_test
+      tests/posix_fault_test.cpp
+      ../../mooncake-store/src/storage/distributed/posix_fs_adapter.cpp)
+    target_link_libraries(moonindex_posix_test PRIVATE mooncake_store
+                                                       gtest_main)
+    target_link_options(
+      moonindex_posix_test PRIVATE "-Wl,--wrap=open" "-Wl,--wrap=preadv"
+      "-Wl,--wrap=pread" "-Wl,--wrap=pwritev")
+    add_test(NAME moonindex_posix_test COMMAND moonindex_posix_test)
+
     add_executable(moonindex_rpc_resource_test tests/rpc_resource_test.cpp)
+    target_include_directories(moonindex_rpc_resource_test PRIVATE src)
     target_link_libraries(moonindex_rpc_resource_test PRIVATE mooncake_store
                                                               gtest_main)
     add_test(NAME moonindex_rpc_resource_test
@@ -83,6 +103,24 @@ if(BUILD_UNIT_TESTS)
   target_link_libraries(moonindex_client_test PRIVATE mooncake_store)
   add_test(NAME moonindex_client_test COMMAND moonindex_client_test)
 
+  if(STORE_USE_ETCD AND TARGET moonindex_registration)
+    add_executable(moonindex_dfs_process_client tests/dfs_process_client.cpp)
+    target_link_libraries(moonindex_dfs_process_client PRIVATE mooncake_store)
+    if(ETCD_TEST_EXECUTABLE AND MOONINDEX_TEST_PYTHON)
+      add_test(
+        NAME moonindex_dfs_process
+        COMMAND
+          "${MOONINDEX_TEST_PYTHON}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/dfs_process_test.py"
+          "${ETCD_TEST_EXECUTABLE}" $<TARGET_FILE:moonindex_server>
+          $<TARGET_FILE:moonindex_dfs_process_client>)
+      set_tests_properties(
+        moonindex_dfs_process
+        PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 ENVIRONMENT
+                   "PYTHONDONTWRITEBYTECODE=1")
+    endif()
+  endif()
+
   add_executable(moonindex_io_test tests/io_test.cpp)
   target_link_libraries(moonindex_io_test PRIVATE mooncake_store
                                                   moonindex_bucket_pool)
@@ -91,16 +129,57 @@ if(BUILD_UNIT_TESTS)
                    $<TARGET_FILE:moonindex_io_test> off)
   add_test(NAME moonindex_metadata_routing COMMAND moonindex_io_test routing)
   add_test(NAME moonindex_bucket_paths COMMAND moonindex_io_test paths)
+  add_test(NAME moonindex_fd_cache_io COMMAND moonindex_io_test fds)
+  add_test(NAME moonindex_fd_idle COMMAND moonindex_io_test idle)
+  add_test(NAME moonindex_fd_errors COMMAND moonindex_io_test fd_errors)
+  set_tests_properties(
+    moonindex_fd_idle moonindex_fd_errors
+    PROPERTIES TIMEOUT 30 ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0")
+  set_property(
+    TEST moonindex_fd_idle
+    APPEND
+    PROPERTY ENVIRONMENT "MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS=120"
+             "MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS=1000")
+  set_property(
+    TEST moonindex_fd_errors
+    APPEND
+    PROPERTY ENVIRONMENT "MOONCAKE_MOONINDEX_FD_READ_CAPACITY=8"
+             "MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY=2")
+  set_tests_properties(moonindex_fd_cache_io PROPERTIES TIMEOUT 30)
+  set_property(
+    TEST moonindex_fd_cache_io
+    PROPERTY ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0"
+             "MOONCAKE_MOONINDEX_FD_READ_CAPACITY=2"
+             "MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY=1")
   add_test(NAME moonindex_write_outcomes COMMAND moonindex_io_test writes)
+  add_test(NAME moonindex_batch_io COMMAND moonindex_io_test batch)
+  add_test(NAME moonindex_read_protection COMMAND moonindex_io_test protection)
+  set_tests_properties(
+    moonindex_batch_io PROPERTIES TIMEOUT 45 ENVIRONMENT
+                                  "MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=1")
   add_test(NAME moonindex_unified_buffer COMMAND moonindex_io_test prefetch)
   add_test(NAME moonindex_routed_sessions COMMAND moonindex_io_test routed)
+  add_test(NAME moonindex_read_shutdown COMMAND moonindex_io_test shutdown)
+  add_test(NAME moonindex_window_reads COMMAND moonindex_io_test windows)
   set_tests_properties(
-    moonindex_bucket_paths moonindex_write_outcomes moonindex_unified_buffer
-    moonindex_routed_sessions PROPERTIES TIMEOUT 45 ENVIRONMENT
-                                         "MOONCAKE_STORE_CHECKSUM=0")
+    moonindex_read_shutdown moonindex_window_reads
+    PROPERTIES TIMEOUT 90 ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0")
+  set_tests_properties(
+    moonindex_bucket_paths moonindex_write_outcomes moonindex_read_protection
+    moonindex_unified_buffer moonindex_routed_sessions
+    PROPERTIES TIMEOUT 45 ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0")
+  set_property(
+    TEST moonindex_read_protection
+    APPEND
+    PROPERTY ENVIRONMENT "MOONCAKE_DFS_BATCH_READ_THREADS=1")
   set_tests_properties(moonindex_metadata_routing
                        PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
   foreach(value IN ITEMS 0 1)
+    add_test(NAME moonindex_payload_${value} COMMAND moonindex_io_test payload
+                                                     ${value})
+    set_tests_properties(
+      moonindex_payload_${value} PROPERTIES TIMEOUT 60 ENVIRONMENT
+                                            "MOONCAKE_STORE_CHECKSUM=${value}")
     add_test(NAME moonindex_io_checksum_${value} COMMAND moonindex_io_test
                                                          ${value})
     set_tests_properties(

@@ -790,6 +790,11 @@ inline uint64_t remaining_lease_ttl_ms(
     if (query_result.IsLeaseExpired(now)) {
         return 0;
     }
+    // Preserve unleased DFS results across a delayed cache round trip.
+    if (query_result.lease_timeout ==
+        std::chrono::steady_clock::time_point::max()) {
+        return UINT64_MAX;
+    }
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             query_result.lease_timeout - now)
@@ -822,12 +827,15 @@ inline tl::expected<QueryResult, ErrorCode> from_cached_query_result_response(
     if (!cached_result.success) {
         return tl::make_unexpected(cached_result.error);
     }
+    const auto ttl = cached_result.value.lease_ttl_ms;
+    const auto expiry = ttl == UINT64_MAX
+                            ? std::chrono::steady_clock::time_point::max()
+                            : now + std::chrono::milliseconds(ttl);
     return tl::expected<QueryResult, ErrorCode>(
         tl::in_place,
         std::vector<Replica::Descriptor>(cached_result.value.replicas.begin(),
                                          cached_result.value.replicas.end()),
-        now + std::chrono::milliseconds(cached_result.value.lease_ttl_ms),
-        cached_result.value.object_checksum,
+        expiry, cached_result.value.object_checksum,
         cached_result.value.resolved_tenant_id);
 }
 

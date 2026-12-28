@@ -17,6 +17,8 @@
 
 namespace mooncake::moonindex {
 
+class BucketPool;
+
 // Lightweight single-owner write lane owning one ACTIVE bucket at a time.
 // Bucket acquisition is injected via a hook so unit tests can use a stub pool
 // while production binds directly to BucketPool::Acquire.
@@ -36,6 +38,10 @@ class AllocationLane {
         std::function<Clock::time_point()> now_mono = {};
     };
 
+    // The shared pool supplies the layout, epoch, lease and rollover budget.
+    // It must outlive the lane, as must the table and index.
+    AllocationLane(BucketPool& pool, LocalBucketTable& table,
+                   ObjectIndex& index);
     AllocationLane(const ServerConfig& config, const ServerEpoch& local_epoch,
                    LocalBucketTable& bucket_table, ObjectIndex& object_index,
                    Hooks hooks);
@@ -62,6 +68,10 @@ class AllocationLane {
     bool SealActiveBucket();
 
     uint32_t ActiveBucketId() const;
+    bool UsesPool(const BucketPool& pool) const { return pool_ == &pool; }
+    bool UsesIndex(const ObjectIndex& index) const {
+        return &object_index_ == &index;
+    }
     uint64_t RolloverCount() const {
         return rollover_count_.load(std::memory_order_relaxed);
     }
@@ -73,6 +83,7 @@ class AllocationLane {
     ErrorCode AcquireAndActivateLocked(Clock::time_point deadline,
                                        uint64_t now_s);
 
+    const BucketPool* pool_ = nullptr;
     const ServerConfig config_;
     const ServerEpoch local_epoch_;
     std::string local_epoch_str_;

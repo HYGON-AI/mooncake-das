@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #include "master_client.h"
 #include "moonindex/client.h"
@@ -85,6 +86,7 @@ class MockServer {
 
     UUID owner = kOwner;
     std::atomic<uint64_t> current_offset{0};
+    std::atomic<uint64_t> window_ms{25000};
     std::atomic<Mode> mode{Normal};
     std::atomic<int> starts{0}, gets{0}, exists{0};
     std::atomic<int> classic{0};
@@ -226,7 +228,7 @@ class MockServer {
     BatchInvalidateDfsBucketsResponse Missing(
         const BatchInvalidateDfsBucketsRequest& req) {
         EXPECT_EQ(req.client_id, UuidToString(kReader));
-        EXPECT_FALSE(req.reason.empty());
+        EXPECT_EQ(req.reason, "dfs_read_missing");
         std::unique_lock lock(mutex);
         ++record.feedback;
         record.reports = req.reports;
@@ -270,10 +272,11 @@ class MockServer {
         GetReplicaListResponse hit{ErrorCode::OK, kFile, 7, 0, 9, 4096, crc};
         GetReplicaListResponse miss;
         miss.status = ErrorCode::OBJECT_NOT_FOUND;
-        BatchGetReplicaListResponse result{ErrorCode::OK,
-                                           1900000000,
-                                           fault == BadTtl ? 0u : 25000u,
-                                           {hit, miss, hit}};
+        BatchGetReplicaListResponse result{
+            ErrorCode::OK,
+            1900000000,
+            fault == BadTtl ? 0u : window_ms.load(),
+            {hit, miss, hit}};
         if (fault == Short) result.items.pop_back();
         return result;
     }
@@ -378,6 +381,25 @@ TEST_F(RpcChannelTest, M01OrderedStartGetExist) {
     EXPECT_EQ(server.exists.load(), 1);
 }
 
+TEST_F(RpcChannelTest, PreservesCompatibleReadWindowField) {
+    for (uint64_t ttl : {1u, 5000u, 25000u, 60000u, UINT32_MAX}) {
+        server.window_ms = ttl;
+        const auto read = Lookup();
+        ASSERT_EQ(read.size(), 3u);
+        for (auto i : {0, 2}) {
+            ASSERT_TRUE(read[i]);
+            EXPECT_EQ(read[i]->lease_ttl_ms, ttl);
+        }
+        EXPECT_EQ(read[1].error(), E::OBJECT_NOT_FOUND);
+    }
+    server.window_ms = uint64_t{UINT32_MAX} + 1;
+    for (const auto& item : Lookup()) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), E::RPC_FAIL);
+    }
+    EXPECT_EQ(server.gets, 6);
+}
+
 TEST_F(RpcChannelTest, DefaultAndDfsReadShareNativeRoutes) {
     auto channel = factory(server.Ready());
     const auto deadline = Clock::now() + 2s;
@@ -460,7 +482,7 @@ TEST_F(RpcChannelTest, BadReplyFailsWholeTargetWithoutEviction) {
     EXPECT_EQ(Exists().at(1).error(), E::RPC_FAIL);
 }
 
-TEST_F(RpcChannelTest, OnlyWholeTargetUnavailableTriggersExclusion) {
+TEST_F(RpcChannelTest, BusinessErrorsDoNotSuppressTraffic) {
     server.mode = MockServer::Partial;
     auto items = Reserve();
     EXPECT_TRUE(items.at(0));
@@ -483,10 +505,9 @@ TEST_F(RpcChannelTest, OnlyWholeTargetUnavailableTriggersExclusion) {
     EXPECT_EQ(server.Calls().revokes, 1);
     server.mode = MockServer::Busy;
     EXPECT_EQ(Exists().at(0).error(), E::UNAVAILABLE_IN_CURRENT_STATUS);
-    EXPECT_EQ(Exists().at(0).error(), E::DFS_SERVICE_UNAVAILABLE);
-    EXPECT_EQ(server.exists.load(), 2);
+    EXPECT_EQ(Exists().at(0).error(), E::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(server.exists.load(), 3);
     server.mode = MockServer::Normal;
-    router->Update({server.Ready()});
     EXPECT_TRUE(Exists().at(0).value());
 }
 
@@ -504,11 +525,14 @@ TEST_F(RpcChannelTest, DeadlineIsPerCallerAndNoRetry) {
         ASSERT_FALSE(hit);
         EXPECT_EQ(hit.error(), E::DFS_NETWORK_TIMEOUT);
     }
-    EXPECT_EQ(Exists().at(0).error(), E::DFS_SERVICE_UNAVAILABLE);
-    EXPECT_EQ(server.exists.load(), 2);
+    EXPECT_EQ(Exists().at(0).error(), E::DFS_NETWORK_TIMEOUT);
     server.mode = MockServer::Normal;
     router->Update({server.Ready()});
+    EXPECT_EQ(Exists().at(0).error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(server.exists.load(), 2);
+    std::this_thread::sleep_for(1s);
     EXPECT_TRUE(Exists().at(0).value());
+    EXPECT_EQ(server.exists.load(), 3);
 }
 
 TEST_F(RpcChannelTest, SwitchSingleReadyMember) {
@@ -536,7 +560,7 @@ TEST_F(RpcChannelTest, DisconnectionIsNotAMiss) {
         EXPECT_EQ(hit.error(), E::RPC_FAIL);
     }
     router->Update({member});
-    EXPECT_EQ(Exists().at(0).error(), E::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_EQ(Exists().at(0).error(), E::RPC_FAIL);
     EXPECT_EQ(server.exists.load(), 1);
 }
 
@@ -883,6 +907,10 @@ TEST_F(RpcChannelTest, DelayedFeedbackIsNeverRetriedOrRedirected) {
     EXPECT_EQ(server.Calls().feedback, 1);
     EXPECT_EQ(server.Calls().checked, 1);
     EXPECT_EQ(second.Calls().feedback, 0);
+    server.mode = MockServer::Normal;
+    router->Update({server.Ready()});
+    EXPECT_TRUE(Exists().at(0).value());
+    EXPECT_EQ(server.exists.load(), 1);
 }
 
 TEST_F(RpcChannelTest, TimeoutBeforeAllocationReplyNeverTriggersCompletion) {
@@ -958,7 +986,7 @@ TEST_F(RpcChannelTest, MalformedV2RepliesAreNotSuccess) {
     EXPECT_EQ(server.Calls().feedback, 2);
 }
 
-TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndSkipsExpiredRequests) {
+TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndFiltersNonMissingErrors) {
     MockServer second;
     second.owner = kNext;
     ASSERT_TRUE(second.Start());
@@ -970,26 +998,26 @@ TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndSkipsExpiredRequests) {
         request.descriptor.file_path =
             FormatServerEpoch(ServerEpochBytes(id)).value();
         request.descriptor.shard_idx = bucket;
-        request.read_deadline = Clock::now() + 10s;
         return request;
     };
-    auto expired = make(kOwner, 9);
-    expired.read_deadline = Clock::now() - 1s;
     const auto missing = tl::make_unexpected(E::FILE_NOT_FOUND);
     const auto stale = tl::make_unexpected(E::DFS_STALE_HANDLE);
     ThreadPool workers(1);
     api->ReportMissing({make(kOwner, 7), make(kNext, 7), make(kOwner, 7),
-                        expired, make(kOwner, 8)},
-                       {missing, stale, missing, missing,
+                        make(kOwner, 9), make(kOwner, 10), make(kOwner, 8)},
+                       {missing, missing, missing, missing, stale,
                         tl::make_unexpected(E::CHECKSUM_MISMATCH)},
                        workers);
     workers.stop();
-    for (auto* service : {&server, &second}) {
-        auto calls = service->Calls();
-        EXPECT_EQ(calls.feedback, 1);
-        ASSERT_EQ(calls.reports.size(), 1u);
-        EXPECT_EQ(calls.reports[0].bucket_id, 7);
-    }
+    const auto first = server.Calls();
+    EXPECT_EQ(first.feedback, 1);
+    ASSERT_EQ(first.reports.size(), 2u);
+    EXPECT_EQ(first.reports[0].bucket_id, 7);
+    EXPECT_EQ(first.reports[1].bucket_id, 9);
+    const auto other = second.Calls();
+    EXPECT_EQ(other.feedback, 1);
+    ASSERT_EQ(other.reports.size(), 1u);
+    EXPECT_EQ(other.reports[0].bucket_id, 7);
 }
 
 }  // namespace

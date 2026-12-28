@@ -1,0 +1,135 @@
+#include "moonindex/data_handlers.h"
+
+#include <chrono>
+#include <stdexcept>
+#include <unordered_set>
+#include <utility>
+
+#include "moonindex/allocation_lane.h"
+#include "moonindex/bucket_entry_layout.h"
+#include "moonindex/bucket_pool.h"
+
+namespace mooncake::moonindex {
+namespace {
+
+constexpr auto kUnavailable = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+
+template <typename Response>
+Response Failure(ErrorCode code) {
+    Response response;
+    response.status = code;
+    return response;
+}
+
+template <typename Item, typename ReadOne>
+ErrorCode ReadBatch(BucketPool& pool, const RpcCallContext& ctx,
+                    const std::vector<ObjectKey>& keys, std::vector<Item>& out,
+                    ReadOne&& read_one) {
+    if (!pool.LeaseValidForAllocation() || !pool.MountHealthy()) {
+        return kUnavailable;
+    }
+    if (ctx.IsExpired(RpcCallContext::Clock::now())) {
+        return ErrorCode::DFS_NETWORK_TIMEOUT;
+    }
+    auto status = detail::ReadDistinct(keys, out, read_one);
+    if (!pool.LeaseValidForAllocation() || !pool.MountHealthy()) {
+        status = kUnavailable;
+    }
+    if (status != ErrorCode::OK) out.clear();
+    return status;
+}
+
+}  // namespace
+
+RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
+                                    std::vector<AllocationLane*> lanes) {
+    const auto epoch = FormatServerEpoch(pool.Epoch());
+    if (!epoch || !pool.Config().Validate() ||
+        lanes.size() != pool.Config().write_lanes_per_server) {
+        throw std::invalid_argument("Invalid data handler configuration");
+    }
+    std::unordered_set<AllocationLane*> seen;
+    for (auto* lane : lanes) {
+        if (!lane || !lane->UsesPool(pool) || !lane->UsesIndex(index) ||
+            !seen.insert(lane).second) {
+            throw std::invalid_argument("Inconsistent write lane binding");
+        }
+    }
+
+    RpcServiceHandlers handlers;
+    handlers.batch_put_start = [&pool, lanes = std::move(lanes)](
+                                   const RpcCallContext& ctx,
+                                   const BatchPutStartRequest& req) {
+        if (ctx.lane_index >= lanes.size()) {
+            return Failure<BatchPutStartResponse>(ErrorCode::INVALID_PARAMS);
+        }
+        // A lane with free space does not call Acquire. Check the mount
+        // here too, without blocking V2 completion for previous writes.
+        if (!pool.MountHealthy()) {
+            return Failure<BatchPutStartResponse>(kUnavailable);
+        }
+        return lanes[ctx.lane_index]->BatchPutStart(req, ctx.deadline);
+    };
+    handlers.batch_put_end = [&pool, &index](const RpcCallContext&,
+                                             const BatchPutEndRequest& req) {
+        return HandleBatchPutEnd(
+            pool.Config(), pool.Epoch(), index, req,
+            [&pool] { return pool.LeaseValidForAllocation(); });
+    };
+    handlers.batch_get_replica_list =
+        [&pool, &index, uuid = *epoch](const RpcCallContext& ctx,
+                                       const BatchGetReplicaListRequest& req) {
+            using namespace std::chrono;
+            const auto time = system_clock::now().time_since_epoch();
+            const auto secs = duration_cast<seconds>(time).count();
+            const uint64_t now = secs > 0 ? secs : 0;
+            const auto& cfg = pool.Config();
+            BatchGetReplicaListResponse response;
+            auto lookup = [&](const ObjectKey& key,
+                              GetReplicaListResponse& out) {
+                const auto hit = index.Lookup(key, now);
+                if (!hit) {
+                    out.status = ErrorCode::OBJECT_NOT_FOUND;
+                    return ErrorCode::OK;
+                }
+                auto layout = RebuildBucketEntryLayout(
+                    hit->offset, hit->object_size, cfg.alignment);
+                if (!layout || !FitsInBucket(*layout, cfg.bucket_capacity) ||
+                    !IsValidBucketId(hit->bucket_id)) {
+                    return ErrorCode::INTERNAL_ERROR;
+                }
+                out = {ErrorCode::OK,
+                       uuid,
+                       static_cast<int32_t>(hit->bucket_id),
+                       hit->offset,
+                       hit->object_size,
+                       layout->aligned_size,
+                       hit->checksum};
+                return ErrorCode::OK;
+            };
+            response.status =
+                ReadBatch(pool, ctx, req.keys, response.items, lookup);
+            if (response.status == ErrorCode::OK) {
+                response.read_protection_window_ms =
+                    cfg.read_protection_window_ms;
+                response.read_lease_deadline_s =
+                    now + (response.read_protection_window_ms + 999) / 1000;
+            }
+            return response;
+        };
+    handlers.batch_exist_key = [&pool, &index](
+                                   const RpcCallContext& ctx,
+                                   const BatchExistKeyRequest& req) {
+        BatchExistKeyResponse response;
+        auto exists = [&](const ObjectKey& key, uint8_t& out) {
+            out = index.Exists(key);
+            return ErrorCode::OK;
+        };
+        response.status =
+            ReadBatch(pool, ctx, req.keys, response.exists, exists);
+        return response;
+    };
+    return handlers;
+}
+
+}  // namespace mooncake::moonindex

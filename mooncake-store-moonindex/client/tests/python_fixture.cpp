@@ -18,6 +18,9 @@ PYBIND11_MODULE(_moonindex_test, m) {
              [](RoutePeer& peer, const std::string& epoch) {
                  return peer.Listen(epoch).address;
              })
+        .def(
+            "stop", [](RoutePeer& peer) { peer.server->Stop(); },
+            py::call_guard<py::gil_scoped_release>())
         .def("published",
              [](RoutePeer& peer) {
                  std::lock_guard lock(peer.mutex);

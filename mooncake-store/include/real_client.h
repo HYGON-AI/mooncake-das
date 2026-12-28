@@ -1596,6 +1596,8 @@ class RealClient : public PyClient {
         size_t local_buffer_size);
 
    private:
+    // Take once per public read, before accessing client or session state.
+    std::shared_lock<std::shared_mutex> AcquireReadLock() const;
     template <bool Grouped>
     std::vector<int> PrefetchSessionKeys(
         const std::vector<std::string> &keys,

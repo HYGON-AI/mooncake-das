@@ -1,0 +1,398 @@
+#include <async_simple/coro/SyncAwait.h>
+#include <gtest/gtest.h>
+#include <ylt/coro_rpc/coro_rpc_client.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "moonindex/allocation_lane.h"
+#include "moonindex/bucket_pool.h"
+#include "moonindex/data_handlers.h"
+#include "moonindex/rpc_contract.h"
+#include "moonindex/rpc_server.h"
+#include "moonindex/server_lifecycle.h"
+#include "scoped_temp_dir.h"
+
+namespace mooncake::moonindex {
+namespace {
+
+using async_simple::coro::syncAwait;
+using namespace std::chrono_literals;
+using Contract = MoonIndexRpcContract;
+using Clock = ServerLifecycle::Clock;
+using Keys = std::vector<ObjectKey>;
+constexpr auto kOk = ErrorCode::OK;
+constexpr auto kUnavailable = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+constexpr auto kMiss = ErrorCode::OBJECT_NOT_FOUND;
+const auto kEpoch = *ParseServerEpoch("550e8400-e29b-41d4-a716-446655440000");
+
+class DataHandlersTest : public ::testing::Test {
+   protected:
+    ServerConfig config{.bucket_capacity = 8192,
+                        .write_lanes_per_server = 2,
+                        .bucket_create_concurrency = 1,
+                        .object_index_shards = 16,
+                        .rpc_io_threads = 2,
+                        .read_pool_threads = 2,
+                        .write_end_pool_threads = 1,
+                        .read_protection_window_ms = 12345};
+    ScopedTempDir root;
+    PosixBucketFiles files{root.path().string()};
+    std::atomic<bool> lease{true};
+    std::atomic<bool> mounted{true};
+    std::atomic<unsigned> fatals{0};
+    BucketPool pool{
+        config,
+        kEpoch,
+        files,
+        {[this] { return lease.load(); }, [this] { return mounted.load(); },
+         [this](BucketPool::FatalError) { ++fatals; }}};
+    BucketSlabPool slabs;
+    LocalBucketTable table{slabs, 8};
+    ObjectIndex index{table, config.object_index_shards};
+    AllocationLane left{pool, table, index};
+    AllocationLane right{pool, table, index};
+    RpcServiceHandlers handlers =
+        MakeDataHandlers(pool, index, {&left, &right});
+    RpcServer rpc{config,
+                  kEpoch,
+                  {"127.0.0.1", 0},
+                  handlers,
+                  {[this] { return pool.LeaseValidForAllocation(); }, {}}};
+    static ServerLifecycle::Result Confirm(ServerLifecycle::Stage,
+                                           Clock::time_point) {
+        return ServerLifecycle::Result::Confirmed;
+    }
+    ServerLifecycle service{
+        rpc, pool, {&left, &right}, {Confirm, Confirm, {}, [this] {
+                                         return lease.load();
+                                     }}};
+
+    void SetUp() override {
+        ASSERT_FALSE(root.path().empty());
+        ASSERT_EQ(service.Start(Clock::now() + 5s), kOk);
+    }
+
+    void TearDown() override {
+        const auto expected = pool.Failed() ? kUnavailable : kOk;
+        EXPECT_EQ(service.Stop(Clock::now() + 5s, 0ms), expected);
+    }
+
+    template <auto Method, typename Request>
+    auto Call(const Request& req) {
+        coro_rpc::coro_rpc_client client;
+        const auto ec =
+            syncAwait(client.connect("127.0.0.1", std::to_string(rpc.port())));
+        EXPECT_FALSE(ec) << ec.message();
+        return syncAwait(client.call<Method>(req));
+    }
+
+    auto Get(const Keys& keys) {
+        return Call<&Contract::BatchGetReplicaList>(
+            BatchGetReplicaListRequest{"c", keys, 5000});
+    }
+
+    auto Exist(const Keys& keys) {
+        return Call<&Contract::BatchExistKey>(
+            BatchExistKeyRequest{"c", keys, 5000});
+    }
+
+    template <typename Location>
+    std::filesystem::path Path(const Location& location) const {
+        const auto epoch = ParseServerEpoch(location.file_path).value();
+        const auto id = static_cast<uint32_t>(location.shard_idx);
+        return root.path() / BucketRelativePath({epoch, id}).value();
+    }
+};
+
+TEST_F(DataHandlersTest, StartFileWriteEndRevokeGetExistAcrossRollover) {
+    const BatchPutStartRequest request{
+        "c", {{"a", 17}, {"b", 128}, {"drop", 5001}, {"a", 17}}, 5000};
+    const auto start = Call<&Contract::BatchPutStart>(request);
+    ASSERT_TRUE(start.has_value());
+    ASSERT_EQ(start->status, kOk);
+    ASSERT_EQ(start->key_status,
+              (std::vector{kOk, kOk, kOk, ErrorCode::REPLICA_IS_NOT_READY}));
+    ASSERT_EQ(start->allocated_items.size(), 3u);
+    auto& slots = start->allocated_items;
+    EXPECT_EQ(slots[0].shard_idx, slots[1].shard_idx);
+    EXPECT_NE(slots[1].shard_idx, slots[2].shard_idx);
+    EXPECT_EQ(slots[1].offset, 4096u);
+    EXPECT_EQ(slots[2].offset, 0u);
+
+    BatchPutEndV2Request publish{"c", kEpoch, {}};
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& slot = slots[i];
+        ASSERT_EQ(slot.input_index, i);
+        ASSERT_EQ(slot.object_size, request.items[i].object_size);
+        ASSERT_EQ(slot.aligned_size, 4096u);
+        std::string bytes(slot.object_size, 'a' + i);
+        bytes.resize(slot.aligned_size, '\0');
+        std::fstream file(Path(slot), std::ios::in | std::ios::out);
+        ASSERT_TRUE(file.seekp(slot.offset).write(bytes.data(), bytes.size()));
+        file.close();
+        ASSERT_TRUE(file);
+        publish.items.push_back({request.items[i].key,
+                                 static_cast<uint32_t>(slot.shard_idx),
+                                 slot.offset, std::nullopt});
+    }
+    publish.items[0].object_checksum = 0;
+    const Keys keys{"b", "missing", "drop", "a", "b"};
+    auto pending = Get(keys);
+    ASSERT_TRUE(pending.has_value());
+    ASSERT_EQ(pending->items.size(), keys.size());
+    for (const auto& item : pending->items) EXPECT_EQ(item.status, kMiss);
+    auto invisible = Exist(keys);
+    ASSERT_TRUE(invisible.has_value());
+    EXPECT_EQ(invisible->exists, std::vector<uint8_t>(keys.size(), 0));
+
+    auto other = publish;
+    ++other.server_epoch[0];
+    auto wrong = Call<&Contract::BatchPutEndV2>(other);
+    ASSERT_TRUE(wrong.has_value());
+    EXPECT_EQ(wrong->status, ErrorCode::INVALID_WRITE);
+    EXPECT_FALSE(index.Exists("a"));
+    auto done = Call<&Contract::BatchPutEndV2>(publish);
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->key_status, std::vector<ErrorCode>(2, kOk));
+    const auto id = static_cast<uint32_t>(slots[2].shard_idx);
+    auto revoked = Call<&Contract::BatchPutRevokeV2>(
+        BatchPutRevokeV2Request{"c", kEpoch, {{"drop", id, slots[2].offset}}});
+    ASSERT_TRUE(revoked.has_value());
+    EXPECT_EQ(revoked->key_status, std::vector<ErrorCode>{kOk});
+    EXPECT_EQ(index.EntryCount(), 2u);
+
+    auto exists = Exist(keys);
+    ASSERT_TRUE(exists.has_value());
+    ASSERT_EQ(exists->status, kOk);
+    EXPECT_EQ(exists->exists, (std::vector<uint8_t>{1, 0, 0, 1, 1}));
+    auto read = Get(keys);
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->status, kOk);
+    ASSERT_EQ(read->items.size(), keys.size());
+    EXPECT_EQ(read->read_protection_window_ms, 12345u);
+    EXPECT_EQ(read->items[1].status, kMiss);
+    EXPECT_EQ(read->items[2].status, kMiss);
+    EXPECT_EQ(read->items[3].object_checksum, std::optional<uint32_t>{0});
+    EXPECT_FALSE(read->items[0].object_checksum);
+    for (size_t pos : {0, 3, 4}) {
+        const auto& hit = read->items[pos];
+        const auto& slot = slots[keys[pos] == "a" ? 0 : 1];
+        ASSERT_EQ(hit.status, kOk);
+        EXPECT_EQ(hit.file_path, slot.file_path);
+        EXPECT_EQ(hit.shard_idx, slot.shard_idx);
+        EXPECT_EQ(hit.offset, slot.offset);
+        EXPECT_EQ(hit.aligned_size, slot.aligned_size);
+        ASSERT_EQ(hit.object_size, slot.object_size);
+        std::ifstream file(Path(hit));
+        std::string bytes(hit.object_size, '\0');
+        ASSERT_TRUE(file.seekg(hit.offset).read(bytes.data(), bytes.size()));
+        EXPECT_EQ(bytes, std::string(slot.object_size, keys[pos].front()));
+    }
+}
+
+TEST_F(DataHandlersTest, ExistAndMissDoNotHeatCommittedOrRetiringBucket) {
+    // Install a deliberately old activation time without sleeping or
+    // overriding the production clock.
+    BucketKey bucket;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, bucket), kOk);
+    auto old =
+        table.RegisterActive(bucket.bucket_id, config.bucket_capacity, 1);
+    ASSERT_NE(old, nullptr);
+    const auto slot = index.ReservePending("hot", 64, config.alignment, 2,
+                                           config.pending_ttl_ms, old);
+    ASSERT_EQ(slot.status, ReserveStatus::kOk);
+    auto done = Call<&Contract::BatchPutEndV2>(
+        BatchPutEndV2Request{"c", kEpoch, {{"hot", bucket.bucket_id, 0, 42}}});
+    ASSERT_TRUE(done.has_value());
+    ASSERT_EQ(done->key_status, std::vector<ErrorCode>{kOk});
+    auto present = Exist({"hot", "hot", "miss"});
+    ASSERT_TRUE(present.has_value());
+    EXPECT_EQ(present->exists, (std::vector<uint8_t>{1, 1, 0}));
+    auto missed = Get({"miss"});
+    ASSERT_TRUE(missed.has_value());
+    EXPECT_EQ(old->LastHitSec(), 1u);
+
+    auto hot = Get({"hot", "miss", "hot"});
+    ASSERT_TRUE(hot.has_value());
+    ASSERT_EQ(hot->items.size(), 3u);
+    EXPECT_EQ(hot->items[2].object_checksum, 42u);
+    const auto last_hit = old->LastHitSec();
+    EXPECT_GT(last_hit, 1u);
+    RetireRequest retire;
+    retire.allow_active = true;
+    retire.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(bucket.bucket_id, retire),
+              RetireResult::kRetired);
+    auto retired = Get({"hot"});
+    ASSERT_TRUE(retired.has_value());
+    ASSERT_EQ(retired->items.size(), 1u);
+    EXPECT_EQ(retired->items[0].status, kMiss);
+    auto absent = Exist({"hot"});
+    ASSERT_TRUE(absent.has_value());
+    EXPECT_EQ(absent->exists, std::vector<uint8_t>{0});
+    EXPECT_EQ(old->LastHitSec(), last_hit);
+}
+
+TEST_F(DataHandlersTest, BinaryKeysAndLargeBatchesPreserveAllPositions) {
+    const ObjectKey binary("a\0b", 3);
+    auto start = Call<&Contract::BatchPutStart>(
+        BatchPutStartRequest{"c", {{binary, 5}}, 5000});
+    ASSERT_TRUE(start.has_value());
+    ASSERT_EQ(start->allocated_items.size(), 1u);
+    const auto& slot = start->allocated_items.front();
+    const auto id = static_cast<uint32_t>(slot.shard_idx);
+    auto done = Call<&Contract::BatchPutEndV2>(
+        BatchPutEndV2Request{"c", kEpoch, {{binary, id, slot.offset, 1}}});
+    ASSERT_TRUE(done.has_value());
+    ASSERT_EQ(done->key_status, std::vector<ErrorCode>{kOk});
+    Keys keys(4097, binary);
+    keys[1] = "a";
+    keys[4095] = "a";
+    auto read = Get(keys);
+    auto exists = Exist(keys);
+    ASSERT_TRUE(read.has_value() && exists.has_value());
+    ASSERT_EQ(read->items.size(), keys.size());
+    ASSERT_EQ(exists->exists.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const bool hit = keys[i] == binary;
+        EXPECT_EQ(read->items[i].status, hit ? kOk : kMiss);
+        EXPECT_EQ(exists->exists[i], hit);
+    }
+}
+
+TEST(DataHandlerExpansion, EachDistinctKeyIncludingMissIsReadOnce) {
+    const Keys keys{"x", "miss", "x", "y", "miss", "y"};
+    Keys lookups;
+    std::vector<uint8_t> out;
+    auto lookup = [&](const ObjectKey& key, uint8_t& value) {
+        lookups.push_back(key);
+        value = key != "miss";
+        return kOk;
+    };
+    ASSERT_EQ(detail::ReadDistinct(keys, out, lookup), kOk);
+    EXPECT_EQ(lookups, (Keys{"x", "miss", "y"}));
+    EXPECT_EQ(out, (std::vector<uint8_t>{1, 0, 1, 1, 0, 1}));
+}
+
+TEST_F(DataHandlersTest, RejectsInvalidBindingsLaneIndexAndExpiredBudget) {
+    ObjectIndex foreign(table, config.object_index_shards);
+    EXPECT_THROW(MakeDataHandlers(pool, foreign, {&left, &right}),
+                 std::invalid_argument);
+    EXPECT_THROW(MakeDataHandlers(pool, index, {&left, &left}),
+                 std::invalid_argument);
+    EXPECT_THROW(MakeDataHandlers(pool, index, {}), std::invalid_argument);
+    RpcCallContext ctx;
+    const BatchPutStartRequest put{"c", {{"k", 17}}, 5000};
+    ctx.lane_index = 2;
+    EXPECT_EQ(handlers.batch_put_start(ctx, put).status,
+              ErrorCode::INVALID_PARAMS);
+    ctx.lane_index = 1;
+    ctx.deadline = Clock::now();
+    constexpr auto timeout = ErrorCode::DFS_NETWORK_TIMEOUT;
+    EXPECT_EQ(handlers.batch_put_start(ctx, put).status, timeout);
+    EXPECT_EQ(handlers.batch_get_replica_list(ctx, {"c", {"k"}}).status,
+              timeout);
+    EXPECT_EQ(handlers.batch_exist_key(ctx, {"c", {"k"}}).status, timeout);
+    EXPECT_EQ(index.EntryCount(), 0u);
+    ctx.deadline = Clock::now() + 1s;
+    const auto start = handlers.batch_put_start(ctx, put);
+    ASSERT_EQ(start.allocated_items.size(), 1u);
+    EXPECT_EQ(start.allocated_items.front().shard_idx,
+              static_cast<int32_t>(right.ActiveBucketId()));
+}
+
+TEST_F(DataHandlersTest, CorruptLocationRejectsBatchWithoutPartialReply) {
+    BucketKey bucket;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, bucket), kOk);
+    auto invalid =
+        table.RegisterActive(bucket.bucket_id, config.bucket_capacity * 2, 1);
+    ASSERT_NE(invalid, nullptr);
+    const auto size = config.bucket_capacity + 1;
+    auto slot = index.ReservePending("invalid", size, config.alignment, 2,
+                                     config.pending_ttl_ms, invalid);
+    ASSERT_EQ(slot.status, ReserveStatus::kOk);
+    ASSERT_EQ(index.CompletePending({"invalid", kEpoch, bucket.bucket_id, 0,
+                                     PutAction::END, std::nullopt}),
+              kOk);
+    auto reply = Get({"missing", "invalid"});
+    ASSERT_TRUE(reply.has_value());
+    EXPECT_EQ(reply->status, ErrorCode::INTERNAL_ERROR);
+    EXPECT_TRUE(reply->items.empty());
+}
+
+TEST_F(DataHandlersTest, MountOutageBlocksNewWorkButNotCompletion) {
+    const BatchPutStartRequest request{"c", {{"a", 16}, {"b", 16}}};
+    auto start = Call<&Contract::BatchPutStart>(request);
+    ASSERT_TRUE(start.has_value());
+    ASSERT_EQ(start->allocated_items.size(), 2u);
+    const auto& a = start->allocated_items[0];
+    const auto& b = start->allocated_items[1];
+    const auto id = static_cast<uint32_t>(a.shard_idx);
+    mounted = false;
+    const BatchPutStartRequest next{"c", {{"new", 1}}};
+    auto blocked = Call<&Contract::BatchPutStart>(next);
+    auto read = Get({"a"});
+    auto exists = Exist({"a"});
+    ASSERT_TRUE(blocked && read && exists);
+    EXPECT_EQ(blocked->status, kUnavailable);
+    EXPECT_EQ(read->status, kUnavailable);
+    EXPECT_EQ(exists->status, kUnavailable);
+    EXPECT_EQ(index.EntryCount(), 2u);
+    auto end = Call<&Contract::BatchPutEndV2>(
+        BatchPutEndV2Request{"c", kEpoch, {{"a", id, a.offset, 1}}});
+    auto revoke = Call<&Contract::BatchPutRevokeV2>(
+        BatchPutRevokeV2Request{"c", kEpoch, {{"b", id, b.offset}}});
+    ASSERT_TRUE(end && revoke);
+    EXPECT_EQ(end->key_status, std::vector<ErrorCode>{kOk});
+    EXPECT_EQ(revoke->key_status, std::vector<ErrorCode>{kOk});
+    mounted = true;
+    auto after = Exist({"a", "b"});
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->exists, (std::vector<uint8_t>{1, 0}));
+    EXPECT_EQ(fatals, 0u);
+}
+
+TEST_F(DataHandlersTest, InvalidKeysAndLostLeaseNeverBecomeMisses) {
+    for (const auto& keys : std::vector<Keys>{
+             {}, {"x", ""}, {ObjectKey(kMaxObjectKeyLength + 1, 'z')}}) {
+        auto read = Get(keys);
+        auto exists = Exist(keys);
+        ASSERT_TRUE(read.has_value() && exists.has_value());
+        EXPECT_EQ(read->status, ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(exists->status, ErrorCode::INVALID_PARAMS);
+        EXPECT_TRUE(read->items.empty());
+        EXPECT_TRUE(exists->exists.empty());
+    }
+    auto start = Call<&Contract::BatchPutStart>(
+        BatchPutStartRequest{"c", {{"k", 1}}, 5000});
+    ASSERT_TRUE(start.has_value());
+    ASSERT_EQ(start->allocated_items.size(), 1u);
+    lease = false;
+    auto read = Get({"k"});
+    auto exists = Exist({"k"});
+    ASSERT_TRUE(read.has_value() && exists.has_value());
+    EXPECT_EQ(read->status, kUnavailable);
+    EXPECT_EQ(exists->status, kUnavailable);
+    EXPECT_TRUE(read->items.empty());
+    EXPECT_TRUE(exists->exists.empty());
+    lease = true;
+    EXPECT_EQ(handlers.batch_get_replica_list({}, {"c", {"k"}}).status,
+              kUnavailable);
+    EXPECT_EQ(handlers.batch_exist_key({}, {"c", {"k"}}).status, kUnavailable);
+    auto done = Call<&Contract::BatchPutEndV2>(
+        BatchPutEndV2Request{"c", kEpoch, {{"k", 1, 0, 7}}});
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->status, kUnavailable);
+    EXPECT_FALSE(index.Exists("k"));
+    EXPECT_EQ(fatals, 1u);
+}
+
+}  // namespace
+}  // namespace mooncake::moonindex

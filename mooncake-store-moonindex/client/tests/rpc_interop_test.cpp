@@ -578,7 +578,8 @@ TEST(RoutedRpc, ThreeWindowsUseTwoServersAndFinishOnOriginalOwners) {
         auto head = "head-" + std::to_string(i);
         auto plan = BuildRoutePlan(*initial, {head}, {}).value();
         if (plan.front().target == initial->ready[hints.size() % 2].target) {
-            hints.push_back({128, std::move(head)});
+            const auto start = hints.size() * 128;
+            hints.push_back({std::move(head), start, start + 128});
         }
     }
     ASSERT_EQ(hints.size(), 3u);
@@ -586,7 +587,7 @@ TEST(RoutedRpc, ThreeWindowsUseTwoServersAndFinishOnOriginalOwners) {
     std::vector<std::vector<uint64_t>> lengths;
     for (size_t i = 0; i < 384; ++i) {
         input.push_back(i % 128 ? "key-" + std::to_string(i)
-                                : *hints[i / 128].head_key);
+                                : hints[i / 128].key);
         lengths.push_back({i + 1});
     }
     auto put =
@@ -638,6 +639,153 @@ TEST(RoutedRpc, ThreeWindowsUseTwoServersAndFinishOnOriginalOwners) {
         EXPECT_EQ(peer->exists, 1);
     }
     EXPECT_TRUE(router->Shutdown());
+}
+
+TEST_F(RpcInterop, LargeReadBatchesKeepOneRpcAndPerKeyStatus) {
+    std::atomic<int> gets{}, exists{};
+    handlers.batch_get_replica_list =
+        [&](const RpcCallContext&, const BatchGetReplicaListRequest& req) {
+            ++gets;
+            BatchGetReplicaListResponse out{ErrorCode::OK, 0, 25000, {}};
+            for (size_t i = 0; i < req.keys.size(); ++i) {
+                GetReplicaListResponse item{
+                    ErrorCode::OK, kFile, 7, i * 4096, 3, 4096, 0};
+                if (i == 1) item.status = ErrorCode::OBJECT_NOT_FOUND;
+                if (i == 2) item.status = ErrorCode::DFS_NETWORK_TIMEOUT;
+                out.items.push_back(item);
+            }
+            return out;
+        };
+    handlers.batch_exist_key = [&](const RpcCallContext&,
+                                   const BatchExistKeyRequest& req) {
+        ++exists;
+        BatchExistKeyResponse out{ErrorCode::OK, {}};
+        out.exists.assign(req.keys.size(), 1);
+        out.exists.at(1) = out.exists.at(2) = 0;
+        std::vector<ErrorCode> codes(req.keys.size(), ErrorCode::OK);
+        codes[2] = ErrorCode::DFS_NETWORK_TIMEOUT;
+        out.key_status = std::move(codes);
+        return out;
+    };
+    constexpr size_t capacity = 16384 * 4096;
+    ASSERT_NO_FATAL_FAILURE(Start(4096, capacity));
+    MoonIndexClient reader(router, kClient, capacity, 4096, 5000);
+    for (size_t count : {4096u, 4097u, 16384u}) {
+        SCOPED_TRACE(count);
+        Keys keys;
+        for (size_t i = 0; i < count; ++i) keys.push_back(std::to_string(i));
+        const auto get = reader.BatchGetReplicaList(keys, "default");
+        const auto hit = reader.BatchExistKey(keys);
+        ASSERT_EQ(get.size(), count);
+        ASSERT_EQ(hit.size(), count);
+        for (size_t i = 0; i < count; ++i) {
+            if (i == 1) {
+                ASSERT_FALSE(get[i]);
+                EXPECT_EQ(get[i].error(), E::OBJECT_NOT_FOUND);
+                ASSERT_TRUE(hit[i]);
+                EXPECT_FALSE(*hit[i]);
+            } else if (i == 2) {
+                ASSERT_FALSE(get[i]);
+                ASSERT_FALSE(hit[i]);
+                EXPECT_EQ(get[i].error(), E::DFS_NETWORK_TIMEOUT);
+                EXPECT_EQ(hit[i].error(), E::DFS_NETWORK_TIMEOUT);
+            } else {
+                ASSERT_TRUE(get[i] && hit[i] && *hit[i]) << i;
+                const auto& d = get[i]->replicas.at(0).get_dfs_descriptor();
+                EXPECT_EQ(d.offset, i * 4096);
+                EXPECT_EQ(get[i]->object_checksum, 0u);
+            }
+        }
+    }
+    auto reject = [&](const Keys& bad) {
+        const auto read = reader.BatchGetReplicaList(bad, "default");
+        const auto flags = reader.BatchExistKey(bad);
+        ASSERT_EQ(read.size(), bad.size());
+        ASSERT_EQ(flags.size(), bad.size());
+        for (size_t i = 0; i < bad.size(); ++i) {
+            ASSERT_FALSE(read[i]);
+            ASSERT_FALSE(flags[i]);
+            EXPECT_EQ(read[i].error(), E::INVALID_PARAMS);
+            EXPECT_EQ(flags[i].error(), E::INVALID_PARAMS);
+        }
+    };
+    Keys bad_tail(4097, "valid");
+    bad_tail.back().clear();
+    reject(bad_tail);
+    reject({"valid", "", "after"});
+    reject({"valid", std::string(kMaxObjectKeyLength + 1, 'x'), "after"});
+    EXPECT_EQ(gets, 3);
+    EXPECT_EQ(exists, 3);
+}
+
+TEST_F(RpcInterop, MalformedReadReplyIsIsolatedToOneTarget) {
+    // The bad target returns a valid prefix, then a malformed entry.
+    handlers.batch_get_replica_list = [](const RpcCallContext&,
+                                         const BatchGetReplicaListRequest&) {
+        GetReplicaListResponse hit{ErrorCode::OK, kFile, 7, 0, 3, 4096, 0};
+        auto bad = hit;
+        bad.aligned_size = 8192;
+        return BatchGetReplicaListResponse{
+            ErrorCode::OK, 0, 25000, {std::move(hit), std::move(bad)}};
+    };
+    handlers.batch_exist_key = [](const RpcCallContext&,
+                                  const BatchExistKeyRequest& req) {
+        BatchExistKeyResponse out{ErrorCode::OK, {1, 0}};
+        std::vector<ErrorCode> codes{ErrorCode::OK,
+                                     ErrorCode::DFS_NETWORK_TIMEOUT};
+        const auto& key = req.keys.back();
+        if (key == "bad-byte") out.exists[1] = 2;
+        if (key == "short") out.exists.pop_back();
+        if (key == "extra") out.exists.push_back(1);
+        if (key == "short-status") codes.pop_back();
+        if (key == "extra-status") codes.push_back(ErrorCode::OK);
+        out.key_status = std::move(codes);
+        return out;
+    };
+    ASSERT_NO_FATAL_FAILURE(Start());
+    test::RoutePeer peer;
+    peer.entries.emplace("good", test::RoutePeer::Entry{0, 3, true});
+    auto healthy = peer.Listen("550e8400-e29b-41d4-a716-446655440001");
+    Member bad{"127.0.0.1:" + std::to_string(server->port()),
+               server->local_epoch(), Member::READY};
+    router->Update({bad, healthy});
+    auto snapshot = router->Snapshot();
+    ASSERT_EQ(snapshot->ready.size(), 2u);
+    const auto owner = router->FindOwner(kOwner);
+    std::string left, right;
+    for (int i = 0; i < 128 && (left.empty() || right.empty()); ++i) {
+        const auto head = std::to_string(i);
+        auto plan = BuildRoutePlan(*snapshot, {head}, {}).value();
+        (plan.at(0).target == owner ? left : right) = head;
+    }
+    ASSERT_FALSE(left.empty() || right.empty());
+    const BatchRouteHints hints{{left, 0, 1}, {right, 1, 2}, {left, 2, 3}};
+    const auto disk = ReadSourcePolicy::DFS_ONLY;
+    const Keys keys{"prefix", "good", "bad"};
+    auto read =
+        client.BatchGetReplicaListWithRouting(keys, "default", disk, hints);
+    ASSERT_EQ(read.size(), 3u);
+    ASSERT_TRUE(read[1]);
+    EXPECT_EQ(read[1]->replicas.at(0).get_dfs_descriptor().MasterEpoch(),
+              StoreEpoch(healthy.epoch));
+    for (auto i : {0, 2}) {
+        ASSERT_FALSE(read[i]);
+        EXPECT_EQ(read[i].error(), E::RPC_FAIL);
+    }
+    for (const auto* key :
+         {"short", "extra", "short-status", "extra-status", "bad-byte"}) {
+        SCOPED_TRACE(key);
+        auto flags = client.BatchExistKeyWithRouting({"prefix", "good", key},
+                                                     disk, hints);
+        ASSERT_EQ(flags.size(), 3u);
+        EXPECT_TRUE(flags[1] && *flags[1]);
+        for (auto i : {0, 2}) {
+            ASSERT_FALSE(flags[i]);
+            EXPECT_EQ(flags[i].error(), E::RPC_FAIL);
+        }
+    }
+    EXPECT_EQ(peer.gets, 1);
+    EXPECT_EQ(peer.exists, 5);
 }
 
 TEST_F(RpcInterop, AbsentHandlerNeverPretendsToMiss) {

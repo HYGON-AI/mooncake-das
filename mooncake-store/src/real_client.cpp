@@ -2137,11 +2137,25 @@ int RealClient::initAll(const std::string &protocol_,
         initAll_internal(protocol_, device_name, mount_segment_size));
 }
 
+std::shared_lock<std::shared_mutex> RealClient::AcquireReadLock() const {
+    // Reject late callers even if teardown is waiting for an active read.
+    if (closed_.load(std::memory_order_acquire)) return {};
+    std::shared_lock lock(dfs_read_lifecycle_mutex_);
+    if (closed_.load(std::memory_order_acquire) || dfs_read_shutting_down_ ||
+        !client_) {
+        return {};
+    }
+    return lock;
+}
+
 tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
     dfs_info_ready_.store(false, std::memory_order_release);
+    // Stop unsent reports before any joins. Keep writes and the shared
+    // router alive while the remaining work drains.
+    if (client_) client_->StopMissingReports();
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
@@ -3360,12 +3374,13 @@ std::vector<int> RealClient::batchRemove(const std::vector<std::string> &keys,
 
 tl::expected<bool, ErrorCode> RealClient::isExist_internal(
     const std::string &key) {
-    if (!client_) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (client_->DfsReadAllowed()) return client_->IsExist(key);
-    auto results = batchIsExist_internal({key});
+    auto results = client_->BatchIsExist({key}, ReadSourcePolicy::MEMORY_ONLY);
     if (results.size() != 1) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -3523,7 +3538,8 @@ WeightRpcResult<void> RealClient::release_weight_revision_lease(
 
 tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
     const std::string &key) {
-    if (!client_) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -4458,6 +4474,8 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
 
 // Implementation of get_buffer method
 std::shared_ptr<BufferHandle> RealClient::get_buffer(const std::string &key) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return nullptr;
     return execute_timed_operation<std::shared_ptr<BufferHandle>>(
         [&]() { return get_buffer_internal(key, client_buffer_allocator_); },
         [](const auto &buffer) { return buffer != nullptr; },
@@ -5056,6 +5074,8 @@ RealClient::batch_get_buffer_internal(
 // Implementation of batch_get_buffer method
 std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
     const std::vector<std::string> &keys) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return {keys.size(), nullptr};
     return execute_timed_operation<std::vector<std::shared_ptr<BufferHandle>>>(
         [&]() { return batch_get_buffer_internal(keys); },
         [this](const auto &) { return client_ != nullptr; },
@@ -5563,6 +5583,8 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
 
 int64_t RealClient::get_into(const std::string &key, void *buffer,
                              size_t size) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return toInt(ErrorCode::INVALID_PARAMS);
     auto result = execute_timed_operation<tl::expected<int64_t, ErrorCode>>(
         [&]() {
             return get_into_range_internal(key, buffer, 0, 0, size, true, true);
@@ -5908,6 +5930,12 @@ RealClient::get_into_ranges_from_snapshot(
     const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
     const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
     const QueryResultCache &query_result_cache) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
+        return build_ranged_read_error_results(buffers.size(), all_keys,
+                                               all_dst_offsets,
+                                               ErrorCode::INVALID_PARAMS);
+    }
     return convert_ranged_read_results(get_into_ranges_internal(
         buffers, all_keys, all_dst_offsets, all_src_offsets, all_sizes, nullptr,
         &query_result_cache, false));
@@ -5920,6 +5948,12 @@ std::vector<std::vector<std::vector<int64_t>>> RealClient::get_into_ranges(
     const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
     const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
     const QueryResultCache *query_result_cache) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
+        return build_ranged_read_error_results(buffers.size(), all_keys,
+                                               all_dst_offsets,
+                                               ErrorCode::INVALID_PARAMS);
+    }
     auto results =
         execute_timed_operation<std::vector<std::vector<std::vector<int64_t>>>>(
             [&]() {
@@ -5938,7 +5972,8 @@ std::vector<std::vector<std::vector<int64_t>>> RealClient::get_into_ranges(
 
 std::vector<tl::expected<QueryResult, ErrorCode>> RealClient::batch_query(
     const std::vector<std::string> &keys) {
-    if (!client_) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<QueryResult, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
@@ -6565,6 +6600,11 @@ int RealClient::upsert_batch(const std::vector<std::string> &keys,
 std::vector<int64_t> RealClient::batch_get_into(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
+        return std::vector<int64_t>(keys.size(),
+                                    toInt(ErrorCode::INVALID_PARAMS));
+    }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() { return batch_get_into_internal(keys, buffers, sizes); },
@@ -7436,10 +7476,8 @@ std::vector<tl::expected<bool, ErrorCode>>
 RealClient::batchIsExistWithPolicy_internal(
     const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
     const BatchRouteHints &hints) {
-    std::shared_lock<std::shared_mutex> dfs_read_lock(
-        dfs_read_lifecycle_mutex_);
-    if (closed_.load(std::memory_order_acquire) ||
-        dfs_read_shutting_down_ || !client_) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<bool, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
@@ -7636,12 +7674,12 @@ GetSessionStartResult RealClient::batch_get_session_start_with_policy(
 GetSessionStartResult RealClient::batch_get_session_start_with_routing(
     const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
     const BatchRouteHints &hints) {
-    std::shared_lock lifecycle(dfs_read_lifecycle_mutex_);
+    auto lifecycle = AcquireReadLock();
     GetSessionStartResult result{
         std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS))),
         std::vector<std::string>(keys.size(), "unknown"), false};
-    if (!client_ || closed_.load() || dfs_read_shutting_down_) {
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return result;
     }
@@ -7683,16 +7721,15 @@ GetSessionStartResult RealClient::StartGetSessions(
         detached_prefetch_buffers.reserve(keys.size());
     }
     auto window = hints.begin();
-    size_t end = 0;
     std::shared_ptr<const std::string> head;
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (i == end && window != hints.end()) {
-            end += window->count;
-            head = window->head_key
-                       ? std::make_shared<const std::string>(*window->head_key)
-                       : nullptr;
+        if (window != hints.end() && i == window->end_idx) {
+            head.reset();
             ++window;
+        }
+        if (window != hints.end() && i == window->start_idx) {
+            head = std::make_shared<const std::string>(window->key);
         }
         if (record_access) {
             get_session_access_records_.erase(keys[i]);
@@ -8375,8 +8412,9 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     const std::vector<std::vector<size_t>> &all_src_offsets) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!validate_session_range_batch_arguments(keys, all_buffers, all_sizes,
-                                                all_src_offsets)) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle || !validate_session_range_batch_arguments(
+                          keys, all_buffers, all_sizes, all_src_offsets)) {
         return results;
     }
 
@@ -8406,6 +8444,8 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
 }
 
 int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return 0;
     struct DirectAccessObservation {
         std::string source;
         bool success;
@@ -8474,10 +8514,9 @@ void RealClient::execute_session_dfs_range_reads(
     entries.reserve(requests.size());
     for (auto &request : requests) entries.push_back(&request);
 
-    std::shared_lock<std::shared_mutex> dfs_read_lock(
-        dfs_read_lifecycle_mutex_);
-    if (closed_.load(std::memory_order_acquire) || dfs_read_shutting_down_ ||
-        !dfs_h2d_stream_pool_) {
+    // Range reads and both prefetch paths hold the lifecycle lock from
+    // session lookup through the final result and cache update.
+    if (!dfs_h2d_stream_pool_) {
         for (auto *entry : entries) {
             results[entry->original_idx] =
                 static_cast<int>(toInt(ErrorCode::TRANSFER_FAIL));
@@ -8997,6 +9036,10 @@ std::vector<int> RealClient::batch_get_into_multi_buffers_with_routing(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, const BatchRouteHints &hints) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {
@@ -9713,6 +9756,8 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
 
 std::vector<Replica::Descriptor> RealClient::get_replica_desc(
     const std::string &key) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return {};
     const bool allow_dfs = client_->DfsReadAllowed();
     auto query_result =
         ApplyDfsReadVisibility(client_->Query(key), allow_dfs);
@@ -9759,11 +9804,6 @@ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
 
 std::vector<CachedQueryResultResponse> RealClient::batch_get_query_results(
     const std::vector<std::string> &keys) {
-    if (!client_) {
-        LOG(ERROR) << "batch_get_query_results: client not initialized";
-        return std::vector<CachedQueryResultResponse>(
-            keys.size(), CachedQueryResultResponse(ErrorCode::INVALID_PARAMS));
-    }
     auto query_results = batch_query(keys);
     std::vector<CachedQueryResultResponse> cached_results;
     cached_results.reserve(keys.size());

@@ -70,8 +70,13 @@ struct RoutePeer {
                 ++gets;
                 BatchGetReplicaListResponse out{ErrorCode::OK, 0, 25000, {}};
                 for (const auto& key : req.keys) {
-                    auto& entry = entries.at(key);
-                    EXPECT_TRUE(entry.published);
+                    auto it = entries.find(key);
+                    if (it == entries.end() || !it->second.published) {
+                        auto& miss = out.items.emplace_back();
+                        miss.status = ErrorCode::OBJECT_NOT_FOUND;
+                        continue;
+                    }
+                    const auto& entry = it->second;
                     out.items.push_back({ErrorCode::OK, file, 7, entry.offset,
                                          entry.size, 4096, std::nullopt});
                 }

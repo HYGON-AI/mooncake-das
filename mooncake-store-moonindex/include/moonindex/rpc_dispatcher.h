@@ -87,7 +87,9 @@ class BoundedWorkerPool {
     bool Start();
     // Nonblocking; leaves task untouched if returning false.
     bool TryEnqueue(Task&& task);
-    void Stop();
+    // Close admission, then either cancel queued tasks or run them to
+    // completion. The owner joins workers without holding the queue lock.
+    void Stop(bool cancel_pending = true);
 
     uint64_t QueueDepth() const {
         return queue_depth_.load(std::memory_order_relaxed);
@@ -130,6 +132,8 @@ class RpcDispatcher {
 
     ErrorCode Start();
     void Stop();
+    bool BeginDraining();
+    void FinishDraining();
 
     void SetServingState(ServingState state);
     ServingState GetServingState() const;
@@ -171,6 +175,9 @@ class RpcDispatcher {
     mutable std::mutex lifecycle_mutex_;
     bool started_ = false;
 
+    // Metrics may be read from a handler while Stop joins that handler.
+    // Only publishing a new set of queues needs to exclude snapshots.
+    mutable std::mutex queues_mutex_;
     std::unique_ptr<BoundedWorkerPool> read_pool_;
     std::vector<std::unique_ptr<BoundedWorkerPool>> write_lanes_;
     std::unique_ptr<BoundedWorkerPool> write_end_pool_;

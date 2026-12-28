@@ -84,6 +84,11 @@ bool ExtStatusNeedsBaselineFallback(int32_t status) {
            status == MOONCAKE_EXT_STATUS_UNAVAILABLE;
 }
 
+bool MissingBucketFile(const mooncake_ext_io_result& result) {
+    return result.status == MOONCAKE_EXT_STATUS_IO_ERROR &&
+           (result.error_code == ENOENT || result.error_code == ESTALE);
+}
+
 ErrorCode MapExtReadFailure(int32_t status, int32_t error_code) {
     switch (status) {
         case MOONCAKE_EXT_STATUS_NO_SPACE:
@@ -108,6 +113,30 @@ ErrorCode MapExtReadFailure(int32_t status, int32_t error_code) {
 // drift apart when one of them changes its chunking.
 constexpr size_t kMaxIovPerSyscall = 1024;
 
+using IoClock = std::chrono::steady_clock;
+
+// IoBatch completes its callbacks synchronously. Only writes carry the
+// writer's deadline. BatchRead owns admission and the DFS read timeout.
+struct BatchIoContext {
+    FileSystemAdapter* adapter;
+    bool immutable;
+    IoClock::time_point deadline = IoClock::time_point::max();
+
+    bool Expired() const {
+        return deadline != IoClock::time_point::max() &&
+               IoClock::now() >= deadline;
+    }
+
+    bool ValidProgress(size_t done, uint64_t requested, bool write,
+                       bool direct) const {
+        if (!done || done > requested) return false;
+        if (!immutable || done == requested) return true;
+        // A short immutable read is not a complete object. Only resume a
+        // write when its next address and file offset remain aligned.
+        return write && (!direct || done % kDfsDirectIoAlignment == 0);
+    }
+};
+
 int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
                         mooncake_ext_iovec* ext_iovs, uint64_t iovec_count,
                         uint64_t offset, uint64_t total_size, uint32_t op,
@@ -120,7 +149,8 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
             (op != MOONCAKE_EXT_IO_READ && op != MOONCAKE_EXT_IO_WRITE)) {
             return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
         }
-        auto* adapter = static_cast<FileSystemAdapter*>(raw_context);
+        const auto& io = *static_cast<BatchIoContext*>(raw_context);
+        auto* adapter = io.adapter;
 
         // Reachability guard, not a comment-level nicety: the executor is a
         // public ABI entry point, so a provider outside this repo can pass a
@@ -186,6 +216,10 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
             const int io_iovcnt = static_cast<int>(iovs.size());
             const int64_t io_offset =
                 static_cast<int64_t>(offset + *bytes_done);
+            if (io.Expired()) {
+                *error_code = ETIMEDOUT;
+                return MOONCAKE_EXT_STATUS_IO_ERROR;
+            }
             tl::expected<size_t, ErrorCode> result;
             if (op == MOONCAKE_EXT_IO_WRITE) {
                 result = direct_io
@@ -201,18 +235,10 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
                                                io_offset);
             }
             if (!result) {
-                // A read that hits NOT_SUPPORTED cannot be helped by the
-                // baseline path: it would re-issue the same read on the same
-                // adapter and fail identically, only adding a fallback log
-                // line. Report NOT_SUPPORTED directly so MapExtReadFailure
-                // surfaces ErrorCode::NOT_SUPPORTED to the caller.
+                // Preserve NOT_SUPPORTED so immutable bucket reads can
+                // switch to a buffered fd instead of repeating direct I/O.
                 //
-                // Writes keep EOPNOTSUPP in error_code. That does not trigger a
-                // buffered retry: the caller maps it to ErrorCode::NOT_SUPPORTED
-                // and fails the object, logging that direct write should be
-                // turned off. Keeping the errno distinct is what lets a caller
-                // tell "this adapter has no direct write" apart from a genuine
-                // I/O failure.
+                // Unsupported direct writes must fail without a retry.
                 if (result.error() == ErrorCode::NOT_SUPPORTED) {
                     if (op == MOONCAKE_EXT_IO_WRITE) {
                         *error_code = EOPNOTSUPP;
@@ -230,7 +256,8 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
                                   : 0;
                 return MOONCAKE_EXT_STATUS_IO_ERROR;
             }
-            if (*result == 0 || *result > chunk_bytes ||
+            if (!io.ValidProgress(*result, chunk_bytes,
+                                  op == MOONCAKE_EXT_IO_WRITE, direct_io) ||
                 *result > total_size || *bytes_done > total_size - *result) {
                 return MOONCAKE_EXT_STATUS_IO_ERROR;
             }
@@ -1177,7 +1204,7 @@ DistributedStorageBackend::GetOrOpenBucketDirect(int64_t bucket_id,
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWriteBucket(
     const std::vector<DfsWriteRequest>& requests,
-    DfsWriteStageTimings* timings) {
+    DfsWriteStageTimings* const timings, IoClock::time_point deadline) {
     std::vector<tl::expected<void, ErrorCode>> results(
         requests.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     const auto stage_start = timings ? std::chrono::steady_clock::now()
@@ -1264,6 +1291,7 @@ DistributedStorageBackend::BatchWriteBucket(
 
     // Baseline write for one prepared object. Shared by the all-baseline path
     // and by the fallback that only redoes objects the provider rejected.
+    BatchIoContext io{fs_adapter_.get(), bool(bucket_resolver_), deadline};
     const auto write_one = [&](size_t prepared_index) {
         const auto& item = prepared[prepared_index];
         const int fd = item.target.fd;
@@ -1272,6 +1300,10 @@ DistributedStorageBackend::BatchWriteBucket(
         uint64_t written = 0;
         ErrorCode error = ErrorCode::OK;
         while (written < item.payload_size) {
+            if (io.Expired()) {
+                error = ErrorCode::DFS_BATCH_PUT_TIMEOUT;
+                break;
+            }
             iovec iov{const_cast<char*>(payload) + written,
                       static_cast<size_t>(item.payload_size - written)};
             auto result = direct_write
@@ -1283,9 +1315,14 @@ DistributedStorageBackend::BatchWriteBucket(
                                     static_cast<int64_t>(item.offset + written));
             if (!result) {
                 error = result.error();
+                if (io.immutable && error == ErrorCode::FILE_NOT_FOUND) {
+                    CheckBucketError(item.target, error);
+                    // Preserve the public write error and revoke path.
+                    error = ErrorCode::FILE_WRITE_FAIL;
+                }
                 break;
             }
-            if (*result == 0) {
+            if (!io.ValidProgress(*result, iov.iov_len, true, direct_write)) {
                 error = ErrorCode::FILE_WRITE_FAIL;
                 break;
             }
@@ -1321,7 +1358,7 @@ DistributedStorageBackend::BatchWriteBucket(
             request.iovecs = &iovecs[i];
             request.iovec_count = 1;
             request.executor = &ExecuteDfeAdapterIo;
-            request.executor_context = fs_adapter_.get();
+            request.executor_context = &io;
         }
         std::vector<mooncake_ext_io_result> io_results(prepared.size());
         const auto record_io = [&]() {
@@ -1345,6 +1382,11 @@ DistributedStorageBackend::BatchWriteBucket(
                 results[item.index] = tl::expected<void, ErrorCode>{};
                 continue;
             }
+            if (io_results[i].error_code == ETIMEDOUT && io.Expired()) {
+                results[item.index] =
+                    tl::unexpected(ErrorCode::DFS_BATCH_PUT_TIMEOUT);
+                continue;
+            }
             if (ExtStatusNeedsBaselineFallback(io_results[i].status)) {
                 fallback.push_back(i);
                 continue;
@@ -1361,6 +1403,9 @@ DistributedStorageBackend::BatchWriteBucket(
                 results[item.index] =
                     tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
                 continue;
+            }
+            if (io.immutable && MissingBucketFile(io_results[i])) {
+                CheckBucketError(item.target, ErrorCode::FILE_NOT_FOUND);
             }
             results[item.index] = tl::make_unexpected(
                 MapExtWriteFailure(io_results[i].status,
@@ -1391,10 +1436,6 @@ DistributedStorageBackend::PrepareReadTasks(
     BucketOpenBatch batch{requests.front().descriptor.MasterEpoch()};
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
-        if (request.Expired()) {
-            results[i] = tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-            continue;
-        }
         auto target = ResolveTarget(
             request.descriptor, request.key, batch, /*for_read=*/true,
             /*prefer_direct=*/!IsBucketMode() ||
@@ -1424,6 +1465,7 @@ DistributedStorageBackend::PrepareReadTasks(
             }
             read_bytes = capacity;
             auto size = fs_adapter_->GetFileSize(target->keepalive->path);
+            if (!size) CheckBucketError(*target, size.error());
             if (!size || *size < request.descriptor.offset +
                                     request.descriptor.object_size) {
                 results[i] = tl::make_unexpected(
@@ -1466,7 +1508,7 @@ DistributedStorageBackend::ResolveBufferedReadFallback(
                                 /*for_read=*/true, /*prefer_direct=*/false);
     if (target) {
         LOG_FIRST_N(WARNING, 1)
-            << "DFS direct read returned EFAULT; retrying with buffered I/O";
+            << "DFS direct read rejected, retrying with buffered I/O";
     }
     return target;
 }
@@ -1474,19 +1516,26 @@ DistributedStorageBackend::ResolveBufferedReadFallback(
 tl::expected<size_t, ErrorCode> DistributedStorageBackend::ReadTaskAt(
     const ReadTask& task, const DfsReadRequest& request, iovec* iov,
     int iovcnt, int64_t offset) {
-    if (!task.direct_read) {
-        return fs_adapter_->ReadAt(task.target.fd, iov, iovcnt, offset);
-    }
-    auto direct = fs_adapter_->DirectReadAt(task.target.fd, iov, iovcnt, offset);
-    if (direct || direct.error() != ErrorCode::FILE_INVALID_BUFFER ||
+    auto buffered = [&](const ResolvedTarget& target) {
+        auto result = fs_adapter_->ReadAt(target.fd, iov, iovcnt, offset);
+        if (!result) CheckBucketError(target, result.error());
+        return result;
+    };
+    if (!task.direct_read) return buffered(task.target);
+    auto direct =
+        fs_adapter_->DirectReadAt(task.target.fd, iov, iovcnt, offset);
+    if (!direct) CheckBucketError(task.target, direct.error());
+    if (direct ||
+        (direct.error() != ErrorCode::FILE_INVALID_BUFFER &&
+         !(bucket_resolver_ && direct.error() == ErrorCode::NOT_SUPPORTED)) ||
         distributed_config_.fs_adapter_type != "posix") {
         return direct;
     }
-    // O_DIRECT may reject an otherwise writable accelerator host mapping.
+    // O_DIRECT may reject a filesystem or accelerator host mapping.
     // Let the kernel validate the same destination on the buffered path.
     auto target = ResolveBufferedReadFallback(request);
     if (!target) return tl::make_unexpected(target.error());
-    return fs_adapter_->ReadAt(target->fd, iov, iovcnt, offset);
+    return buffered(*target);
 }
 
 void DistributedStorageBackend::ExecuteSingleReadTask(
@@ -1531,11 +1580,8 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
         target_lock = std::unique_lock<std::mutex>(*task.target.mutex);
     }
 
+    const BatchIoContext io{fs_adapter_.get(), bool(bucket_resolver_)};
     while (done < read_size && index < iovs.size()) {
-        if (request.Expired()) {
-            error = ErrorCode::BATCH_GET_LEASE_EXPIRED;
-            break;
-        }
         std::vector<iovec> pending;
         pending.push_back({static_cast<char*>(iovs[index].iov_base) + consumed,
                            iovs[index].iov_len - consumed});
@@ -1550,7 +1596,9 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
             error = read_result.error();
             break;
         }
-        if (*read_result == 0) {
+        const auto requested = TotalIovBytes(pending.data(), pending.size());
+        if (!io.ValidProgress(*read_result, requested, false,
+                              task.direct_read)) {
             error = ErrorCode::FILE_READ_FAIL;
             break;
         }
@@ -1609,6 +1657,7 @@ void DistributedStorageBackend::ExecuteReadTasks(
     std::vector<std::vector<mooncake_ext_iovec>> iov_storage(tasks.size());
     std::vector<mooncake_ext_io_request> io_requests;
     std::vector<size_t> task_indices;
+    BatchIoContext io{fs_adapter_.get(), bool(bucket_resolver_)};
     io_requests.reserve(tasks.size());
     task_indices.reserve(tasks.size());
 
@@ -1616,11 +1665,6 @@ void DistributedStorageBackend::ExecuteReadTasks(
         const auto& task = tasks[task_index];
         if (task.entries.empty()) continue;
         const auto& request = requests[task.entries.front().request_index];
-        if (request.Expired()) {
-            results[task.entries.front().request_index] =
-                tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-            continue;
-        }
         auto& iovs = iov_storage[task_index];
         uint64_t collected = 0;
         iovs.reserve(request.slices.size() + 1);
@@ -1657,7 +1701,7 @@ void DistributedStorageBackend::ExecuteReadTasks(
         io_request.iovecs = iovs.data();
         io_request.iovec_count = iovs.size();
         io_request.executor = &ExecuteDfeAdapterIo;
-        io_request.executor_context = fs_adapter_.get();
+        io_request.executor_context = &io;
         io_requests.push_back(io_request);
         task_indices.push_back(task_index);
     }
@@ -1699,14 +1743,22 @@ void DistributedStorageBackend::ExecuteReadTasks(
             fallback.push_back(i);
             continue;
         }
+        const auto& result = io_results[i];
         if (task.direct_read &&
-            io_results[i].status == MOONCAKE_EXT_STATUS_IO_ERROR &&
-            io_results[i].error_code == EFAULT) {
+            ((result.status == MOONCAKE_EXT_STATUS_IO_ERROR &&
+              result.error_code == EFAULT) ||
+             (io.immutable &&
+              result.status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED))) {
             buffered_fallback.push_back(i);
             continue;
         }
-        results[task.entries.front().request_index] = tl::make_unexpected(
-            MapExtReadFailure(io_results[i].status, io_results[i].error_code));
+        auto error = MapExtReadFailure(result.status, result.error_code);
+        if (io.immutable && MissingBucketFile(result)) {
+            error = ErrorCode::FILE_NOT_FOUND;
+            CheckBucketError(task.target, error);
+        }
+        results[task.entries.front().request_index] =
+            tl::make_unexpected(error);
     }
     if (!fallback.empty()) {
         LogDfeBaselineFallback("read", fallback.size());

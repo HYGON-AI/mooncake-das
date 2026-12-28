@@ -35,14 +35,8 @@ class Fake final : public mi::Channel {
     int exists_calls = 0;
     int completions = 0;
     bool timeout = false;
-    bool healthy = true;
     std::function<void()> on_exist;
-    std::function<void()> on_probe;
 
-    bool Probe() override {
-        if (on_probe) on_probe();
-        return healthy;
-    }
     mi::BatchReply<mi::Replicas> BatchPutStart(
         mi::Deadline deadline, const mi::ChannelContext& id,
         const mi::Keys& keys, const std::vector<uint64_t>& totals,
@@ -102,12 +96,15 @@ std::string Range(const std::string& epoch, const std::string& state) {
 
 void DiscoveryAndRouting() {
     std::optional<std::string> json;
+    mi::Deadline now{};
     std::shared_ptr<Fake> last;
-    auto router = std::make_shared<mi::ServerRouter>([&](const auto&) {
-        last = std::make_shared<Fake>();
-        last->exist = {true};
-        return last;
-    });
+    auto router = std::make_shared<mi::ServerRouter>(
+        [&](const auto&) {
+            last = std::make_shared<Fake>();
+            last->exist = {true};
+            return last;
+        },
+        [&] { return now; });
     mi::ServiceDiscovery source(
         "test",
         [&](const std::string& begin, const std::string& end) {
@@ -138,15 +135,14 @@ void DiscoveryAndRouting() {
     first->timeout = true;
     auto before = first->exists_calls;
     Check(call().error() == ErrorCode::DFS_NETWORK_TIMEOUT, "timeout");
-    unavailable();
-    Check(first->exists_calls == before + 1, "no retry");
-    first->healthy = false;
+    Check(call().error() == ErrorCode::DFS_NETWORK_TIMEOUT, "fast failure");
     json = Range(kEpoch, "READY");
     Check(source.Refresh(), "re-read same member");
-    unavailable();
-    first->healthy = true;
+    Check(call().error() == ErrorCode::DFS_NETWORK_TIMEOUT, "still blocked");
+    Check(first->exists_calls == before + 1, "no retry");
     first->timeout = false;
-    Check(source.Refresh() && call().value() && first == last, "recovery");
+    now += 1s;
+    Check(call().value() && first == last, "demand recovery");
     first->on_exist = [&] {
         json = Range(kOther, "READY");
         Check(source.Refresh(), "replace generation during RPC");
@@ -168,11 +164,12 @@ void DiscoveryAndRouting() {
     Check(call().value(), "synchronous first refresh");
 }
 
-void ShutdownDuringRefresh() {
+void ShutdownDuringRecovery() {
+    mi::Deadline now{};
     auto fake = std::make_shared<Fake>();
     fake->exist = {true};
     auto router = std::make_shared<mi::ServerRouter>(
-        [fake](const auto&) { return fake; });
+        [fake](const auto&) { return fake; }, [&] { return now; });
     const mi::Member member{"127.0.0.1:1", *mi::ParseServerEpoch(kEpoch),
                             mi::Member::READY};
     router->Update({member});
@@ -186,20 +183,22 @@ void ShutdownDuringRefresh() {
     Check(!client.BatchExistKey({"a"})[0], "transport timeout");
     std::promise<void> entered, resume;
     auto released = resume.get_future().share();
-    fake->on_probe = [&] {
+    now += 1s;
+    fake->timeout = false;
+    fake->on_exist = [&] {
         entered.set_value();
         released.wait_for(3s);
     };
-    auto update =
-        std::async(std::launch::async, [&] { router->Update({member}); });
+    auto retry = std::async(std::launch::async,
+                            [&] { return client.BatchExistKey({"b"}); });
     Check(entered.get_future().wait_for(2s) == std::future_status::ready,
-          "probe not started");
-    Check(!router->Shutdown(0ms), "shutdown missed probe");
+          "recovery call not started");
+    Check(!router->Shutdown(0ms), "shutdown missed recovery call");
     resume.set_value();
-    update.get();
+    Check(retry.get()[0].value(), "in-flight request lost");
     Check(router->Shutdown(1s) && !router->SelectTarget(),
-          "probe republished after shutdown");
-    std::cout << "Fake: local errors retained peer, probe drained\n";
+          "recovery call republished after shutdown");
+    std::cout << "Fake: local errors retained peer, recovery call drained\n";
 }
 
 void ShutdownDuringRange() {
@@ -351,7 +350,7 @@ void Protocol() {
 
 int main() {
     DiscoveryAndRouting();
-    ShutdownDuringRefresh();
+    ShutdownDuringRecovery();
     ShutdownDuringRange();
     Protocol();
 }

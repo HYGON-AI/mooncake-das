@@ -9,6 +9,8 @@
 #include <xxhash.h>
 
 #include "route_rank.h"
+#include "storage/distributed/distributed_storage_backend.h"
+#include "thread_pool.h"
 
 #include "moonindex/client.h"
 #include "moonindex/route_plan.h"
@@ -25,19 +27,20 @@ constexpr char kOther[] = "550e8400-e29b-41d4-a716-446655440001";
 const Member a{"10.0.0.1:50051", *ParseServerEpoch(kFirst), Member::READY};
 const Member b{"10.0.0.2:50051", *ParseServerEpoch(kOther), Member::READY};
 const Keys keys{"K3", "K128", "K130", "K257", "K260"};
-const BatchRouteHints runs{{2, "K1"}, {1, "K129"}, {2, "K257"}};
+const BatchRouteHints runs{{"K1", 0, 2}, {"K129", 2, 3}, {"K257", 3, 5}};
 
 class Peer final : public Channel {
    public:
     explicit Peer(const char* file) : file(file) {}
     const char* file;
-    int starts = 0, gets = 0, probes = 0;
+    int starts = 0, gets = 0;
     int ends = 0, revokes = 0, feedback = 0;
-    std::function<void()> on_probe;
     bool published_only = false;
-    bool healthy = true;
     std::set<std::string> published;
     std::optional<RpcFailure> fail_start;
+    std::optional<RpcFailure> fail_get;
+    std::optional<RpcFailure> fail_report;
+    std::function<void()> on_report;
     std::atomic<int> exists{0};
     Keys received;
     std::vector<uint64_t> sizes;
@@ -46,12 +49,6 @@ class Peer final : public Channel {
     std::function<BatchReply<bool>(const Keys&)> on_exist;
     bool bad_size = false;
     bool mixed_owner = false;
-
-    bool Probe() override {
-        ++probes;
-        if (on_probe) on_probe();
-        return healthy;
-    }
 
     BatchReply<Replicas> BatchPutStart(Deadline until, const ChannelContext&,
                                        const Keys& group,
@@ -78,6 +75,7 @@ class Peer final : public Channel {
                                                   const std::string&,
                                                   ReadSourcePolicy) override {
         ++gets;
+        if (fail_get) return tl::unexpected(*fail_get);
         received = group;
         Batch<QueryResponse> result;
         for (const auto& key : group) {
@@ -127,6 +125,8 @@ class Peer final : public Channel {
                                                    const UUID& id) override {
         EXPECT_EQ(id, StoreEpoch(*ParseServerEpoch(file)));
         ++feedback;
+        if (on_report) on_report();
+        if (fail_report) return tl::unexpected(*fail_report);
         return Batch<Verify>(reports.size(), Verify::STILL_EXISTS_ON_DFS);
     }
 };
@@ -136,10 +136,14 @@ class Routing : public ::testing::Test {
     std::shared_ptr<Peer> left = std::make_shared<Peer>(kFirst);
     std::shared_ptr<Peer> right = std::make_shared<Peer>(kOther);
     int connections = 0;
-    std::shared_ptr<ServerRouter> router =
-        std::make_shared<ServerRouter>([this](const Member& member) {
+    std::atomic<int> now_ms{0};
+    std::shared_ptr<ServerRouter> router = std::make_shared<ServerRouter>(
+        [this](const Member& member) {
             ++connections;
             return member.address == a.address ? left : right;
+        },
+        [this] {
+            return Deadline{} + std::chrono::milliseconds(now_ms.load());
         });
     MoonIndexClient client{router, {1, 2}, 12288, 4096, 3000};
     ReplicateConfig config;
@@ -201,7 +205,7 @@ TEST_F(Routing, WindowGroupsKeepPositionsLengthsAndConfig) {
 }
 
 TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
-    const BatchRouteHints bad{{1, "K1"}};
+    const BatchRouteHints bad{{"K1", 0, 6}};
     EXPECT_EQ(client.BatchPutStartWithRouting(keys, lengths, config, bad)
                   .at(0)
                   .error(),
@@ -212,7 +216,7 @@ TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
               E::INVALID_PARAMS);
     EXPECT_EQ(client
                   .BatchExistKeyWithRouting({"K3", "K3"}, kDfs,
-                                            {{1, "K1"}, {1, "K129"}})
+                                            {{"K1", 0, 1}, {"K129", 1, 2}})
                   .at(0)
                   .error(),
               E::INVALID_PARAMS);
@@ -220,7 +224,7 @@ TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
         EXPECT_EQ(peer->starts + peer->gets + peer->exists.load(), 0);
     }
     auto partial = runs;
-    partial.front().head_key.reset();
+    partial.erase(partial.begin());
     auto result =
         client.BatchGetReplicaListWithRouting(keys, "default", kDfs, partial);
     EXPECT_EQ(left->received, (Keys{"K128", "K257", "K260"}));
@@ -246,7 +250,7 @@ TEST_F(Routing, InFlightGroupsAreParallelAndKeepDuplicatePositions) {
     };
     auto result = client.BatchExistKeyWithRouting(
         {"K3", "K130", "K3", "K257"}, kDfs,
-        {{1, "K1"}, {1, "K129"}, {1, "K1"}, {1, "K257"}});
+        {{"K1", 0, 1}, {"K129", 1, 2}, {"K1", 2, 3}, {"K257", 3, 4}});
     ASSERT_EQ(result.size(), 4u);
     EXPECT_TRUE(result[0].value());
     EXPECT_TRUE(result[1].value());
@@ -264,7 +268,8 @@ TEST_F(Routing, BadSubBatchDoesNotPoisonOtherOwners) {
     EXPECT_TRUE(put.at(4));
     right->mixed_owner = true;
     auto get = client.BatchGetReplicaListWithRouting(
-        {"K3", "K130", "K131"}, "default", kDfs, {{1, "K1"}, {2, "K129"}});
+        {"K3", "K130", "K131"}, "default", kDfs,
+        {{"K1", 0, 1}, {"K129", 1, 3}});
     EXPECT_TRUE(get.at(0));
     EXPECT_EQ(get.at(1).error(), E::RPC_FAIL);
     EXPECT_EQ(get.at(2).error(), E::RPC_FAIL);
@@ -283,9 +288,9 @@ TEST_F(Routing, BadSubBatchDoesNotPoisonOtherOwners) {
     EXPECT_TRUE(result.at(4));
     EXPECT_EQ(left->exists, 2);
     EXPECT_EQ(right->exists, 2);
-    EXPECT_EQ(router->Snapshot()->ready.size(), 1u);
+    EXPECT_EQ(router->Snapshot()->ready.size(), 2u);
     router->Update({a, b});
-    EXPECT_EQ(right->probes, 1);
+    EXPECT_EQ(right->exists, 2);
     EXPECT_EQ(router->Snapshot()->ready.size(), 2u);
 }
 
@@ -314,17 +319,17 @@ Keys Chain(size_t first, size_t count) {
 TEST_F(Routing, HeadsOutsideBatchAndMissingOnlyInOneWindow) {
     auto snapshot = router->Snapshot();
     const auto input = Chain(3, 129);
-    BatchRouteHints hints{{126, "K1"}, {3, "K129"}};
+    BatchRouteHints hints{{"K1", 0, 126}, {"K129", 126, 129}};
     const auto windows = Owners(*snapshot, input, hints);
     // L3 already served K1 and K2. The remaining batch starts at K3.
     std::vector<size_t> missing;
     for (size_t i = 2; i < 131; ++i) missing.push_back(i);
-    const auto filtered =
-        ProjectBatchRouteHints({{128, "K1"}, {3, "K129"}}, 131, missing);
+    const auto filtered = ProjectBatchRouteHints(
+        {{"K1", 0, 128}, {"K129", 128, 131}}, 131, missing);
     ASSERT_TRUE(filtered);
     EXPECT_EQ(Owners(*snapshot, input, *filtered), windows);
     const auto each = Owners(*snapshot, input);
-    hints[0].head_key.reset();
+    hints.erase(hints.begin());
     const auto partial = Owners(*snapshot, input, hints);
     EXPECT_NE(windows.front(), each.front());
     for (size_t i = 0; i < input.size(); ++i) {
@@ -340,9 +345,9 @@ TEST_F(Routing, HeadsOutsideBatchAndMissingOnlyInOneWindow) {
         for (size_t i = 0; i < batch.size(); ++i) {
             if (i == 0 || (start + i - 1) % 128 == 0) {
                 heads.push_back(i == 0 ? "K1" : batch[i]);
-                table.push_back({0, heads.back()});
+                table.push_back({heads.back(), i, i});
             }
-            ++table.back().count;
+            ++table.back().end_idx;
         }
         EXPECT_EQ(table.size(), start == 1 ? 32u : 33u);
         auto owners = Owners(*snapshot, batch, table);
@@ -351,6 +356,38 @@ TEST_F(Routing, HeadsOutsideBatchAndMissingOnlyInOneWindow) {
             ASSERT_EQ(owners[i], expected[(start + i - 1) / 128]);
         }
     }
+}
+
+TEST_F(Routing, SparseRangesPickOnceAndScatterAcrossGaps) {
+    const auto snapshot = router->Snapshot();
+    const auto input = Chain(1, 12);
+    const BatchRouteHints gaps{{"K129", 1, 3}, {"K1", 5, 8}, {"K129", 8, 10}};
+    auto expected = Owners(*snapshot, input);
+    for (const auto& range : gaps) {
+        const auto owner = Owners(*snapshot, {range.key}).front();
+        std::fill(expected.begin() + range.start_idx,
+                  expected.begin() + range.end_idx, owner);
+    }
+    EXPECT_EQ(Owners(*snapshot, input, gaps), expected);
+    auto plan = BuildRoutePlan(*snapshot, input, gaps);
+    ASSERT_TRUE(plan);
+    std::vector<unsigned> counts(input.size());
+    for (const auto& group : *plan) {
+        EXPECT_TRUE(std::is_sorted(group.slots.begin(), group.slots.end()));
+        for (auto i : group.slots) ++counts.at(i);
+    }
+    EXPECT_EQ(counts, std::vector<unsigned>(input.size(), 1));
+
+    // Late errors discard the staged groups before any RPC.
+    for (const BatchRouteHints& bad : std::vector<BatchRouteHints>{
+             {{"K1", 0, 5}, {"K129", 4, 6}}, {{"K1", 5, 8}, {"K129", 1, 3}}}) {
+        auto flags = client.BatchExistKeyWithRouting(input, kDfs, bad);
+        for (const auto& flag : flags) {
+            ASSERT_FALSE(flag);
+            EXPECT_EQ(flag.error(), E::INVALID_PARAMS);
+        }
+    }
+    EXPECT_EQ(left->exists + right->exists, 0);
 }
 
 TEST_F(Routing, RawHashFastPathAndTieBreaks) {
@@ -611,12 +648,13 @@ TEST_F(Routing, WeightChangesAffectOnlyNewBatchesAndKeepLiveChannels) {
         return tl::unexpected(RpcFailure::Disconnected);
     };
     EXPECT_EQ(client.BatchExistKey(pair).at(0).error(), E::RPC_FAIL);
-    EXPECT_TRUE(router->Snapshot()->all_weights_equal);
+    EXPECT_FALSE(router->Snapshot()->all_weights_equal);
     Member raised = a;
     raised.weight = 2;
     router->Update({raised, b});
     EXPECT_FALSE(router->Snapshot()->all_weights_equal);
-    EXPECT_EQ(left->probes, 1);
+    EXPECT_EQ(client.BatchExistKey(pair).at(0).error(), E::RPC_FAIL);
+    EXPECT_EQ(left->exists, 3);
     EXPECT_EQ(connections, 2);
 }
 
@@ -655,7 +693,8 @@ TEST_F(Routing, ThreeTargetsTwoClientsFlattenAndPublishOnce) {
     MoonIndexClient writer(tx, {1, 2}, 12288, 4096, 3000);
     MoonIndexClient reader(rx, {3, 4}, 12288, 4096, 3000);
     const auto input = Chain(1, 384);
-    BatchRouteHints hints{{128, "K1"}, {128, "K129"}, {128, "K257"}};
+    BatchRouteHints hints{
+        {"K1", 0, 128}, {"K129", 128, 256}, {"K257", 256, 384}};
     ASSERT_EQ(Owners(*tx->Snapshot(), input, hints),
               Owners(*rx->Snapshot(), input, hints));
     std::vector<std::vector<uint64_t>> sizes(input.size(), {9});
@@ -703,7 +742,7 @@ TEST_F(Routing, WeightChangeKeepsTerminalActionsOnAllocatingProcess) {
     const auto owner = StoreEpoch(a.epoch);
     // K12 moves from A to B after B's weight doubles.
     auto put = client.BatchPutStartWithRouting({"K12", "K13"}, {{9}, {9}},
-                                               config, {{2, "K12"}});
+                                               config, {{"K12", 0, 2}});
     ASSERT_TRUE(put[0]);
     ASSERT_TRUE(put[1]);
     ASSERT_EQ(put[1]->front().get_dfs_descriptor().MasterEpoch(), owner);
@@ -779,7 +818,7 @@ TEST_F(Routing, FailedStartDoesNotRollBackOrRetryHealthyWindows) {
     EXPECT_EQ(put[2].error(), E::DFS_NETWORK_TIMEOUT);
     EXPECT_EQ(left->starts, 1);
     EXPECT_EQ(right->starts, 1);
-    ASSERT_EQ(router->Snapshot()->ready.size(), 1u);
+    ASSERT_EQ(router->Snapshot()->ready.size(), 2u);
     EXPECT_EQ(left->received, (Keys{"K3", "K128", "K257", "K260"}));
     std::vector<ObjectMetaV2> end;
     for (size_t i : {0, 1, 3, 4}) {
@@ -795,135 +834,398 @@ TEST_F(Routing, FailedStartDoesNotRollBackOrRetryHealthyWindows) {
     auto read =
         client.BatchGetReplicaListWithRouting(keys, "default", kDfs, runs);
     ASSERT_EQ(read.size(), keys.size());
-    EXPECT_EQ(read[2].error(), E::OBJECT_NOT_FOUND);
+    EXPECT_EQ(read[2].error(), E::DFS_NETWORK_TIMEOUT);
     for (size_t i : {0, 1, 3, 4}) EXPECT_TRUE(read[i]);
     EXPECT_EQ(right->gets, 0);
 }
 
-TEST_F(Routing, ProbeRecoveryFencesLateFailureAndIsProcessLocal) {
-    auto other = std::make_shared<ServerRouter>([&](const Member& member) {
-        return member.address == a.address ? left : right;
+TEST_F(Routing, FailureKeepsPlacementAndAllowsOnlyOriginalCompletions) {
+    auto before = router->Snapshot();
+    auto owner = StoreEpoch(b.epoch);
+    const Keys pair{"K3", "K5"};
+    auto put = client.BatchPutStartWithRouting(pair, {{9}, {9}}, config,
+                                               {{"K3", 0, 2}});
+    ASSERT_TRUE(put[0] && put[1]);
+    ASSERT_EQ(right->starts, 1);
+    auto gen = put[0]->front().get_dfs_descriptor().AllocationGeneration();
+    auto other = put[1]->front().get_dfs_descriptor().AllocationGeneration();
+    right->on_exist = [](const auto&) -> BatchReply<bool> {
+        return tl::unexpected(RpcFailure::Disconnected);
+    };
+    EXPECT_EQ(client.BatchExistKey({"K3"})[0].error(), E::RPC_FAIL);
+    ASSERT_EQ(router->Snapshot(), before);
+    EXPECT_EQ(client.BatchPutStart({"K3"}, {{9}}, config)[0].error(),
+              E::RPC_FAIL);
+    auto get =
+        client.BatchGetReplicaListWithRouting(keys, "default", kDfs, runs);
+    EXPECT_EQ(get[2].error(), E::RPC_FAIL);
+    for (size_t i : {0, 1, 3, 4}) EXPECT_TRUE(get[i]);
+    EXPECT_EQ(right->gets, 0);
+    EXPECT_EQ(right->starts, 1);
+    EXPECT_EQ(left->received, (Keys{"K3", "K128", "K257", "K260"}));
+
+    EXPECT_TRUE(
+        client.BatchPutEndV2({{"K3", {}, gen}}, ReplicaType::DFS, owner)[0]);
+    EXPECT_TRUE(
+        client.BatchPutRevokeV2({{"K5", other}}, ReplicaType::DFS, owner)[0]);
+    EXPECT_EQ(right->ends, 1);
+    EXPECT_EQ(right->revokes, 1);
+    EXPECT_EQ(left->ends + left->revokes, 0);
+    EXPECT_FALSE(client.BatchInvalidateDfsBucketsV2({{7}}, owner)[0]);
+    now_ms += 1000;
+    EXPECT_FALSE(client.BatchInvalidateDfsBucketsV2({{7}}, owner)[0]);
+    EXPECT_EQ(right->feedback, 0);
+    EXPECT_EQ(right->exists, 1);
+    EXPECT_TRUE(client.BatchGetReplicaList({"K3"}, "default")[0]);
+    EXPECT_TRUE(client.BatchInvalidateDfsBucketsV2({{7}}, owner)[0]);
+    EXPECT_EQ(right->gets, 1);
+    EXPECT_EQ(right->feedback, 1);
+    EXPECT_EQ(router->Snapshot(), before);
+}
+
+TEST_F(Routing, GetTimeoutPreservesBothHealthyWindowsUntilMemberRemoval) {
+    const auto input = Chain(1, 384);
+    const BatchRouteHints windows{
+        {"K1", 0, 128}, {"K129", 128, 256}, {"K257", 256, 384}};
+    auto get = [&] {
+        return client.BatchGetReplicaListWithRouting(input, "default", kDfs,
+                                                     windows);
+    };
+    right->fail_get = RpcFailure::Timeout;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto result = get();
+        ASSERT_EQ(result.size(), input.size());
+        for (size_t i = 0; i < input.size(); ++i) {
+            if (i >= 128 && i < 256) {
+                ASSERT_FALSE(result[i]);
+                EXPECT_EQ(result[i].error(), E::DFS_NETWORK_TIMEOUT);
+            } else {
+                ASSERT_TRUE(result[i]);
+                EXPECT_EQ(result[i]
+                              ->replicas.front()
+                              .get_dfs_descriptor()
+                              .MasterEpoch(),
+                          StoreEpoch(a.epoch));
+            }
+        }
+        EXPECT_EQ(left->received.size(), 256u);
+        EXPECT_EQ(right->gets, 1);
+    }
+    EXPECT_EQ(left->gets, 2);
+    router->Update({a});
+    auto fresh = get();
+    EXPECT_EQ(left->received, input);
+    EXPECT_EQ(right->gets, 1);
+    for (const auto& item : fresh) EXPECT_TRUE(item);
+}
+
+TEST_F(Routing, ChannelCreationFailureCannotRedirectKeys) {
+    bool available = false;
+    auto local = std::make_shared<ServerRouter>([&](const Member& member) {
+        if (member.address == a.address) return left;
+        return available ? right : std::shared_ptr<Peer>{};
     });
-    other->Update({b, a});
-    auto before = other->Snapshot();
-    auto original = router->FindOwner(StoreEpoch(b.epoch));
+    local->Update({a, b});
+    MoonIndexClient other{local, {3, 4}, 12288, 4096, 3000};
+    auto reply = other.BatchExistKey({"K3", "K4"});
+    EXPECT_EQ(reply[0].error(), E::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_TRUE(reply[1]);
+    EXPECT_EQ(local->Snapshot()->ready.size(), 2u);
+    available = true;
+    local->Update({a, b});
+    EXPECT_TRUE(other.BatchExistKey({"K3"})[0]);
+    EXPECT_EQ(right->exists, 1);
+}
+
+TEST_F(Routing, OneNewRequestPerSecondAcrossClientsUntilRecovery) {
+    MoonIndexClient second{router, {3, 4}, 12288, 4096, 3000};
     std::promise<void> blocked, release;
     auto gate = release.get_future().share();
-    std::atomic<int> calls{0};
-    right->on_exist = [&](const auto&) -> BatchReply<bool> {
-        if (++calls == 1) {
+    right->on_exist = [&](const Keys& group) -> BatchReply<bool> {
+        if (right->exists == 1) return tl::unexpected(RpcFailure::Timeout);
+        if (right->exists == 2) {
             blocked.set_value();
             gate.wait_for(4s);
+            return tl::unexpected(RpcFailure::Disconnected);
         }
-        return tl::unexpected(RpcFailure::Timeout);
+        // Business errors still show that transport has recovered.
+        auto busy = tl::unexpected(E::NO_AVAILABLE_HANDLE);
+        return Batch<bool>(group.size(), busy);
     };
-    auto late = std::async(std::launch::async,
-                           [&] { return client.BatchExistKey({"K3"}); });
+    auto call = [&] { return client.BatchExistKey({"K3"})[0]; };
+    EXPECT_EQ(call().error(), E::DFS_NETWORK_TIMEOUT);
+    now_ms = 999;
+    router->Update({a, b});
+    EXPECT_EQ(call().error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(right->exists, 1);
+    now_ms = 1000;
+    auto trial = std::async(std::launch::async, call);
     ASSERT_EQ(blocked.get_future().wait_for(2s), std::future_status::ready);
-    EXPECT_EQ(client.BatchExistKey({"K3"})[0].error(), E::DFS_NETWORK_TIMEOUT);
-    EXPECT_EQ(router->Snapshot()->ready.size(), 1u);
-    EXPECT_EQ(other->Snapshot(), before);
-    EXPECT_EQ(before->ready.size(), 2u);
-    right->healthy = false;
-    router->Update({a, b});
-    EXPECT_EQ(router->Snapshot()->ready.size(), 1u);
-    right->healthy = true;
-    router->Update({a, b});
-    auto recovered = router->Snapshot();
-    EXPECT_EQ(recovered->ready.size(), 2u);
-    EXPECT_NE(router->FindOwner(StoreEpoch(b.epoch)), original);
+    now_ms = 3000;
+    for (int i = 0; i < 50; ++i) {
+        auto result = second.BatchExistKey({"K3", "K4"});
+        EXPECT_EQ(result[0].error(), E::DFS_NETWORK_TIMEOUT);
+        EXPECT_TRUE(result[1]);
+    }
+    EXPECT_EQ(left->exists, 50);
+    EXPECT_EQ(right->exists, 2);
     release.set_value();
-    EXPECT_EQ(late.get()[0].error(), E::DFS_NETWORK_TIMEOUT);
-    EXPECT_EQ(router->Snapshot(), recovered);
-    EXPECT_EQ(right->probes, 2);
-    EXPECT_EQ(calls, 2);
-    EXPECT_EQ(left->exists, 0);
-    right->on_exist = {};
-    EXPECT_TRUE(client.BatchExistKey({"K3"})[0].value());
+    EXPECT_EQ(trial.get().error(), E::RPC_FAIL);
+    now_ms = 3999;
+    EXPECT_EQ(call().error(), E::RPC_FAIL);
+    EXPECT_EQ(right->exists, 2);
+    now_ms = 4000;
+    EXPECT_EQ(call().error(), E::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(call().error(), E::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(right->exists, 4);
 }
 
-std::string UpdateRow(const Member& node, const std::string& state) {
-    auto key = "/moonindex/test/servers/" + node.address;
-    auto row = R"({"key":")" + key + R"(","value":)";
-    if (state.empty()) return row + "null}";
-    const auto epoch = FormatServerEpoch(node.epoch).value();
-    return row + R"("{\"server_epoch\":\")" + epoch + R"(\",\"state\":\")" +
-           state + R"(\"}"})";
-}
-
-TEST_F(Routing, DrainAndRemoveWhileProbeAndOldCallAreInFlight) {
-    using Delta = ServiceDiscovery::Batch;
-    std::promise<ServiceDiscovery::Notify> listening;
-    std::promise<void> blocked, in_probe, release;
+TEST_F(Routing, LateFailureCannotBlockRecoveredProcess) {
+    auto snapshot = router->Snapshot();
+    std::promise<void> blocked, release;
     auto gate = release.get_future().share();
-    const auto initial =
-        "[" + UpdateRow(a, "READY") + "," + UpdateRow(b, "READY") + "]";
-    ServiceDiscovery::Source source{
-        [initial](const auto&, const auto&) { return Delta{11, initial}; },
-        [&](const auto&, int64_t start, ServiceDiscovery::Notify notify) {
-            EXPECT_EQ(start, 12);
-            listening.set_value(std::move(notify));
-            return [] {};
-        },
-        25ms};
-    right->on_probe = [&] {
-        in_probe.set_value();
-        gate.wait_for(4s);
-    };
-    std::atomic<int> calls{0};
     right->on_exist = [&](const auto&) -> BatchReply<bool> {
-        if (++calls == 1) {
+        if (right->exists == 1) {
             blocked.set_value();
             gate.wait_for(4s);
             return tl::unexpected(RpcFailure::Timeout);
         }
-        return tl::unexpected(RpcFailure::Disconnected);
-    };
-    router->StartWatching("test", source);
-    auto watch = listening.get_future();
-    ASSERT_EQ(watch.wait_for(2s), std::future_status::ready);
-    auto send = watch.get();
-    const auto owner = StoreEpoch(a.epoch);
-    auto late = std::async(std::launch::async,
-                           [&] { return client.BatchExistKey({"K3"}); });
-    ASSERT_EQ(blocked.get_future().wait_for(2s), std::future_status::ready);
-    EXPECT_EQ(client.BatchExistKey({"K3"})[0].error(), E::RPC_FAIL);
-    ASSERT_EQ(in_probe.get_future().wait_for(2s), std::future_status::ready);
-    EXPECT_EQ(router->Snapshot()->etcd_revision, 11);
-    auto apply = [&](int rev, std::string row) {
-        send(Delta{rev, "[" + row + "]"});
-        const auto limit = Clock::now() + 1s;
-        while (Clock::now() < limit) {
-            if (router->Snapshot()->etcd_revision == rev) return true;
-            std::this_thread::sleep_for(1ms);
+        if (right->exists == 2) {
+            return tl::unexpected(RpcFailure::Disconnected);
         }
-        return false;
+        return Batch<bool>{true};
     };
-    // A draining process can still finish old writes, but cannot take
-    // new requests. A deleted process cannot receive either.
-    ASSERT_TRUE(apply(12, UpdateRow(a, "DRAINING")));
-    EXPECT_TRUE(router->Snapshot()->ready.empty());
+    auto call = [&] { return client.BatchExistKey({"K3"})[0]; };
+    auto late = std::async(std::launch::async, call);
+    ASSERT_EQ(blocked.get_future().wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(call().error(), E::RPC_FAIL);
+    now_ms = 1000;
+    EXPECT_TRUE(call());
+    release.set_value();
+    EXPECT_EQ(late.get().error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_TRUE(call());
+    EXPECT_EQ(right->exists, 4);
+    EXPECT_EQ(left->exists, 0);
+    EXPECT_EQ(router->Snapshot(), snapshot);
+}
+
+TEST_F(Routing, OnlyMembershipChangesMoveKeysAndNewEpochStartsClean) {
+    auto owner = StoreEpoch(b.epoch);
+    right->on_exist = [](const auto&) -> BatchReply<bool> {
+        return tl::unexpected(RpcFailure::Timeout);
+    };
+    const auto input = Chain(1, 384);
+    const auto placement = Owners(*router->Snapshot(), input);
+    EXPECT_EQ(client.BatchExistKey({"K3"})[0].error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(Owners(*router->Snapshot(), input), placement);
+    auto draining = b;
+    draining.state = Member::DRAINING;
+    router->Update({a, draining});
+    EXPECT_TRUE(client.BatchExistKey({"K3"})[0]);
+    EXPECT_EQ(left->exists, 1);
     EXPECT_TRUE(router->FindOwner(owner));
     EXPECT_FALSE(router->FindOwner(owner, true));
-    EXPECT_TRUE(
-        client.BatchPutEndV2({{"K1", {}, 1}}, ReplicaType::DFS, owner)[0]);
-    ASSERT_TRUE(apply(13, UpdateRow(a, "")));
+    router->Update({a, b});
+    EXPECT_EQ(client.BatchExistKey({"K3"})[0].error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(right->exists, 1);
+    auto replacement = b;
+    replacement.epoch.back() = 9;
+    right->on_exist = {};
+    router->Update({a, replacement});
     EXPECT_FALSE(router->FindOwner(owner));
-    EXPECT_EQ(client.BatchExistKey({"K1"})[0].error(),
-              E::DFS_SERVICE_UNAVAILABLE);
-    auto reboot = b;
-    reboot.epoch.back() = 9;
-    ASSERT_TRUE(apply(14, UpdateRow(reboot, "READY")));
-    const auto new_target = router->FindOwner(StoreEpoch(reboot.epoch));
-    ASSERT_TRUE(new_target);
-    release.set_value();
-    EXPECT_EQ(late.get()[0].error(), E::DFS_NETWORK_TIMEOUT);
-    EXPECT_EQ(router->Snapshot()->etcd_revision, 14);
-    EXPECT_EQ(router->FindOwner(StoreEpoch(reboot.epoch)), new_target);
-    EXPECT_FALSE(router->FindOwner(StoreEpoch(b.epoch)));
-    EXPECT_EQ(router->Snapshot()->ready.size(), 1u);
+    EXPECT_TRUE(client.BatchExistKey({"K3"})[0]);
+    EXPECT_EQ(right->exists, 2);
     EXPECT_EQ(connections, 3);
-    EXPECT_TRUE(router->Shutdown(2s));
+    router->Update({a});
+    EXPECT_FALSE(router->FindOwner(StoreEpoch(replacement.epoch)));
+    EXPECT_TRUE(client.BatchExistKey({"K3"})[0]);
+    EXPECT_EQ(left->exists, 2);
+}
+
+TEST_F(Routing, BlockedGroupsBypassFullWorkerQueue) {
+    auto down = [](const Keys&) -> BatchReply<bool> {
+        return tl::unexpected(RpcFailure::Disconnected);
+    };
+    left->on_exist = right->on_exist = down;
+    auto initial = client.BatchExistKey({"K3", "K4"});
+    EXPECT_EQ(initial[0].error(), E::RPC_FAIL);
+    EXPECT_EQ(initial[1].error(), E::RPC_FAIL);
+    std::counting_semaphore<20> entered{0};
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto full = std::async(std::launch::async, [&] {
+        router->RunGroups(20, Clock::now() + 5s, [&](size_t, Reply<void>) {
+            entered.release();
+            gate.wait_for(4s);
+        });
+    });
+    for (int i = 0; i < 20; ++i) ASSERT_TRUE(entered.try_acquire_for(2s));
+    auto call = [&] { return client.BatchExistKey({"K3", "K4"}); };
+    auto result = std::async(std::launch::async, call);
+    EXPECT_EQ(result.wait_for(1s), std::future_status::ready);
+    release.set_value();
+    full.get();
+    auto reply = result.get();
+    EXPECT_EQ(reply[0].error(), E::RPC_FAIL);
+    EXPECT_EQ(reply[1].error(), E::RPC_FAIL);
+    EXPECT_EQ(left->exists, 1);
+    EXPECT_EQ(right->exists, 1);
+}
+
+class Feedback : public Routing {
+   protected:
+    std::shared_ptr<MoonIndexClient> api = std::make_shared<MoonIndexClient>(
+        router, UUID{5, 6}, 12288, 4096, 3000);
+
+    void Report(ThreadPool& workers, bool both = false) {
+        std::vector<DfsReadRequest> requests(both ? 2 : 1);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            requests[i].descriptor.file_path = i ? kOther : kFirst;
+            requests[i].descriptor.shard_idx = 7;
+        }
+        MoonIndexClient::Results<void> missing(
+            requests.size(), tl::unexpected(E::FILE_NOT_FOUND));
+        api->ReportMissing(requests, missing, workers);
+    }
+
+    // The test pool has one worker. This marker runs after the complete
+    // previous task, including its admission reset.
+    void Flush(ThreadPool& workers) {
+        auto done = std::make_shared<std::promise<void>>();
+        auto future = done->get_future();
+        workers.enqueue([done] { done->set_value(); });
+        ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    }
+};
+
+TEST_F(Feedback, SingleTaskWhileQueuedAndInFlightThenAcceptsNext) {
+    std::promise<void> entered, resume;
+    auto gate = resume.get_future().share();
+    left->on_report = [&] {
+        entered.set_value();
+        gate.wait_for(5s);
+    };
+    ThreadPool workers(1);
+    Report(workers);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    std::vector<std::future<void>> callers;
+    for (int i = 0; i < 8; ++i) {
+        callers.push_back(
+            std::async(std::launch::async, [&] { Report(workers, true); }));
+    }
+    for (auto& pending : callers) {
+        EXPECT_EQ(pending.wait_for(1s), std::future_status::ready);
+    }
+    resume.set_value();
+    for (auto& pending : callers) pending.get();
+    Flush(workers);
+    EXPECT_EQ(left->feedback, 1);
+    EXPECT_EQ(right->feedback, 0);
+    left->on_report = {};
+    Report(workers, true);
+    workers.stop();
+    EXPECT_EQ(left->feedback, 2);
+    EXPECT_EQ(right->feedback, 1);
+}
+
+TEST_F(Feedback, ReopensAfterQueueExceptionRpcFailureAndTimeout) {
+    ThreadPool stopped(1);
+    stopped.stop();
+    Report(stopped);
+    ThreadPool workers(1);
+    left->on_report = [] { throw std::runtime_error("local failure"); };
+    Report(workers, true);
+    Flush(workers);
+    EXPECT_EQ(left->feedback, 1);
+    EXPECT_EQ(right->feedback, 1);
+    left->on_report = {};
+    left->fail_report = RpcFailure::Timeout;
+    Report(workers);
+    Flush(workers);
+    EXPECT_EQ(left->feedback, 2);
+    EXPECT_TRUE(api->BatchExistKey({"K4"})[0]);
+    left->fail_report.reset();
+    Report(workers);
+    workers.stop();
+    EXPECT_EQ(left->feedback, 3);
+}
+
+TEST_F(Feedback, CloseSkipsQueuedReportsWithoutStoppingOtherClients) {
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    ThreadPool workers(1);
+    workers.enqueue([gate] { gate.wait_for(4s); });
+    Report(workers);
+    Report(workers, true);
+    api->StopMissingReports();
+    release.set_value();
+    Flush(workers);
+    Report(workers, true);
+    workers.stop();
+    EXPECT_EQ(left->feedback + right->feedback, 0);
+    EXPECT_TRUE(client.BatchExistKey({"K4"})[0]);
+    const auto owner = StoreEpoch(a.epoch);
+    EXPECT_TRUE(client.BatchInvalidateDfsBucketsV2({{7}}, owner)[0]);
+    EXPECT_EQ(left->feedback, 1);
+    EXPECT_TRUE(
+        api->BatchPutEndV2({{"K4", {}, 1}}, ReplicaType::DFS, owner)[0]);
+    auto revoked = api->BatchPutRevokeV2({{"K1", 1}}, ReplicaType::DFS, owner);
+    EXPECT_TRUE(revoked[0]);
+    EXPECT_EQ(left->ends, 1);
+    EXPECT_EQ(left->revokes, 1);
+}
+
+TEST_F(Feedback, CloseDuringFirstOwnerSkipsRemainingOwners) {
+    std::promise<void> entered, release;
+    auto gate = release.get_future().share();
+    left->on_report = right->on_report = [&] {
+        entered.set_value();
+        gate.wait_for(4s);
+    };
+    ThreadPool workers(1);
+    Report(workers, true);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    api->StopMissingReports();
+    release.set_value();
+    Flush(workers);
+    Report(workers, true);
+    workers.stop();
+    EXPECT_EQ(left->feedback + right->feedback, 1);
+}
+
+TEST_F(Feedback, RechecksOwnerAndNetworkAfterQueueWait) {
+    ThreadPool workers(1);
+    auto stale = [&](const std::function<void()>& change) {
+        std::promise<void> release;
+        auto gate = release.get_future().share();
+        workers.enqueue([gate] { gate.wait_for(4s); });
+        Report(workers, true);
+        change();
+        release.set_value();
+        Flush(workers);
+        EXPECT_EQ(left->feedback, 0);
+        router->Update({a, b});
+    };
+    stale([&] { router->Update({b}); });
+    stale([&] {
+        auto draining = a;
+        draining.state = Member::DRAINING;
+        router->Update({draining, b});
+    });
+    stale([&] {
+        auto replacement = a;
+        replacement.epoch.back() = 9;
+        router->Update({replacement, b});
+    });
+    stale([&] {
+        left->on_exist = [](const Keys&) -> BatchReply<bool> {
+            return tl::unexpected(RpcFailure::Timeout);
+        };
+        EXPECT_EQ(client.BatchExistKey({"K4"})[0].error(),
+                  E::DFS_NETWORK_TIMEOUT);
+    });
+    workers.stop();
+    EXPECT_EQ(right->feedback, 4);
 }
 
 TEST_F(Routing, ShutdownDrainsBothOwnersAndRejectsLateDispatch) {

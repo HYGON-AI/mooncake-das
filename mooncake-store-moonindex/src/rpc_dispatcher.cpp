@@ -29,11 +29,8 @@ RpcDispatcher::Clock::time_point ComputeDeadline(
     return now + std::chrono::milliseconds(timeout_ms);
 }
 
-bool ValidateReadKeys(const std::vector<ObjectKey>& keys,
-                      uint32_t max_read_batch_keys) {
-    if (keys.empty() || keys.size() > max_read_batch_keys) {
-        return false;
-    }
+bool ValidateReadKeys(const std::vector<ObjectKey>& keys) {
+    if (keys.empty()) return false;
     for (const auto& key : keys) {
         if (key.empty() || key.size() > kMaxObjectKeyLength) {
             return false;
@@ -140,14 +137,16 @@ bool BoundedWorkerPool::TryEnqueue(Task&& task) {
     return true;
 }
 
-void BoundedWorkerPool::Stop() {
+void BoundedWorkerPool::Stop(bool cancel_pending) {
     std::deque<Task> cancelled;
     std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
-        cancelled.swap(queue_);
-        queue_depth_.store(0, std::memory_order_relaxed);
+        if (cancel_pending) {
+            cancelled.swap(queue_);
+            queue_depth_.store(0, std::memory_order_relaxed);
+        }
         to_join.swap(workers_);
     }
     cv_.notify_all();
@@ -242,6 +241,7 @@ ErrorCode RpcDispatcher::Start() {
         }
     }
 
+    std::lock_guard<std::mutex> publish(queues_mutex_);
     read_pool_ = std::move(read_pool);
     write_lanes_ = std::move(write_lanes);
     write_end_pool_ = std::move(write_end_pool);
@@ -249,6 +249,32 @@ ErrorCode RpcDispatcher::Start() {
     control_pool_ = std::move(control_pool);
     started_ = true;
     return ErrorCode::OK;
+}
+
+bool RpcDispatcher::BeginDraining() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    auto expected = ServingState::READY;
+    if (!started_ || !LeaseValid() ||
+        !serving_state_.compare_exchange_strong(expected,
+                                                ServingState::DRAINING)) {
+        return false;
+    }
+    // Wait for the last accepted Start to finish issuing locations before
+    // starting the client DFS grace period. End/Revoke remain available.
+    for (auto& lane : write_lanes_) lane->Stop(/*cancel_pending=*/false);
+    return AdmitState(/*allow_draining=*/true);
+}
+
+void RpcDispatcher::FinishDraining() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (!started_ || GetServingState() != ServingState::DRAINING) return;
+    // Close each queue under its own enqueue lock. Already accepted V2
+    // tasks still see DRAINING and check the lease before publication.
+    write_end_pool_->Stop(/*cancel_pending=*/false);
+    read_pool_->Stop(/*cancel_pending=*/false);
+    invalidate_pool_->Stop(/*cancel_pending=*/false);
+    control_pool_->Stop(/*cancel_pending=*/false);
+    SetServingState(ServingState::STOPPED);
 }
 
 void RpcDispatcher::Stop() {
@@ -552,7 +578,7 @@ void RpcDispatcher::DispatchBatchGetReplicaList(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    if (!ValidateReadKeys(request.keys, config_.max_read_batch_keys)) {
+    if (!ValidateReadKeys(request.keys)) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchGetReplicaList);
         reply(MakeErrorResponse<BatchGetReplicaListResponse>(
             ErrorCode::INVALID_PARAMS));
@@ -656,7 +682,7 @@ void RpcDispatcher::DispatchBatchExistKey(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    if (!ValidateReadKeys(request.keys, config_.max_read_batch_keys)) {
+    if (!ValidateReadKeys(request.keys)) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchExistKey);
         reply(MakeErrorResponse<BatchExistKeyResponse>(
             ErrorCode::INVALID_PARAMS));
@@ -1041,7 +1067,7 @@ void RpcDispatcher::DispatchEvictBuckets(
 RpcMetricsSnapshot RpcDispatcher::MetricsSnapshot() const {
     RpcQueueMetricsSnapshot queues;
     {
-        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        std::lock_guard<std::mutex> lock(queues_mutex_);
         if (read_pool_) {
             queues.read_queue_depth = read_pool_->QueueDepth();
             queues.read_in_flight = read_pool_->InFlight();

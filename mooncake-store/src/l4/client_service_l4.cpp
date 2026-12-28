@@ -461,7 +461,13 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                 metadata_client_->ChecksumWrites(requests,
                                                  context->object_checksums);
             }
-            results = context->backend->BatchWrite(requests, &backend_timings);
+            if (metadata_client_->dfs().master_managed) {
+                results =
+                    context->backend->BatchWrite(requests, &backend_timings);
+            } else {
+                results = context->backend->BatchWriteUntil(
+                    requests, &backend_timings, context->deadline);
+            }
         } catch (const std::exception& e) {
             LOG(ERROR) << "Async DFS BatchWrite failed: " << e.what();
             results.assign(requests.size(),

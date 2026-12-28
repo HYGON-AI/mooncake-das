@@ -11,7 +11,9 @@
 
 namespace mooncake::moonindex {
 
-ServerRouter::ServerRouter(Factory factory) : factory_(std::move(factory)) {
+ServerRouter::ServerRouter(Factory factory, Clock now)
+    : factory_(std::move(factory)), now_(std::move(now)) {
+    if (!now_) throw std::invalid_argument("Missing network clock");
     if (!factory_) throw std::invalid_argument("Missing channel factory");
 }
 
@@ -27,7 +29,7 @@ bool ServerRouter::Shutdown(std::chrono::milliseconds timeout) {
     }
     if (discovery) discovery->RequestStop();
     available_.notify_all();
-    // Includes retired handles, probes, and a Range already in progress.
+    // Includes retired handles and a Range already in progress.
     if (!drain_.drain_for(timeout) ||
         (discovery && !discovery->WaitStopped(end))) {
         LOG(WARNING) << "MoonIndex router drain timed out after "
@@ -51,12 +53,10 @@ bool ServerRouter::Shutdown(std::chrono::milliseconds timeout) {
 }
 
 void ServerRouter::Start(std::string cluster, ServiceDiscovery::Range range) {
-    StartWatching(std::move(cluster),
-                  ServiceDiscovery::Polling(std::move(range)));
+    Start(std::move(cluster), ServiceDiscovery::Polling(std::move(range)));
 }
 
-void ServerRouter::StartWatching(std::string cluster,
-                                 ServiceDiscovery::Source source) {
+void ServerRouter::Start(std::string name, ServiceDiscovery::Source source) {
     RpcDrainGuard::ScopedCall setup(drain_);
     if (!setup.ok()) throw std::logic_error("Router stopped");
     {
@@ -64,11 +64,10 @@ void ServerRouter::StartWatching(std::string cluster,
         if (discovery_) throw std::logic_error("Discovery already started");
     }
     auto discovery = std::make_shared<ServiceDiscovery>(
-        std::move(cluster), std::move(source),
+        std::move(name), std::move(source),
         [this](const auto& members, int64_t revision) {
             UpdateMembers(members, revision);
-        },
-        [this] { ProbeExcluded(); });
+        });
     discovery->Start();
     std::lock_guard lock(mutex_);
     if (stopping_) return;
@@ -77,7 +76,7 @@ void ServerRouter::StartWatching(std::string cluster,
 }
 
 void ServerRouter::Update(const std::vector<Member>& members) {
-    if (UpdateMembers(members, 0)) ProbeExcluded();
+    UpdateMembers(members, 0);
 }
 
 bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
@@ -103,17 +102,17 @@ bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
                        old->member.epoch == member.epoch;
             });
         if (it == previous.end()) {
-            auto channel = factory_(member);
-            if (channel) {
-                next.push_back(std::make_shared<Target>(
-                    Target{member, std::move(channel)}));
-            }
+            // A local channel failure must not change WRH placement.
+            next.push_back(
+                std::make_shared<Target>(Target{member, factory_(member)}));
             continue;
         }
         const auto& existing = *it;
-        if (member.state != existing->member.state) {
-            next.push_back(
-                std::make_shared<Target>(Target{member, existing->channel}));
+        if (member.state != existing->member.state || !existing->channel) {
+            auto channel = existing->channel;
+            if (!channel) channel = factory_(member);
+            next.push_back(std::make_shared<Target>(
+                Target{member, std::move(channel), existing->network}));
             replacements.emplace_back(existing, next.back());
         } else {
             next.push_back(existing);
@@ -124,7 +123,6 @@ bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
     if (stopping_) return false;
     for (const auto& [old, replacement] : replacements) {
         replacement->observed = old->observed;
-        replacement->excluded = old->excluded;
     }
     for (const auto& [target, weight] : weights) {
         target->member.weight = weight;
@@ -135,40 +133,41 @@ bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
     return true;
 }
 
-void ServerRouter::ProbeExcluded() {
-    RpcDrainGuard::ScopedCall call(drain_);
-    if (!call.ok()) return;
-    std::vector<Handle> failed;
-    {
-        std::lock_guard lock(mutex_);
-        for (const auto& target : targets_) {
-            if (target->excluded && target->member.state == Member::READY) {
-                failed.push_back(target);
-            }
-        }
+std::optional<RpcFailure> ServerRouter::Blocked(const Handle& target) {
+    auto& network = *target->network;
+    std::lock_guard lock(network.mutex);
+    if (network.failure && now_() < network.retry_at) return network.failure;
+    return std::nullopt;
+}
+
+Reply<uint64_t> ServerRouter::NetworkState::Begin(const Clock& now,
+                                                  bool report) {
+    std::lock_guard lock(mutex);
+    if (failure) {
+        if (report || now() < retry_at) return tl::unexpected(*failure);
+        // Exactly one new data request can test recovery, even if it
+        // takes longer than the retry interval to complete.
+        retry_at = Deadline::max();
     }
-    for (const auto& target : failed) {
-        {
-            std::lock_guard lock(mutex_);
-            if (stopping_) return;
-        }
-        try {
-            if (!target->channel->Probe()) continue;
-        } catch (const std::exception&) {
-            continue;
-        }
-        // Watch can retire a target during Probe. Only the exact failed
-        // handle may recover. Delayed errors retain the old handle.
-        std::lock_guard update(update_mutex_);
-        std::lock_guard lock(mutex_);
-        if (stopping_) return;
-        auto it = std::find(targets_.begin(), targets_.end(), target);
-        if (it == targets_.end()) continue;
-        auto recovered = std::make_shared<Target>(*target);
-        recovered->excluded = false;
-        *it = std::move(recovered);
-        PublishLocked();
+    return generation;
+}
+
+void ServerRouter::NetworkState::Finish(const Clock& now, uint64_t ticket,
+                                        std::optional<RpcFailure> error) {
+    std::lock_guard lock(mutex);
+    // A reply from before the first failure cannot close or reopen the
+    // gate while a newer request is testing this process.
+    if (ticket != generation) return;
+    if (error == RpcFailure::Disconnected || error == RpcFailure::Timeout) {
+        failure = error;
+    } else if (!failure) {
+        return;
+    } else if (!error) {
+        // A well-formed business error also proves connectivity.
+        failure.reset();
     }
+    ++generation;
+    if (failure) retry_at = now() + std::chrono::seconds(1);
 }
 
 void ServerRouter::PublishLocked() {
@@ -178,7 +177,7 @@ void ServerRouter::PublishLocked() {
     next->ready.reserve(targets_.size());
     for (const auto& target : targets_) {
         const auto& member = target->member;
-        if (target->excluded || member.state != Member::READY) continue;
+        if (member.state != Member::READY) continue;
         const auto weight = member.weight;
         next->ready.push_back({target, member.address, weight, 1.0 / weight});
         next->all_weights_equal &= weight == next->ready.front().weight;
@@ -267,7 +266,7 @@ bool ServerRouter::BindOwner(const Handle& source, const UUID& epoch) {
         auto channel = factory_(actual);
         if (!channel) return false;
         observed = std::make_shared<Target>(
-            Target{std::move(actual), std::move(channel)});
+            Target{std::move(actual), std::move(channel), source->network});
     }
     std::lock_guard lock(mutex_);
     Handle current;
@@ -300,8 +299,7 @@ ServerRouter::Handle ServerRouter::FindOwner(const UUID& epoch, bool report) {
     for (const auto& t : targets_) {
         const auto& route = t->observed ? t->observed : t;
         if (route->member.epoch != bytes) continue;
-        if (owner || (report && (t->member.state != Member::READY ||
-                                 t->excluded || route->excluded))) {
+        if (owner || (report && t->member.state != Member::READY)) {
             return {};
         }
         owner = route;
@@ -309,14 +307,6 @@ ServerRouter::Handle ServerRouter::FindOwner(const UUID& epoch, bool report) {
     if (!owner) return {};
     auto it = origins_.try_emplace(epoch, owner->member.address).first;
     return it->second == owner->member.address ? owner : nullptr;
-}
-
-void ServerRouter::Exclude(const Handle& target) {
-    std::lock_guard lock(mutex_);
-    if (target->excluded) return;
-    target->excluded = true;
-    auto it = std::find(targets_.begin(), targets_.end(), target);
-    if (it != targets_.end()) PublishLocked();
 }
 
 }  // namespace mooncake::moonindex

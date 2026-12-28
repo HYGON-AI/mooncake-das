@@ -54,40 +54,34 @@ tl::expected<std::vector<TargetGroup>, mooncake::ErrorCode> BuildRoutePlan(
     const RoutingSnapshot& snapshot, const Keys& keys,
     const BatchRouteHints& hints, std::string_view domain) {
     using E = mooncake::ErrorCode;
-    if (!ValidateBatchRouteHints(keys, hints)) {
-        return tl::unexpected(E::INVALID_PARAMS);
-    }
-    std::vector<TargetGroup> groups;
-    if (keys.empty()) return groups;
     if (snapshot.ready.empty()) {
+        if (!ValidateBatchRouteHints(keys, hints)) {
+            return tl::unexpected(E::INVALID_PARAMS);
+        }
+        if (keys.empty()) return std::vector<TargetGroup>{};
         return tl::unexpected(E::DFS_SERVICE_UNAVAILABLE);
     }
     const auto pick = snapshot.all_weights_equal ? Pick<false> : Pick<true>;
+    std::vector<TargetGroup> groups;
     std::vector<size_t> by_node(snapshot.ready.size(), SIZE_MAX);
     std::string bytes;
-    size_t start = 0;
-    auto add = [&](std::string_view route, size_t count) {
-        const auto node = snapshot.ready.size() == 1
-                              ? 0
-                              : pick(snapshot, route, bytes, domain);
-        auto& group = by_node[node];
-        if (group == SIZE_MAX) {
-            group = groups.size();
-            groups.push_back({snapshot.ready[node].target, {}});
+    size_t current = 0;
+    auto add = [&](size_t i, std::string_view route, bool first) {
+        if (first) {
+            const auto node = snapshot.ready.size() == 1
+                                  ? 0
+                                  : pick(snapshot, route, bytes, domain);
+            auto& group = by_node[node];
+            if (group == SIZE_MAX) {
+                group = groups.size();
+                groups.push_back({snapshot.ready[node].target, {}});
+            }
+            current = group;
         }
-        auto& slots = groups[group].slots;
-        const auto end = start + count;
-        while (start < end) slots.push_back(start++);
+        groups[current].slots.push_back(i);
     };
-    if (hints.empty()) {
-        for (const auto& key : keys) add(key, 1);
-    }
-    for (const auto& [count, head] : hints) {
-        if (head) {
-            add(*head, count);
-        } else {
-            for (size_t i = 0; i < count; ++i) add(keys[start], 1);
-        }
+    if (!mooncake::detail::VisitBatchRoutes(keys, hints, add)) {
+        return tl::unexpected(E::INVALID_PARAMS);
     }
     return groups;
 }

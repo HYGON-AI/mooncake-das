@@ -23,38 +23,44 @@ TEST(BatchRouteHintsTest, LegacyCallsNeedNoWindows) {
 
 TEST(BatchRouteHintsTest, RejectsMalformedWindowsBeforeFiltering) {
     const Keys keys{"a", "b", "c"};
-    constexpr auto max = std::numeric_limits<std::uint32_t>::max();
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
     const std::vector<BatchRouteHints> invalid{
-        {{0, "a"}, {3, "a"}},   {{2, "a"}},          {{4, std::nullopt}},
-        {{1, "a"}, {max, "b"}}, {{2, "a"}, {1, ""}},
+        {{"", 0, 1}},
+        {{"a", 0, 0}},
+        {{"a", 2, 1}},
+        {{"a", 1, 4}},
+        {{"a", 0, 2}, {"b", 1, 3}},
+        {{"b", 2, 3}, {"a", 0, 1}},
+        {{"a", 0, 1}, {"b", 2, max}},
     };
     for (const auto& hints : invalid) {
         EXPECT_FALSE(ValidateBatchRouteHints(keys, hints));
         EXPECT_FALSE(ProjectBatchRouteHints(hints, keys.size(), {}));
+        EXPECT_FALSE(ProjectBatchRouteHints(hints, keys.size(), {0}));
     }
-    EXPECT_FALSE(ValidateBatchRouteHints({}, {{1, "a"}}));
+    EXPECT_FALSE(ValidateBatchRouteHints({}, {{"a", 0, 1}}));
 }
 
 TEST(BatchRouteHintsTest, ComparesEffectiveRoutesForDuplicateKeys) {
     const Keys keys{"a", "b", "a"};
-    EXPECT_TRUE(ValidateBatchRouteHints(keys, {{3, "outside"}}));
-    EXPECT_TRUE(ValidateBatchRouteHints(keys, {{1, "a"}, {2, std::nullopt}}));
-    EXPECT_FALSE(ValidateBatchRouteHints(keys, {{1, "a"}, {2, "b"}}));
-    EXPECT_FALSE(
-        ValidateBatchRouteHints(keys, {{1, std::nullopt}, {2, "different"}}));
-    EXPECT_FALSE(
-        ValidateBatchRouteHints(keys, {{2, "different"}, {1, std::nullopt}}));
+    EXPECT_TRUE(ValidateBatchRouteHints(keys, {{"outside", 0, 3}}));
+    EXPECT_TRUE(ValidateBatchRouteHints(keys, {{"a", 0, 1}}));
+    EXPECT_TRUE(ValidateBatchRouteHints(keys, {{"other", 1, 2}}));
+    EXPECT_FALSE(ValidateBatchRouteHints(keys, {{"a", 0, 1}, {"b", 1, 3}}));
+    EXPECT_FALSE(ValidateBatchRouteHints(keys, {{"different", 1, 3}}));
+    EXPECT_FALSE(ValidateBatchRouteHints(keys, {{"different", 0, 2}}));
 
     // Both object and head identities are byte strings, not C strings.
     const std::string x("key\0x", 5);
     const std::string y("key\0y", 5);
-    const BatchRouteHints hints{{1, x}, {1, y}};
+    const BatchRouteHints hints{{x, 0, 1}, {y, 1, 2}};
     EXPECT_TRUE(ValidateBatchRouteHints({x, y}, hints));
     EXPECT_FALSE(ValidateBatchRouteHints({x, x}, hints));
 }
 
 TEST(BatchRouteHintsTest, PreservesHeadsOutsideFilteredBatch) {
-    const BatchRouteHints hints{{126, "K1"}, {128, "K129"}, {4, "K257"}};
+    const BatchRouteHints hints{
+        {"K1", 0, 126}, {"K129", 126, 254}, {"K257", 254, 258}};
     Keys keys;
     for (int i = 3; i <= 260; ++i) {
         keys.push_back("K" + std::to_string(i));
@@ -64,61 +70,80 @@ TEST(BatchRouteHintsTest, PreservesHeadsOutsideFilteredBatch) {
         ProjectBatchRouteHints(hints, keys.size(), {0, 125, 127, 254, 257});
     ASSERT_TRUE(result);
     ASSERT_EQ(result->size(), 3u);
-    EXPECT_EQ(result->at(0).count, 2u);
-    EXPECT_EQ(result->at(1).count, 1u);
-    EXPECT_EQ(result->at(2).count, 2u);
-    EXPECT_EQ(result->at(0).head_key, "K1");
-    EXPECT_EQ(result->at(1).head_key, "K129");
-    EXPECT_EQ(result->at(2).head_key, "K257");
+    EXPECT_EQ(result->at(0).start_idx, 0u);
+    EXPECT_EQ(result->at(0).end_idx, 2u);
+    EXPECT_EQ(result->at(1).start_idx, 2u);
+    EXPECT_EQ(result->at(1).end_idx, 3u);
+    EXPECT_EQ(result->at(2).start_idx, 3u);
+    EXPECT_EQ(result->at(2).end_idx, 5u);
+    EXPECT_EQ(result->at(0).key, "K1");
+    EXPECT_EQ(result->at(1).key, "K129");
+    EXPECT_EQ(result->at(2).key, "K257");
 
     // A second cut uses compact positions, not original indices.
     auto single = ProjectBatchRouteHints(*result, 5, {2});
     ASSERT_TRUE(single);
     ASSERT_EQ(single->size(), 1u);
-    EXPECT_EQ(single->front().count, 1u);
-    EXPECT_EQ(single->front().head_key, "K129");
+    EXPECT_EQ(single->front().start_idx, 0u);
+    EXPECT_EQ(single->front().end_idx, 1u);
+    EXPECT_EQ(single->front().key, "K129");
     auto none = ProjectBatchRouteHints(hints, keys.size(), {});
     ASSERT_TRUE(none);
     EXPECT_TRUE(none->empty());
 }
 
 TEST(BatchRouteHintsTest, DropsEmptyRunsWithoutChangingFallback) {
-    auto result = ProjectBatchRouteHints(
-        {{2, "a"}, {3, std::nullopt}, {2, "b"}, {1, "c"}}, 8, {2, 4, 7});
+    const BatchRouteHints hints{{"a", 0, 2}, {"b", 5, 7}, {"c", 7, 8}};
+    auto result = ProjectBatchRouteHints(hints, 8, {2, 4, 7});
     ASSERT_TRUE(result);
-    ASSERT_EQ(result->size(), 2u);
-    EXPECT_EQ(result->front().count, 2u);
-    EXPECT_FALSE(result->front().head_key);
-    EXPECT_EQ(result->back().count, 1u);
-    EXPECT_EQ(result->back().head_key, "c");
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ(result->front().key, "c");
+    EXPECT_EQ(result->front().start_idx, 2u);
+    EXPECT_EQ(result->front().end_idx, 3u);
+    auto gap = ProjectBatchRouteHints(hints, 8, {2, 4});
+    ASSERT_TRUE(gap);
+    EXPECT_TRUE(gap->empty());
+}
+
+TEST(BatchRouteHintsTest, VisitsEachSlotOnceAndPicksOncePerRange) {
+    const Keys keys{"a", "b", "c", "d", "e", "f", "g", "h"};
+    const BatchRouteHints hints{{"x", 1, 3}, {"y", 5, 7}};
+    Keys routes, picks;
+    auto visit = [&](size_t i, const auto& route, bool first) {
+        EXPECT_EQ(i, routes.size());
+        routes.push_back(route);
+        if (first) picks.push_back(route);
+    };
+    ASSERT_TRUE(detail::VisitBatchRoutes(keys, hints, visit));
+    EXPECT_EQ(routes, (Keys{"a", "x", "x", "d", "e", "y", "y", "h"}));
+    EXPECT_EQ(picks, (Keys{"a", "x", "d", "e", "y", "h"}));
 }
 
 TEST(BatchRouteHintsTest, RejectsInvalidOriginalPositions) {
     const std::vector<Indices> invalid{{2, 1}, {0, 0}, {1, 3}};
     for (const auto& active : invalid) {
-        EXPECT_FALSE(ProjectBatchRouteHints({{3, "a"}}, 3, active));
+        EXPECT_FALSE(ProjectBatchRouteHints({{"a", 0, 3}}, 3, active));
         EXPECT_FALSE(ProjectBatchRouteHints({}, 3, active));
     }
 }
 
 TEST(BatchRouteHintsTest, WholeWindowKeepsItsHeadAcrossBatchCuts) {
-    const BatchRouteHints hints{{128, "first"}, {128, "second"}};
+    const BatchRouteHints hints{{"first", 0, 128}, {"second", 128, 256}};
     auto left = ProjectBatchRouteHints(hints, 256, {0, 1, 2});
     auto right = ProjectBatchRouteHints(hints, 256, {3, 127, 128, 255});
     ASSERT_TRUE(left);
     ASSERT_TRUE(right);
     ASSERT_EQ(left->size(), 1u);
     ASSERT_EQ(right->size(), 2u);
-    EXPECT_EQ(left->front().head_key, right->front().head_key);
-    EXPECT_EQ(right->front().count, 2u);
-    EXPECT_EQ(right->back().count, 2u);
-    EXPECT_EQ(right->back().head_key, "second");
+    EXPECT_EQ(left->front().key, right->front().key);
+    EXPECT_EQ(right->front().end_idx, 2u);
+    EXPECT_EQ(right->back().start_idx, 2u);
+    EXPECT_EQ(right->back().key, "second");
 }
 
 TEST(BatchRouteHintsTest, EveryStableSubsetKeepsItsOriginalRoute) {
     const Keys keys{"a", "b", "c", "d", "e", "f", "g", "a"};
-    const BatchRouteHints hints{
-        {2, "x"}, {2, std::nullopt}, {3, "y"}, {1, "x"}};
+    const BatchRouteHints hints{{"x", 0, 2}, {"y", 4, 7}, {"x", 7, 8}};
     const Keys expected{"x", "x", "c", "d", "y", "y", "y", "x"};
     ASSERT_TRUE(ValidateBatchRouteHints(keys, hints));
     for (unsigned mask = 0; mask < (1u << keys.size()); ++mask) {
@@ -134,13 +159,13 @@ TEST(BatchRouteHintsTest, EveryStableSubsetKeepsItsOriginalRoute) {
         auto result = ProjectBatchRouteHints(hints, keys.size(), active);
         ASSERT_TRUE(result);
         ASSERT_TRUE(ValidateBatchRouteHints(subset, *result));
-        std::size_t j = 0;
-        for (const auto& [count, head] : *result) {
-            for (std::size_t k = 0; k < count; ++k, ++j) {
-                EXPECT_EQ(head.value_or(subset.at(j)), expected[active.at(j)]);
-            }
+        auto actual = subset;
+        for (const auto& [key, start, end] : *result) {
+            for (auto i = start; i < end; ++i) actual.at(i) = key;
         }
-        EXPECT_EQ(j, active.size());
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            EXPECT_EQ(actual[i], expected[active[i]]);
+        }
     }
 }
 

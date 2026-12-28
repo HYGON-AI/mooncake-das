@@ -187,9 +187,6 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
     bad = config;
     bad.invalidate_queue_size = 0;
     EXPECT_FALSE(bad.Validate());
-    bad = config;
-    bad.max_read_batch_keys = 0;
-    EXPECT_FALSE(bad.Validate());
 
     EXPECT_EQ(config.object_index_shards, kDefaultObjectIndexShards);
     for (uint32_t valid : {1u, 64u, 4096u, 16384u, 131072u}) {

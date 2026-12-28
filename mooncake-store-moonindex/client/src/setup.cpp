@@ -67,7 +67,7 @@ std::shared_ptr<moonindex::ServerRouter> SharedRouter(
         throw std::invalid_argument("Cannot initialize MoonIndex etcd");
     }
     auto router = std::make_shared<Router>(moonindex::MakeRpcChannelFactory());
-    router->StartWatching(setup.cluster, std::move(source));
+    router->Start(setup.cluster, std::move(source));
     routers[key] = router;
     return router;
 }

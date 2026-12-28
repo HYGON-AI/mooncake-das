@@ -106,7 +106,17 @@ mi::Batch<T> RouteBatch(
     // reply and the caller scatters them after the join.
     std::vector<mi::BatchReply<T>> replies(
         plan->size(), tl::unexpected(mi::RpcFailure::InvalidResponse));
-    auto run = [&](size_t i, mi::Reply<void> admission) {
+    std::vector<size_t> pending;
+    pending.reserve(plan->size());
+    for (size_t i = 0; i < plan->size(); ++i) {
+        if (auto failure = router.Blocked((*plan)[i].target)) {
+            replies[i] = tl::unexpected(*failure);
+        } else {
+            pending.push_back(i);
+        }
+    }
+    auto run = [&](size_t index, mi::Reply<void> admission) {
+        const auto i = pending[index];
         if (!admission) {
             replies[i] = tl::unexpected(admission.error());
             return;
@@ -114,7 +124,7 @@ mi::Batch<T> RouteBatch(
         const auto& group = (*plan)[i];
         replies[i] = send(group, Gather(keys, group.slots));
     };
-    router.RunGroups(plan->size(), deadline, run);
+    router.RunGroups(pending.size(), deadline, run);
     auto results = Errors<T>(keys.size(), ErrorCode::RPC_FAIL);
     for (size_t i = 0; i < plan->size(); ++i) {
         const auto& slots = (*plan)[i].slots;

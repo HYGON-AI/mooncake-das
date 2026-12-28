@@ -1,10 +1,15 @@
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
@@ -14,9 +19,25 @@
 #include "moonindex/rpc_server.h"
 #include "moonindex/types.h"
 
+#ifdef MOONINDEX_WITH_ETCD
+#include "moonindex/allocation_lane.h"
+#include "moonindex/bucket_pool.h"
+#include "moonindex/data_handlers.h"
+#include "moonindex/etcd_registration.h"
+#include "moonindex/server_lifecycle.h"
+#include "moonindex/server_mount.h"
+#endif
+
 DEFINE_bool(check, false, "Check MoonIndex server initialization and exit");
 DEFINE_string(listen_address, "0.0.0.0", "RPC listen IP address");
 DEFINE_int32(listen_port, 50051, "RPC listen port (0 for ephemeral port)");
+DEFINE_string(cluster_id, "", "MoonIndex cluster and DFS root identity");
+DEFINE_string(dfs_root, "", "Shared DFS bucket root");
+DEFINE_string(etcd_endpoints, "", "Comma-separated etcd endpoints");
+DEFINE_uint32(startup_timeout_ms, 60000,
+              "Overall mount, registration and bucket startup deadline");
+DEFINE_uint32(terminal_grace_ms, 30000,
+              "Accept End/Revoke after the last admitted Start (ms)");
 DEFINE_uint64(bucket_capacity, 0,
               "Cluster-wide bucket capacity in bytes (required to start)");
 DEFINE_uint64(alignment, 4096, "Cluster-wide bucket alignment in bytes");
@@ -32,14 +53,10 @@ DEFINE_uint32(write_end_pool_threads, 4, "Number of BatchPutEnd pool threads");
 DEFINE_uint32(write_end_queue_size, 2048, "BatchPutEnd pool queue capacity");
 DEFINE_uint32(invalidate_queue_size, 1024,
               "Missing-bucket verification queue capacity");
-DEFINE_uint32(max_read_batch_keys, 4096,
-              "Maximum keys per BatchGetReplicaList/BatchExistKey request");
+DEFINE_uint32(max_read_batch_keys, 0,
+              "Deprecated and ignored. Read batches have no key count cap.");
 
 namespace {
-
-volatile std::sig_atomic_t g_stop_requested = 0;
-
-void HandleSignal(int /*signum*/) { g_stop_requested = 1; }
 
 mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     mooncake::moonindex::ServerConfig config;
@@ -54,9 +71,153 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;
     config.invalidate_queue_size = FLAGS_invalidate_queue_size;
-    config.max_read_batch_keys = FLAGS_max_read_batch_keys;
+    if (FLAGS_max_read_batch_keys != 0) {
+        LOG(WARNING) << "--max_read_batch_keys is deprecated and ignored";
+    }
     return config;
 }
+
+#ifdef MOONINDEX_WITH_ETCD
+
+using namespace mooncake::moonindex;
+using Clock = ServerLifecycle::Clock;
+using Ms = std::chrono::milliseconds;
+
+std::atomic<bool> stop_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
+
+void HandleSignal(int) {
+    stop_requested.store(true, std::memory_order_relaxed);
+}
+
+// Keep the hard-stop timer outside the lifetime of every service object.
+// In particular, a blocked file operation, RPC join or monitor destructor
+// must not prevent exit after losing ownership of this epoch.
+class ExitWatch {
+   public:
+    ExitWatch(Clock::time_point startup_deadline, Ms budget)
+        : deadline_(startup_deadline),
+          budget_(budget),
+          timer_([this](std::stop_token token) {
+              while (!token.stop_requested()) {
+                  if (Clock::now() >= deadline_.load()) Fail();
+                  if (Clock::now() >= exit_by_.load()) {
+                      std::_Exit(EXIT_FAILURE);
+                  }
+                  std::this_thread::sleep_for(Ms(10));
+              }
+          }) {}
+
+    void SetDeadline(Clock::time_point deadline) { deadline_ = deadline; }
+
+    void Fail() {
+        auto expected = Clock::time_point::max();
+        exit_by_.compare_exchange_strong(expected, Clock::now() + budget_);
+    }
+
+    bool Failed() const { return exit_by_.load() != Clock::time_point::max(); }
+
+   private:
+    std::atomic<Clock::time_point> deadline_;
+    const Ms budget_;
+    std::atomic<Clock::time_point> exit_by_{Clock::time_point::max()};
+    std::jthread timer_;
+};
+
+int Serve(const ServerConfig& config, const std::string& address,
+          Clock::time_point deadline, ExitWatch& watch) {
+    ServerMount mount(FLAGS_dfs_root, FLAGS_cluster_id);
+    if (!mount.Start()) {
+        LOG(ERROR) << "MoonIndex DFS mount or root identity check failed";
+        return EXIT_FAILURE;
+    }
+    const auto epoch = GenerateServerEpoch();
+    const auto uuid = FormatServerEpoch(epoch);
+    if (!uuid || watch.Failed() || stop_requested.load()) return EXIT_FAILURE;
+    EtcdRegistration registration(config, epoch, FLAGS_cluster_id,
+                                  FLAGS_etcd_endpoints);
+    PosixBucketFiles files(FLAGS_dfs_root);
+    BucketPool pool(
+        config, epoch, files,
+        {[&] { return !watch.Failed() && registration.LeaseValid(); },
+         [&] { return mount.Healthy(); },
+         [&](BucketPool::FatalError) { watch.Fail(); }});
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, config.object_index_shards);
+    std::vector<std::unique_ptr<AllocationLane>> owners;
+    std::vector<AllocationLane*> lanes;
+    for (uint32_t i = 0; i < config.write_lanes_per_server; ++i) {
+        owners.push_back(std::make_unique<AllocationLane>(pool, table, index));
+        lanes.push_back(owners.back().get());
+    }
+    const auto port = static_cast<uint16_t>(FLAGS_listen_port);
+    RpcServer rpc(config, epoch, {address, port},
+                  MakeDataHandlers(pool, index, lanes),
+                  {[&] { return pool.LeaseValidForAllocation(); }, {}});
+    ServerLifecycle service(rpc, pool, lanes, registration.Hooks(rpc));
+
+    // This monitor also runs while Start or Stop is blocked. The pool's
+    // fatal callback only sets the timer and never joins its own worker.
+    std::jthread monitor([&](std::stop_token token) {
+        while (!token.stop_requested()) {
+            if (registration.Lost() || watch.Failed()) {
+                watch.Fail();
+                rpc.SetServingState(ServingState::STOPPED);
+                pool.NotifyLeaseLost();
+                return;
+            }
+            std::this_thread::sleep_for(Ms(config.lease_watchdog_interval_ms));
+        }
+    });
+
+    const auto start = service.Start(deadline);
+    if (start != ErrorCode::OK) {
+        LOG(ERROR) << "MoonIndex startup failed, status="
+                   << static_cast<int>(start) << " epoch=" << *uuid;
+        return EXIT_FAILURE;
+    }
+    watch.SetDeadline(Clock::time_point::max());
+    if (pool.LeaseValidForAllocation() && !stop_requested.load()) {
+        const auto host = address.find(':') == std::string::npos
+                              ? address
+                              : "[" + address + "]";
+        std::cout << "MoonIndex READY address=" << host << ":" << rpc.port()
+                  << " epoch=" << *uuid << std::endl;
+    }
+    while (!stop_requested.load() && !watch.Failed()) {
+        std::this_thread::sleep_for(Ms(20));
+    }
+    const Ms grace(FLAGS_terminal_grace_ms);
+    const auto stop_by = Clock::now() + grace + Ms(config.server_lease_ttl_ms);
+    watch.SetDeadline(stop_by);
+    const auto stop = service.Stop(stop_by, grace);
+    if (stop != ErrorCode::OK || watch.Failed()) {
+        LOG(ERROR) << "MoonIndex stopped without clean deregistration, status="
+                   << static_cast<int>(stop) << " epoch=" << *uuid;
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
+
+int Run(const ServerConfig& config) {
+    const auto address = CanonicalListenIp(FLAGS_listen_address);
+    if (FLAGS_cluster_id.empty() || FLAGS_dfs_root.empty() ||
+        FLAGS_etcd_endpoints.find_first_not_of(" ,\t\r\n") ==
+            std::string::npos ||
+        FLAGS_startup_timeout_ms == 0) {
+        LOG(ERROR) << "Supply --cluster_id, --dfs_root, --etcd_endpoints "
+                      "and a positive --startup_timeout_ms";
+        return EXIT_FAILURE;
+    }
+    std::signal(SIGINT, HandleSignal);
+    std::signal(SIGTERM, HandleSignal);
+    const auto deadline = Clock::now() + Ms(FLAGS_startup_timeout_ms);
+    ExitWatch watch(deadline, Ms(config.server_exit_timeout_ms));
+    const int result = Serve(config, address, deadline, watch);
+    return watch.Failed() ? EXIT_FAILURE : result;
+}
+#endif
 
 }  // namespace
 
@@ -92,37 +253,15 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    const auto local_epoch = mooncake::moonindex::GenerateServerEpoch();
-    const auto epoch_text = mooncake::moonindex::FormatServerEpoch(local_epoch);
-    if (!epoch_text) {
-        LOG(ERROR) << "Failed to generate canonical server_epoch UUID v4";
+#ifdef MOONINDEX_WITH_ETCD
+    try {
+        return Run(config);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "MoonIndex initialization failed: " << e.what();
         return EXIT_FAILURE;
     }
-
-    mooncake::moonindex::RpcServerOptions options{
-        FLAGS_listen_address,
-        static_cast<uint16_t>(FLAGS_listen_port),
-    };
-    mooncake::moonindex::RpcServer server(config, local_epoch, options);
-    const auto rc = server.Start(/*mark_ready=*/true);
-    if (rc != mooncake::moonindex::ErrorCode::OK) {
-        LOG(ERROR) << "Failed to start MoonIndex RPC server on "
-                   << options.listen_address << ":" << options.listen_port;
-        return EXIT_FAILURE;
-    }
-
-    std::signal(SIGINT, HandleSignal);
-    std::signal(SIGTERM, HandleSignal);
-
-    LOG(INFO) << "MoonIndex RPC server listening on " << server.listen_address()
-              << ":" << server.port() << " epoch=" << *epoch_text
-              << " (data-plane handlers stubbed until D2/D3 wiring)";
-
-    while (!g_stop_requested) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-
-    LOG(INFO) << "Stopping MoonIndex RPC server on port " << server.port();
-    server.Stop();
-    return EXIT_SUCCESS;
+#else
+    LOG(ERROR) << "MoonIndex requires a Linux build with etcd support";
+    return EXIT_FAILURE;
+#endif
 }

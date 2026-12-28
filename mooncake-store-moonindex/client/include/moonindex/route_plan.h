@@ -5,8 +5,7 @@
 
 namespace mooncake::moonindex {
 
-// Scoring inputs are values. Never read a live weight or exclusion flag
-// while planning an in-flight batch.
+// A batch scores frozen weights. Transport health never changes placement.
 struct RoutingSnapshot {
     struct Candidate {
         ServerRouter::Handle target;
@@ -18,7 +17,6 @@ struct RoutingSnapshot {
     uint64_t version = 0;
     bool all_weights_equal = true;
     std::vector<Candidate> ready;
-    // Local circuit breaks advance version without advancing etcd.
     int64_t etcd_revision = 0;
 };
 
@@ -27,7 +25,7 @@ struct TargetGroup {
     std::vector<size_t> slots;
 };
 
-// Inputs are the keys at the MoonIndex boundary and the matching runs.
+// Ranges refer to the compact batch at the MoonIndex boundary.
 // The returned slots always refer to this input, never to the wire batch.
 tl::expected<std::vector<TargetGroup>, mooncake::ErrorCode> BuildRoutePlan(
     const RoutingSnapshot& snapshot, const Keys& keys,

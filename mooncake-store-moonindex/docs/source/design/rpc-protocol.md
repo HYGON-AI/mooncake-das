@@ -44,8 +44,9 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
    [编码位置](index-store.md#23-由位置计算-v2-分配代号)。每个成功项生成一个 DFS
    副本，分别为 PROCESSING 和 COMPLETE。描述符 ID 使用代际内的位置代号。
    只有 master_epoch 与 allocation_generation 参与终态定向及位置还原。
-3. Get 按原序返回。read_protection_window_ms 映射到相对 lease_ttl_ms，
-   计时起点仍为首次查询之前。绝对 Unix 秒 read_lease_deadline_s 不用作 TTL。
+3. Get 按原序返回。为兼容旧报文，read_protection_window_ms 仍须为正且能放入
+   uint32_t，按原值映射到 lease_ttl_ms。新 Client 对 MoonIndex 的不可变 DFS 位置
+   不设置读取租约，普通 Master 和 L3 租约不变。read_lease_deadline_s 不用作 TTL。
    原生可选 CRC-32C 无损扩为 Store 的 64 位字段，保留缺省和零值的区别。
 4. Get 未命中为 -704，Exist 未命中为成功的 false。Exist 的存在性字节只允许
    0 或 1。Exist 和复核回包可附带 struct_pack 版本 1 的可选 key_status。
@@ -81,15 +82,21 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 
 上层按原代际过滤、去重，RpcChannel 将代际写入每条原生报告，
 显式检查桶号范围 1～INT32_MAX 后再转为 uint32_t。
+桶文件缺失时异步上报，与查询时间无关。reason 使用 `dfs_read_missing`。
 跨代返回 VERIFY_UNAVAILABLE，不查盘。保留独立低优先级队列和四个复核枚举。
 
-[网络互测](../../../client/tests/rpc_interop_test.cpp) 连接真实 RpcChannel
-和 RpcServer，测试注入索引和桶处理器。生产启动仍需注入实际 Lane、索引、
-租约及复核回调。有效请求没有处理器时返回 -1010，不能解释成未命中。
+[业务处理器](../../../src/data_handlers.cpp) 将 Start 按工作队列选定的 Lane
+和原始截止时间交给分配器。两个 V2 终态使用同一份本机索引。Get 和 Exist
+分别按完整 key 去重查表，在原位置展开结果。只有 Get 命中更新热度。
+查询失败保留批错误，不能解释成未命中。
+
+[网络互测](../../../client/tests/rpc_interop_test.cpp) 验证 RpcChannel
+与 RpcServer 的报文兼容性。[处理器测试](../../../tests/moonindex_data_handlers_test.cpp)
+覆盖真实通道和本机索引。缺桶复核与 GC 仍需独立注入处理器。
 
 ```sh
 ctest --test-dir "$build" --output-on-failure --no-tests=error \
-  -R '^moonindex_(types|rpc_server|rpc_interop|rpc_channel)_test$'
+  -R '^moonindex_(types|data_handlers|rpc_(server|interop|channel))_test$'
 ```
 
-独立构建关闭 WITH_STORE 时只包含前两项。
+Linux 独立构建关闭 WITH_STORE 时只包含前三项。

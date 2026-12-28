@@ -153,6 +153,8 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     static tl::expected<void, ErrorCode> VerifyRead(
         const DfsReadRequest& request, std::optional<uint64_t> expected);
 
+    // Per client. Other clients can still use the same router.
+    void StopMissingReports() { reports_ = ReportState::Stopped; }
     void ReportMissing(const std::vector<DfsReadRequest>& requests,
                        const Results<void>& results, ThreadPool& pool);
     uint64_t alignment() const { return context_.layout.alignment; }
@@ -179,7 +181,9 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     moonindex::ChannelContext context_;
     uint32_t timeout_ms_;
     const std::string routing_namespace_;
-    std::atomic<bool> reporting_{false};
+    enum class ReportState { Idle, Pending, Stopped };
+    std::atomic<ReportState> reports_{ReportState::Idle};
+    void FinishReports();
 };
 
 }  // namespace mooncake
