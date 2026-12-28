@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from scale import analyze
 from server_report import READS, START
+from test_server_report import shared_queue
 
 
 class ScaleTest(unittest.TestCase):
@@ -55,18 +56,8 @@ class ScaleTest(unittest.TestCase):
                 for i, e in enumerate(endpoints)
             ],
         )
-        for i, node in enumerate(self.nodes):
-            self.write(
-                f"server-{i}",
-                [
-                    dict(
-                        epoch=node["epoch"],
-                        wall_ns=t,
-                        queues={"write_lane_queue_depths": [0, 0]},
-                    )
-                    for t in (15, 55)
-                ],
-            )
+        for i in range(len(self.nodes)):
+            self.snapshots(i, {"write_lane_queue_depths": [0, 0]})
         for i in range(2):
             row = dict(time_ns=25, end_ns=26, pid=101)
             self.write(f"resources-{i}", [row])
@@ -75,6 +66,18 @@ class ScaleTest(unittest.TestCase):
     def write(self, name, rows):
         path = self.root / (name + ".jsonl")
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def snapshots(self, i, first, last=None):
+        epoch = self.nodes[i]["epoch"]
+        if last is None:
+            last = first
+        self.write(
+            f"server-{i}",
+            [
+                dict(epoch=epoch, wall_ns=15, queues=first),
+                dict(epoch=epoch, wall_ns=55, queues=last),
+            ],
+        )
 
     def batch(self, i):
         return dict(kind="batch", phase="measure", start_ns=20, id=i)
@@ -94,6 +97,86 @@ class ScaleTest(unittest.TestCase):
     def check(self):
         (self.root / "scale.json").write_text(json.dumps(self.proof))
         return analyze(self.root, self.run, 20, 50)
+
+    def mock_physical_inventory(self, width):
+        # Exercise the decision on temporary files only.
+        self.proof.update(mode="physical", source="host inventory")
+        self.run["binaries"]["client"]["path"] = "moonindex_benchmark_client"
+        self.run["server_config"]["write_lanes"] = width
+        calls = [self.batch(0), self.rpc(0), self.rpc(0, node=2)]
+        self.write("client-0", calls)
+
+    def test_c_group_lane_profile_is_independent_of_queue_model(self):
+        for width, profile in ((8, "default_8"), (2, "control_2")):
+            self.mock_physical_inventory(width)
+            for model, queues in (
+                ("shared", shared_queue(width)),
+                ("per_lane", {"write_lane_queue_depths": [0] * width}),
+            ):
+                with self.subTest(width=width, model=model):
+                    for i in range(3):
+                        self.snapshots(i, queues)
+                    result = self.check()
+                    group = result["c_group"]
+                    self.assertEqual(group["status"], "covered")
+                    self.assertEqual(group["gaps"], [])
+                    self.assertEqual(group["lane_profile"], profile)
+                    observed = result["observed"]
+                    self.assertEqual(observed["queue_model"], model)
+                    self.assertEqual(observed["write_lanes"], [width] * 3)
+
+    def test_c_group_requires_consistent_snapshots(self):
+        self.mock_physical_inventory(8)
+        shared = shared_queue()
+        for i in range(3):
+            self.snapshots(i, shared)
+        other = {"write_lane_queue_depths": [0] * 8}
+        for first, last in (
+            (shared_queue(2), shared_queue(2)),
+            (shared, shared_queue(2)),
+            (other, other),
+            (other, shared),
+            (shared, {}),
+            (shared, dict(shared, write_lane_in_flight=[])),
+        ):
+            with self.subTest(first=first, last=last):
+                self.snapshots(1, first, last)
+                group = self.check()["c_group"]
+                self.assertEqual(group["status"], "unverified")
+        (self.root / "server-1.jsonl").unlink()
+        self.assertIn("server Lane snapshots", self.check()["c_group"]["gaps"])
+
+    def test_c_group_rejects_other_sizes_and_single_node(self):
+        for width in (1, 4):
+            self.mock_physical_inventory(width)
+            for i in range(3):
+                self.snapshots(i, shared_queue(width))
+            group = self.check()["c_group"]
+            self.assertEqual(group["status"], "unverified")
+            self.assertIsNone(group["lane_profile"])
+        self.mock_physical_inventory(8)
+        self.run["servers"] = self.nodes[:1]
+        self.proof["servers"] = self.proof["servers"][:1]
+        self.snapshots(0, shared_queue())
+        for i in range(2):
+            self.write(f"client-{i}", [self.batch(i), self.rpc(i, node=0)])
+        self.assertEqual(self.check()["c_group"]["status"], "unverified")
+
+    def test_default_c_group_still_needs_physical_evidence(self):
+        self.mock_physical_inventory(8)
+        for i in range(3):
+            self.snapshots(i, shared_queue())
+        self.run["synthetic"] = True
+        gaps = self.check()["c_group"]["gaps"]
+        self.assertEqual(gaps, ["physical inventory"])
+        del self.run["synthetic"]
+        self.proof["etcd"][2]["member_id"] = "0"
+        gaps = self.check()["c_group"]["gaps"]
+        self.assertIn("3 distinct etcd members and hosts", gaps)
+        self.proof["etcd"][2]["member_id"] = "2"
+        self.write("resources-1", [])
+        gaps = self.check()["c_group"]["gaps"]
+        self.assertIn("2 active client processes", gaps)
 
     def test_idle_workers_and_missing_inventory(self):
         warmup = dict(self.rpc(1), phase="warmup")

@@ -90,8 +90,9 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 同代非空报告进入独立队列，当前缺少生产复核回调，批状态为
 `UNAVAILABLE_IN_CURRENT_STATUS`（-1010）。四个复核枚举保留给后续处理器。
 
-[业务处理器](../../../src/data_handlers.cpp) 将 Start 按工作队列选定的 Lane
-和原始截止时间交给分配器。两个 V2 终态使用同一份本机索引。Get 和 Exist
+工作线程从共享队列取出整个 Start 子批，按线程编号设置 `lane_index`。
+[业务处理器](../../../src/data_handlers.cpp) 将子批和原始截止时间交给对应的 Lane。
+Lane 编号只在 Server 内部使用。两个 V2 终态使用同一份本机索引。Get 和 Exist
 分别按完整 key 去重查表，在原位置展开结果。只有 Get 命中更新热度。
 查询失败保留批错误，不能解释成未命中。
 

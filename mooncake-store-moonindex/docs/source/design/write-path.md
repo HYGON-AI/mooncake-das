@@ -110,11 +110,13 @@ stateDiagram-v2
 
 ### 4.2 阶段二：Server Write Pool、Lane 调度与本机内存占位
 
-1. **入口检查**。要求 READY、租约有效、挂载健康。队列满返回
-   `UNAVAILABLE_IN_CURRENT_STATUS`，排队超出请求预算返回 `DFS_NETWORK_TIMEOUT`。
-   内存硬上限检查保留回调，生产入口尚未接入水位监控。
-2. **Lane 调度**。优先选择排队最短的 Lane，同一子批由一条 Lane 顺序分配。
-   不同 Lane 并行执行，通过对象索引的条带锁协调同 key 互斥。
+1. **入口检查与排队**。[分发器](../../../src/rpc_dispatcher.cpp) 检查 READY、租约、
+   内存硬上限和非空请求。每个目标子批只入一次共享 Start 队列。
+   队满时整批返回 `UNAVAILABLE_IN_CURRENT_STATUS`，不分配位置。
+2. **Lane 调度**。空闲工作线程从队首领取一个完整子批。出队时复核租约和截止时间，
+   超出请求预算返回 `DFS_NETWORK_TIMEOUT`。[处理器](../../../src/data_handlers.cpp)
+   检查挂载健康后，将子批交给该线程固定绑定的 Lane，按原序分配。
+   不同 Lane 可并行，通过对象索引的条带锁协调同 key 互斥。
 3. **排重、空间布局与切桶**：
    - 先做批内去重（后续重复标 `-703`）；
    - 对首次出现的项，校验 `0 < object_size <= 4 GiB − 1`、`key_len <= 65,535` 与 `aligned_size = align_up(object_size, alignment) <= bucket_capacity`（64 位算术防溢出）；遇非法参数立即前缀截断后续项；
@@ -204,15 +206,14 @@ stateDiagram-v2
 flowchart LR
     RPC["RpcDispatcher"] --> NEW{"新写准入通过"}
     NEW -->|"否"| REJ["快速失败"]
-    NEW -->|"是"| SCHED["选择排队最短的 Lane"]
-    SCHED --> L0["Lane 0 有界队列 · 独占活跃桶"]
-    SCHED --> L1["Lane 1 有界队列 · 独占活跃桶"]
+    NEW -->|"是"| FULL{"Start 队列已满"}
+    FULL -->|"是"| REJ
+    FULL -->|"否"| START["共享队列 · 默认最多等待 2,048 个子批"]
+    START -->|"空闲线程领取整个子批"| LANES["默认 8 条 Lane · 各独占 1 个活跃桶"]
     RPC --> QEND["独立终态队列 · 同代 EndV2 / RevokeV2"]
 
-    POOL["共享 BucketPool (目标 2×Lane = 4 · 排他建桶并发 2)"] -.切桶弹出.-> L0
-    POOL -.切桶弹出.-> L1
-    L0 --> IDX["本机 ObjectIndex + BucketArena + local_buckets"]
-    L1 --> IDX
+    POOL["共享预建池 · 默认 16 个桶"] -.切桶弹出.-> LANES
+    LANES --> IDX["本机 ObjectIndex + BucketArena + local_buckets"]
     QEND --> IDX
 ```
 
@@ -227,7 +228,14 @@ flowchart LR
 若发放位置前失租，整批不返回位置。即使活动桶仍有空间，也须复查本代是否有效。
 相关用例见[写入通道与真实桶池组合测试](../../../tests/moonindex_pooled_lane_test.cpp)。
 
-1. **目录与排他预建**：启动先在 etcd 占住 `epochs/{local_epoch}` 并创建 `{root}/epoch_{local_epoch}/` 目录后启动 `BucketPool`。后台线程（默认并发 2）原子递增本机 `bucket_id`（上限 `INT32_MAX`），以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 创建 `bucket_{bucket_id:06d}.data`，保持目标储备 `ready_bucket_target = 2 × write_lanes_per_server`（默认 4）。每条 Lane 激活首桶并备足共享预建池后才写入 `servers/{ip:port} = READY`。
+1. **目录与排他预建**。启动先在 etcd 占住 `epochs/{local_epoch}`，创建
+   `{root}/epoch_{local_epoch}/` 目录后启动 `BucketPool`。后台建桶线程默认有 2 个，
+   原子递增本机 `bucket_id`（上限 `INT32_MAX`），以
+   `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` 打开 `bucket_{bucket_id:06d}.data`，
+   再调用 `ftruncate(bucket_capacity)`。共享预建池目标为 Lane 数的两倍。
+   每条 Lane 激活首桶并补满预建池后才写入 `servers/{ip:port} = READY`。
+   默认每台有 8 个活跃桶、16 个预建桶。按每桶 4 GiB 计算，三台启动时共需预留
+   288 GiB 的逻辑容量，写入切桶需要另留空间。
 2. **致命错误与指数退避**：
    - `O_EXCL` 返回 `EEXIST` 视为路径冲突，触发 `FatalError::NameCollision`，保留原文件并退出进程；
    - 启动、创建目录、排他打开、定长、入池和交付前检查挂载健康及本地租约安全截止点。
@@ -285,8 +293,11 @@ flowchart LR
 | 模块 | 参数名 | 推荐默认值 | 说明与约束 |
 | --- | --- | --- | --- |
 | 桶与通道 | `bucket_capacity` / `alignment` | 容量必填 / 4096 B | 基线取 4 GiB |
-| 桶与通道 | `write_lanes_per_server` | 2 | 每条 Lane 独占一个活跃桶 |
-| 预建池 | `ready_bucket_target` / `bucket_create_concurrency` | `2 × Lane`（4）/ `2` | 排他创建 `{root}/epoch_{uuid}/bucket_{id:06d}.data` |
+| 桶与通道 | `--write_lanes` | 8 | 对应 `write_lanes_per_server`，每条 Lane 独占一个活跃桶 |
+| Start 队列 | `--write_lane_queue_size` | 2048 | 整台 Server 等待的子批上限，执行中的子批另计 |
+| 终态队列 | `--write_end_queue_size` | 2048 | EndV2 与 RevokeV2 共用，独立于 Start |
+| 预建池 | `ReadyBucketTarget()` | 16 | 根据 Lane 数计算 |
+| 预建池 | `bucket_create_concurrency` | 2 | 排他建桶线程数 |
 | 预建池 | `bucket_rollover_wait_ms` | `200 ms` | 切桶等待上限（受 RPC 剩余预算截断） |
 | 内存防线（待接入） | 本地淘汰 / 硬拒绝 | 85% / 95% | 目前只有配置和检查入口 |
 | Server 占位 | `pending_ttl_ms` | 30000 ms | 允许新写覆盖的最小年龄 |
@@ -307,13 +318,36 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
 按[设计基线](baseline.md)分别统计 Start、EndV2 和 RevokeV2 的 RPC 延迟。
 正常均值目标各不超过 100 ms，同时报告 P99、P99.9 与超时率。Client 异步写耗时单独统计。
 
-- **Server 写与桶池**：`moonindex_batch_put_start_latency_us`、`moonindex_batch_put_start_keys_total{outcome=ok|exists|dup|truncated|rejected}`、`moonindex_lane_queue_depth`、`moonindex_bucket_rollover_total`、`moonindex_bucket_pool_ready_count`、`moonindex_bucket_pool_exhausted_total`、`moonindex_local_mem_hard_reject_total`、`moonindex_batch_put_end_latency_us`、`moonindex_batch_put_end_items_total{action=end|revoke|skipped}`、`moonindex_batch_put_end_epoch_mismatch_total`、`moonindex_bucket_hole_bytes_total`。
+[RPC 快照](../../../src/rpc_metrics_writer.cpp) 中，`write_start_queue_depth` 是等待数，
+`write_start_in_flight` 是执行中的总数，`write_lane_in_flight` 按 Lane 记录忙闲（1 或 0）。
+各字段独立采样，忙闲之和与总数可能短暂不同。判断队满应查看 Start 方法的
+`rejected_queue_full_total` 增量，瞬时深度只能说明采样当时的排队情况。
+
+[M13 报告](../../../client/benchmarks/M13.md) 保留旧版 `write_lane_queue_depths`，
+先按采样时刻合计各 Lane 等待数，再计算峰值。缺少忙闲数据时，利用率保持未知。
+旧版每条 Lane 独立限额，新版仅有共享限额，即使通道数和配置值相同也要分开对照。
+
+- **Server 写与桶池**
+  `moonindex_batch_put_start_latency_us`、
+  `moonindex_batch_put_start_keys_total`
+  （`outcome=ok|exists|dup|truncated|rejected`）、
+  `moonindex_bucket_rollover_total`、
+  `moonindex_bucket_pool_ready_count`、
+  `moonindex_bucket_pool_exhausted_total`、
+  `moonindex_local_mem_hard_reject_total`、
+  `moonindex_batch_put_end_latency_us`、
+  `moonindex_batch_put_end_items_total{action=end|revoke|skipped}`、
+  `moonindex_batch_put_end_epoch_mismatch_total`、
+  `moonindex_bucket_hole_bytes_total`。
 - **Client 数据面**：`moonindex_client_staging_wait_us`、`moonindex_client_dfs_write_latency_us`、`moonindex_client_merged_write_runs_per_batch`、`moonindex_client_write_deadline_expired_total`。
 
 ### 7.3 故障注入与验证矩阵
 
 1. **多目标拆批与独立透传（I5）**：构造跨 Server A、B 的多窗口批次，注入 B 超时或预建池耗尽，验证 B 对应下标返回失败，而 A 已分配段照常写盘发布且可读。
-2. **双 Lane 同 Key 并发与最短排队（I4）**：高并发写入相同 key 及不同窗口，验证同 key 仅一份有效占位（冲突项 `-705`），且多子批均匀分布到各 Lane。
+2. **多 Lane 并发与队满（I4）**。不同子批并发写同一新 key 时最多一个有效占位，
+   冲突项返回 `-705`。按[共享队列测试](../../../tests/moonindex_rpc_server_test.cpp)
+   配置 2 条 Lane、队列容量 1。两个线程都忙时只允许一个子批等待，再来一个立即拒绝。
+   仅释放一个线程，确认它能领取排队子批并继续处理后续请求。
 3. **30 秒覆盖边界与迟到 `End`（I4、I8）**：占位 29 秒新写返 `-705`，满 30 秒新写换新偏移后注入旧 `End` 和旧 `Revoke`，验证均被安全跳过不改变新占位。
 4. **切桶、封存提交与预建池耗尽（I2、I5）**：切桶时让已发放在途 `End` 落到 `SEALED` 桶验证发布成功；注入 `ENOSPC` 耗尽预建池验证前桶前缀可读、后续截断返 `NO_AVAILABLE_HANDLE`。
 5. **同址重启与代际拒收（I8）**：`BatchPutStart` 后重启同址 Server，验证旧代提交和撤销均被新进程以 `INVALID_WRITE` 逐项拒绝，绝不污染新代际索引。

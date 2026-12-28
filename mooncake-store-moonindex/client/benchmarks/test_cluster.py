@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import benchmark_report
 import run_benchmark as runner
-from test_server_report import sample
+from test_server_report import sample, shared_queue
 from workload import Config, save, write_json_atomic, write_jsonl
 
 EPOCH = "00000000-0000-4000-8000-000000000001"
@@ -119,6 +119,48 @@ class ClusterTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Lane"):
             runner.cluster.capture(self.output, run)
 
+    def test_capture_preserves_legacy_and_shared_samples(self):
+        legacy = {"write_lane_queue_depths": [1, 0]}
+        for width, queues in ((2, legacy), (8, shared_queue())):
+            self.spec["write_lanes"] = width
+            run = self.run_plan()
+            run["started_ns"] = 1
+            dest = self.output / str(width)
+            dest.mkdir(parents=True)
+            row = dict(sample(10, 0), epoch=EPOCH, wall_ns=10, queues=queues)
+            write_jsonl(self.file, [row])
+            with patch("cluster_config.time.time_ns", return_value=10):
+                runner.cluster.capture(dest, run)
+            self.assertEqual(run["server_snapshots"], [1])
+            self.assertEqual(
+                (dest / "server-0.jsonl").read_bytes(), self.file.read_bytes()
+            )
+
+    def test_capture_rejects_missing_write_metrics(self):
+        run = self.run_plan()
+        run["started_ns"] = 1
+        self.output.mkdir()
+        row = dict(sample(10, 0), epoch=EPOCH, wall_ns=10, queues={})
+        write_jsonl(self.file, [row])
+        with self.assertRaisesRegex(ValueError, "missing write queue"):
+            runner.cluster.capture(self.output, run)
+
+    def test_capture_rejects_mixed_models_across_servers(self):
+        self.spec["write_lanes"] = 2
+        run = self.run_plan()
+        run["started_ns"] = 1
+        self.output.mkdir()
+        other = self.file.with_name("second.jsonl")
+        second = dict(run["servers"][0], metrics=str(other), epoch="other")
+        run["servers"].append(second)
+        write_jsonl(self.file, [dict(sample(10, 0), epoch=EPOCH, wall_ns=10)])
+        row = dict(sample(10, 0), epoch="other", wall_ns=10)
+        row["queues"] = shared_queue(2)
+        write_jsonl(other, [row])
+        with patch("cluster_config.time.time_ns", return_value=10):
+            with self.assertRaisesRegex(ValueError, "mixed write queue"):
+                runner.cluster.capture(self.output, run)
+
     def test_abort_reaps_client(self):
         run = self.run_plan()
         run.update(
@@ -146,7 +188,7 @@ class ClusterTest(unittest.TestCase):
             rows = []
             for n, stamp in enumerate((first, final)):
                 row = sample(stamp - 10**17, n)
-                row.update(wall_ns=stamp, epoch=EPOCH)
+                row.update(wall_ns=stamp, epoch=EPOCH, queues=shared_queue())
                 rows.append(row)
             write_jsonl(self.file, rows)
             original(output, run)
@@ -174,6 +216,17 @@ class ClusterTest(unittest.TestCase):
         self.assertEqual(phases["measure"]["keys"]["accuracy"], 1)
         self.assertEqual(run["server_snapshots"], [2])
         self.assertTrue(phases["measure"]["resources"]["enabled"])
+        self.assertEqual(result["environment"]["queue_model"], "shared")
+        coverage = result["coverage"]
+        self.assertEqual(coverage["mode"], "synthetic")
+        self.assertEqual(coverage["observed"]["write_lanes"], [8])
+        self.assertEqual(coverage["c_group"]["lane_profile"], "default_8")
+        self.assertEqual(coverage["c_group"]["status"], "unverified")
+        # Both snapshots lie outside the measurement window.
+        address = self.spec["servers"][0]["address"]
+        queue = result["server"]["nodes"][address]["write_queue"]
+        self.assertEqual(queue["samples"], [])
+        self.assertIsNone(queue["lane_utilization"]["mean"])
 
 
 if __name__ == "__main__":

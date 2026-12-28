@@ -87,7 +87,17 @@ def _verify_run(run, manifest):
     args.end_queue_size = flags["write_end_queue_size"]
     args.metrics_interval_ms = flags["rpc_metrics_interval_ms"]
     deployment = run.get("deployment")
-    expected = runner.preflight(args, manifest, deployment)
+    # Older clusters defaulted to two Lanes. Replay that default on a
+    # private copy so preflight also recomputes the original DFS budget.
+    legacy_default = (
+        isinstance(deployment, dict)
+        and "write_lanes" not in deployment
+        and flags["write_lanes"] == 2
+    )
+    spec = dict(deployment, write_lanes=2) if legacy_default else deployment
+    expected = runner.preflight(args, manifest, spec)
+    if legacy_default:
+        del expected["deployment"]["write_lanes"]
     expected["status"] = "completed"
     codes = run["client_exit_codes"]
     _check(
@@ -399,6 +409,22 @@ def _phase(data, run, name, epochs):
     return result
 
 
+def _queue_model(server, lanes):
+    """The same Lane count can be used with either queue model."""
+    nodes = server["nodes"].values() if "nodes" in server else (server,)
+    models = set()
+    complete = True
+    for node in nodes:
+        queue = node.get("write_queue")
+        if not queue or not queue["layout_complete"]:
+            complete = False
+        if queue and queue["queue_model"]:
+            _check(queue["lane_count"] == lanes, "wrong write Lane count")
+            models.add(queue["queue_model"])
+    _check(len(models) <= 1, "mixed write queue models")
+    return models.pop() if complete and models else None
+
+
 def report(directory):
     directory = Path(directory)
     manifest, requests = load(directory)
@@ -432,6 +458,7 @@ def report(directory):
         span = end - phases["prepare"]["start_ns"]
         _check(span < run["run_timeout_s"] * 10**9, "run exceeded timeout")
         server = server_summary(directory, run, start, end)
+        model = _queue_model(server, run["server_config"]["write_lanes"])
         measure["write_trace"] = measurements.write_trace(
             directory, run, data["measure"]["phase"]
         )
@@ -456,6 +483,8 @@ def report(directory):
     versions = {k: run[k] for k in ("client_version", "server_version")}
     for role in ("client", "server", "etcd"):
         versions[f"{role}_sha256"] = run["binaries"][role]["sha256"]
+    environment = {k: run.get(k) for k in ENV_FIELDS}
+    environment["queue_model"] = model
     return {
         "scenario": manifest["config"]["scenario"],
         "run_kind": run["run_kind"] if incident is None else "fault",
@@ -463,11 +492,26 @@ def report(directory):
         "capacity": memory,
         "fault": incident,
         "manifest": manifest,
-        "environment": {k: run.get(k) for k in ENV_FIELDS},
+        "environment": environment,
         "versions": versions,
         "phases": phases,
         "server": server,
     }
+
+
+def _show_queue(result):
+    env = result["environment"]
+    flags = env["server_config"]
+    print(
+        "queue_model",
+        env["queue_model"],
+        "write_lanes",
+        flags["write_lanes"],
+        "write_lane_queue_size",
+        flags["write_lane_queue_size"],
+        "lane_profile",
+        result["coverage"]["c_group"]["lane_profile"],
+    )
 
 
 def overview(result):
@@ -479,6 +523,7 @@ def overview(result):
     print("batches/s", phase["batches"]["batches_per_s"])
     print("routing and I/O", phase["routing_and_io"])
     coverage = result["coverage"]
+    _show_queue(result)
     for metric in ("c_group", "target_scale", "capacity"):
         print(metric, coverage[metric]["status"], *coverage[metric]["gaps"])
     print("gc", result["capacity"]["gc"]["status"])
@@ -585,6 +630,7 @@ def main(argv=None):
             print(method, stats["status"], stats["limit_ms"], "ms")
         for run in result["runs"]:
             print(run["scenario"], run["methods"], *run["reasons"])
+            _show_queue(run)
         for diff in result.get("comparisons", []):
             show_comparison(diff)
     else:
