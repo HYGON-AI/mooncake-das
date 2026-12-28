@@ -38,8 +38,8 @@ const char* RpcMethodName(RpcMethod method) {
             return "BatchInvalidateDfsBuckets";
         case RpcMethod::kReportBucketSummary:
             return "ReportBucketSummary";
-        case RpcMethod::kEvictBuckets:
-            return "EvictBuckets";
+        case RpcMethod::kApplyEvictionPolicy:
+            return "ApplyEvictionPolicy";
         case RpcMethod::kCount:
             break;
     }

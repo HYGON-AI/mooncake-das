@@ -16,13 +16,18 @@ target_link_libraries(
   PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
   PRIVATE moonindex_bucket_pool glog::glog)
 
+add_library(moonindex_gc_policy STATIC gc_policy.cpp gc_reports.cpp
+                                       gc_selection.cpp)
+target_link_libraries(moonindex_gc_policy PUBLIC moonindex_types
+                                                 Threads::Threads)
+
 add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp
                                  rpc_server.cpp)
 target_link_libraries(
   moonindex_rpc
   PUBLIC moonindex_types asio_shared yalantinglibs::yalantinglibs
          Threads::Threads
-  PRIVATE glog::glog)
+  PRIVATE moonindex_gc_policy glog::glog)
 
 add_library(moonindex_lifecycle STATIC server_lifecycle.cpp)
 target_link_libraries(

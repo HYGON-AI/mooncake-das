@@ -55,6 +55,12 @@ DEFINE_uint32(invalidate_queue_size, 1024,
               "Missing-bucket verification queue capacity");
 DEFINE_uint32(max_read_batch_keys, 0,
               "Deprecated and ignored. Read batches have no key count cap.");
+DEFINE_uint32(group_size, mooncake::moonindex::kDefaultHeatGroupSize,
+              "Ordinary candidates represented by one GC sample");
+DEFINE_uint32(max_snapshot_age_ms, 15000, "Maximum GC snapshot age (ms)");
+DEFINE_uint64(high_watermark_buckets, 0, "Optional GC quota in buckets");
+DEFINE_uint32(summary_report_interval_ms, 5000, "GC report interval (ms)");
+DEFINE_uint32(eviction_check_interval_ms, 30000, "GC decision interval (ms)");
 
 namespace {
 
@@ -71,6 +77,14 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;
     config.invalidate_queue_size = FLAGS_invalidate_queue_size;
+    config.group_size = FLAGS_group_size;
+    config.max_snapshot_age_ms = FLAGS_max_snapshot_age_ms;
+    config.summary_report_interval_ms = FLAGS_summary_report_interval_ms;
+    config.eviction_check_interval_ms = FLAGS_eviction_check_interval_ms;
+    if (!gflags::GetCommandLineFlagInfoOrDie("high_watermark_buckets")
+             .is_default) {
+        config.high_watermark_buckets = FLAGS_high_watermark_buckets;
+    }
     if (FLAGS_max_read_batch_keys != 0) {
         LOG(WARNING) << "--max_read_batch_keys is deprecated and ignored";
     }

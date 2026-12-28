@@ -16,7 +16,7 @@ enum class RpcMethod : uint8_t {
     kBatchExistKey = 4,
     kBatchInvalidateDfsBuckets = 5,
     kReportBucketSummary = 6,
-    kEvictBuckets = 7,
+    kApplyEvictionPolicy = 7,
     kCount = 8,
 };
 

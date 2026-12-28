@@ -37,7 +37,8 @@ bool ServerConfig::Validate() const {
         return false;
     }
     // Widen before adding so large durations cannot wrap into a valid window.
-    if (submission_protection_ms <
+    if (submission_protection_ms < kMinSubmissionProtectionMs ||
+        submission_protection_ms <
             uint64_t{pending_ttl_ms} + lease_safety_margin_ms ||
         gc_retire_grace_period_ms <
             uint64_t{read_protection_window_ms} + lease_safety_margin_ms ||
@@ -50,7 +51,8 @@ bool ServerConfig::Validate() const {
         local_mem_hard_reject_watermark_pct > 100) {
         return false;
     }
-    if (summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
+    if (group_size == 0 || max_snapshot_age_ms == 0 ||
+        summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
         worker_reclaim_concurrency == 0 || cleaning_retry_min_ms == 0 ||
         cleaning_retry_max_ms < cleaning_retry_min_ms ||
         online_reconcile_interval_ms == 0 ||

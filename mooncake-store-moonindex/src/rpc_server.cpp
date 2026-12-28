@@ -74,8 +74,8 @@ ErrorCode RpcServer::Start(bool mark_ready) {
         server_->register_handler<&RpcServer::HandleReportBucketSummary>(
             this,
             coro_rpc::func_id<&MoonIndexRpcContract::ReportBucketSummary>());
-        server_->register_handler<&RpcServer::HandleEvictBuckets>(
-            this, coro_rpc::func_id<&MoonIndexRpcContract::EvictBuckets>());
+        server_->register_handler<&RpcServer::HandleApplyEvictionPolicy>(
+            this, coro_rpc::func_id<&Contract::ApplyEvictionPolicy>());
 
         if (mark_ready) {
             dispatcher_.SetServingState(ServingState::READY);
@@ -207,10 +207,11 @@ void RpcServer::HandleReportBucketSummary(
                                             MakeReply(std::move(ctx)));
 }
 
-void RpcServer::HandleEvictBuckets(coro_rpc::context<EvictBucketsResponse> ctx,
-                                   EvictBucketsRequest request) {
-    dispatcher_.DispatchEvictBuckets(std::move(request),
-                                     MakeReply(std::move(ctx)));
+void RpcServer::HandleApplyEvictionPolicy(
+    coro_rpc::context<ApplyEvictionPolicyResponse> ctx,
+    ApplyEvictionPolicyRequest request) {
+    dispatcher_.DispatchApplyEvictionPolicy(std::move(request),
+                                            MakeReply(std::move(ctx)));
 }
 
 }  // namespace mooncake::moonindex

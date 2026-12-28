@@ -1,11 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+
+#include "moonindex/gc_types.h"
 
 namespace mooncake::moonindex {
 
 constexpr uint32_t kDefaultObjectIndexShards = 16384;
 constexpr uint32_t kMaxObjectIndexShards = 131072;
+constexpr uint32_t kMinSubmissionProtectionMs = 33000;
 
 struct ServerConfig {
     // Cluster-wide bucket layout and write lanes.
@@ -39,7 +43,7 @@ struct ServerConfig {
     // Protection windows and pending TTL.
     uint32_t pending_ttl_ms = 30000;
     uint32_t read_protection_window_ms = 25000;
-    uint32_t submission_protection_ms = 33000;
+    uint32_t submission_protection_ms = kMinSubmissionProtectionMs;
     uint32_t gc_retire_grace_period_ms = 30000;
     uint32_t offline_epoch_grace_period_ms = 30000;
 
@@ -52,6 +56,10 @@ struct ServerConfig {
     // GC reporting, local reclaim, and two-tier reconciliation.
     uint32_t summary_report_interval_ms = 5000;
     uint32_t eviction_check_interval_ms = 30000;
+    uint32_t group_size = kDefaultHeatGroupSize;
+    uint32_t max_snapshot_age_ms = 15000;
+    // Missing quota disables scheduling. An explicit zero is a valid target.
+    std::optional<uint64_t> high_watermark_buckets = std::nullopt;
     uint32_t worker_reclaim_concurrency = 4;
     uint32_t cleaning_retry_min_ms = 5000;
     uint32_t cleaning_retry_max_ms = 300000;
