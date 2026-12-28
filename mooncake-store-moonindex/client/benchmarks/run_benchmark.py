@@ -13,6 +13,7 @@ import sys
 import time
 
 import cluster_config as cluster
+from cluster_process import CLIENT_KNOBS
 from workload import ALIGNMENT, load, write_json_atomic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
@@ -360,15 +361,7 @@ def run(argv):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     machine = os.uname()
     # Keep the environment snapshot limited to the benchmark knobs.
-    knobs = (
-        "MOONCAKE_DFS_ALLOWED_FS_TYPES",
-        "MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS",
-        "MOONCAKE_MOONINDEX_FD_READ_CAPACITY",
-        "MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY",
-        "MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS",
-        "MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS",
-    )
-    env = {k: os.environ[k] for k in knobs if k in os.environ}
+    env = {k: os.environ[k] for k in CLIENT_KNOBS if k in os.environ}
     parent = record.get("root") or os.getenv("MOONINDEX_TEST_DFS_PARENT")
     record.update(
         status="starting",

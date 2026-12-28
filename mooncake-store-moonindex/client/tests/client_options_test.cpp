@@ -27,6 +27,10 @@ constexpr auto kRoot = "MOONCAKE_MOONINDEX_ROOT_DIR";
 constexpr auto kCapacity = "MOONCAKE_MOONINDEX_BUCKET_CAPACITY";
 constexpr auto kAlignment = "MOONCAKE_MOONINDEX_ALIGNMENT";
 constexpr auto kNamespace = "MOONCAKE_MOONINDEX_NAMESPACE";
+constexpr auto kDirect = "MOONCAKE_DFS_DIRECT_READ_ENABLED";
+constexpr auto kRpc = "MC_RPC_TIMEOUT_MS";
+constexpr auto kPoll = "MOONCAKE_MOONINDEX_ETCD_POLL_INTERVAL_MS";
+constexpr auto kRetry = "MOONCAKE_MOONINDEX_RETRY_INTERVAL_MS";
 constexpr auto kTimeout = "MOONCAKE_MOONINDEX_TIMEOUT_MS";
 
 class ClientOptionsTest : public ::testing::Test {
@@ -42,6 +46,11 @@ class ClientOptionsTest : public ::testing::Test {
                  kAlignment,
                  kNamespace,
                  kTimeout,
+                 kDirect,
+                 kRpc,
+                 kPoll,
+                 kRetry,
+                 "MC_RPC_CONNECT_TIMEOUT_MS",
                  "MC_STORE_MEMCPY",
                  "MC_DISABLE_HIP",
                  "MOONCAKE_DFS_ROOT_DIR",
@@ -122,6 +131,8 @@ TEST_F(ClientOptionsTest, LegacyKeepsDefaultsAndHonorsExplicitEmptyMaster) {
 }
 
 TEST_F(ClientOptionsTest, TuningAndGenericDfsDoNotEnableMoonIndex) {
+    Set(kPoll, "0");
+    Set(kRetry, "bad");
     Set("MOONCAKE_MOONINDEX_FD_READ_CAPACITY", "20");
     Set("MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY", "4");
     Set("MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS", "500");
@@ -157,7 +168,7 @@ TEST_F(ClientOptionsTest, AnyRequiredDeploymentVariableTriggersValidation) {
 
 #if defined(MOONCAKE_WITH_MOONINDEX) && defined(STORE_USE_ETCD)
 
-TEST_F(ClientOptionsTest, L4DefaultsIgnoreGenericDfsAndDeferConnections) {
+TEST_F(ClientOptionsTest, DefaultsKeepIndependentLayoutAndDeferConnections) {
     SetCluster();
     Set("MOONCAKE_DFS_ROOT_DIR", "/wrong");
     Set("MOONCAKE_DFS_BUCKET_CAPACITY", "268435456");
@@ -186,9 +197,101 @@ TEST_F(ClientOptionsTest, L4DefaultsIgnoreGenericDfsAndDeferConnections) {
     EXPECT_EQ(setup.storage.batch_get_timeout_ms, 10000);
     EXPECT_EQ(setup.routing_namespace, "default");
     EXPECT_EQ(setup.timeout_ms, 3000);
+    EXPECT_EQ(setup.files.read_capacity, 65536);
+    EXPECT_EQ(setup.files.write_capacity, 1024);
+    EXPECT_EQ(setup.files.idle_timeout.count(), 60000);
+    EXPECT_EQ(setup.files.sweep_interval.count(), 5000);
+    EXPECT_EQ(setup.etcd_poll_interval.count(), 30000);
+    EXPECT_EQ(setup.retry_interval.count(), 1000);
 }
 
-TEST_F(ClientOptionsTest, HybridUsesAllSevenDeploymentVariables) {
+MoonIndexSetup Settings(const Config& fields = {},
+                        std::optional<bool> direct = std::nullopt) {
+    auto result = ResolveClientStartup(fields, {}, false, direct);
+    return *result.client_options.value().moonindex->setup;
+}
+
+TEST_F(ClientOptionsTest, DirectReadInheritsDfsUnlessOverridden) {
+    SetCluster();
+    Set(kDirect, "false");
+    EXPECT_FALSE(Settings().storage.direct_read_enabled);
+    EXPECT_TRUE(Settings({}, true).storage.direct_read_enabled);
+    Set(kDirect, "true");
+    EXPECT_FALSE(Settings({}, false).storage.direct_read_enabled);
+    Config fields{{"moonindex.direct_read_enabled", "1"}};
+    EXPECT_TRUE(Settings(fields, false).storage.direct_read_enabled);
+    Set(kMaster, "master:50051");
+    fields["moonindex.direct_read_enabled"] = "0";
+    EXPECT_FALSE(Settings(fields, true).storage.direct_read_enabled);
+}
+
+TEST_F(ClientOptionsTest, BudgetUsesRequestTimeoutAfterLegacyOverrides) {
+    SetCluster();
+    Set("MC_RPC_CONNECT_TIMEOUT_MS", "42");
+    EXPECT_EQ(Settings().timeout_ms, 3000);
+    for (auto raw : {"0", "-1", "invalid"}) {
+        Set(kRpc, raw);
+        EXPECT_EQ(Settings().timeout_ms, 3000);
+    }
+    Set(kRpc, "9000");
+    EXPECT_EQ(Settings().timeout_ms, 9000);
+    Set(kRpc, "4294967296");
+    ExpectInvalid({}, kRpc);
+    Set(kTimeout, "4321");
+    EXPECT_EQ(Settings().timeout_ms, 4321);
+    Set(kTimeout, "bad");
+    ExpectInvalid({}, kTimeout);
+    EXPECT_EQ(Settings({{"moonindex.timeout_ms", "12"}}).timeout_ms, 12);
+}
+
+TEST_F(ClientOptionsTest, PerClientTuningIsResolvedOnceAndFieldByField) {
+    SetCluster();
+    Set("MOONCAKE_MOONINDEX_FD_READ_CAPACITY", "21");
+    Set("MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY", "22");
+    Set("MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS", "23");
+    Set("MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS", "24");
+    Set(kPoll, "25");
+    Set(kRetry, "26");
+    auto first = ResolveClientStartup({});
+    Set(kPoll, "invalid");
+    ExpectInvalid({}, kPoll);
+    const auto second = Settings({{"moonindex.fd_read_capacity", "10"},
+                                  {"moonindex.fd_idle_timeout_ms", "12"},
+                                  {"moonindex.etcd_poll_interval_ms", "14"}});
+    const auto& env = *first.client_options->moonindex->setup;
+    EXPECT_EQ(env.files.read_capacity, 21);
+    EXPECT_EQ(env.files.write_capacity, 22);
+    EXPECT_EQ(env.files.idle_timeout.count(), 23);
+    EXPECT_EQ(env.files.sweep_interval.count(), 24);
+    EXPECT_EQ(env.etcd_poll_interval.count(), 25);
+    EXPECT_EQ(env.retry_interval.count(), 26);
+    EXPECT_EQ(second.files.read_capacity, 10);
+    EXPECT_EQ(second.files.write_capacity, 22);
+    EXPECT_EQ(second.files.idle_timeout.count(), 12);
+    EXPECT_EQ(second.files.sweep_interval.count(), 24);
+    EXPECT_EQ(second.etcd_poll_interval.count(), 14);
+    EXPECT_EQ(second.retry_interval.count(), 26);
+}
+
+TEST_F(ClientOptionsTest, TuningMustBePositiveAndFitUint32) {
+    SetCluster();
+    for (auto name : {"fd_read_capacity", "fd_write_capacity",
+                      "fd_idle_timeout_ms", "fd_sweep_interval_ms",
+                      "etcd_poll_interval_ms", "retry_interval_ms"}) {
+        const auto key = std::string("moonindex.") + name;
+        SCOPED_TRACE(key);
+        for (auto value : {"", "-1", "0", "1ms", "4294967296"}) {
+            ExpectInvalid({{key, value}}, key);
+        }
+    }
+    Set(kRetry, "-1");
+    ExpectInvalid({}, kRetry);
+    EXPECT_EQ(Settings({{"moonindex.retry_interval_ms", "4294967295"}})
+                  .retry_interval.count(),
+              UINT32_MAX);
+}
+
+TEST_F(ClientOptionsTest, HybridUsesDeploymentVariables) {
     SetCluster();
     Set(kMaster, "master:50051");
     Set(kMetadata, "metadata:8080");

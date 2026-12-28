@@ -24,6 +24,7 @@ struct RoutePeer {
     std::mutex mutex;
     std::map<std::string, Entry> entries;
     std::atomic<int> starts{}, ends{}, gets{}, exists{};
+    std::atomic<uint32_t> exist_budget_ms{};
     std::unique_ptr<RpcServer> server;
 
     Member Listen(const std::string& file) {
@@ -85,6 +86,7 @@ struct RoutePeer {
         handlers.batch_exist_key = [this](const RpcCallContext&,
                                           const BatchExistKeyRequest& req) {
             std::lock_guard lock(mutex);
+            exist_budget_ms = req.rpc_timeout_ms;
             ++exists;
             BatchExistKeyResponse out{ErrorCode::OK, {}};
             for (const auto& key : req.keys) {

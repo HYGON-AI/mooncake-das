@@ -89,10 +89,14 @@ class ClusterProcessTest(unittest.TestCase):
         self.spawn.assert_not_called()
 
     def test_remote_quoting_environment_logs_and_exit_code(self):
+        self.env["MOONCAKE_MOONINDEX_ETCD_POLL_INTERVAL_MS"] = "212"
+        self.env["MOONCAKE_MOONINDEX_RETRY_INTERVAL_MS"] = "313"
         program = """
 import json, os, sys
 from pathlib import Path
 assert "LOCAL_ONLY" not in os.environ
+assert os.environ["MOONCAKE_MOONINDEX_ETCD_POLL_INTERVAL_MS"] == "212"
+assert os.environ["MOONCAKE_MOONINDEX_RETRY_INTERVAL_MS"] == "313"
 args = [sys.argv[1:], os.environ["MOONCAKE_DFS_ALLOWED_FS_TYPES"]]
 (Path(sys.argv[1]) / "started").write_text(json.dumps(args))
 print("worker stdout")

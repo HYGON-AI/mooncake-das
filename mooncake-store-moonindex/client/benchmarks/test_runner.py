@@ -167,6 +167,11 @@ class RunnerTest(unittest.TestCase):
         return child
 
     def test_all_phases_including_empty_phases(self):
+        knobs = {
+            "MOONCAKE_MOONINDEX_ETCD_POLL_INTERVAL_MS": "212",
+            "MOONCAKE_MOONINDEX_RETRY_INTERVAL_MS": "313",
+        }
+        self.mocked(patch.dict(os.environ, knobs))
         metrics = self.output / "server.jsonl"
 
         def flush_metrics(*args):
@@ -197,6 +202,8 @@ class RunnerTest(unittest.TestCase):
         result = self.recorded()
         self.assertEqual(result["topology"]["servers"], 1)
         self.assertEqual(result["build_options"], "release")
+        for key, value in knobs.items():
+            self.assertEqual(result["client_env"][key], value)
         self.assertEqual(result["dfs_identity"], "test-volume")
         self.assertEqual(result["dfs_write_threads"], 1)
         self.assertEqual(result["server_config"]["read_pool_threads"], 2)

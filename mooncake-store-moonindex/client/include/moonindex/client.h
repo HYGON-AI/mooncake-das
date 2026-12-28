@@ -3,10 +3,12 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 
 #include "batch_route_hints.h"
+#include "moonindex/bucket_fd_config.h"
 #include "moonindex/router.h"
 #include "rpc_types.h"
 
@@ -32,6 +34,8 @@ struct MoonIndexOptions {
     uint32_t timeout_ms = 0;
     std::string routing_namespace = "default";
     std::shared_ptr<const MoonIndexSetup> setup{};
+    // A manually injected backend can still use the process settings.
+    std::optional<moonindex::BucketFdConfig> files{};
 };
 
 // L4-only adapter for the Store client.
@@ -150,6 +154,9 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
                            const PutTier& dfs);
     bool AttachStorage(DistributedStorageBackend& backend,
                        EffectiveDfsConfig* effective = nullptr);
+    bool AttachStorage(DistributedStorageBackend& backend,
+                       EffectiveDfsConfig* effective,
+                       const moonindex::BucketFdConfig& files);
     static bool SameBucketCreator(const DistributedFSDescriptor& left,
                                   const DistributedFSDescriptor& right);
     static bool OnlyDfs(const std::vector<QueryResult>& queries);

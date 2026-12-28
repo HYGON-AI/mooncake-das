@@ -1054,6 +1054,30 @@ TEST_F(Routing, ChannelCreationFailureCannotRedirectKeys) {
     EXPECT_EQ(right->exists, 1);
 }
 
+TEST_F(Routing, CustomRetryIntervalDelaysOnlyNewRequests) {
+    auto local = std::make_shared<ServerRouter>(
+        [this](const Member&) { return left; },
+        [this] {
+            return Deadline{} + std::chrono::milliseconds(now_ms.load());
+        },
+        43ms);
+    local->Update({a});
+    MoonIndexClient other{local, {3, 4}, 12288, 4096, 3000};
+    left->on_exist = [&](const Keys& group) -> BatchReply<bool> {
+        if (left->exists == 1) return tl::unexpected(RpcFailure::Timeout);
+        return Batch<bool>(group.size(), true);
+    };
+    auto call = [&] { return other.BatchExistKey({"K4"})[0]; };
+    EXPECT_EQ(call().error(), E::DFS_NETWORK_TIMEOUT);
+    now_ms = 42;
+    EXPECT_EQ(call().error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(left->exists, 1);
+    now_ms = 43;
+    EXPECT_TRUE(call());
+    EXPECT_TRUE(call());
+    EXPECT_EQ(left->exists, 3);
+}
+
 TEST_F(Routing, OneNewRequestPerSecondAcrossClientsUntilRecovery) {
     MoonIndexClient second{router, {3, 4}, 12288, 4096, 3000};
     std::promise<void> blocked, release;

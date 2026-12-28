@@ -94,6 +94,13 @@ def test_fd_cache_settings_do_not_change_legacy_validation(monkeypatch):
         {"moonindex": {"namespace": None}},
         {"moonindex": {"unknown_option": "test"}},
         {"moonindex": {"timeout_ms": True}},
+        {"moonindex": {"fd_read_capacity": False}},
+        {"moonindex": {"fd_idle_timeout_ms": 1.5}},
+        {"moonindex": {"etcd_poll_interval_ms": None}},
+        {
+            "moonindex": {"retry_interval_ms": 12},
+            "moonindex.retry_interval_ms": 1,
+        },
         {"moonindex": {"alignment": 4096}, "moonindex.alignment": 8192},
         {"master_server_address": "", "master_server_addr": "other:1"},
     ],
@@ -151,6 +158,35 @@ def wait_visible(store, keys, **kwargs):
     pytest.fail("L4 publication timed out")
 
 
+def bucket_flags():
+    # Inspect the real bucket descriptors used by this isolated process.
+    root = Path(os.environ[PREFIX + "ROOT_DIR"]).resolve()
+    found = []
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            path = fd.readlink()
+            if root not in path.parents or path.suffix != ".data":
+                continue
+            info = Path("/proc/self/fdinfo", fd.name).read_text()
+        except FileNotFoundError:
+            continue
+        flags = next(s for s in info.splitlines() if s.startswith("flags:"))
+        found.append(int(flags.split()[1], 8))
+    return found
+
+
+def check_buffered_read_and_expiry():
+    if not sys.platform.startswith("linux"):
+        return
+    flags = bucket_flags()
+    reads = [f for f in flags if f & os.O_ACCMODE == os.O_RDONLY]
+    assert reads and all(not f & os.O_DIRECT for f in reads)
+    deadline = time.monotonic() + 4
+    while bucket_flags():
+        assert time.monotonic() < deadline, "idle bucket still open"
+        time.sleep(0.02)
+
+
 def standalone():
     from mooncake.engine import TransferEngine
 
@@ -202,7 +238,20 @@ def standalone():
         os.environ["MOONCAKE_MASTER"] = addr
         cluster = os.environ.pop(PREFIX + "CLUSTER")
         os.environ[PREFIX + "CLUSTER"] = "wrong"
-        opts["moonindex"] = {"cluster": cluster}
+        # Override invalid environment values on a per-client basis.
+        knobs = dict(
+            fd_read_capacity=2,
+            fd_write_capacity=1,
+            fd_idle_timeout_ms=500,
+            fd_sweep_interval_ms=50,
+            etcd_poll_interval_ms=200,
+            retry_interval_ms=100,
+        )
+        for field in knobs:
+            os.environ[PREFIX + field.upper()] = "0"
+        opts["moonindex"] = dict(cluster=cluster, **knobs)
+        dfs.direct_read_enabled = False
+        os.environ["MOONCAKE_DFS_DIRECT_READ_ENABLED"] = "1"
         try:
             explicit = ClientOptions.from_environment()
             extra = dict(engine=shared, dfs_options=dfs)
@@ -212,6 +261,7 @@ def standalone():
             assert store.setup(**opts, **extra) == 0
             assert store.health_check() == 0
             assert store.get("single") == b"stored"
+            check_buffered_read_and_expiry()
             assert store.batch_get_session_start(["single"]) == [0]
             assert store.batch_get_session_prefetch(["single"]) == [0]
             assert store.batch_get_session_end(["single"]) == 0
@@ -221,6 +271,19 @@ def standalone():
         with pytest.raises(BlockingIOError):
             trap.accept()
 
+        # Dotted dictionary fields can complement the nested block.
+        # The old direct-read override still wins over DfsOptions.
+        dfs.direct_read_enabled = True
+        fields = {"moonindex." + k: str(v) for k, v in knobs.items()}
+        fields["moonindex"] = dict(cluster=cluster, direct_read_enabled=False)
+        try:
+            assert store.setup({**opts, **fields}, dfs_options=dfs) == 0
+            assert store.get("single") == b"stored"
+            check_buffered_read_and_expiry()
+        finally:
+            assert store.close() == 0
+        for field in knobs:
+            del os.environ[PREFIX + field.upper()]
         # A configured but unreachable Master must never downgrade.
         trap.close()
         opts["master_server_addr"] = addr

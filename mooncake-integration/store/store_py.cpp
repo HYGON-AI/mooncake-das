@@ -115,21 +115,6 @@ BatchRouteHints ParseRouteKeys(const std::vector<std::string> &keys,
     return std::move(*hints);
 }
 
-void EnableMoonIndex(ClientOptions &options,
-                     const DistributedStorageConfig &storage,
-                     const std::string &cluster,
-                     const std::string &etcd_endpoints,
-                     const std::string &routing_namespace,
-                     uint32_t timeout_ms) {
-#if defined(MOONCAKE_WITH_MOONINDEX) && defined(STORE_USE_ETCD)
-    ConfigureMoonIndex(options, storage, cluster, etcd_endpoints,
-                       routing_namespace, timeout_ms);
-#else
-    throw std::runtime_error(
-        "MoonIndex routing requires WITH_MOONINDEX and STORE_USE_ETCD");
-#endif
-}
-
 // ConfigDict stores strings. Keep the explicit block marker even for {},
 // and reject ambiguous nested and dotted definitions before releasing the GIL.
 bool AddSetupKey(ConfigDict &config, const std::string &key, py::handle value,
@@ -168,7 +153,7 @@ bool AddSetupKey(ConfigDict &config, const std::string &key, py::handle value,
             key == "moonindex.fsdir" || key == "moonindex.namespace";
         const bool number = key == "moonindex.bucket_capacity" ||
                             key == "moonindex.alignment" ||
-                            key == "moonindex.timeout_ms";
+                            IsMoonIndexTuningField(key);
         const bool flag = key == "moonindex.direct_read_enabled";
         const bool integer =
             PyLong_Check(value.ptr()) && !PyBool_Check(value.ptr());
@@ -184,6 +169,33 @@ bool AddSetupKey(ConfigDict &config, const std::string &key, py::handle value,
         return false;
     }
     return true;
+}
+
+void EnableMoonIndex(ClientOptions &options,
+                     const DistributedStorageConfig &storage,
+                     const std::string &cluster,
+                     const std::string &etcd_endpoints,
+                     const std::string &routing_namespace,
+                     const py::object &timeout_ms, py::kwargs tuning) {
+#if defined(MOONCAKE_WITH_MOONINDEX) && defined(STORE_USE_ETCD)
+    ConfigDict fields;
+    if (!timeout_ms.is_none() &&
+        !AddSetupKey(fields, "moonindex.timeout_ms", timeout_ms, false)) {
+        throw py::type_error("Invalid MoonIndex timeout_ms");
+    }
+    for (auto item : tuning) {
+        auto key = "moonindex." + item.first.cast<std::string>();
+        if (!IsMoonIndexTuningField(key) ||
+            !AddSetupKey(fields, key, item.second, false)) {
+            throw py::type_error("Invalid MoonIndex setting: " + key);
+        }
+    }
+    ConfigureMoonIndexFromFields(options, storage, cluster, etcd_endpoints,
+                                 routing_namespace, fields);
+#else
+    throw std::runtime_error(
+        "MoonIndex routing requires WITH_MOONINDEX and STORE_USE_ETCD");
+#endif
 }
 
 struct PyTensorInfo {
@@ -2580,9 +2592,13 @@ PYBIND11_MODULE(_store, m) {
         .def_static("from_environment", &ClientOptions::FromEnvironment)
         .def("enable_moonindex", &EnableMoonIndex, py::arg("storage"),
              py::arg("cluster"), py::arg("etcd_endpoints"),
-             py::arg("namespace") = "default", py::arg("timeout_ms") = 3000,
+             py::arg("namespace") = "default",
+             py::arg("timeout_ms") = py::none(),
              "Configure MoonIndex for subsequent setup calls. Each client "
-             "opens its own POSIX bucket backend.");
+             "opens its own POSIX bucket backend. Optional keywords include "
+             "fd_read_capacity, fd_write_capacity, fd_idle_timeout_ms, "
+             "fd_sweep_interval_ms, etcd_poll_interval_ms and "
+             "retry_interval_ms. Omit timeout_ms to inherit RPC settings.");
     m.def("get_dfs_read_trace", &GetDfsReadTraceEnabled);
     m.def("set_dfs_read_trace", &SetDfsReadTraceEnabled, py::arg("enabled"),
           "Set process-wide DFS read tracing; affects every Client.");
