@@ -44,13 +44,12 @@ Server 之间不接管彼此的桶尾指针。
 
 | RPC 方法 | 选择目标方式 | 接收端目标 UUID 校验 | 失败处理 |
 | --- | --- | --- | --- |
-| `BatchPutStart` | WRH 选址并合批 | 可由同址新进程受理 | 单发，网络失败后限流 |
-| `BatchGetReplicaList` / `BatchExistKey` | 同上 | 查接收进程的索引 | 同上 |
+| `BatchPutStart` | WRH 选址并合批 | 可由同址新进程受理 | 单发，另查写入许可 |
+| `BatchGetReplicaList` / `BatchExistKey` | 同上 | 查接收进程的索引 | 单发，网络失败后限流 |
 | `BatchPutEndV2` / `BatchPutRevokeV2` | 按原分配进程 `(server_id, server_epoch)` 聚合定向发送 | **强制核对** `server_epoch == local_uuid`，跨代拒绝 | 绕过限流，原进程可定位时只尝试一次 |
 | `BatchInvalidateDfsBuckets` | 原进程 | 跨代拒绝 | 限流或无法定位时跳过 |
 
-缺桶反馈已有入口和队列，同代有效请求目前返回 `UNAVAILABLE_IN_CURRENT_STATUS`。
-[控制面协议](rpc-protocol.md)中的摘要和淘汰方法尚未接入生产处理逻辑。
+同代有效的[缺桶反馈](read-path.md)交给原进程复核，回包不改变原始读取结果。
 
 ## 2. 服务注册与成员同步
 
@@ -172,6 +171,21 @@ GC 所需的成员订阅、选主和跨进程摘要上报见[淘汰方案](evict
 - **已分配写入和缺桶反馈**　EndV2、RevokeV2 在原进程仍可定位时各尝试一次，
   不受限流影响。缺桶反馈遇到限流直接跳过，也不占恢复机会。终态和反馈结果均不改变普通请求的网络状态。
 
+**慢节点写入保护。** 除共享网络状态外，每个 Client 还用
+[WriteGate](../../../client/src/write_gate.cpp)单独管理每个目标的写入许可。
+判断依据是地址、实际进程代际和本次许可的版本。拒写不改变 WRH 排名、其他目标或读准入。
+
+1. Start、End 或 Revoke 断连、网络超时，或单次耗时达到
+   `min(1000 ms, timeout_ms)` 时暂停该目标的新写。新写可通过最早的在途请求
+   提前发现超龄，不必等它超时。DFS 等待与写盘耗时、缺桶反馈不参与判慢。
+2. 仍有超龄请求时继续拦截。冷却 `retry_interval_ms`（默认 1 秒）后，
+   新写按需触发一次 [Ping](../../../src/rpc_dispatcher.cpp)。触发检查的子批仍失败，
+   不申请位置或写 DFS。Ping 独立于普通网络探测，失败或代际不符则再次冷却。
+3. Ping 只验证原进程 READY 且能应答。成功后仅放行一个新的正常写子批，
+   仍须遵守网络限流及[容量预留](optimization-backlog.md)。
+   没拿到位置时保留试写状态。终态能及时正常回包后才全面放行。
+   若只有终态队列慢，试写子批可能已写盘，随后再次暂停。旧代或旧许可的回包不能解除限制。
+
 ### 3.2 可选窗口与加权 Rendezvous 哈希（WRH）
 
 **引擎传参**。[Python 辅助函数](../../../../python/mooncake/store/routing.py)
@@ -241,7 +255,7 @@ flowchart LR
     IN --> QWS["Start 共享有界队列"]
     QWS -->|"空闲线程领取整个子批"| LANES["每个线程绑定一条 Lane"]
     IN --> QWE["终态队列 EndV2 / RevokeV2 · 校验代际"]
-    IN --> QINV["缺桶反馈队列 · 复核逻辑待接入"]
+    IN --> QINV["缺桶反馈队列 · 同代复核"]
     IN --> QGC["控制面队列 · GC 处理待接入"]
     REG["注册与续租复核"] -->|"失租关停"| IN
 ```
@@ -253,8 +267,8 @@ flowchart LR
 1. Start、Get 和 Exist 要求本机 READY、租约有效、挂载健康。
    同代终态可在排空宽限期内继续受理，短暂挂载异常不改变既有分配的归属。
 2. 读、写、终态和控制请求隔离。队列满时快速返回 `UNAVAILABLE_IN_CURRENT_STATUS`。
-3. [生产入口](../../../src/server.cpp)已绑定 Start、共用终态处理、Get 和 Exist。
-   缺桶、摘要和淘汰已有协议入口，生产回调尚未绑定。
+3. [生产入口](../../../src/server.cpp)已绑定 Start、共用终态处理、Get、Exist
+   和缺桶复核。摘要和策略通过独立的控制面回调处理。
 
 ### 4.2 Server 间定向调用（GC 目标设计）
 

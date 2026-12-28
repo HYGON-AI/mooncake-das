@@ -9,6 +9,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -52,9 +53,37 @@ struct ChannelContext {
     DfsLayout layout;
 };
 
+// Background DFS requests own their payload across suspension. Capture the
+// batch ID on submission instead of relying on the network thread's scope.
+template <class T>
+struct AsyncRequest {
+    Deadline deadline;
+    ChannelContext client;
+    UUID epoch;
+    std::shared_ptr<const std::vector<T>> items;
+    RpcBatchScope::Id batch_id{};
+};
+
+template <class T>
+using AsyncDone = std::function<void(BatchReply<T>)>;
+
+// Each submission takes ownership and completes once, possibly inline.
+class AsyncChannel {
+   public:
+    virtual ~AsyncChannel() = default;
+    virtual void SubmitEnd(AsyncRequest<ObjectMetaV2>, AsyncDone<void>) = 0;
+    virtual void SubmitRevoke(AsyncRequest<RevokeObjectMetaV2>,
+                              AsyncDone<void>) = 0;
+    virtual void SubmitMissing(AsyncRequest<Reports::value_type>,
+                               AsyncDone<Verify>) = 0;
+    virtual void SubmitPing(Deadline, ChannelContext, UUID,
+                            std::function<void(bool)>) = 0;
+};
+
 class Channel {
    public:
     virtual ~Channel() = default;
+    virtual AsyncChannel* Async() noexcept { return nullptr; }
     virtual BatchReply<Replicas> BatchPutStart(Deadline, const ChannelContext&,
                                                const Keys&,
                                                const std::vector<uint64_t>&,
@@ -148,6 +177,17 @@ class ServerRouter {
                    const std::function<void(size_t, Reply<void>)>& run);
     bool BindOwner(const Handle& source, const UUID& epoch);
     Handle FindOwner(const UUID& epoch, bool report = false);
+    static bool SupportsAsync(const Handle& target);
+    static const Member& Identity(const Handle& target);
+    UUID OwnerEpoch(const Handle& target);
+    std::chrono::milliseconds RetryInterval() const { return retry_interval_; }
+    void SubmitEnd(AsyncRequest<ObjectMetaV2>, AsyncDone<void>);
+    void SubmitRevoke(AsyncRequest<RevokeObjectMetaV2>, AsyncDone<void>);
+    void SubmitMissing(AsyncRequest<Reports::value_type>, AsyncDone<Verify>);
+    void SubmitPing(Deadline, ChannelContext, UUID, std::function<void(bool)>);
+    // A replay driver may wait for a terminal even after its owner left.
+    using UnsentObserver = std::function<void(const std::string&, RpcFailure)>;
+    void SetUnsentTerminalObserver(UnsentObserver observer);
 
     template <auto Method>
     void Unsent(const Handle& target, size_t count, RpcOutcome why) const {
@@ -163,13 +203,9 @@ class ServerRouter {
         using Result = std::invoke_result_t<decltype(Method), Channel&,
                                             Deadline, const Args&...>;
         RpcDrainGuard::ScopedCall call(drain_);
-        if (!call.ok() || !target || !target->channel) {
+        if (auto failure = CheckTarget(call, target, deadline)) {
             Unsent<Method>(target, count, RpcOutcome::NotSent);
-            return Result(tl::unexpected(RpcFailure::NoServer));
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            Unsent<Method>(target, count, RpcOutcome::NotSent);
-            return Result(tl::unexpected(RpcFailure::Deadline));
+            return Result(tl::unexpected(*failure));
         }
         auto send = [&]() -> Result {
             try {
@@ -204,6 +240,13 @@ class ServerRouter {
     }
 
    private:
+    static std::optional<RpcFailure> CheckTarget(
+        const RpcDrainGuard::ScopedCall& call, const Handle& target,
+        Deadline deadline);
+    template <auto Method, auto Submit, class T, class R>
+    void SubmitBatch(AsyncRequest<T> request, AsyncDone<R> done);
+    UnsentObserver unsent_terminal_;
+
     // Only admission and completion hold this lock, never an RPC.
     struct NetworkState {
         std::mutex mutex;
