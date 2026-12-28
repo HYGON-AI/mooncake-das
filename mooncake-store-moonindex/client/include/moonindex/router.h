@@ -123,6 +123,8 @@ class ServerRouter {
     using Clock = std::function<Deadline()>;
     explicit ServerRouter(Factory factory,
                           Clock now = std::chrono::steady_clock::now);
+    ServerRouter(Factory factory, Clock now,
+                 std::chrono::milliseconds retry_interval);
     ~ServerRouter();
     // Call once at setup. All clients sharing a router share one poller.
     void Start(std::string cluster, ServiceDiscovery::Range range);
@@ -196,7 +198,7 @@ class ServerRouter {
         // A slow feedback queue must never suppress data traffic.
         if constexpr (report) return send();
         auto reply = send();
-        network.Finish(now_, *ticket,
+        network.Finish(now_, retry_interval_, *ticket,
                        reply ? std::nullopt : std::optional(reply.error()));
         return reply;
     }
@@ -210,8 +212,8 @@ class ServerRouter {
         Deadline retry_at{};
 
         Reply<uint64_t> Begin(const Clock& now, bool report);
-        void Finish(const Clock& now, uint64_t ticket,
-                    std::optional<RpcFailure> error);
+        void Finish(const Clock& now, std::chrono::milliseconds interval,
+                    uint64_t ticket, std::optional<RpcFailure> error);
     };
 
     struct Target {
@@ -230,6 +232,7 @@ class ServerRouter {
     int64_t etcd_revision_ = 0;
     Factory factory_;
     Clock now_;
+    const std::chrono::milliseconds retry_interval_;
     RpcDrainGuard drain_;
     std::once_flag cleanup_;
     std::mutex update_mutex_;

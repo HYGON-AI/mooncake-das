@@ -2137,8 +2137,14 @@ tl::expected<void, ErrorCode> RealClient::setup_with_config(
     }
     ClientStartup startup;
     try {
-        startup = ResolveClientStartup(config, client_options,
-                                       transfer_engine != nullptr);
+        std::optional<bool> direct_read;
+        if (options) {
+            direct_read =
+                options->distributed_storage_config.direct_read_enabled;
+        }
+        const bool shared = transfer_engine != nullptr;
+        startup =
+            ResolveClientStartup(config, client_options, shared, direct_read);
     } catch (const std::invalid_argument &e) {
         LOG(ERROR) << "Invalid Store setup: " << e.what();
         return tl::unexpected(ErrorCode::INVALID_PARAMS);

@@ -281,11 +281,11 @@ def local_etcd(binary, root):
         process.wait(timeout=10)
 
 
-def publish(url, address, epoch):
+def publish(url, address, epoch, state="READY"):
     def encode(s):
         return base64.b64encode(s.encode()).decode()
 
-    member = dict(server_epoch=epoch, state="READY")
+    member = dict(server_epoch=epoch, state=state)
     data = json.dumps(
         {
             "key": encode(f"/moonindex/{CLUSTER}/servers/{address}"),
@@ -557,6 +557,29 @@ def check_namespace(first, second, peers):
     pytest.fail("routing namespace was ignored")
 
 
+def check_rpc_budget(store, peers, budget):
+    # Check the value actually sent to both servers, allowing queue time.
+    heads = list(pick_heads(store, peers, prefix="budget"))
+    before = [p.counts()[3] for p in peers]
+    result = store.batch_is_exist(["budget-a", "budget-b"], route_keys=heads)
+    assert result == [0, 0]
+    for peer, count in zip(peers, before):
+        assert peer.counts()[3] == count + 1
+        assert budget // 2 < peer.exist_budget_ms() <= budget
+
+
+def check_polling(url, addresses, fast, slow):
+    # The two clients share an etcd endpoint but have different periods.
+    for state, expected in (("DRAINING", 2), ("READY", 0)):
+        for address, epoch in zip(addresses, EPOCHS):
+            publish(url, address, epoch, state)
+        deadline = time.monotonic() + 4
+        while fast.health_check() != expected:
+            assert time.monotonic() < deadline, state
+            time.sleep(0.02)
+        assert slow.health_check() == 0
+
+
 def check_partial_read(reader, peers):
     # Three windows with a genuine miss alongside the healthy tail.
     # K3 and K5 were both published on the first server.
@@ -607,7 +630,11 @@ def enable_host_buffers():
     not Store.supports_moonindex_routing() or not ETCD,
     reason="requires MoonIndex, the test extension and a local etcd binary",
 )
-def test_two_servers(tmp_path):
+def test_two_servers(tmp_path, monkeypatch):
+    for name in os.environ.copy():
+        if name.startswith("MOONCAKE_MOONINDEX_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("MC_RPC_TIMEOUT_MS", "9000")
     rpc = enable_host_buffers()
     peers = [rpc.Peer(), rpc.Peer()]
     config = DistributedStorageConfig()
@@ -619,17 +646,38 @@ def test_two_servers(tmp_path):
     marker = tmp_path / ".mooncake_dfs_root_identity"
     marker.write_text(f"mooncake-dfs-root-identity-v1\n{CLUSTER}\n11-22\n")
     with local_etcd(ETCD, tmp_path) as url:
+        addresses = []
         for peer, epoch in zip(peers, EPOCHS):
             folder = tmp_path / ("epoch_" + epoch)
             folder.mkdir()
             with (folder / "bucket_000007.data").open("wb") as file:
                 file.truncate(MIB)
-            publish(url, peer.listen(epoch), epoch)
+            addresses.append(peer.listen(epoch))
+            publish(url, addresses[-1], epoch)
         options = ClientOptions()
         options.enable_moonindex(config, CLUSTER, url, namespace="test")
         config.direct_read_enabled = True
         other = ClientOptions()
-        other.enable_moonindex(config, CLUSTER, url)
+        for invalid in (
+            {"fd_read_capacity": True},
+            {"fd_write_capacity": None},
+            {"fd_idle_timeout_ms": -1},
+            {"retry_interval_ms": 0},
+            {"bad_key": 10},
+        ):
+            with pytest.raises((TypeError, ValueError)):
+                other.enable_moonindex(config, CLUSTER, url, **invalid)
+        # Keep the original positional namespace and timeout.
+        other.enable_moonindex(
+            config,
+            CLUSTER,
+            url,
+            "default",
+            3000,
+            etcd_poll_interval_ms=40,
+            fd_read_capacity=1,
+            fd_write_capacity=1,
+        )
         config.fsdir = "/unused-after-configuration"
         writer, reader = Store(), Store()
         try:
@@ -644,6 +692,9 @@ def test_two_servers(tmp_path):
             try:
                 assert setup(probe, other) == 0
                 check_namespace(reader, probe, peers)
+                check_rpc_budget(reader, peers, 9000)
+                check_rpc_budget(probe, peers, 3000)
+                check_polling(url, addresses, probe, reader)
                 with buffers(probe) as (_, dst, out):
                     direct = probe.batch_get_into_multi_buffers
                     keys = ["K131", "K131"]

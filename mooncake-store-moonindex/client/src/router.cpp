@@ -12,7 +12,17 @@
 namespace mooncake::moonindex {
 
 ServerRouter::ServerRouter(Factory factory, Clock now)
-    : factory_(std::move(factory)), now_(std::move(now)) {
+    : ServerRouter(std::move(factory), std::move(now),
+                   std::chrono::seconds(1)) {}
+
+ServerRouter::ServerRouter(Factory factory, Clock now,
+                           std::chrono::milliseconds retry_interval)
+    : factory_(std::move(factory)),
+      now_(std::move(now)),
+      retry_interval_(retry_interval) {
+    if (retry_interval_.count() <= 0) {
+        throw std::invalid_argument("Invalid network retry interval");
+    }
     if (!now_) throw std::invalid_argument("Missing network clock");
     if (!factory_) throw std::invalid_argument("Missing channel factory");
 }
@@ -152,7 +162,9 @@ Reply<uint64_t> ServerRouter::NetworkState::Begin(const Clock& now,
     return generation;
 }
 
-void ServerRouter::NetworkState::Finish(const Clock& now, uint64_t ticket,
+void ServerRouter::NetworkState::Finish(const Clock& now,
+                                        std::chrono::milliseconds interval,
+                                        uint64_t ticket,
                                         std::optional<RpcFailure> error) {
     std::lock_guard lock(mutex);
     // A reply from before the first failure cannot close or reopen the
@@ -167,7 +179,7 @@ void ServerRouter::NetworkState::Finish(const Clock& now, uint64_t ticket,
         failure.reset();
     }
     ++generation;
-    if (failure) retry_at = now() + std::chrono::seconds(1);
+    if (failure) retry_at = now() + interval;
 }
 
 void ServerRouter::PublishLocked() {

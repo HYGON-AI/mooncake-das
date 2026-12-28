@@ -45,7 +45,12 @@ Python 扩展的部署入口需要 `WITH_MOONINDEX=ON` 和
 | `bucket_capacity` | `MOONCAKE_MOONINDEX_BUCKET_CAPACITY` | 4 GiB |
 | `alignment` | `MOONCAKE_MOONINDEX_ALIGNMENT` | 4096 字节 |
 | `namespace` | `MOONCAKE_MOONINDEX_NAMESPACE` | `default` |
-| `timeout_ms` | `MOONCAKE_MOONINDEX_TIMEOUT_MS` | 3000 毫秒 |
+| `fd_read_capacity` | `MOONCAKE_MOONINDEX_FD_READ_CAPACITY` | 65536 个读句柄 |
+| `fd_write_capacity` | `MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY` | 1024 个写句柄 |
+| `fd_idle_timeout_ms` | `MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS` | 60000 毫秒 |
+| `fd_sweep_interval_ms` | `MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS` | 5000 毫秒 |
+| `etcd_poll_interval_ms` | `MOONCAKE_MOONINDEX_ETCD_POLL_INTERVAL_MS` | 30000 毫秒 |
+| `retry_interval_ms` | `MOONCAKE_MOONINDEX_RETRY_INTERVAL_MS` | 1000 毫秒 |
 
 显式提供配置块（含空字典）、字典中的 `moonindex.*` 字段或任一个
 必填环境变量，都会触发完整校验。缺项时启动失败。仅设置可选环境变量
@@ -64,17 +69,59 @@ Python 扩展的部署入口需要 `WITH_MOONINDEX=ON` 和
   Store etcd 连接不能随意切换端点。`cluster` 与 Server 的
   `cluster_id` 一致。`fsdir` 是客户端共享挂载的绝对路径，
   根目录须有匹配集群的普通文件 `.mooncake_dfs_root_identity`。
-- 使用 POSIX 桶和直接写。字典字段 `direct_read_enabled` 默认开启。
+- 使用 POSIX 桶和直接写。
   桶容量和对齐值均以字节为单位，须与 Server 一致。对齐值至少 4096
   且为二次幂，容量为对齐值的正整数倍，最多 2³² 个对齐块。
-  `timeout_ms` 是元数据 RPC 预算，DFS 数据读写另计。
+
+### 复用 Store 的直接读和 RPC 配置
+
+新调用通常省略以下两个兼容字段。引擎只转发用户指定的值，避免用默认值
+遮住已有配置。旧调用显式给出的 `False` 同样生效。
+
+| 用途 | 取值顺序，从高到低 |
+| --- | --- |
+| 桶文件直接读 | `moonindex.direct_read_enabled` → 显式 `DfsOptions.direct_read_enabled` → `MOONCAKE_DFS_DIRECT_READ_ENABLED` → `True` |
+| 元数据批次预算 | `moonindex.timeout_ms` → `MOONCAKE_MOONINDEX_TIMEOUT_MS` → Store 的正值 `MC_RPC_TIMEOUT_MS` → 3000 毫秒 |
+
+显式传入 `DfsOptions()` 使用对象的值。要继承环境后再修改单项，使用
+`DfsOptions.from_environment()`。关闭直接读后桶文件走普通缓冲读，
+统一 Buffer、预取和直接写保持原有行为。根目录、桶容量、对齐值仍用
+MoonIndex 的部署配置，避免错误地连接到 Master 管理的 DFS。
+
+一次 Start、Get 或 Exist 拆给不同目标后共用本批截止时间。
+底层单次请求还受连接池超时约束，取正的单次上限与剩余预算中的较小值。
+`MC_RPC_CONNECT_TIMEOUT_MS` 仍管建连。DFS 数据读写、等 Buffer 和
+etcd 轮询单独计时。未设置或解析为非正值的通用请求超时不提供批次预算。
+
+### 实例配置与路由共享
+
+四项句柄设置、两个间隔和专用 `timeout_ms` 均要求 1～4294967295 的整数。
+选中的配置非法时初始化失败，不回退到下一优先级。显式字段覆盖对应环境
+变量，其他项仍可以继承环境。[配置解析][setup]在打开后端前保存取值。
+
+- 每个 Client 按需缓存读写句柄，读写分开淘汰。直接读和缓冲读共用读额度。
+  空闲时长按最后一次取用计算，定时清理不会关闭在途 I/O 引用的句柄。
+- 首次同步获取 etcd 成员，随后按配置周期全量轮询。网络失败不改变成员表。
+  恢复间隔到达后，每个故障目标只放行一个新请求探测，成功后恢复。
+  不重放失败请求。EndV2、RevokeV2 仍向原进程尝试一次。
+  连接池关闭自动重连和后台探活，`retry_interval_ms` 只控制路由层的准入。
+- 集群、etcd 地址串、轮询周期和恢复间隔均相同才共享 Router。
+  不同路由域、文件缓存容量或 RPC 预算可以共用 Router，各实例独立生效。
+  [路由设计](routing.md)中每 30 秒轮询和每秒按需尝试一次是默认行为。
+  调小轮询间隔或在同进程使用多组间隔时，需相应增加 etcd 查询量估算。
+- [回放工具](../../../client/tools/dfs_client.h)为采集 RPC 结果独立创建 Router，
+  复用解析后的缓存、轮询和恢复参数。本机与远端回放使用同一份环境变量清单。
+
+### 已有的 ClientOptions 入口
 
 也可通过 `ClientOptions.enable_moonindex()` 提供完整配置，传给
 `setup(..., client_options=options)`。这套配置优先于集群环境变量，
 不能再传 `moonindex` 配置块。`DistributedStorageConfig()` 的桶容量
 默认是 256 MiB，走这条路径应显式设置桶容量、对齐值、`posix`、
 `DfsAllocatorType.BUCKET` 和 `direct_write_enabled=True`。
-覆盖部分 DFS 执行参数时可先调用 `DfsOptions.from_environment()`。
+这条入口以 `storage.direct_read_enabled` 为准。原有位置参数顺序不变，
+省略 `timeout_ms` 时按上面的 RPC 规则继承，六个调优项按关键字传入。
+在 `enable_moonindex()` 时保存配置，后续每次 `setup()` 各建一个后端。
 
 ## 3. Python 最小读写示例
 
@@ -245,10 +292,12 @@ L4 前台成功表示已分配、复制到统一 Buffer 并入队，返回后可
 相加当作成功数，或从前台成功数推算发布数。
 
 - [配置测试][options]、[混合读写测试][modes]和 [I/O 测试][io]
-  覆盖模式解析、两侧等待、故障和后台发布。
+  覆盖配置优先级、非法值、读写句柄容量、两侧等待、故障和后台发布。
 - [范围表测试][hints]与[选址测试][plan]覆盖缺项、冲突、过滤、
   跨 4096 项拆批和选址次数。
-- [Python 路由测试][routing-test]使用 `_moonindex_test` 和本地 etcd。
+- [Python 路由测试][routing-test]使用 `_moonindex_test` 和本地 etcd，
+  验证轮询周期互相隔离，检查两个目标收到的批次剩余预算。
+  Linux 上还检查桶文件的打开模式和空闲回收。
   [启动模式测试][startup-test]的进程联调用到 `MOONINDEX_TEST_ETCD`、
   `MOONINDEX_TEST_SERVER`，混合模式还需要 `MOONINDEX_TEST_MASTER`。
   这些变量指向对应的可执行文件。
@@ -257,6 +306,7 @@ L4 前台成功表示已分配、复制到统一 Buffer 并入队，返回后可
 设备拷贝、跨机共享 DFS 可见性和故障恢复需在目标部署单独联调。
 
 [config]: ../../../../mooncake-store/src/config/client_options.cpp
+[setup]: ../../../client/src/setup.cpp
 [python]: ../../../../mooncake-integration/store/store_py.cpp
 [adapter]: ../../../client/src/adapter.cpp
 [options]: ../../../client/tests/client_options_test.cpp

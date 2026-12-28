@@ -1768,12 +1768,18 @@ class ReadFaultFs final : public TestFs {
 
 // The CTest environment limits this backend to two reads and one write.
 // Fail direct reads at offset zero to exercise the actual buffered fallback.
-void CheckFdCaches() {
+void CheckFdCaches(bool expand) {
     Directory dir;
     WritePeers peers;
     auto fs = std::make_unique<ReadFaultFs>(ReadFaultFs::BadBuffer);
     auto* io = fs.get();
     auto opts = Setup(dir, peers.router, std::move(fs), true, 8, 0);
+    if (expand) {
+        // Fit all three read modes/paths and both write paths.
+        auto index = std::make_shared<MoonIndexOptions>(*opts.moonindex);
+        index->files = mi::BucketFdConfig{3, 2};
+        opts.moonindex = std::move(index);
+    }
     TestClient client(opts);
     const auto backend = client.GetDedicatedDfsBackend();
     auto slot = [&](const char* epoch, size_t offset) {
@@ -1809,21 +1815,21 @@ void CheckFdCaches() {
     write(kEpoch, true);
     read(kEpoch, 0, true, true);
     read(kEpoch, 0, false, false);
-    // The fallback is most recent. B evicts A's direct read only.
+    // Only the smaller cache evicts A's direct read on opening B.
     read(kOther, kBlock, true, false);
     write(kEpoch, false);
     write(kOther, true);
     read(kOther, kBlock, false, false);
-    read(kEpoch, 0, true, true);
+    read(kEpoch, 0, !expand, !expand);
 
     // Borrowing a different offset hits the same direct FD. Now the
     // buffered FD is the oldest, and only it must reopen on fallback.
     read(kEpoch, kBlock, false, false);
-    read(kOther, kBlock, true, false);
+    read(kOther, kBlock, !expand, false);
     client.SetDfsBatchTimeoutFixedMs(123);
-    read(kEpoch, 0, false, true);
+    read(kEpoch, 0, false, !expand);
     write(kOther, false);
-    write(kEpoch, true);
+    write(kEpoch, !expand);
     Check(!peers.a->feedback && !peers.b->feedback && !peers.a->revokes &&
               !peers.b->revokes,
           "capacity eviction sent a report or revoke");
@@ -3342,7 +3348,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "fds") {
-        CheckFdCaches();
+        CheckFdCaches(false);
+        CheckFdCaches(true);
         CheckFdSession();
         return 0;
     }

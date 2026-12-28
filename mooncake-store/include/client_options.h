@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "transfer_engine.h"
@@ -10,6 +11,9 @@
 namespace mooncake {
 
 struct MoonIndexOptions;
+
+// Numeric per-client options shared by the dictionary and typed setup APIs.
+bool IsMoonIndexTuningField(std::string_view key);
 
 // Legacy entry points use FromEnvironment for transfer settings.
 struct ClientOptions {
@@ -41,5 +45,10 @@ ClientStartup ResolveClientStartup(
     const std::unordered_map<std::string, std::string>& config,
     const std::optional<ClientOptions>& options = std::nullopt,
     bool shared_engine = false);
+
+ClientStartup ResolveClientStartup(
+    const std::unordered_map<std::string, std::string>& config,
+    const std::optional<ClientOptions>& options, bool shared_engine,
+    std::optional<bool> dfs_direct_read);
 
 }  // namespace mooncake

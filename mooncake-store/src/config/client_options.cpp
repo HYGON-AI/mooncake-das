@@ -4,6 +4,7 @@
 
 #include "bool_parser.h"
 #include "environ.h"
+#include "environment_variables.h"
 #include "integer_parser.h"
 #include "transfer_submitter_config.h"
 #include "types.h"
@@ -16,6 +17,17 @@
 #endif
 
 namespace mooncake {
+
+bool IsMoonIndexTuningField(std::string_view key) {
+    return key == "moonindex.timeout_ms" ||
+           key == "moonindex.fd_read_capacity" ||
+           key == "moonindex.fd_write_capacity" ||
+           key == "moonindex.fd_idle_timeout_ms" ||
+           key == "moonindex.fd_sweep_interval_ms" ||
+           key == "moonindex.etcd_poll_interval_ms" ||
+           key == "moonindex.retry_interval_ms";
+}
+
 namespace {
 
 std::optional<std::string> Field(const ConfigDict& config, const char* key,
@@ -38,8 +50,8 @@ T Positive(const ConfigDict& config, const char* key, const char* variable,
 }
 
 void ResolveMoonIndex(const ConfigDict& config,
-                      std::optional<ClientOptions>& options,
-                      bool shared_engine) {
+                      std::optional<ClientOptions>& options, bool shared_te,
+                      std::optional<bool> dfs_direct_read) {
     bool block = config.contains("moonindex");
     for (const auto& [key, value] : config) {
         if (!key.starts_with("moonindex.")) continue;
@@ -48,7 +60,7 @@ void ResolveMoonIndex(const ConfigDict& config,
             key != "moonindex.etcd_endpoints" &&
             key != "moonindex.bucket_capacity" &&
             key != "moonindex.alignment" && key != "moonindex.namespace" &&
-            key != "moonindex.timeout_ms" &&
+            !IsMoonIndexTuningField(key) &&
             key != "moonindex.direct_read_enabled") {
             throw std::invalid_argument("Unknown field " + key);
         }
@@ -88,6 +100,13 @@ void ResolveMoonIndex(const ConfigDict& config,
             throw std::invalid_argument("Bad moonindex.direct_read_enabled");
         }
         storage.direct_read_enabled = *direct;
+    } else if (dfs_direct_read) {
+        storage.direct_read_enabled = *dfs_direct_read;
+    } else {
+        using DfsEnv = DistributedStorageEnvironmentVariables;
+        storage.direct_read_enabled =
+            Environ::ReadOr(DfsEnv::MOONCAKE_DFS_DIRECT_READ_ENABLED,
+                            storage.direct_read_enabled);
     }
     storage.bucket_capacity =
         Positive<uint64_t>(config, "moonindex.bucket_capacity",
@@ -96,17 +115,16 @@ void ResolveMoonIndex(const ConfigDict& config,
         config, "moonindex.alignment", "MOONCAKE_MOONINDEX_ALIGNMENT", 4096);
     auto domain =
         Field(config, "moonindex.namespace", "MOONCAKE_MOONINDEX_NAMESPACE");
-    auto timeout = Positive<uint32_t>(config, "moonindex.timeout_ms",
-                                      "MOONCAKE_MOONINDEX_TIMEOUT_MS", 3000);
     if (!options) {
         options = ClientOptions::FromEnvironment();
-        if (shared_engine) options->transfer_engine.reset();
+        if (shared_te) options->transfer_engine.reset();
     }
-    ConfigureMoonIndex(*options, storage, cluster.value_or(""),
-                       endpoints.value_or(""), domain.value_or("default"),
-                       timeout);
+    ConfigureMoonIndexFromFields(*options, storage, cluster.value_or(""),
+                                 endpoints.value_or(""),
+                                 domain.value_or("default"), config);
 #else
-    (void)shared_engine;
+    (void)shared_te;
+    (void)dfs_direct_read;
     throw std::invalid_argument(
         "MoonIndex requires WITH_MOONINDEX=ON and STORE_USE_ETCD=ON");
 #endif
@@ -125,13 +143,21 @@ ClientOptions ClientOptions::FromEnvironment() {
 ClientStartup ResolveClientStartup(const ConfigDict& config,
                                    const std::optional<ClientOptions>& options,
                                    bool shared_engine) {
+    return ResolveClientStartup(config, options, shared_engine, std::nullopt);
+}
+
+ClientStartup ResolveClientStartup(const ConfigDict& config,
+                                   const std::optional<ClientOptions>& options,
+                                   bool shared_engine,
+                                   std::optional<bool> dfs_direct_read) {
     if (shared_engine && options && options->transfer_engine) {
         throw std::invalid_argument(
             "Explicit transfer_engine options require a Client-owned engine");
     }
     ClientStartup startup;
     startup.client_options = options;
-    ResolveMoonIndex(config, startup.client_options, shared_engine);
+    ResolveMoonIndex(config, startup.client_options, shared_engine,
+                     dfs_direct_read);
     const bool index =
         startup.client_options && startup.client_options->moonindex;
     const auto alias = config.find("master_server_address");

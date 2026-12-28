@@ -7,16 +7,17 @@
 单副本架构彻底移除外部事务数据库（FDB / TiKV）与跨机备索引。
 每台 MoonIndex Server 在本机内存中独占维护**本进程当前 `server_epoch` 创建的桶**及其正反向索引，
 不保存远端桶描述符、不维护两级退役位图、不做索引落盘或扫描数据文件重建。
-[路由层](routing.md)决定请求到达哪台 Server，本机内存索引始终以完整 `ObjectKey` 判等定位。
+[路由层](routing.md)决定请求到达哪台 Server，本机始终按完整对象 key 判等。
+窗口首和区间不进入索引。两种 V2 终态通过同一个内部处理器核对原位置。
 
 ## 1. 本机内存结构与所有权
 
 ```mermaid
 flowchart LR
-    OI["ObjectIndex (分片并发哈希目录 · 条带锁 · ~5 GB)"] -->|"指向当前槽位 (锁内值拷贝)"| ARENA
+    OI["ObjectIndex · 分片目录与条带锁"] -->|"指向当前槽位"| ARENA
     LB["local_buckets 本机桶表 (按 bucket_id 索引 · ~1.53 万桶 < 20 MB)"] -->|"持有 Arena 引用 · 状态 · 热度"| ARENA
 
-    subgraph ARENA["本机 BucketArena (按桶 2~4 MiB Slab 顺序追加)"]
+    subgraph ARENA["本机 BucketArena · 默认按 2 MiB Slab 追加"]
         R1["槽位 1: 32B 紧凑头 + 完整 K3 (有效)"]
         R2["槽位 2: 32B 紧凑头 + 完整 K4 (已被新桶覆盖)"]
         R3["槽位 3: 32B 紧凑头 + 完整 K5 (有效)"]
@@ -29,11 +30,11 @@ flowchart LR
 
 | 内存结构 | 键或组织形式 | 保存内容与规模 |
 | --- | --- | --- |
-| `ObjectIndex` | 分片并发哈希目录（完整 `ObjectKey`） | `hash_tag` 与指向 `BucketArena` 槽位的稳定指针；单机承载约 5 亿条存活对象，目录与条带锁约 **5 GB** |
-| `BucketArena` | 按本地桶分 Slab（2～4 MiB）顺序追加 | 32 B 紧凑头 + 变长完整 `ObjectKey`（正反向共享同一份 key 字节）；桶退役清表完成后整块归还内存池 |
+| `ObjectIndex` | 分片并发哈希目录 | 每槽一个指针和一个字节标签，按完整 key 判等 |
+| `BucketArena` | 按桶顺序追加 | 32 B 紧凑头和变长完整 key，由正反向索引共享 |
 | `local_buckets` | 按本地 `bucket_id` 索引 | 桶状态、`append_tail`、`valid_bytes`、封存时间、低利用率标记、原子 `last_hit_sec`、准入控制与 `BucketArena` 引用；单机约 1.53 万桶，不足 **20 MB** |
-| `Allocation Lane` | 本机通道（默认 2 条） | 独占 1 个 4 GiB `ACTIVE` 桶及其 64 位追加尾指针，共享访问本机 `BucketPool` |
-| `CLEANING` 退避队列 | 本机待删列表 | 仅存放等满 30 秒后 `unlink` 报错的本地桶路径，用于后台幂等重试 |
+| `Allocation Lane` | 默认 2 条 | 各自独占一个活跃桶，共享预建池 |
+| `CLEANING` 退避队列（规划） | 本机待删列表 | 延迟删除失败后重试 |
 
 > 现有 [types.h](../../../include/moonindex/types.h) 保留旧逻辑结构。
 > 单副本复用 `ServerEpoch`、`BucketEntryState` 与 `IsValidBucketId`。
@@ -70,7 +71,8 @@ shard_idx = 1
 实际路径   {root}/epoch_550e8400-e29b-41d4-a716-446655440000/bucket_000001.data
 ```
 
-- **目录隔离收益**：单个 `epoch_{server_epoch}/` 子目录下仅含本进程创建的桶文件（稳态约 1.53 万个），避免 30 万级文件平铺在单一根目录，且使 GC Leader 每 30 秒扫描顶层目录即可毫秒级识别并整批清理崩溃节点的离线目录。
+- **目录隔离**。每个进程只在本代目录创建文件。重启不接管旧文件，
+  离线目录巡检和整目录回收待接入。
 - **排他创建与防串桶**：Server 启动先在 etcd 占住 `epochs/{uuid}` 后创建 `{root}/epoch_{local_epoch}/` 目录，再以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 排他创建桶文件。遇 `EEXIST` 同名冲突必须保留原文件并触发致命退出。Client 的 FD 缓存、I/O 区间合并与缺失上报均须同时核对 `file_path` 与 `shard_idx`，禁止仅凭 `shard_idx` 合并访问。
 - [服务端](../../../src/bucket_path.cpp)和[客户端](../../../client/src/bucket_files.cpp)
   只使用上述分层路径。Client 按副本中的创建进程 UUID 和桶号打开已有文件，
@@ -128,8 +130,10 @@ Start 和 Get 返回实际位置。RpcChannel 在客户端计算代号并填入 
 | `32..` | `key_bytes` | `char[key_len]` | 变长 | 完整 `ObjectKey` 原始字节（正反向索引共用此份内存） |
 
 - `aligned_size` 不落内存，由 `align_up(object_size, alignment)` 实时按 64 位计算（校验无溢出且不越过 `bucket_capacity`）。
-- 下一条记录按 8 B 对齐追加（若 `key_len` 非 8 B 倍数，平均多占 0～7 B 填充，整体仍远低于 112 B 保守上界）。
-- **Slab 分块管理**：每个本机桶的 `BucketArena` 按固定 Slab（建议 2～4 MiB）按需分配并链式追加，桶激活时不一次性预占满桶内存；整桶后台清表完成后，将全部 Slab 整块归还本机 Slab 内存池（或 allocator），从根源抑制 100 GB 级运行时的堆碎片。
+- 记录按 8 B 对齐，步长为 `align_up(32 + key_len, 8)`。
+  96 B 对应 64 B 的 key，其他长度要单独计算填充。
+- [BucketSlabPool](../../../include/moonindex/bucket_arena.h)
+  默认每块 2 MiB，按需分配，最多缓存 64 块空闲 Slab。
 
 ### 3.2 各类操作对索引与桶记录的影响
 
@@ -148,11 +152,18 @@ Start 和 Get 返回实际位置。RpcChannel 在客户端计算代号并填入 
 
 ### 4.1 桶状态机与权限边界
 
+[桶表](../../../src/local_bucket_table.cpp)已实现激活、封存、
+`TryRetire` 排空及两条回收路径的完成标记。
+[对象索引](../../../include/moonindex/object_index.h)已提供
+`CleanupRetiredBucket` 清表接口。当前生产读写会推进到 SEALED。
+封存时 `low_utilization` 仍为 `false`。触发退役的缺桶复核、选桶调度、
+后台清表和延迟删除尚未串联。下图退役后的流程和表中摘要列为目标设计。
+
 ```mermaid
 stateDiagram-v2
     [*] --> PRECREATED : 排他创建 epoch_UUID/bucket_ID.data
     PRECREATED --> ACTIVE : Lane 弹出激活 (初始化 last_hit_sec)
-    ACTIVE --> SEALED : 桶满切桶或优雅下线封存 (记录 sealed_at_s)
+    ACTIVE --> SEALED : 下一项放不下时切桶，或计划下线封存
     SEALED --> RETIRING : 阈值策略或本机自保且封存满 33 秒，或确认文件缺失
     ACTIVE --> RETIRING : 缺失桶复核确认 ENOENT
     RETIRING --> CLEANING : 路径 B 等满 30s unlink 失败转入本机退避队列
@@ -160,7 +171,7 @@ stateDiagram-v2
     CLEANING --> [*] : 后台退避重试 unlink 成功
 ```
 
-| 桶状态 | 新分配 | 读已发布 | 在途 `END` | 5 秒等深摘要中的处理 |
+| 桶状态 | 新分配 | 读已发布 | 在途终态 | 5 秒等深摘要（规划） |
 | --- | --- | --- | --- | --- |
 | `PRECREATED` | 否 | 否 | 否 | 只报预建数 |
 | `ACTIVE` | 所属 Lane | 是 | 是 | 计入水位，不参与分组 |
@@ -176,24 +187,32 @@ stateDiagram-v2
 
 ### 4.2 条带锁内值拷贝与单向无死锁协议
 
-`ObjectIndex` 按完整 key 哈希分片，分片数支持通过启动参数配置调整（如 `object_index_shards`，默认 16,384，须为 2 的幂且满足 `1 <= object_index_shards <= 131,072`；进程启动初始化后运行期保持固定，不做动态扩缩分片），每分片配独立条带锁；`local_buckets` 中每个桶维护独立桶准入控制（轻量桶读写锁或原子 `state` + `in_flight` 计数）。所有并发交互遵守两条铁律：
+`ObjectIndex` 按完整 key 哈希分片，启动参数 `--object_index_shards`
+默认 16,384，必须为 1 到 131,072 之间的 2 的幂。启动后分片数固定，
+每片使用独立读写锁，片内目录按需扩缩。桶使用原子状态和在途计数控制准入。
 
 1. **条带锁内值拷贝，`BucketArena` 指针绝不逃逸。**
-   - `Get`、`Exist`、`BatchPutStart` 与 `BatchPutEnd` 都在持有对应 `key 条带锁` 期间读取或修改 `BucketArena` 槽位，并将所需位置元数据（`bucket_id`、`offset`、`object_size`、`crc32c`、`has_checksum`，约 28 B）按值拷贝到栈/响应缓冲后即刻解锁，**绝不将 `BucketArena` 原始指针带出条带锁**。
+   - Get、Exist、Start 与两个 V2 终态持有对应 key 的条带锁才能读写槽位。
+     所需位置、大小及校验值按值拷贝，禁止把原始槽位指针带出临界区。
    - 因此，只要后台清表线程（路径 A）顺序扫完该桶 `BucketArena` 中的全部记录、并在各自 `key 条带锁` 内摘除所有仍指向该 Arena 的正向指针，就从结构上保证全进程已无任何线程持有该 Arena 的引用，**扫完即可直接整块归还 Slab 内存池**，无需引入复杂的 Epoch-Based Reclamation（EBR）或无锁 RCU 延迟回收。
 
 2. **不可逆 `RETIRING` 排空 + 单向锁序，结构上杜绝死锁。**
-   - **前台路径（`Get` / `Exist` / `BatchPutEnd`）**：先加 `key 条带锁` 查 `ObjectIndex` 拿到目标 `bucket_id` → 获取该桶的共享准入（读锁或原子检查 `state` 并递增 `in_flight`）→ 确认桶处于 `ACTIVE`/`SEALED` → 锁内完成值拷贝或 `PENDING→COMMITTED` 状态翻转（`Get` 命中同时原子更新 `last_hit_sec`）→ 立即释放桶准入与 `key 条带锁`（微秒级临界区，锁内严禁做 RPC、网络发送或 DFS I/O）。
-   - **退役关门。** 不持 key 条带锁，独占桶锁。全局策略和本机自保都要确认
-     桶仍为 SEALED、封存满 33 秒且未变热。策略路径还需复核任期和指定快照。
-     缺失文件复核允许 ACTIVE 或 SEALED 直接退役。将桶不可逆置为 RETIRING，
-     等待本机 `in_flight` 查表和发布临界区退出后释放桶锁。
-   - **双路并行回收**：排空完成的瞬间记录本机单调时钟 `retired_at` 并同时推进：
+   - **前台路径**。Get、Exist 和两个 V2 终态先取得 key 条带锁，
+     再通过 `BucketAdmissionGuard` 原子检查桶状态并增加在途计数。
+     锁内拷贝位置或处理终态，Get 命中更新热度。离开前释放准入和条带锁。
+   - **退役入口**。`TryRetire` 持有桶状态锁，不持 key 条带锁。
+     按调用参数检查是否允许退役 ACTIVE 桶、是否检查封存保护期及热度上限。
+     进入 RETIRING 后不再接受新准入，等待在途计数归零并记录单调时间。
+     策略任期、快照和文件复核由后续调用方负责。
+   - **双路回收（待接入）**。以排空后的 `retired_at` 为起点。
      - **路径 A（异步清表）**：后台清表线程顺序遍历该桶 `BucketArena`，逐条（或按条带分组）获取 `key 条带锁` 核对指针匹配并摘除，**全程不再持有桶锁**；遍历结束立即归还全部 Arena Slab。
      - **路径 B（30 秒延迟删盘）**：将 `(bucket_id, retired_at + 30s)` 投入定时器队列（不占用清表线程），到期复核挂载健康后直接 `unlink` `{root}/epoch_{local_epoch}/bucket_{bucket_id:06d}.data`，失败转入 `CLEANING` 退避队列。
    - **死锁免疫证明**：前台仅按 `key 条带锁 → 桶共享准入` 方向嵌套；退役关门仅持桶独占锁、不拿任何条带锁；清表仅拿单条 `key 条带锁`、不拿任何桶锁。三者之间不存在环路等待，死锁在结构上不可能发生。
 
-### 4.3 单机内存计量与两档防线
+### 4.3 单机内存计量与两档防线（目标设计）
+
+[配置](../../../include/moonindex/config.h)已有 75%、85%、95% 三个阈值。
+生产入口尚未绑定水位拒写回调，以下为待接入的监控和处理规则。
 
 为避免逻辑计数忽略堆碎片或延迟反映 Arena Slab 释放，单机内存监控采用**双口径取较大值**：
 
@@ -205,27 +224,34 @@ effective_mem = max(
 ```
 
 - **第一档（默认高水位 85% / 170 GB）**：触发本机异步 LRU 自保淘汰，按本机 `local_buckets` 中 `SEALED ≥ 33 s` 桶的 `last_hit_sec` 升序置 `RETIRING`，直接复用上述双路回收执行器释放内存与磁盘。
-- **第二档（默认硬上限 95% / 190 GB）**：若写入洪峰快于清表速度导致逼近硬上限，入口立即拒绝新的 `BatchPutStart`（返回 `NO_AVAILABLE_HANDLE` 快速失败防 OOM），同时继续放行在途 `BatchPutEnd`、读查询与后台清表，待 `effective_mem` 回落到安全线以下后自动恢复写入。
+- **第二档（默认硬上限 95% / 190 GB）**。新 Start 返回 `NO_AVAILABLE_HANDLE`。
+  在途终态、读查询与后台清表继续，内存回落后恢复新写入。
 
 ## 5. 内存核算与验收要点
 
-按 [设计基线](baseline.md) 的 100 亿存活对象、20 台等权 Server（单机平均 5 亿对象、约 1.53 万本机桶；最忙节点按 `1.2 偏斜 × 1.2 驻留 ÷ 90% 填充 = 8 亿槽位` 核算）：
+[当前索引](../../../include/moonindex/object_index.h)分开保存槽位指针和标签。
+64 位进程每个目录槽位使用 8 B 指针和 1 B 标签，32 位 `hash_tag` 保存在记录头内。
+[分片扩容](../../../src/object_index.cpp)从 16 个槽位开始，插入后若将超过
+75% 负载则先将该分片容量翻倍。删除后负载低于 1/8 时尝试缩容。
 
-| 内存组成部分 | 96 B 精简布局（主口径） | 112 B 兼容基线（保守上界） |
-| --- | ---: | ---: |
-| `BucketArena` 记录区（8 亿槽位） | **76.8 GB**（32 B 头 + 64 B key） | 89.6 GB（48 B 头 + 64 B key） |
-| `ObjectIndex` 并发哈希目录与条带锁 | **~5.0 GB** | ~10.0 GB |
-| `local_buckets` 本机桶表（~1.53 万桶） | **< 20 MB** | < 20 MB |
-| 进程栈、RPC 缓冲、Slab 池与运行余量 | **~20.0 GB** | ~24.0 GB |
-| **最忙节点总计（20 台 / 19 台故障稳态）** | **101.8 GB / 105.8 GB** | **123.6 GB / 128.3 GB** |
+以[设计基线](baseline.md)中最忙节点的 6 亿活跃映射为例，
+每个分片平均约 36,621 项，超过 32,768 个槽位的负载上限，
+在 65,536 个槽位的分片内可容纳 49,152 项。若各分片均落在这一档，
+则目录数组共 `16,384 × 65,536 × 9 = 9,663,676,416 B`，约 9.66 GB。
+19 台重新填充后平均每分片约 38,549 项，在相同假设下仍落在这一档。
+
+目录只计仍有映射的对象。被覆盖或撤销的旧记录仍占用桶内空间。
+按 8 亿条记录、每条 96 B 估算，记录区为 76.80 GB。
+验收时采集 `DirectoryBytes()`（含分片结构）、Slab 活跃与缓存字节数、进程峰值 RSS，
+核对分片偏斜、扩容时新旧数组共存、未用空间及回收滞后造成的差异。
 
 **核心验收矩阵：**
 
 | 验证场景 | 验收要点 |
 | --- | --- |
 | 同代旧终态隔离 | 分别换偏移和换桶，旧 End、Revoke 返回 -700，新占位保持不变 |
-| 32 B 紧凑头与边界值 | 静态断言 `sizeof(RecordHeader) == 32`；验证 `crc32c == 0` 且 `has_checksum == true` 正常校验；验证单对象 `4 GiB − 1` 及超 `key_len` 拦截 |
+| 32 B 紧凑头与边界值 | 验证 `sizeof(BucketRecordHeader) == 32`、零校验值与超长 key |
 | 分层路径与同号跨代隔离 | 验证两进程同为 `bucket_id = 1` 时分别位于不同 `epoch_{uuid}/` 子目录，Client FD 缓存与缺失上报互不串桶 |
-| 并发退役、读取与同名重写 | 高并发压测 `Get` + `BatchPutStart` + `BatchPutEnd` + `RETIRING` 交错，验证无死锁、无 UAF（ASAN/TSAN）、旧桶清表零误删新桶同名 key |
+| 并发退役、读取与同名重写 | 交错查表、分配、终态与退役。验证无死锁、无悬空引用、清表不误删新记录 |
 | Slab 整块归还与碎片率 | 持续满载写满并淘汰多轮，验证清表结束后 Arena Slab 整块释放且进程 RSS 稳定回落，无长期单调上涨 |
-| 85% / 95% 双口径防线 | 注入 1.3× 偏斜写洪峰并人为放慢清表，验证 85% 准时触发本地 LRU、95% 拒写新 `BatchPutStart` 但不阻断 `BatchPutEnd` 和读查询，全程无 OOM |
+| 85% / 95% 防线（待接入） | 注入偏斜写入并放慢清表，验证高水位回收、硬上限只拒绝新 Start |

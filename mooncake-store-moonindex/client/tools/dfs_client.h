@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -97,11 +98,24 @@ inline ClientOptions DfsClientOptions(const DistributedStorageConfig& storage,
         mooncake::ErrorCode::OK) {
         throw std::runtime_error("cannot initialize MoonIndex etcd");
     }
-    auto router = std::make_shared<ServerRouter>(std::move(factory));
-    router->Start(cluster, EtcdMembership(endpoints));
+    // Keep this observer's channels private but use the same settings
+    // as a Store client, including file caches and discovery timing.
+    const auto& setup = *options.moonindex->setup;
+    auto source = EtcdMembership(endpoints);
+    source.period = setup.etcd_poll_interval;
+    const auto now = std::chrono::steady_clock::now;
+    auto router = std::make_shared<ServerRouter>(std::move(factory), now,
+                                                 setup.retry_interval);
+    router->Start(cluster, std::move(source));
     options.moonindex = std::make_shared<MoonIndexOptions>(
-        MoonIndexOptions{router, backend, storage.bucket_capacity,
-                         storage.alignment, timeout_ms, "default"});
+        MoonIndexOptions{router,
+                         backend,
+                         storage.bucket_capacity,
+                         storage.alignment,
+                         setup.timeout_ms,
+                         setup.routing_namespace,
+                         {},
+                         setup.files});
     return options;
 }
 

@@ -30,6 +30,8 @@ PYBIND11_MODULE(_moonindex_test, m) {
                  }
                  return keys;
              })
+        .def("exist_budget_ms",
+             [](RoutePeer& peer) { return peer.exist_budget_ms.load(); })
         .def("counts", [](RoutePeer& peer) {
             return py::make_tuple(peer.starts.load(), peer.ends.load(),
                                   peer.gets.load(), peer.exists.load());
