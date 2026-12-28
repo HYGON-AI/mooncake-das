@@ -248,12 +248,13 @@ class FilereadOperationState : public OperationState {
 class TransferEngineOperationState : public OperationState {
    public:
     TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
-                                 size_t batch_size)
+                                 size_t batch_size,
+                                 int64_t start_ms = getCurrentTimeInMilli())
         : engine_(engine),
           tent_engine_(engine.getTentEngine().get()),
           batch_id_(batch_id),
           batch_size_(batch_size),
-          start_ts_(getCurrentTimeInMilli()) {}
+          start_ts_(start_ms) {}
 
     ~TransferEngineOperationState();
 
@@ -266,6 +267,10 @@ class TransferEngineOperationState : public OperationState {
     }
 
    private:
+    friend class TransferFuture;
+    void wait_for_completion_impl(bool cooperative);
+    void drain_failed_transfer();
+
     /**
      * @brief Check the current completion status of the task, make sure to lock
      * the mutex before calling this function.
@@ -280,6 +285,7 @@ class TransferEngineOperationState : public OperationState {
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    bool drained_ = false;
 };
 
 /**
@@ -316,6 +322,10 @@ class TransferFuture {
      * @return ErrorCode indicating success or failure
      */
     ErrorCode get();
+
+    // A timeout is a failed result, not a release of borrowed write buffers.
+    // Wait for all tasks to stop using them even when the deadline expires.
+    ErrorCode getAndDrain();
 
     /**
      * @brief Get the transfer strategy used by this operation

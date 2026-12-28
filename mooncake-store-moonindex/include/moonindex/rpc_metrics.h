@@ -11,13 +11,16 @@ namespace mooncake::moonindex {
 enum class RpcMethod : uint8_t {
     kPing = 0,
     kBatchPutStart = 1,
+    // Compatibility total, including both V2 methods and direct dispatches.
     kBatchPutEnd = 2,
     kBatchGetReplicaList = 3,
     kBatchExistKey = 4,
     kBatchInvalidateDfsBuckets = 5,
     kReportBucketSummary = 6,
-    kEvictBuckets = 7,
-    kCount = 8,
+    kApplyEvictionPolicy = 7,
+    kBatchPutEndV2 = 8,
+    kBatchPutRevokeV2 = 9,
+    kCount = 10,
 };
 
 constexpr size_t kRpcMethodCount = static_cast<size_t>(RpcMethod::kCount);
@@ -55,7 +58,8 @@ struct RpcMethodMetricsSnapshot {
 struct RpcQueueMetricsSnapshot {
     uint64_t read_queue_depth = 0;
     uint64_t read_in_flight = 0;
-    std::vector<uint64_t> write_lane_queue_depths;
+    uint64_t write_start_queue_depth = 0;
+    uint64_t write_start_in_flight = 0;
     std::vector<uint64_t> write_lane_in_flight;
     uint64_t write_end_queue_depth = 0;
     uint64_t write_end_in_flight = 0;

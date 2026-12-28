@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -62,18 +63,19 @@ struct RpcServiceHandlers {
     std::function<BatchInvalidateDfsBucketsResponse(
         const RpcCallContext&, const BatchInvalidateDfsBucketsRequest&)>
         batch_invalidate_dfs_buckets;
+    // GC handlers check the current term and membership or snapshot binding.
     std::function<ReportBucketSummaryResponse(
         const RpcCallContext&, const ReportBucketSummaryRequest&)>
         report_bucket_summary;
-    std::function<EvictBucketsResponse(const RpcCallContext&,
-                                       const EvictBucketsRequest&)>
-        evict_buckets;
+    std::function<ApplyEvictionPolicyResponse(
+        const RpcCallContext&, const ApplyEvictionPolicyRequest&)>
+        apply_eviction_policy;
 };
 
 class BoundedWorkerPool {
    public:
     struct Task {
-        std::function<void()> run;
+        std::function<void(uint32_t worker_index)> run;
         // Called for queued tasks that never started when Stop() is invoked.
         std::function<void()> cancel;
     };
@@ -97,10 +99,10 @@ class BoundedWorkerPool {
     uint64_t InFlight() const {
         return in_flight_.load(std::memory_order_relaxed);
     }
-    uint64_t PendingLoad() const { return QueueDepth() + InFlight(); }
+    std::vector<uint64_t> WorkerInFlightSnapshot() const;
 
    private:
-    void WorkerLoop();
+    void WorkerLoop(uint32_t worker_index);
 
     const uint32_t thread_count_;
     const uint32_t queue_capacity_;
@@ -113,6 +115,7 @@ class BoundedWorkerPool {
     std::vector<std::thread> workers_;
     std::atomic<uint64_t> queue_depth_{0};
     std::atomic<uint64_t> in_flight_{0};
+    std::unique_ptr<std::atomic<uint64_t>[]> worker_in_flight_;
 };
 
 // Nonblocking admission and isolated bounded-queue dispatch for MoonIndex RPCs.
@@ -141,8 +144,11 @@ class RpcDispatcher {
     void DispatchPing(PingRequest request, ReplyCallback<PingResponse> reply);
     void DispatchBatchPutStart(BatchPutStartRequest request,
                                ReplyCallback<BatchPutStartResponse> reply);
-    void DispatchBatchPutEnd(BatchPutEndRequest request,
-                             ReplyCallback<BatchPutEndResponse> reply);
+    // Only the RPC handler knows the wire method, including for empty calls.
+    // Direct callers can mix actions and contribute only to the total.
+    void DispatchBatchPutEnd(
+        BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply,
+        std::optional<PutAction> wire_action = std::nullopt);
     void DispatchBatchGetReplicaList(
         BatchGetReplicaListRequest request,
         ReplyCallback<BatchGetReplicaListResponse> reply);
@@ -154,8 +160,9 @@ class RpcDispatcher {
     void DispatchReportBucketSummary(
         ReportBucketSummaryRequest request,
         ReplyCallback<ReportBucketSummaryResponse> reply);
-    void DispatchEvictBuckets(EvictBucketsRequest request,
-                              ReplyCallback<EvictBucketsResponse> reply);
+    void DispatchApplyEvictionPolicy(
+        ApplyEvictionPolicyRequest request,
+        ReplyCallback<ApplyEvictionPolicyResponse> reply);
 
     RpcMetricsSnapshot MetricsSnapshot() const;
 
@@ -170,7 +177,6 @@ class RpcDispatcher {
     const RpcRuntimeHooks hooks_;
 
     std::atomic<ServingState> serving_state_{ServingState::STOPPED};
-    std::atomic<uint64_t> lane_rr_cursor_{0};
 
     mutable std::mutex lifecycle_mutex_;
     bool started_ = false;
@@ -179,7 +185,7 @@ class RpcDispatcher {
     // Only publishing a new set of queues needs to exclude snapshots.
     mutable std::mutex queues_mutex_;
     std::unique_ptr<BoundedWorkerPool> read_pool_;
-    std::vector<std::unique_ptr<BoundedWorkerPool>> write_lanes_;
+    std::unique_ptr<BoundedWorkerPool> write_start_pool_;
     std::unique_ptr<BoundedWorkerPool> write_end_pool_;
     std::unique_ptr<BoundedWorkerPool> invalidate_pool_;
     std::unique_ptr<BoundedWorkerPool> control_pool_;

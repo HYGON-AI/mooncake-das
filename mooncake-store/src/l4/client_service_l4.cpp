@@ -149,6 +149,7 @@ void Client::ObserveL4Restore(bool prefetched, uint64_t ranges,
 }
 
 int Client::SetServiceEndpoint(const std::string& endpoint) {
+    if (IsL4Only()) return toInt(ErrorCode::NOT_SUPPORTED);
     if (!IsValidServiceEndpoint(endpoint)) {
         return toInt(ErrorCode::INVALID_PARAMS);
     }
@@ -864,6 +865,10 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
     if (emit_timing) {
         const auto completion_us = elapsed_us_since(completion_started);
         const auto total_us = elapsed_us_since(context->submission_started);
+        const auto queued = context->enqueued_at;
+        const auto tick = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            queued.time_since_epoch());
+        const auto finish_us = elapsed_us_since(queued);
         LOG_IF(INFO, !timed_out)
             << "DFS write timing: keys=" << context->keys.size()
             << ", timed_out=false, deadline_ms=" << context->timeout_ms
@@ -879,7 +884,10 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
             << ", revoke_ok=" << revoke_ok << ", end_terminal=" << end_terminal
             << ", revoke_terminal=" << revoke_terminal
             << ", end_exhausted=" << end_exhausted
-            << ", revoke_exhausted=" << revoke_exhausted;
+            << ", revoke_exhausted=" << revoke_exhausted
+            << ", enqueued_ns=" << tick.count()
+            << ", enqueue_to_completion_us=" << finish_us
+            << ", io_requests=" << backend_timings.io_request_count;
         LOG_IF(ERROR, timed_out)
             << "DFS write timing: error=DFS_BATCH_PUT_TIMEOUT, keys="
             << context->keys.size() << ", deadline_ms=" << context->timeout_ms
@@ -898,7 +906,10 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
             << ", revoke_terminal=" << revoke_terminal
             << ", end_exhausted=" << end_exhausted
             << ", revoke_exhausted=" << revoke_exhausted
-            << ", suppressed=" << suppressed_timeouts;
+            << ", suppressed=" << suppressed_timeouts
+            << ", enqueued_ns=" << tick.count()
+            << ", enqueue_to_completion_us=" << finish_us
+            << ", io_requests=" << backend_timings.io_request_count;
     }
 }
 

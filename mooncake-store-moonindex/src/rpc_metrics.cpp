@@ -20,6 +20,30 @@ size_t SelectLatencyBucket(uint64_t value_us) {
     return std::min(bucket, kLatencyBucketCount - 1);
 }
 
+void Merge(LatencyStageSnapshot& dst, const LatencyStageSnapshot& src) {
+    dst.count += src.count;
+    dst.sum_us += src.sum_us;
+    dst.max_us = std::max(dst.max_us, src.max_us);
+    for (size_t i = 0; i < dst.buckets.size(); ++i) {
+        dst.buckets[i] += src.buckets[i];
+    }
+}
+
+void MergeMethod(RpcMethodMetricsSnapshot& dst,
+                 const RpcMethodMetricsSnapshot& src) {
+    dst.accepted_total += src.accepted_total;
+    dst.completed_total += src.completed_total;
+    dst.rejected_unavailable_total += src.rejected_unavailable_total;
+    dst.rejected_invalid_params_total += src.rejected_invalid_params_total;
+    dst.rejected_queue_full_total += src.rejected_queue_full_total;
+    dst.rejected_mem_hard_limit_total += src.rejected_mem_hard_limit_total;
+    dst.rejected_epoch_mismatch_total += src.rejected_epoch_mismatch_total;
+    dst.expired_in_queue_total += src.expired_in_queue_total;
+    Merge(dst.queue_wait, src.queue_wait);
+    Merge(dst.handler_exec, src.handler_exec);
+    Merge(dst.total, src.total);
+}
+
 }  // namespace
 
 const char* RpcMethodName(RpcMethod method) {
@@ -30,6 +54,10 @@ const char* RpcMethodName(RpcMethod method) {
             return "BatchPutStart";
         case RpcMethod::kBatchPutEnd:
             return "BatchPutEnd";
+        case RpcMethod::kBatchPutEndV2:
+            return "BatchPutEndV2";
+        case RpcMethod::kBatchPutRevokeV2:
+            return "BatchPutRevokeV2";
         case RpcMethod::kBatchGetReplicaList:
             return "BatchGetReplicaList";
         case RpcMethod::kBatchExistKey:
@@ -38,8 +66,8 @@ const char* RpcMethodName(RpcMethod method) {
             return "BatchInvalidateDfsBuckets";
         case RpcMethod::kReportBucketSummary:
             return "ReportBucketSummary";
-        case RpcMethod::kEvictBuckets:
-            return "EvictBuckets";
+        case RpcMethod::kApplyEvictionPolicy:
+            return "ApplyEvictionPolicy";
         case RpcMethod::kCount:
             break;
     }
@@ -175,6 +203,10 @@ RpcMetricsSnapshot RpcMetrics::Snapshot(RpcQueueMetricsSnapshot queues) const {
         dst.handler_exec = src.handler_exec.Snapshot();
         dst.total = src.total.Snapshot();
     }
+    // Derive the legacy total here to avoid double writes on the RPC path.
+    auto& end = snapshot.methods[static_cast<size_t>(RpcMethod::kBatchPutEnd)];
+    MergeMethod(end, snapshot.Method(RpcMethod::kBatchPutEndV2));
+    MergeMethod(end, snapshot.Method(RpcMethod::kBatchPutRevokeV2));
     return snapshot;
 }
 

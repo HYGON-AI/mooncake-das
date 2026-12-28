@@ -23,7 +23,7 @@ bool ServerConfig::Validate() const {
     if (rpc_io_threads == 0 || read_pool_threads == 0 ||
         read_pool_queue_size == 0 || write_lane_queue_size == 0 ||
         write_end_pool_threads == 0 || write_end_queue_size == 0 ||
-        invalidate_queue_size == 0) {
+        invalidate_queue_size == 0 || control_queue_size == 0) {
         return false;
     }
     if (server_lease_ttl_ms == 0 || keepalive_interval_ms == 0 ||
@@ -37,7 +37,8 @@ bool ServerConfig::Validate() const {
         return false;
     }
     // Widen before adding so large durations cannot wrap into a valid window.
-    if (submission_protection_ms <
+    if (submission_protection_ms < kMinSubmissionProtectionMs ||
+        submission_protection_ms <
             uint64_t{pending_ttl_ms} + lease_safety_margin_ms ||
         gc_retire_grace_period_ms <
             uint64_t{read_protection_window_ms} + lease_safety_margin_ms ||
@@ -47,10 +48,14 @@ bool ServerConfig::Validate() const {
     if (memory_budget_bytes == 0 || local_mem_low_watermark_pct == 0 ||
         local_mem_low_watermark_pct >= local_mem_evict_watermark_pct ||
         local_mem_evict_watermark_pct >= local_mem_hard_reject_watermark_pct ||
-        local_mem_hard_reject_watermark_pct > 100) {
+        local_mem_hard_reject_watermark_pct > 100 ||
+        local_mem_check_interval_ms == 0 ||
+        local_mem_self_evict_batch_size == 0 ||
+        low_utilization_threshold_pct > 100) {
         return false;
     }
-    if (summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
+    if (group_size == 0 || max_snapshot_age_ms == 0 ||
+        summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
         worker_reclaim_concurrency == 0 || cleaning_retry_min_ms == 0 ||
         cleaning_retry_max_ms < cleaning_retry_min_ms ||
         online_reconcile_interval_ms == 0 ||

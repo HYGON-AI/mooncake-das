@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include <glog/logging.h>
 
+#include "client_metric.h"
 #include "moonindex/route_plan.h"
 #include "rpc_batch_methods.h"
 #include "storage/distributed/bucket_entry_layout.h"
@@ -85,7 +86,7 @@ mi::BatchReply<T> BindLocations(mi::ServerRouter& router,
     return reply;
 }
 
-template <class T, class Send>
+template <class T, auto Method, class Send>
 mi::Batch<T> RouteBatch(
     mi::ServerRouter& router,
     const std::shared_ptr<const mi::RoutingSnapshot>& snapshot,
@@ -109,19 +110,27 @@ mi::Batch<T> RouteBatch(
     std::vector<size_t> pending;
     pending.reserve(plan->size());
     for (size_t i = 0; i < plan->size(); ++i) {
-        if (auto failure = router.Blocked((*plan)[i].target)) {
+        const auto& group = (*plan)[i];
+        if (auto failure = router.Blocked(group.target)) {
+            router.Unsent<Method>(group.target, group.slots.size(),
+                                  mi::RpcOutcome::Throttled);
             replies[i] = tl::unexpected(*failure);
         } else {
             pending.push_back(i);
         }
     }
+    const auto batch_id = mi::RpcBatchScope::Current();
     auto run = [&](size_t index, mi::Reply<void> admission) {
+        std::optional<mi::RpcBatchScope> scope;
+        if (batch_id) scope.emplace(batch_id);
         const auto i = pending[index];
+        const auto& group = (*plan)[i];
         if (!admission) {
+            router.Unsent<Method>(group.target, group.slots.size(),
+                                  mi::RpcOutcome::NotSent);
             replies[i] = tl::unexpected(admission.error());
             return;
         }
-        const auto& group = (*plan)[i];
         replies[i] = send(group, Gather(keys, group.slots));
     };
     router.RunGroups(pending.size(), deadline, run);
@@ -239,11 +248,12 @@ MoonIndexClient::StartOnSnapshot(
     if (totals.size() != n) {
         return Errors<Replicas>(n, ErrorCode::INVALID_PARAMS);
     }
+    constexpr auto rpc = &mi::Channel::BatchPutStart;
     auto send = [&](const mi::TargetGroup& group, const Keys& subset) {
         auto call = [&](const auto& sizes, const ReplicateConfig& cfg) {
-            auto reply = router_->CallBatch<&mi::Channel::BatchPutStart>(
-                group.target, subset.size(), deadline, context_, subset, sizes,
-                cfg, "default");
+            auto reply = router_->CallBatch<rpc>(group.target, subset.size(),
+                                                 deadline, context_, subset,
+                                                 sizes, cfg, "default");
             auto check = [&](const Replicas& item, size_t i, UUID& owner) {
                 return ValidLocation(item, ReplicaStatus::PROCESSING,
                                      context_.layout, owner) &&
@@ -256,8 +266,8 @@ MoonIndexClient::StartOnSnapshot(
         return call(Gather(totals, group.slots),
                     config.ForKeySubset(group.slots));
     };
-    return RouteBatch<Replicas>(*router_, snapshot, keys, hints, deadline,
-                                routing_namespace_, send);
+    return RouteBatch<Replicas, rpc>(*router_, snapshot, keys, hints, deadline,
+                                     routing_namespace_, send);
 }
 
 MoonIndexClient::Results<GetReplicaListResponse>
@@ -284,10 +294,11 @@ MoonIndexClient::Results<mi::QueryResponse> MoonIndexClient::GetOnSnapshot(
         return Errors<Response>(keys.size(), ErrorCode::INVALID_PARAMS);
     }
     const auto deadline = DeadlineAfter(timeout_ms_);
+    constexpr auto rpc = &mi::Channel::BatchGetReplicaList;
     auto send = [&](const mi::TargetGroup& group, const Keys& subset) {
-        auto reply = router_->CallBatch<&mi::Channel::BatchGetReplicaList>(
-            group.target, subset.size(), deadline, context_, subset, "default",
-            policy);
+        auto reply =
+            router_->CallBatch<rpc>(group.target, subset.size(), deadline,
+                                    context_, subset, "default", policy);
         auto check = [&](const Response& item, size_t, UUID& owner) {
             return item.lease_ttl_ms && item.lease_ttl_ms <= UINT32_MAX &&
                    ValidLocation(item.replicas, ReplicaStatus::COMPLETE,
@@ -295,8 +306,8 @@ MoonIndexClient::Results<mi::QueryResponse> MoonIndexClient::GetOnSnapshot(
         };
         return BindLocations(*router_, group, std::move(reply), check);
     };
-    return RouteBatch<Response>(*router_, snapshot, keys, hints, deadline,
-                                routing_namespace_, send);
+    return RouteBatch<Response, rpc>(*router_, snapshot, keys, hints, deadline,
+                                     routing_namespace_, send);
 }
 
 MoonIndexClient::Results<bool> MoonIndexClient::BatchExistKey(
@@ -316,13 +327,13 @@ MoonIndexClient::Results<bool> MoonIndexClient::ExistOnSnapshot(
         return Errors<bool>(keys.size(), ErrorCode::INVALID_PARAMS);
     }
     const auto deadline = DeadlineAfter(timeout_ms_);
+    constexpr auto rpc = &mi::Channel::BatchExistKey;
     auto send = [&](const mi::TargetGroup& group, const Keys& subset) {
-        return router_->CallBatch<&mi::Channel::BatchExistKey>(
-            group.target, subset.size(), deadline, context_, subset, "default",
-            policy);
+        return router_->CallBatch<rpc>(group.target, subset.size(), deadline,
+                                       context_, subset, "default", policy);
     };
-    return RouteBatch<bool>(*router_, snapshot, keys, hints, deadline,
-                            routing_namespace_, send);
+    return RouteBatch<bool, rpc>(*router_, snapshot, keys, hints, deadline,
+                                 routing_namespace_, send);
 }
 
 MoonIndexClient::Results<void> MoonIndexClient::BatchPutEndV2(
@@ -407,6 +418,34 @@ void MoonIndexClient::PutCompletion::BatchPutRevokeV2(
 ErrorCode MoonIndexClient::PutCompletion::Flush() {
     if (sealed_.exchange(true)) return ErrorCode::INVALID_PARAMS;
     return SendGroups();
+}
+
+void MoonIndexClient::PutCompletion::Observe(DfsMetric* metric) const {
+    if (!metric) return;
+    struct Counts {
+        size_t ok = 0;
+        size_t failed = 0;
+        size_t unknown = 0;
+    } end, revoke;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (!items_[i].action) continue;
+        auto& counts = *items_[i].action == mi::PutAction::END ? end : revoke;
+        const auto& outcome = outcomes_[i];
+        if (outcome.state == State::Unknown) {
+            ++counts.unknown;
+        } else if (outcome.error == ErrorCode::OK) {
+            ++counts.ok;
+        } else {
+            // Unsent actions and confirmed rejections are known failures.
+            ++counts.failed;
+        }
+    }
+    metric->RecordMoonIndexWrites("published", end.ok);
+    metric->RecordMoonIndexWrites("revoked", revoke.ok);
+    metric->RecordMoonIndexWrites("end_failed", end.failed);
+    metric->RecordMoonIndexWrites("revoke_failed", revoke.failed);
+    metric->RecordMoonIndexWrites("end_unknown", end.unknown);
+    metric->RecordMoonIndexWrites("revoke_unknown", revoke.unknown);
 }
 
 ErrorCode MoonIndexClient::PutCompletion::SendGroups() {

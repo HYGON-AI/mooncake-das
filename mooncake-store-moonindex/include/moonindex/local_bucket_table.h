@@ -155,6 +155,7 @@ class LocalBucket {
 
     bool Activate(uint64_t now_s);
     bool Seal(uint64_t now_s, Clock::time_point now_mono, bool low_utilization);
+    bool SetLowUtilization(bool low_utilization);
     RetireResult TryRetire(const RetireRequest& request,
                            Clock::time_point* retired_at_out = nullptr);
     bool MarkCleaning();
@@ -215,6 +216,12 @@ class LocalBucket {
     BucketArena arena_;
 };
 
+// Registered arenas only. Unused tails exclude records awaiting reclamation.
+struct BucketArenaUsage {
+    uint64_t used_bytes = 0;
+    uint64_t fragmentation_bytes = 0;
+};
+
 // Sharded table of buckets created by the current server epoch. Shard locks
 // are never held while acquiring LocalBucket::state_mutex_ or draining.
 class LocalBucketTable {
@@ -240,6 +247,7 @@ class LocalBucketTable {
     bool Activate(uint32_t bucket_id, uint64_t now_s);
     bool Seal(uint32_t bucket_id, uint64_t now_s, Clock::time_point now_mono,
               bool low_utilization);
+    bool SetLowUtilization(uint32_t bucket_id, bool low_utilization);
     RetireResult TryRetire(uint32_t bucket_id, const RetireRequest& request,
                            Clock::time_point* retired_at_out = nullptr);
     bool MarkCleaning(uint32_t bucket_id);
@@ -252,6 +260,7 @@ class LocalBucketTable {
     bool Remove(uint32_t bucket_id);
 
     std::vector<BucketMetaSnapshot> SnapshotAll() const;
+    std::optional<BucketArenaUsage> TryArenaUsage() const;
 
    private:
     struct alignas(64) Shard {

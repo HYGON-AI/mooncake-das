@@ -109,8 +109,22 @@ def calls(store):
     ]
 
 
+def single_buffer_calls(store):
+    args = (["unused"], [0], [0])
+    return [
+        (store.batch_get_into, args),
+        (store.batch_put_from, (*args, ReplicateConfig())),
+    ]
+
+
 def assert_unsupported(store):
     assert not store.moonindex_enabled()
+    assert store.supports_route_keys() == Store.supports_moonindex_routing()
+    for call, args in calls(store) + single_buffer_calls(store):
+        with pytest.raises(RuntimeError, match="MoonIndex"):
+            call(*args, route_keys=[None])
+        with pytest.raises(TypeError):
+            call(*args, ["head"])
     for call, args in calls(store):
         with pytest.raises(RuntimeError, match="MoonIndex"):
             call(*args, route_hints=[(b"head", 0, 1)])
@@ -159,7 +173,7 @@ def setup(store, options=None, *, as_dict=False):
                 global_segment_size=16 * MIB,
                 local_buffer_size=MIB,
                 protocol="tcp",
-                enable_embedded_master="1",
+                enable_embedded_master="0" if options else "1",
             ),
             **kwargs,
         )
@@ -171,7 +185,7 @@ def setup(store, options=None, *, as_dict=False):
         "tcp",
         "",
         "",
-        enable_embedded_master=True,
+        enable_embedded_master=options is None,
         enable_dfs_prefetch=bool(options),
         **kwargs,
     )
@@ -267,11 +281,11 @@ def local_etcd(binary, root):
         process.wait(timeout=10)
 
 
-def publish(url, address, epoch):
+def publish(url, address, epoch, state="READY"):
     def encode(s):
         return base64.b64encode(s.encode()).decode()
 
-    member = dict(server_epoch=epoch, state="READY")
+    member = dict(server_epoch=epoch, state=state)
     data = json.dumps(
         {
             "key": encode(f"/moonindex/{CLUSTER}/servers/{address}"),
@@ -289,11 +303,11 @@ def publish(url, address, epoch):
     pytest.fail("etcd v3 gateway unavailable")
 
 
-def pick_heads(store, peers):
+def pick_heads(store, peers, *, prefix=None):
     # The test binds ephemeral ports. Discover one binary head per server.
     heads = {}
     for i in range(128):
-        head = b"\xff\0" + str(i).encode()
+        head = f"{prefix}-{i}" if prefix else b"\xff\0" + str(i).encode()
         before = [p.counts()[3] for p in peers]
         flags = store.batch_is_exist(
             ["probe"], ExistOptions(False, 2), route_hints=[(head, 0, 1)]
@@ -413,6 +427,120 @@ def check_data_path(writer, reader, peers):
         assert reader.batch_get_session_end(mixed) == 0
 
 
+def check_invalid_routes(store, peers):
+    before = [p.counts() for p in peers]
+    for call, args in calls(store) + single_buffer_calls(store):
+        for value in ("bad", (None,), [0], [b"head"], [True], [{}]):
+            with pytest.raises(TypeError, match="route_keys"):
+                call(*args, route_keys=value)
+        for value in ([], [""], [None, "head"]):
+            with pytest.raises(ValueError, match="route_keys"):
+                call(*args, route_keys=value)
+    for call, args in calls(store):
+        with pytest.raises(ValueError, match="route_keys"):
+            call(*args, route_keys=[None], route_hints=[])
+    for routes in (["a", "b"], ["a", None]):
+        with pytest.raises(ValueError, match="route_keys"):
+            store.batch_is_exist(["dup", "dup"], route_keys=routes)
+
+    # A malformed tail must reject the entire batch before any metadata RPC.
+    keys = ["first", "tail"]
+    cfg = ReplicateConfig()
+    cfg.replica_num, cfg.dfs_replica_num = 0, 1
+    with buffers(store) as (src, dst, _):
+        get = store.batch_get_into_multi_buffers
+        puts = (
+            store.batch_put_from_multi_buffers,
+            store.batch_put_from_multi_buffers_with_policy,
+        )
+        for opts in (
+            {},
+            {"route_hints": [("head", 0, 1)]},
+            {"route_keys": ["head", None]},
+        ):
+            for tail in ([], [2, 1]):
+                sizes = [[3], tail]
+                assert get(keys, dst, sizes, **opts) == [INVALID] * 2
+                for put in puts:
+                    assert put(keys, src, sizes, cfg, **opts) == [INVALID] * 2
+    assert [p.counts() for p in peers] == before
+
+
+def check_route_keys(writer, reader, peers):
+    assert Store.supports_route_keys()
+    check_invalid_routes(writer, peers)
+    a, b = pick_heads(writer, peers, prefix="窗")
+    keys = ["K3_k", "K3_v", "K4_k", "K4_v", "K5_k", "K5_v"]
+    routes = [a] * 4 + [b] * 2
+    with buffers(writer) as (src, _, _out), buffers(reader) as (_, dst, out):
+        count = len(keys)
+        sources = [src[0][0] + i for i in range(count)]
+        targets = [dst[0][0] + i for i in range(count)]
+        sizes = [1] * count
+        ok = [0] * count
+        before = [p.counts()[0] for p in peers]
+        put = writer.batch_put_from
+        assert put(keys, sources, sizes, route_keys=routes) == ok
+        assert [p.counts()[0] for p in peers] == [n + 1 for n in before]
+        for _ in range(100):
+            if reader.batch_is_exist(keys, route_keys=routes) == sizes:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("single-buffer write not visible with route_keys")
+        assert set(keys[:4]) <= set(peers[0].published())
+        assert set(keys[4:]) <= set(peers[1].published())
+
+        # A, B, A still produces exactly one request per target.
+        order = [1, 4, 3, 5, 0, 2]
+        shuffled = [keys[i] for i in order]
+        heads = [routes[i] for i in order]
+        before = [p.counts()[2] for p in peers]
+        get = reader.batch_get_into
+        assert get(shuffled, targets, sizes, route_keys=heads) == sizes
+        assert [p.counts()[2] for p in peers] == [n + 1 for n in before]
+        assert out.raw == b"byxzac"
+
+        start = reader.batch_get_session_start_with_sources
+        result = start(keys, route_keys=routes)
+        assert result == (ok, ["dfs"] * count)
+        routes.clear()
+        # Reordering, duplicates and a missing session share a refresh.
+        refresh = shuffled + [keys[0], "no-session"]
+        assert reader.batch_get_session_refresh(refresh, 2) == ok + [0, -600]
+        assert reader.batch_get_session_prefetch(shuffled) == ok
+        assert reader.batch_get_session_end(shuffled) == 0
+
+        cfg = ReplicateConfig()
+        cfg.replica_num, cfg.dfs_replica_num = 0, 1
+        for prefix, put in [
+            ("default", writer.batch_put_from_multi_buffers),
+            ("explicit", writer.batch_put_from_multi_buffers_with_policy),
+        ]:
+            # Pick a physical key whose own route cannot inherit A.
+            _, fallback = pick_heads(writer, peers, prefix=prefix)
+            pair = [prefix + "-k", fallback]
+            options = {"route_keys": [a, None]}
+            lengths = [[3], [3]]
+            assert put(pair, src, lengths, cfg, **options) == [0, 0]
+            for _ in range(100):
+                if reader.batch_is_exist(pair, **options) == [1, 1]:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(f"{prefix} write not visible with route_keys")
+            assert reader.batch_is_exist([pair[1]], route_keys=None) == [1]
+            out.raw = bytes(6)
+            multi = reader.batch_get_into_multi_buffers
+            assert multi(pair, dst, lengths, **options) == [3, 3]
+            assert out.raw == b"abcxyz"
+            assert reader.batch_get_session_start(pair, **options) == [0, 0]
+            assert reader.batch_get_session_end(pair) == 0
+            start = reader.batch_get_session_start_with_policy
+            assert start(pair, 2, **options) == ([0, 0], ["dfs"] * 2)
+            assert reader.batch_get_session_end(pair) == 0
+
+
 def check_namespace(first, second, peers):
     def owner(store, head):
         before = peers[0].counts()[3]
@@ -427,6 +555,29 @@ def check_namespace(first, second, peers):
             assert owner(first, head) == node
             return
     pytest.fail("routing namespace was ignored")
+
+
+def check_rpc_budget(store, peers, budget):
+    # Check the value actually sent to both servers, allowing queue time.
+    heads = list(pick_heads(store, peers, prefix="budget"))
+    before = [p.counts()[3] for p in peers]
+    result = store.batch_is_exist(["budget-a", "budget-b"], route_keys=heads)
+    assert result == [0, 0]
+    for peer, count in zip(peers, before):
+        assert peer.counts()[3] == count + 1
+        assert budget // 2 < peer.exist_budget_ms() <= budget
+
+
+def check_polling(url, addresses, fast, slow):
+    # The two clients share an etcd endpoint but have different periods.
+    for state, expected in (("DRAINING", 2), ("READY", 0)):
+        for address, epoch in zip(addresses, EPOCHS):
+            publish(url, address, epoch, state)
+        deadline = time.monotonic() + 4
+        while fast.health_check() != expected:
+            assert time.monotonic() < deadline, state
+            time.sleep(0.02)
+        assert slow.health_check() == 0
 
 
 def check_partial_read(reader, peers):
@@ -463,14 +614,28 @@ def check_partial_read(reader, peers):
         reader.unregister_buffer(base)
 
 
+def enable_host_buffers():
+    # Static builds link a separate registry into each extension. Export
+    # the loaded Store registry to the CPU fixture before loading it.
+    from mooncake import _store
+
+    ctypes.CDLL(_store.__file__, mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
+    import _moonindex_test as rpc
+
+    rpc.enable_host_buffers()
+    return rpc
+
+
 @pytest.mark.skipif(
     not Store.supports_moonindex_routing() or not ETCD,
     reason="requires MoonIndex, the test extension and a local etcd binary",
 )
-def test_two_servers(tmp_path):
-    import _moonindex_test as rpc
-
-    rpc.enable_host_buffers()
+def test_two_servers(tmp_path, monkeypatch):
+    for name in os.environ.copy():
+        if name.startswith("MOONCAKE_MOONINDEX_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("MC_RPC_TIMEOUT_MS", "9000")
+    rpc = enable_host_buffers()
     peers = [rpc.Peer(), rpc.Peer()]
     config = DistributedStorageConfig()
     config.fsdir = str(tmp_path)
@@ -481,17 +646,38 @@ def test_two_servers(tmp_path):
     marker = tmp_path / ".mooncake_dfs_root_identity"
     marker.write_text(f"mooncake-dfs-root-identity-v1\n{CLUSTER}\n11-22\n")
     with local_etcd(ETCD, tmp_path) as url:
+        addresses = []
         for peer, epoch in zip(peers, EPOCHS):
             folder = tmp_path / ("epoch_" + epoch)
             folder.mkdir()
             with (folder / "bucket_000007.data").open("wb") as file:
                 file.truncate(MIB)
-            publish(url, peer.listen(epoch), epoch)
+            addresses.append(peer.listen(epoch))
+            publish(url, addresses[-1], epoch)
         options = ClientOptions()
         options.enable_moonindex(config, CLUSTER, url, namespace="test")
         config.direct_read_enabled = True
         other = ClientOptions()
-        other.enable_moonindex(config, CLUSTER, url)
+        for invalid in (
+            {"fd_read_capacity": True},
+            {"fd_write_capacity": None},
+            {"fd_idle_timeout_ms": -1},
+            {"retry_interval_ms": 0},
+            {"bad_key": 10},
+        ):
+            with pytest.raises((TypeError, ValueError)):
+                other.enable_moonindex(config, CLUSTER, url, **invalid)
+        # Keep the original positional namespace and timeout.
+        other.enable_moonindex(
+            config,
+            CLUSTER,
+            url,
+            "default",
+            3000,
+            etcd_poll_interval_ms=40,
+            fd_read_capacity=1,
+            fd_write_capacity=1,
+        )
         config.fsdir = "/unused-after-configuration"
         writer, reader = Store(), Store()
         try:
@@ -499,12 +685,16 @@ def test_two_servers(tmp_path):
             assert setup(reader, options, as_dict=True) == 0
             assert writer.moonindex_enabled() and reader.moonindex_enabled()
             check_data_path(writer, reader, peers)
+            check_route_keys(writer, reader, peers)
             assert writer.close() == 0
             assert reader.batch_is_exist(["K131"]) == [1]
             probe = Store()
             try:
                 assert setup(probe, other) == 0
                 check_namespace(reader, probe, peers)
+                check_rpc_budget(reader, peers, 9000)
+                check_rpc_budget(probe, peers, 3000)
+                check_polling(url, addresses, probe, reader)
                 with buffers(probe) as (_, dst, out):
                     direct = probe.batch_get_into_multi_buffers
                     keys = ["K131", "K131"]

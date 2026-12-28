@@ -7,10 +7,14 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "master_client.h"
 #include "moonindex/client.h"
+#include "moonindex/rpc_observer.h"
 #include <rpc_service.h>
 #include "test_location.h"
 #include "thread_pool.h"
@@ -313,6 +317,10 @@ class MockServer {
 
 class RpcChannelTest : public ::testing::Test {
    protected:
+    RpcChannelTest() = default;
+    explicit RpcChannelTest(ServerRouter::Factory make)
+        : factory(std::move(make)) {}
+
     MockServer server;
     ServerRouter::Factory factory = MakeRpcChannelFactory();
     std::shared_ptr<ServerRouter> router =
@@ -336,6 +344,167 @@ class RpcChannelTest : public ::testing::Test {
 
     auto Exists() { return reader.BatchExistKey(kReads); }
 };
+
+class RpcTimingTest : public RpcChannelTest {
+   protected:
+    using Method = ClientRpcMethod;
+
+    struct Recorder final : RpcObserver {
+        std::vector<RpcSample> samples;
+        bool fail = false;
+
+        void Observe(const RpcSample& sample) override {
+            samples.push_back(sample);
+            if (fail) throw std::runtime_error("observer failed");
+        }
+    };
+
+    explicit RpcTimingTest(
+        std::shared_ptr<Recorder> log = std::make_shared<Recorder>())
+        : RpcChannelTest(MakeRpcChannelFactory(log)),
+          recorder(std::move(log)) {}
+
+    std::shared_ptr<Recorder> recorder;
+};
+
+TEST_F(RpcTimingTest, RecordsFiveMethodsAndFeedbackPerWireBatch) {
+    RpcBatchScope scope(42);
+    const auto before = Clock::now();
+    ASSERT_TRUE(Reserve().at(0));
+    auto end = writer.BatchPutEndV2({{"a", kCrc, kFirst}, {"", 0, kFirst}},
+                                    kDfs, kOwner);
+    EXPECT_TRUE(end.at(0));
+    EXPECT_EQ(end.at(1).error(), E::INVALID_PARAMS);
+    auto revoke = writer.BatchPutRevokeV2({{"c", kSecond}}, kDfs, kOwner);
+    EXPECT_TRUE(revoke.at(0));
+    EXPECT_EQ(Lookup().at(1).error(), E::OBJECT_NOT_FOUND);
+    EXPECT_FALSE(Exists().at(1).value());
+    auto feedback = reader.BatchInvalidateDfsBucketsV2({{7}, {7}}, kOwner);
+    EXPECT_EQ(feedback.at(1).value(), Verify::MARKED_CLEANING);
+    const auto after = Clock::now();
+
+    const auto& samples = recorder->samples;
+    ASSERT_EQ(samples.size(), 6u);
+    for (size_t i = 0; i < 5; ++i) EXPECT_EQ(samples[i].batch_id, 42u);
+    EXPECT_FALSE(samples[5].batch_id);
+    auto previous = before;
+    const auto member = server.Ready();
+    for (const auto& sample : samples) {
+        EXPECT_TRUE(sample.Attempted());
+        EXPECT_EQ(sample.address, member.address);
+        EXPECT_EQ(sample.epoch, member.epoch);
+        EXPECT_GE(sample.start, previous);
+        EXPECT_GT(sample.latency, 0ns);
+        previous = sample.start + sample.latency;
+        EXPECT_EQ(sample.key_count,
+                  sample.succeeded + sample.misses + sample.failed);
+    }
+    EXPECT_LE(previous, after);
+    EXPECT_EQ(samples[0].method, Method::BatchPutStart);
+    EXPECT_EQ(samples[0].key_count, kWrites.size());
+    EXPECT_EQ(samples[0].outcome, RpcOutcome::ItemError);
+    EXPECT_EQ(samples[0].succeeded, 2u);
+    EXPECT_EQ(samples[0].failed, 2u);
+    EXPECT_EQ(samples[1].method, Method::BatchPutEndV2);
+    EXPECT_EQ(samples[2].method, Method::BatchPutRevokeV2);
+    EXPECT_EQ(samples[5].method, Method::BatchInvalidateDfsBuckets);
+    for (auto i : {1, 2, 5}) {
+        EXPECT_EQ(samples[i].key_count, 1u);
+        EXPECT_EQ(samples[i].outcome, RpcOutcome::Success);
+        EXPECT_EQ(samples[i].succeeded, 1u);
+    }
+    EXPECT_EQ(samples[3].method, Method::BatchGetReplicaList);
+    EXPECT_EQ(samples[4].method, Method::BatchExistKey);
+    for (auto i : {3, 4}) {
+        EXPECT_EQ(samples[i].outcome, RpcOutcome::Miss);
+        EXPECT_EQ(samples[i].status, ErrorCode::OK);
+        EXPECT_EQ(samples[i].key_count, kReads.size());
+        EXPECT_EQ(samples[i].succeeded, 2u);
+        EXPECT_EQ(samples[i].misses, 1u);
+    }
+}
+
+TEST_F(RpcTimingTest, SeparatesBusinessErrorsBadRepliesAndDisconnects) {
+    server.mode = MockServer::Busy;
+    EXPECT_EQ(Exists().at(0).error(), E::UNAVAILABLE_IN_CURRENT_STATUS);
+    server.mode = MockServer::Partial;
+    EXPECT_EQ(Exists().at(1).error(), E::DFS_NETWORK_TIMEOUT);
+    server.mode = MockServer::BadBool;
+    EXPECT_EQ(Exists().at(1).error(), E::RPC_FAIL);
+    server.server.stop();
+    EXPECT_EQ(Exists().at(0).error(), E::RPC_FAIL);
+    EXPECT_EQ(server.exists.load(), 3);
+
+    const auto& samples = recorder->samples;
+    ASSERT_EQ(samples.size(), 4u);
+    EXPECT_EQ(samples[0].outcome, RpcOutcome::BatchError);
+    EXPECT_EQ(samples[0].status, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(samples[0].failed, kReads.size());
+    EXPECT_EQ(samples[1].outcome, RpcOutcome::ItemError);
+    EXPECT_EQ(samples[1].status, ErrorCode::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(samples[1].succeeded, 1u);
+    EXPECT_EQ(samples[1].failed, 1u);
+    EXPECT_EQ(samples[1].misses, 1u);
+    EXPECT_EQ(samples[2].outcome, RpcOutcome::InvalidResponse);
+    EXPECT_TRUE(samples[2].Attempted());
+    EXPECT_EQ(samples[3].outcome, RpcOutcome::Disconnected);
+    EXPECT_TRUE(samples[3].Attempted());
+}
+
+TEST_F(RpcTimingTest, OnlyWireTimeoutCountsDuringSuppression) {
+    ASSERT_TRUE(Exists().at(0).value());
+    server.mode = MockServer::Delayed;
+    MoonIndexClient short_call(router, kReader, 12288, 4096, 200);
+    auto result = short_call.BatchExistKey(kReads);
+    server.mode = MockServer::Normal;
+    server.resume.set_value();
+    ASSERT_FALSE(result.at(0));
+    EXPECT_EQ(result.at(0).error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(Exists().at(0).error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(server.exists.load(), 2);
+
+    const auto& samples = recorder->samples;
+    ASSERT_EQ(samples.size(), 3u);
+    EXPECT_EQ(samples[1].method, Method::BatchExistKey);
+    EXPECT_EQ(samples[1].outcome, RpcOutcome::Timeout);
+    EXPECT_TRUE(samples[1].Attempted());
+    EXPECT_GT(samples[1].latency, 0ns);
+    EXPECT_EQ(samples[2].method, Method::BatchExistKey);
+    EXPECT_EQ(samples[2].outcome, RpcOutcome::Throttled);
+    EXPECT_FALSE(samples[2].Attempted());
+    EXPECT_EQ(samples[2].latency, 0ns);
+}
+
+TEST_F(RpcTimingTest, LocalValidationAndExpiredBudgetDoNotCountAsRpc) {
+    EXPECT_TRUE(reader.BatchExistKey({}).empty());
+    auto invalid = reader.BatchGetReplicaList(kReads, "other");
+    EXPECT_EQ(invalid.at(0).error(), E::INVALID_PARAMS);
+    EXPECT_TRUE(recorder->samples.empty());
+    auto expired = router->CallBatch<&Channel::BatchExistKey>(
+        router->SelectTarget(), kReads.size(), Clock::now() - 1s, kCaller,
+        kReads, "default", ReadSourcePolicy::DFS_ONLY);
+    ASSERT_FALSE(expired);
+    EXPECT_EQ(expired.error(), RpcFailure::Deadline);
+    EXPECT_EQ(server.exists.load() + server.gets.load(), 0);
+    ASSERT_EQ(recorder->samples.size(), 1u);
+    const auto& sample = recorder->samples.front();
+    EXPECT_EQ(sample.outcome, RpcOutcome::NotSent);
+    EXPECT_FALSE(sample.Attempted());
+    EXPECT_EQ(sample.latency, 0ns);
+}
+
+TEST_F(RpcTimingTest, ObserverFailureAndDefaultFactoryPreserveResults) {
+    recorder->fail = true;
+    auto observed = Exists();
+    auto plain = MakeRpcChannelFactory()(server.Ready());
+    auto result = plain->BatchExistKey(Clock::now() + 2s, kCaller, kReads,
+                                       "default", ReadSourcePolicy::DFS_ONLY);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(observed, *result);
+    EXPECT_EQ(observed, (Batch<bool>{true, false, true}));
+    EXPECT_EQ(server.exists.load(), 2);
+    EXPECT_EQ(recorder->samples.size(), 1u);
+}
 
 TEST_F(RpcChannelTest, M01OrderedStartGetExist) {
     auto items = Reserve();

@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <exception>
-#include <limits>
 #include <system_error>
 #include <utility>
 
 #include <glog/logging.h>
+
+#include "moonindex/gc_policy.h"
+#include "moonindex/gc_selection.h"
 
 namespace mooncake::moonindex {
 namespace {
@@ -91,15 +93,24 @@ BatchPutEndResponse CompleteBatch(const RpcServiceHandlers& handlers,
 }
 
 struct InFlightGuard {
-    std::atomic<uint64_t>& counter;
-    ~InFlightGuard() { counter.fetch_sub(1, std::memory_order_relaxed); }
+    std::atomic<uint64_t>& total;
+    std::atomic<uint64_t>& worker;
+    ~InFlightGuard() {
+        worker.store(0, std::memory_order_relaxed);
+        total.fetch_sub(1, std::memory_order_relaxed);
+    }
 };
 
 }  // namespace
 
 BoundedWorkerPool::BoundedWorkerPool(uint32_t thread_count,
                                      uint32_t queue_capacity)
-    : thread_count_(thread_count), queue_capacity_(queue_capacity) {}
+    : thread_count_(thread_count),
+      queue_capacity_(queue_capacity),
+      worker_in_flight_(
+          thread_count > 0
+              ? std::make_unique<std::atomic<uint64_t>[]>(thread_count)
+              : nullptr) {}
 
 BoundedWorkerPool::~BoundedWorkerPool() { Stop(); }
 
@@ -113,7 +124,7 @@ bool BoundedWorkerPool::Start() {
     try {
         workers_.reserve(thread_count_);
         for (uint32_t i = 0; i < thread_count_; ++i) {
-            workers_.emplace_back(&BoundedWorkerPool::WorkerLoop, this);
+            workers_.emplace_back(&BoundedWorkerPool::WorkerLoop, this, i);
         }
     } catch (const std::system_error& e) {
         LOG(ERROR) << "Failed to spawn MoonIndex worker thread: " << e.what();
@@ -164,7 +175,15 @@ void BoundedWorkerPool::Stop(bool cancel_pending) {
     started_ = false;
 }
 
-void BoundedWorkerPool::WorkerLoop() {
+std::vector<uint64_t> BoundedWorkerPool::WorkerInFlightSnapshot() const {
+    std::vector<uint64_t> out(thread_count_, 0);
+    for (uint32_t i = 0; i < thread_count_; ++i) {
+        out[i] = worker_in_flight_[i].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
+void BoundedWorkerPool::WorkerLoop(uint32_t worker_index) {
     for (;;) {
         Task task;
         {
@@ -176,11 +195,12 @@ void BoundedWorkerPool::WorkerLoop() {
             task = std::move(queue_.front());
             queue_.pop_front();
             queue_depth_.store(queue_.size(), std::memory_order_relaxed);
+            worker_in_flight_[worker_index].store(1, std::memory_order_relaxed);
             in_flight_.fetch_add(1, std::memory_order_relaxed);
         }
-        InFlightGuard guard{in_flight_};
+        InFlightGuard guard{in_flight_, worker_in_flight_[worker_index]};
         if (task.run) {
-            task.run();
+            task.run(worker_index);
         }
     }
 }
@@ -206,44 +226,33 @@ ErrorCode RpcDispatcher::Start() {
 
     auto read_pool = std::make_unique<BoundedWorkerPool>(
         config_.read_pool_threads, config_.read_pool_queue_size);
-    std::vector<std::unique_ptr<BoundedWorkerPool>> write_lanes;
-    write_lanes.reserve(config_.write_lanes_per_server);
-    for (uint32_t i = 0; i < config_.write_lanes_per_server; ++i) {
-        write_lanes.push_back(std::make_unique<BoundedWorkerPool>(
-            1, config_.write_lane_queue_size));
-    }
+    auto write_start_pool = std::make_unique<BoundedWorkerPool>(
+        config_.write_lanes_per_server, config_.write_lane_queue_size);
     auto write_end_pool = std::make_unique<BoundedWorkerPool>(
         config_.write_end_pool_threads, config_.write_end_queue_size);
     auto invalidate_pool = std::make_unique<BoundedWorkerPool>(
         1, config_.invalidate_queue_size);
     auto control_pool = std::make_unique<BoundedWorkerPool>(
-        1, config_.invalidate_queue_size);
+        1, config_.control_queue_size);
 
     auto rollback = [&]() {
         control_pool->Stop();
         invalidate_pool->Stop();
         write_end_pool->Stop();
-        for (auto& lane : write_lanes) {
-            lane->Stop();
-        }
+        write_start_pool->Stop();
         read_pool->Stop();
     };
 
-    if (!read_pool->Start() || !write_end_pool->Start() ||
-        !invalidate_pool->Start() || !control_pool->Start()) {
+    if (!read_pool->Start() || !write_start_pool->Start() ||
+        !write_end_pool->Start() || !invalidate_pool->Start() ||
+        !control_pool->Start()) {
         rollback();
         return ErrorCode::INTERNAL_ERROR;
-    }
-    for (auto& lane : write_lanes) {
-        if (!lane->Start()) {
-            rollback();
-            return ErrorCode::INTERNAL_ERROR;
-        }
     }
 
     std::lock_guard<std::mutex> publish(queues_mutex_);
     read_pool_ = std::move(read_pool);
-    write_lanes_ = std::move(write_lanes);
+    write_start_pool_ = std::move(write_start_pool);
     write_end_pool_ = std::move(write_end_pool);
     invalidate_pool_ = std::move(invalidate_pool);
     control_pool_ = std::move(control_pool);
@@ -261,7 +270,7 @@ bool RpcDispatcher::BeginDraining() {
     }
     // Wait for the last accepted Start to finish issuing locations before
     // starting the client DFS grace period. End/Revoke remain available.
-    for (auto& lane : write_lanes_) lane->Stop(/*cancel_pending=*/false);
+    write_start_pool_->Stop(/*cancel_pending=*/false);
     return AdmitState(/*allow_draining=*/true);
 }
 
@@ -286,9 +295,7 @@ void RpcDispatcher::Stop() {
     if (control_pool_) control_pool_->Stop();
     if (invalidate_pool_) invalidate_pool_->Stop();
     if (write_end_pool_) write_end_pool_->Stop();
-    for (auto& lane : write_lanes_) {
-        if (lane) lane->Stop();
-    }
+    if (write_start_pool_) write_start_pool_->Stop();
     if (read_pool_) read_pool_->Stop();
     started_ = false;
 }
@@ -371,7 +378,8 @@ void RpcDispatcher::DispatchBatchPutStart(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t lane_index) {
+                state->call_ctx.lane_index = lane_index;
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -432,71 +440,51 @@ void RpcDispatcher::DispatchBatchPutStart(
             },
     };
 
-    const size_t lane_count = write_lanes_.size();
-    if (lane_count == 0) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
+    if (!write_start_pool_ || !write_start_pool_->TryEnqueue(std::move(task))) {
+        if (GetServingState() == ServingState::STOPPED) {
+            metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
+        } else {
+            metrics_.RecordRejectedQueueFull(RpcMethod::kBatchPutStart);
+        }
         state->reply(MakeErrorResponse<BatchPutStartResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-
-    // Least-queued scheduling with round-robin tie breaking.
-    const size_t rr_start = static_cast<size_t>(
-        lane_rr_cursor_.fetch_add(1, std::memory_order_relaxed) % lane_count);
-    size_t best_lane = rr_start;
-    uint64_t best_load = std::numeric_limits<uint64_t>::max();
-    for (size_t offset = 0; offset < lane_count; ++offset) {
-        const size_t idx = (rr_start + offset) % lane_count;
-        const uint64_t load = write_lanes_[idx]->PendingLoad();
-        if (load < best_load) {
-            best_load = load;
-            best_lane = idx;
-        }
-    }
-
-    for (size_t offset = 0; offset < lane_count; ++offset) {
-        const size_t idx = (best_lane + offset) % lane_count;
-        state->call_ctx.lane_index = static_cast<uint32_t>(idx);
-        if (write_lanes_[idx]->TryEnqueue(std::move(task))) {
-            metrics_.RecordAccepted(RpcMethod::kBatchPutStart);
-            return;
-        }
-    }
-
-    if (GetServingState() == ServingState::STOPPED) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
-    } else {
-        metrics_.RecordRejectedQueueFull(RpcMethod::kBatchPutStart);
-    }
-    state->reply(MakeErrorResponse<BatchPutStartResponse>(
-        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+    metrics_.RecordAccepted(RpcMethod::kBatchPutStart);
 }
 
 void RpcDispatcher::DispatchBatchPutEnd(
-    BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply) {
+    BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply,
+    std::optional<PutAction> wire_action) {
     const auto received_at = Clock::now();
+    auto method = RpcMethod::kBatchPutEnd;
+    if (wire_action == PutAction::END) {
+        method = RpcMethod::kBatchPutEndV2;
+    } else if (wire_action == PutAction::REVOKE) {
+        method = RpcMethod::kBatchPutRevokeV2;
+    }
     if (!AdmitState(/*allow_draining=*/true)) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+        metrics_.RecordRejectedUnavailable(method);
         reply(MakeErrorResponse<BatchPutEndResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
     for (const auto& item : request.items) {
         if (item.server_epoch == ServerEpoch{} || request.client_id.empty()) {
-            metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedInvalidParams(method);
             reply({ErrorCode::INVALID_PARAMS, {}});
             return;
         }
         if (item.server_epoch != local_epoch_) {
-            metrics_.RecordRejectedEpochMismatch(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedEpochMismatch(method);
             reply({ErrorCode::INVALID_WRITE, {}});
             return;
         }
     }
     if (request.items.empty()) {
-        metrics_.RecordAccepted(RpcMethod::kBatchPutEnd);
+        metrics_.RecordAccepted(method);
         const uint64_t exec_us = ElapsedUs(received_at, Clock::now());
-        metrics_.RecordCompleted(RpcMethod::kBatchPutEnd, 0, exec_us, exec_us);
+        metrics_.RecordCompleted(method, 0, exec_us, exec_us);
         reply(BatchPutEndResponse{ErrorCode::OK, {}});
         return;
     }
@@ -512,12 +500,12 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state, method](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
                 if (!AdmitState(/*allow_draining=*/true)) {
-                    metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+                    metrics_.RecordRejectedUnavailable(method);
                     state->reply(MakeErrorResponse<BatchPutEndResponse>(
                         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
                     return;
@@ -542,14 +530,13 @@ void RpcDispatcher::DispatchBatchPutEnd(
                 }
                 const auto finished_at = Clock::now();
                 metrics_.RecordCompleted(
-                    RpcMethod::kBatchPutEnd, queue_wait_us,
-                    ElapsedUs(dequeued_at, finished_at),
+                    method, queue_wait_us, ElapsedUs(dequeued_at, finished_at),
                     ElapsedUs(state->call_ctx.received_at, finished_at));
                 state->reply(std::move(response));
             },
         .cancel =
-            [this, state]() {
-                metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+            [this, state, method]() {
+                metrics_.RecordRejectedUnavailable(method);
                 state->reply(MakeErrorResponse<BatchPutEndResponse>(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
             },
@@ -557,15 +544,15 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
     if (!write_end_pool_ || !write_end_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
-            metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedUnavailable(method);
         } else {
-            metrics_.RecordRejectedQueueFull(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedQueueFull(method);
         }
         state->reply(MakeErrorResponse<BatchPutEndResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    metrics_.RecordAccepted(RpcMethod::kBatchPutEnd);
+    metrics_.RecordAccepted(method);
 }
 
 void RpcDispatcher::DispatchBatchGetReplicaList(
@@ -598,7 +585,7 @@ void RpcDispatcher::DispatchBatchGetReplicaList(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -702,7 +689,7 @@ void RpcDispatcher::DispatchBatchExistKey(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -817,7 +804,7 @@ void RpcDispatcher::DispatchBatchInvalidateDfsBuckets(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -894,6 +881,12 @@ void RpcDispatcher::DispatchReportBucketSummary(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
+    if (request.target_epoch != local_epoch_) {
+        metrics_.RecordRejectedEpochMismatch(RpcMethod::kReportBucketSummary);
+        reply(MakeErrorResponse<ReportBucketSummaryResponse>(
+            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        return;
+    }
     if (request.server_id.empty() || !FormatServerEpoch(request.server_epoch)) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kReportBucketSummary);
         reply(MakeErrorResponse<ReportBucketSummaryResponse>(
@@ -912,7 +905,7 @@ void RpcDispatcher::DispatchReportBucketSummary(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -926,7 +919,18 @@ void RpcDispatcher::DispatchReportBucketSummary(
                 }
                 ReportBucketSummaryResponse response;
                 try {
-                    if (handlers_.report_bucket_summary) {
+                    // Scan samples on the control worker. The leader cache
+                    // checks the claimed term and current online membership.
+                    const HeatReportContext context{state->request.leader_term,
+                                                    local_epoch_,
+                                                    config_.group_size};
+                    const auto status =
+                        ValidateHeatSummary(state->request, context);
+                    if (status != ErrorCode::OK) {
+                        metrics_.RecordRejectedInvalidParams(
+                            RpcMethod::kReportBucketSummary);
+                        response.status = status;
+                    } else if (handlers_.report_bucket_summary) {
                         response = handlers_.report_bucket_summary(
                             state->call_ctx, state->request);
                     } else {
@@ -973,33 +977,34 @@ void RpcDispatcher::DispatchReportBucketSummary(
     metrics_.RecordAccepted(RpcMethod::kReportBucketSummary);
 }
 
-void RpcDispatcher::DispatchEvictBuckets(
-    EvictBucketsRequest request, ReplyCallback<EvictBucketsResponse> reply) {
+void RpcDispatcher::DispatchApplyEvictionPolicy(
+    ApplyEvictionPolicyRequest request,
+    ReplyCallback<ApplyEvictionPolicyResponse> reply) {
+    using Response = ApplyEvictionPolicyResponse;
+    constexpr auto method = RpcMethod::kApplyEvictionPolicy;
+    constexpr auto unavailable = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     const auto received_at = Clock::now();
     if (!AdmitState(/*allow_draining=*/true)) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kEvictBuckets);
-        reply(MakeErrorResponse<EvictBucketsResponse>(
-            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        metrics_.RecordRejectedUnavailable(method);
+        reply(MakeErrorResponse<Response>(unavailable));
         return;
     }
     if (request.target_epoch != local_epoch_) {
-        metrics_.RecordRejectedEpochMismatch(RpcMethod::kEvictBuckets);
-        reply(MakeErrorResponse<EvictBucketsResponse>(
-            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        metrics_.RecordRejectedEpochMismatch(method);
+        reply(MakeErrorResponse<Response>(unavailable));
         return;
     }
-    if (request.bucket_ids.empty()) {
-        metrics_.RecordAccepted(RpcMethod::kEvictBuckets);
-        const uint64_t exec_us = ElapsedUs(received_at, Clock::now());
-        metrics_.RecordCompleted(RpcMethod::kEvictBuckets, 0, exec_us, exec_us);
-        reply(EvictBucketsResponse{ErrorCode::OK, 0, 0});
+    const auto status = ValidateEvictionPolicyRequest(request);
+    if (status != ErrorCode::OK) {
+        metrics_.RecordRejectedInvalidParams(method);
+        reply(MakeErrorResponse<Response>(status));
         return;
     }
 
     struct State {
         RpcCallContext call_ctx;
-        EvictBucketsRequest request;
-        ReplyCallback<EvictBucketsResponse> reply;
+        ApplyEvictionPolicyRequest request;
+        ReplyCallback<Response> reply;
     };
     auto state = std::make_shared<State>(
         State{RpcCallContext{received_at, Clock::time_point::max(), 0},
@@ -1007,61 +1012,57 @@ void RpcDispatcher::DispatchEvictBuckets(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
                 if (!AdmitState(/*allow_draining=*/true)) {
-                    metrics_.RecordRejectedUnavailable(
-                        RpcMethod::kEvictBuckets);
-                    state->reply(MakeErrorResponse<EvictBucketsResponse>(
-                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+                    metrics_.RecordRejectedUnavailable(method);
+                    state->reply(MakeErrorResponse<Response>(unavailable));
                     return;
                 }
-                EvictBucketsResponse response;
+                Response response;
                 try {
-                    if (handlers_.evict_buckets) {
-                        response = handlers_.evict_buckets(state->call_ctx,
-                                                           state->request);
+                    if (handlers_.apply_eviction_policy) {
+                        response = handlers_.apply_eviction_policy(
+                            state->call_ctx, state->request);
                     } else {
-                        response.status =
-                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+                        response.status = unavailable;
                     }
                 } catch (const std::exception& e) {
-                    LOG(ERROR) << "EvictBuckets handler threw: " << e.what();
-                    response = MakeErrorResponse<EvictBucketsResponse>(
-                        ErrorCode::INTERNAL_ERROR);
+                    LOG(ERROR)
+                        << "ApplyEvictionPolicy handler threw: " << e.what();
+                    response =
+                        MakeErrorResponse<Response>(ErrorCode::INTERNAL_ERROR);
                 } catch (...) {
-                    LOG(ERROR) << "EvictBuckets handler threw unknown error";
-                    response = MakeErrorResponse<EvictBucketsResponse>(
-                        ErrorCode::INTERNAL_ERROR);
+                    LOG(ERROR)
+                        << "ApplyEvictionPolicy handler threw unknown error";
+                    response =
+                        MakeErrorResponse<Response>(ErrorCode::INTERNAL_ERROR);
                 }
                 const auto finished_at = Clock::now();
                 metrics_.RecordCompleted(
-                    RpcMethod::kEvictBuckets, queue_wait_us,
-                    ElapsedUs(dequeued_at, finished_at),
+                    method, queue_wait_us, ElapsedUs(dequeued_at, finished_at),
                     ElapsedUs(state->call_ctx.received_at, finished_at));
                 state->reply(std::move(response));
             },
         .cancel =
             [this, state]() {
-                metrics_.RecordRejectedUnavailable(RpcMethod::kEvictBuckets);
-                state->reply(MakeErrorResponse<EvictBucketsResponse>(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+                metrics_.RecordRejectedUnavailable(method);
+                state->reply(MakeErrorResponse<Response>(unavailable));
             },
     };
 
     if (!control_pool_ || !control_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
-            metrics_.RecordRejectedUnavailable(RpcMethod::kEvictBuckets);
+            metrics_.RecordRejectedUnavailable(method);
         } else {
-            metrics_.RecordRejectedQueueFull(RpcMethod::kEvictBuckets);
+            metrics_.RecordRejectedQueueFull(method);
         }
-        state->reply(MakeErrorResponse<EvictBucketsResponse>(
-            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        state->reply(MakeErrorResponse<Response>(unavailable));
         return;
     }
-    metrics_.RecordAccepted(RpcMethod::kEvictBuckets);
+    metrics_.RecordAccepted(method);
 }
 
 RpcMetricsSnapshot RpcDispatcher::MetricsSnapshot() const {
@@ -1072,12 +1073,11 @@ RpcMetricsSnapshot RpcDispatcher::MetricsSnapshot() const {
             queues.read_queue_depth = read_pool_->QueueDepth();
             queues.read_in_flight = read_pool_->InFlight();
         }
-        queues.write_lane_queue_depths.reserve(write_lanes_.size());
-        queues.write_lane_in_flight.reserve(write_lanes_.size());
-        for (const auto& lane : write_lanes_) {
-            queues.write_lane_queue_depths.push_back(lane ? lane->QueueDepth()
-                                                          : 0);
-            queues.write_lane_in_flight.push_back(lane ? lane->InFlight() : 0);
+        if (write_start_pool_) {
+            queues.write_start_queue_depth = write_start_pool_->QueueDepth();
+            queues.write_start_in_flight = write_start_pool_->InFlight();
+            queues.write_lane_in_flight =
+                write_start_pool_->WorkerInFlightSnapshot();
         }
         if (write_end_pool_) {
             queues.write_end_queue_depth = write_end_pool_->QueueDepth();

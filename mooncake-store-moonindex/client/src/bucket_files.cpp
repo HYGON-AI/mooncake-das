@@ -6,38 +6,11 @@
 #include "bucket_fd_cache.h"
 #include "bucket_fd_sweeper.h"
 #include "environ.h"
-#include "environment_value_parser.h"
 #include "client_service.h"
 #include "moonindex/bucket_file.h"
 #include "moonindex/client.h"
 
 namespace mooncake {
-namespace moonindex {
-
-BucketFdConfig BucketFdConfig::FromEnvironment(const Environ& env) {
-    auto positive = [&](const char* name, uint32_t fallback) {
-        auto raw = env.Get(name);
-        if (!raw) return fallback;
-        auto value = TryParseEnvironmentValue<uint32_t>(*raw);
-        if (!value || !*value) {
-            throw std::invalid_argument(std::string(name) +
-                                        " must be a positive uint32");
-        }
-        return *value;
-    };
-    auto ms = [&](const char* name, uint32_t fallback) {
-        return std::chrono::milliseconds(positive(name, fallback));
-    };
-    return {
-        positive("MOONCAKE_MOONINDEX_FD_READ_CAPACITY", 65536),
-        positive("MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY", 1024),
-        ms("MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS", 60000),
-        ms("MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS", 5000),
-    };
-}
-
-}  // namespace moonindex
-
 bool MoonIndexClient::SameBucketCreator(const DistributedFSDescriptor& left,
                                         const DistributedFSDescriptor& right) {
     // Legacy paths may differ across mounts. A MoonIndex UUID identifies
@@ -56,9 +29,8 @@ struct MoonIndexClient::BucketFiles final
         const DistributedFSDescriptor& desc, bool read, bool direct) override;
     tl::expected<ResolvedTarget, ErrorCode> Open(const std::string& name,
                                                  bool read, bool direct);
-    explicit BucketFiles(DistributedStorageBackend& owner)
+    BucketFiles(DistributedStorageBackend& owner, const Config& config)
         : backend(owner),
-          config(Config::FromEnvironment(Environ::Process())),
           reads(config.read_capacity, config.idle_timeout),
           writes(config.write_capacity, config.idle_timeout),
           sweeper(config.sweep_interval, [&r = reads, &w = writes] {
@@ -83,7 +55,6 @@ struct MoonIndexClient::BucketFiles final
     }
 
     DistributedStorageBackend& backend;
-    const Config config;
     moonindex::BucketFdCache<OpenFileHandle> reads;
     moonindex::BucketFdCache<OpenFileHandle> writes;
     // Destroy first so a timer can never outlive either cache.
@@ -93,6 +64,18 @@ struct MoonIndexClient::BucketFiles final
 // A dedicated backend uses its local root binding, never the L3 epoch.
 bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
                                     EffectiveDfsConfig* effective) {
+    return AttachStorage(
+        backend, effective,
+        moonindex::BucketFdConfig::FromEnvironment(Environ::Process()));
+}
+
+bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
+                                    EffectiveDfsConfig* effective,
+                                    const moonindex::BucketFdConfig& files) {
+    if (!files.read_capacity || !files.write_capacity ||
+        files.idle_timeout.count() <= 0 || files.sweep_interval.count() <= 0) {
+        return false;
+    }
     const auto& config = backend.distributed_config_;
     if (!backend.IsInitialized() || !backend.IsBucketMode() ||
         backend.UsesObjectStorage() || backend.master_epoch_provider_ ||
@@ -102,7 +85,7 @@ bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
         context_.layout.alignment != config.alignment) {
         return false;
     }
-    auto files = std::make_unique<BucketFiles>(backend);
+    auto resolver = std::make_unique<BucketFiles>(backend, files);
     if (effective) {
         const auto root = std::atomic_load(&backend.root_binding_);
         *effective = EffectiveDfsConfig{config, root->identity, config.fsdir};
@@ -111,7 +94,7 @@ bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
             dynamic_cast<PosixFsAdapter*>(backend.fs_adapter_.get())) {
         posix->EnableImmutableBucketReads();
     }
-    backend.bucket_resolver_ = std::move(files);
+    backend.bucket_resolver_ = std::move(resolver);
     return true;
 }
 

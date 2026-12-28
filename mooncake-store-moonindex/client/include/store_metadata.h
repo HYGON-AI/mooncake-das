@@ -109,6 +109,7 @@ class StoreMetadataClient {
                               bool has_submitter) const {
         return {has_submitter, same_node};
     }
+    virtual bool Ready() const { return true; }
 
     struct DfsPolicy {
         bool master_managed = true;
@@ -140,7 +141,6 @@ class StoreMetadataClient {
     Client& client_;
     MasterClient& master_;
     bool WriteReady() const;
-    bool ForceDfs() const;
     ThreadPool& Workers();
     Results<void> SubmitDfsOnly(const Keys& keys, const Buffers& slices,
                                 const ReplicateConfig& config,

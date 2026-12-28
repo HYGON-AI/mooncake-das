@@ -204,6 +204,73 @@ TEST_F(Routing, WindowGroupsKeepPositionsLengthsAndConfig) {
     }
 }
 
+TEST_F(Routing, PhysicalKeysShareLogicalHeadsAfterFiltering) {
+    const Keys input{"K3_k", "K3_v", "K4_k", "K4_v", "K5_k", "K5_v"};
+    auto hints = MakeBatchRouteHints(
+        input, input.size(), [](size_t i) -> std::optional<std::string_view> {
+            return i < 4 ? "K1" : "K5";
+        });
+    ASSERT_TRUE(hints);
+    Keys picks;
+    auto pick = [&](std::string_view key) {
+        picks.emplace_back(key);
+        return 0u;
+    };
+    ASSERT_TRUE(
+        detail::VisitTargets(input, *hints, 2, pick, [](auto, auto) {}));
+    EXPECT_EQ(picks, (Keys{"K1", "K5"}));
+
+    MoonIndexClient api(router, {1, 2}, 12288, 4096, 3000, "physical");
+    const auto replies =
+        api.BatchGetReplicaListWithRouting(input, "default", kDfs, *hints);
+    EXPECT_EQ(left->received, (Keys{"K3_k", "K3_v", "K4_k", "K4_v"}));
+    EXPECT_EQ(right->received, (Keys{"K5_k", "K5_v"}));
+    EXPECT_EQ(left->gets, 1);
+    EXPECT_EQ(right->gets, 1);
+    ASSERT_EQ(replies.size(), input.size());
+    for (size_t i = 0; i < replies.size(); ++i) {
+        ASSERT_TRUE(replies[i]);
+        EXPECT_EQ(replies[i]->object_checksum, 3 + i / 2);
+    }
+
+    auto subset = ProjectBatchRouteHints(*hints, input.size(), {1, 3, 4});
+    ASSERT_TRUE(subset);
+    const auto put = api.BatchPutStartWithRouting(
+        {input[1], input[3], input[4]}, {{2}, {4}, {5}}, config, *subset);
+    ASSERT_EQ(put.size(), 3u);
+    for (const auto& result : put) ASSERT_TRUE(result);
+    EXPECT_EQ(left->received, (Keys{"K3_v", "K4_v"}));
+    EXPECT_EQ(right->received, Keys{"K5_k"});
+    EXPECT_EQ(left->sizes, (std::vector<uint64_t>{2, 4}));
+    EXPECT_EQ(right->sizes, std::vector<uint64_t>{5});
+}
+
+TEST(RouteTargets, ReusesOnlyAdjacentEffectiveRoutesAndSkipsSingletonScores) {
+    const Keys input{"x", "y", "A", "A", "B", "z", "A"};
+    const BatchRouteHints hints{{"A", 0, 1}, {"A", 1, 2}, {"B", 5, 6}};
+    Keys picks;
+    auto pick = [&](std::string_view key) {
+        picks.emplace_back(key);
+        return key == "A" ? 0u : 1u;
+    };
+    std::vector<size_t> targets;
+    auto visit = [&](size_t i, size_t node) {
+        EXPECT_EQ(i, targets.size());
+        targets.push_back(node);
+    };
+    ASSERT_TRUE(detail::VisitTargets(input, hints, 2, pick, visit));
+    EXPECT_EQ(picks, (Keys{"A", "B", "A"}));
+    EXPECT_EQ(targets, (std::vector<size_t>{0, 0, 0, 0, 1, 1, 0}));
+    picks.clear();
+    targets.clear();
+    ASSERT_TRUE(detail::VisitTargets(input, hints, 1, pick, visit));
+    EXPECT_TRUE(picks.empty());
+    EXPECT_EQ(targets, std::vector<size_t>(input.size(), 0));
+    targets.clear();
+    ASSERT_TRUE(detail::VisitTargets({"A", "A", "B"}, {}, 2, pick, visit));
+    EXPECT_EQ(picks, (Keys{"A", "B"}));
+}
+
 TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
     const BatchRouteHints bad{{"K1", 0, 6}};
     EXPECT_EQ(client.BatchPutStartWithRouting(keys, lengths, config, bad)
@@ -220,6 +287,13 @@ TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
                   .at(0)
                   .error(),
               E::INVALID_PARAMS);
+    auto conflict = client.BatchExistKeyWithRouting({"K3", "K4", "K3"}, kDfs,
+                                                    {{"K1", 0, 1}});
+    ASSERT_EQ(conflict.size(), 3u);
+    for (const auto& item : conflict) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), E::INVALID_PARAMS);
+    }
     for (const auto& peer : {left, right}) {
         EXPECT_EQ(peer->starts + peer->gets + peer->exists.load(), 0);
     }
@@ -258,6 +332,25 @@ TEST_F(Routing, InFlightGroupsAreParallelAndKeepDuplicatePositions) {
     EXPECT_FALSE(result[3].value());
     EXPECT_EQ(left->exists, 1);
     EXPECT_EQ(right->exists, 1);
+}
+
+TEST_F(Routing, ConcurrentReadsOfSameKeysKeepTheirBatchIds) {
+    left->on_exist = right->on_exist = [](const Keys& subset) {
+        auto id = RpcBatchScope::Current();
+        EXPECT_TRUE(id);
+        return BatchReply<bool>(Batch<bool>(subset.size(), id == 0));
+    };
+    auto read = [&](uint64_t id) {
+        RpcBatchScope scope(id);
+        auto result = client.BatchExistKeyWithRouting(keys, kDfs, runs);
+        EXPECT_EQ(result, Batch<bool>(keys.size(), id == 0));
+    };
+    auto first = std::async(std::launch::async, read, 0);
+    read(1);
+    first.get();
+    EXPECT_FALSE(RpcBatchScope::Current());
+    EXPECT_EQ(left->exists, 2);
+    EXPECT_EQ(right->exists, 2);
 }
 
 TEST_F(Routing, BadSubBatchDoesNotPoisonOtherOwners) {
@@ -356,6 +449,30 @@ TEST_F(Routing, HeadsOutsideBatchAndMissingOnlyInOneWindow) {
             ASSERT_EQ(owners[i], expected[(start + i - 1) / 128]);
         }
     }
+}
+
+TEST_F(Routing, BatchCutInsideWindowKeepsOriginalHead) {
+    const auto input = Chain(3, 4099);
+    Keys heads;
+    for (size_t i = 1; i <= 4101; i += 128) {
+        heads.push_back("K" + std::to_string(i));
+    }
+    auto at = [&](size_t i) -> std::optional<std::string_view> {
+        return heads.at((i + 2) / 128);
+    };
+    const auto full = MakeBatchRouteHints(input, input.size(), at);
+    ASSERT_TRUE(full);
+    const auto snapshot = router->Snapshot();
+    const auto owners = Owners(*snapshot, input, *full);
+    const Keys tail(input.begin() + 4096, input.end());
+    const auto cut = MakeBatchRouteHints(
+        tail, tail.size(), [&](size_t i) { return at(i + 4096); });
+    ASSERT_TRUE(cut);
+    ASSERT_EQ(cut->size(), 1u);
+    EXPECT_EQ(cut->front().key, "K4097");
+    EXPECT_EQ(Owners(*snapshot, tail, *cut),
+              Keys(owners.begin() + 4096, owners.end()));
+    EXPECT_EQ(owners[4095], owners[4096]);
 }
 
 TEST_F(Routing, SparseRangesPickOnceAndScatterAcrossGaps) {
@@ -935,6 +1052,30 @@ TEST_F(Routing, ChannelCreationFailureCannotRedirectKeys) {
     local->Update({a, b});
     EXPECT_TRUE(other.BatchExistKey({"K3"})[0]);
     EXPECT_EQ(right->exists, 1);
+}
+
+TEST_F(Routing, CustomRetryIntervalDelaysOnlyNewRequests) {
+    auto local = std::make_shared<ServerRouter>(
+        [this](const Member&) { return left; },
+        [this] {
+            return Deadline{} + std::chrono::milliseconds(now_ms.load());
+        },
+        43ms);
+    local->Update({a});
+    MoonIndexClient other{local, {3, 4}, 12288, 4096, 3000};
+    left->on_exist = [&](const Keys& group) -> BatchReply<bool> {
+        if (left->exists == 1) return tl::unexpected(RpcFailure::Timeout);
+        return Batch<bool>(group.size(), true);
+    };
+    auto call = [&] { return other.BatchExistKey({"K4"})[0]; };
+    EXPECT_EQ(call().error(), E::DFS_NETWORK_TIMEOUT);
+    now_ms = 42;
+    EXPECT_EQ(call().error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(left->exists, 1);
+    now_ms = 43;
+    EXPECT_TRUE(call());
+    EXPECT_TRUE(call());
+    EXPECT_EQ(left->exists, 3);
 }
 
 TEST_F(Routing, OneNewRequestPerSecondAcrossClientsUntilRecovery) {

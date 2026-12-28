@@ -74,8 +74,8 @@ ErrorCode RpcServer::Start(bool mark_ready) {
         server_->register_handler<&RpcServer::HandleReportBucketSummary>(
             this,
             coro_rpc::func_id<&MoonIndexRpcContract::ReportBucketSummary>());
-        server_->register_handler<&RpcServer::HandleEvictBuckets>(
-            this, coro_rpc::func_id<&MoonIndexRpcContract::EvictBuckets>());
+        server_->register_handler<&RpcServer::HandleApplyEvictionPolicy>(
+            this, coro_rpc::func_id<&Contract::ApplyEvictionPolicy>());
 
         if (mark_ready) {
             dispatcher_.SetServingState(ServingState::READY);
@@ -152,31 +152,33 @@ void RpcServer::HandleBatchPutStart(
 
 void RpcServer::HandleBatchPutEndV2(coro_rpc::context<BatchPutEndResponse> ctx,
                                     BatchPutEndV2Request request) {
-    BatchPutEndRequest batch;
-    batch.client_id = std::move(request.client_id);
-    batch.items.reserve(request.items.size());
+    constexpr auto action = PutAction::END;
+    BatchPutEndRequest req;
+    req.client_id = std::move(request.client_id);
+    req.items.reserve(request.items.size());
     for (auto& item : request.items) {
-        batch.items.push_back({std::move(item.key), request.server_epoch,
-                               item.bucket_id, item.offset, PutAction::END,
-                               item.object_checksum});
+        req.items.push_back({std::move(item.key), request.server_epoch,
+                             item.bucket_id, item.offset, action,
+                             item.object_checksum});
     }
-    dispatcher_.DispatchBatchPutEnd(std::move(batch),
-                                    MakeReply(std::move(ctx)));
+    dispatcher_.DispatchBatchPutEnd(std::move(req), MakeReply(std::move(ctx)),
+                                    action);
 }
 
 void RpcServer::HandleBatchPutRevokeV2(
     coro_rpc::context<BatchPutEndResponse> ctx,
     BatchPutRevokeV2Request request) {
-    BatchPutEndRequest batch;
-    batch.client_id = std::move(request.client_id);
-    batch.items.reserve(request.items.size());
+    constexpr auto action = PutAction::REVOKE;
+    BatchPutEndRequest req;
+    req.client_id = std::move(request.client_id);
+    req.items.reserve(request.items.size());
     for (auto& item : request.items) {
-        batch.items.push_back({std::move(item.key), request.server_epoch,
-                               item.bucket_id, item.offset, PutAction::REVOKE,
-                               std::nullopt});
+        req.items.push_back({std::move(item.key), request.server_epoch,
+                             item.bucket_id, item.offset, action,
+                             std::nullopt});
     }
-    dispatcher_.DispatchBatchPutEnd(std::move(batch),
-                                    MakeReply(std::move(ctx)));
+    dispatcher_.DispatchBatchPutEnd(std::move(req), MakeReply(std::move(ctx)),
+                                    action);
 }
 
 void RpcServer::HandleBatchGetReplicaList(
@@ -207,10 +209,11 @@ void RpcServer::HandleReportBucketSummary(
                                             MakeReply(std::move(ctx)));
 }
 
-void RpcServer::HandleEvictBuckets(coro_rpc::context<EvictBucketsResponse> ctx,
-                                   EvictBucketsRequest request) {
-    dispatcher_.DispatchEvictBuckets(std::move(request),
-                                     MakeReply(std::move(ctx)));
+void RpcServer::HandleApplyEvictionPolicy(
+    coro_rpc::context<ApplyEvictionPolicyResponse> ctx,
+    ApplyEvictionPolicyRequest request) {
+    dispatcher_.DispatchApplyEvictionPolicy(std::move(request),
+                                            MakeReply(std::move(ctx)));
 }
 
 }  // namespace mooncake::moonindex

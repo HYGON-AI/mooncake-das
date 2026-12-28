@@ -22,10 +22,12 @@
 #include "storage/distributed/posix_fs_adapter.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -127,7 +129,9 @@ class BucketServer : public mi::Channel {
     std::promise<std::vector<ObjectMetaV2>> completed;
     std::promise<std::vector<RevokeObjectMetaV2>> revoked;
     std::promise<Report> reported;
+    std::function<void()> before_start_reply;
     std::atomic<int> ends{0}, revokes{0};
+    bool drop_end_reply = false;
     UUID writer_id;
     std::vector<std::string> looked_up;
     std::optional<uint32_t> crc;
@@ -152,6 +156,7 @@ class BucketServer : public mi::Channel {
                 mi::test::Location(epoch, bucket, offset, totals[i],
                                    ReplicaStatus::PROCESSING, {}, gen));
         }
+        if (before_start_reply) before_start_reply();
         return result;
     }
     mi::BatchReply<void> BatchPutEndV2(mi::Deadline,
@@ -166,6 +171,7 @@ class BucketServer : public mi::Channel {
                   client.client_id == writer_id,
               "end identity");
         completed.set_value(metas);
+        if (drop_end_reply) return tl::unexpected(mi::RpcFailure::Timeout);
         return mi::Batch<void>(metas.size());
     }
     mi::BatchReply<void> BatchPutRevokeV2(
@@ -289,7 +295,7 @@ void CheckTierPolicy(const std::shared_ptr<mi::ServerRouter>& router) {
     MoonIndexClient api(router, {11, 22}, kCapacity, 4096, 500);
     ReplicateConfig dual;
     dual.dfs_replica_num = 1;
-    int calls = 0;
+    std::atomic<int> calls{0};
     auto put = [&](const ReplicateConfig& tier) {
         ++calls;
         Check(tier.replica_num + tier.dfs_replica_num == 1, "one tier");
@@ -306,6 +312,9 @@ void CheckTierPolicy(const std::shared_ptr<mi::ServerRouter>& router) {
     Check(calls == 3 && !result[0] &&
               result[0].error() == ErrorCode::DFS_SERVICE_UNAVAILABLE,
           "DFS-only writes require an available backend");
+    result = api.BatchPut(dual, 2, true, put);
+    Check(calls == 4 && !result[0] && result[1],
+          "DFS-only write invoked the memory tier");
 }
 
 // Return a valid prefix and a malformed last item over TCP. A prefix from
@@ -424,6 +433,22 @@ void CheckRejectedLocations(Client& client, BadLocationServer& server,
           "positive control did not read");
 }
 
+void CheckL3(Client& reader, const std::string& key, std::string_view value) {
+    const auto query = reader.Query(key);
+    std::string output(value.size(), '?');
+    std::vector<Slice> slices{{output.data(), output.size()}};
+    Check(query && query->replicas.size() == 1 &&
+              query->replicas.front().is_memory_replica() &&
+              reader.Get(key, *query, slices) && output == value,
+          "independent L3 read lost the original value");
+    std::cout << "dual key=" << key << " l3_bytes=" << output.size() << '\n';
+}
+
+void CheckDualFailures(Client& reader, const ReplicateConfig& dual,
+                       const auto& connect, const std::vector<int>& ports);
+
+void CheckMissingL3(const auto& connect, int port, bool fail_write);
+
 void CheckRouting() {
     Directory dir;
     EmbeddedMaster master;
@@ -434,13 +459,14 @@ void CheckRouting() {
     router->Update(
         {{"127.0.0.1:1", *mi::ParseServerEpoch(kEpoch), mi::Member::READY}});
 
-    const auto ports = getFreeTcpPorts(3);
-    Check(ports.size() == 3, "client ports");
-    auto connect = [&](int port, const ClientOptions& options) {
-        auto result = Client::Create(
-            "127.0.0.1:" + std::to_string(port), "P2PHANDSHAKE", "tcp",
-            std::nullopt, master.master_address(), nullptr, {}, "default",
-            nullptr, "", DfsOptions::FromEnvironment(), options);
+    const auto ports = getFreeTcpPorts(8);
+    Check(ports.size() == 8, "client ports");
+    auto connect = [&](int port, const ClientOptions& options,
+                       const DfsOptions& dfs = DfsOptions::FromEnvironment()) {
+        auto result =
+            Client::Create("127.0.0.1:" + std::to_string(port), "P2PHANDSHAKE",
+                           "tcp", std::nullopt, master.master_address(),
+                           nullptr, {}, "default", nullptr, "", dfs, options);
         Check(result && *result, "create client");
         return *result;
     };
@@ -450,7 +476,19 @@ void CheckRouting() {
         allocate_buffer_allocator_memory(size, "tcp"), release);
     auto provider = connect(ports[0], {});
     auto client = connect(ports[1], Setup(dir, router));
+    // The real Master cannot allocate L3 until the first segment mounts.
+    CheckMissingL3(connect, ports[6], false);
+    CheckMissingL3(connect, ports[7], true);
     Check(segment && provider->MountSegment(segment.get(), size), "mount");
+    auto flags = provider->BatchIsExistWithRouting(
+        {"legacy", "b", "c"}, ReadSourcePolicy::DEFAULT, {{"head", 0, 3}});
+    Check(flags.size() == 3 &&
+              std::all_of(flags.begin(), flags.end(),
+                          [](const auto& item) {
+                              return !item &&
+                                     item.error() == ErrorCode::NOT_SUPPORTED;
+                          }),
+          "plain Master accepted routed existence check");
     const auto unsupported = provider->BatchQueryWithRouting(
         {"legacy"}, ReadSourcePolicy::DEFAULT, {{"head", 0, 1}});
     Check(!unsupported.at(0) &&
@@ -492,7 +530,7 @@ void CheckRouting() {
     dual.dfs_replica_num = 1;
     char data[] = "abc";
     std::vector<Slice> input{{data, 3}};
-    Check(client->Put("a", input, dual).has_value(), "dual put");
+    Check(client->Put("a", input, {}).has_value(), "default dual put");
     Check(completion.wait_for(std::chrono::seconds(5)) ==
               std::future_status::ready,
           "L4 completion");
@@ -550,6 +588,10 @@ void CheckRouting() {
     keep_memory("queue-full", ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     Check(server->ends == 1 && server->revokes == 1,
           "rejected Start produced a completion");
+    for (auto key : {"staging-full", "memory-limit", "queue-full"}) {
+        CheckL3(*provider, key, "abc");
+    }
+    CheckDualFailures(*provider, dual, connect, ports);
     Check(provider->UnmountSegment(segment.get(), size).has_value(),
           "unmount");
 }
@@ -575,6 +617,7 @@ void RoundTrip(bool enabled) {
     auto* counters = fs.get();
     TestClient writer(Setup(dir, router, std::move(fs)));
     TestClient reader(Setup(dir, router));
+    Check(!reader.IsL4Only(), "direct construction changed client mode");
     auto completion = server->completed.get_future();
     auto revoke = server->revoked.get_future();
     ReplicateConfig config;
@@ -1236,6 +1279,7 @@ void CheckIndependentWriteFailure() {
 class BlockedWriteFs final : public TestFs {
    public:
     std::promise<void> entered, resume;
+    bool fail_write = false;
 
     tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
                                                   int count,
@@ -1243,7 +1287,7 @@ class BlockedWriteFs final : public TestFs {
         if (attempts.fetch_add(1) == 0) {
             entered.set_value();
             const auto status = resume.get_future().wait_for(8s);
-            if (status != std::future_status::ready) {
+            if (status != std::future_status::ready || fail_write) {
                 return tl::unexpected(ErrorCode::FILE_WRITE_FAIL);
             }
         }
@@ -1251,6 +1295,153 @@ class BlockedWriteFs final : public TestFs {
     }
     std::atomic<int> attempts{0};
 };
+
+void CheckWriteMetrics(Client& writer, const std::string& outcome) {
+    auto* metrics = writer.GetDfsMetricPtr();
+    Check(metrics, "missing DFS metrics");
+    auto& counts = metrics->moonindex_write_keys;
+    // The mock signals RPC receipt before the client records its result.
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (!counts.value({outcome}) &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(1ms);
+    }
+    Check(counts.value({"enqueued"}) == 1, "wrong admission count");
+    for (auto state : {"published", "revoked", "end_unknown", "revoke_unknown",
+                       "end_failed", "revoke_failed"}) {
+        Check(counts.value({state}) == (state == outcome),
+              "wrong MoonIndex terminal count");
+    }
+}
+
+void CheckMissingL3(const auto& connect, int port, bool fail_write) {
+    Directory dir;
+    WritePeers peers;
+    Select(peers.router, false);
+    auto& server = *peers.a;
+    auto fs = std::make_unique<BlockedWriteFs>();
+    auto* io = fs.get();
+    io->fail_write = fail_write;
+    auto writer = connect(port, Setup(dir, peers.router, std::move(fs)));
+    constexpr size_t size = 8 << 20;
+    writer->SetUnifiedDfsBuffer(ClientBufferAllocator::create(size), size);
+    const std::string key = fail_write ? "disk-failed" : "disk-ok";
+    char source[] = "abc";
+    std::vector<std::vector<Slice>> inputs{{{source, 3}}};
+    auto memory = writer->BatchPutWithPolicy({key}, inputs, {}, {}, false);
+    Check(!memory.at(0) &&
+              memory[0].error() == ErrorCode::NO_AVAILABLE_HANDLE &&
+              !server.starts,
+          "expected L3 allocation failure without an L4 attempt");
+
+    auto put = std::async(std::launch::async,
+                          [&] { return writer->Put(key, inputs[0], {}); });
+    Await(io->entered);
+    const bool ready = put.wait_for(2s) == std::future_status::ready;
+    if (ready) source[0] = '!';
+    auto* dfs = writer->GetDfsMetricPtr();
+    const bool pending = dfs && !server.ends && !server.revokes &&
+                         dfs->moonindex_write_keys.value({"enqueued"}) == 1;
+    io->resume.set_value();
+    Check(ready && put.get() && pending, "Put waited for background I/O");
+    if (fail_write) {
+        const auto revoked = Await(server.revoked);
+        Check(revoked.size() == 1 && revoked[0].key == key &&
+                  revoked[0].dfs_generation == kBucketOne && !server.ends,
+              "failed background write was not revoked");
+        CheckWriteMetrics(*writer, "revoked");
+    } else {
+        const auto end = Await(server.completed);
+        Check(end.size() == 1 && end[0].key == key && !server.revokes &&
+                  end[0].dfs_generation == kBucketOne,
+              "accepted L4 write was not published");
+        CheckWriteMetrics(*writer, "published");
+        server.crc = end[0].object_checksum;
+        char out[4]{};
+        std::vector<Slice> slices{{out, 3}};
+        Check(writer->Get(key, slices) && io->reads == 1 &&
+                  std::string_view(out) == "abc",
+              "source reuse changed published bytes");
+    }
+    Check(server.starts == 1 && io->attempts == 1,
+          "unexpected retry after L3 failure");
+}
+
+void CheckDualFailures(Client& reader, const ReplicateConfig& dual,
+                       const auto& connect, const std::vector<int>& ports) {
+    enum Fault { WriteFailed, LateWrite, EndTimeout };
+    auto run = [&](int port, const std::string& key, Fault fault) {
+        Directory dir;
+        auto server = std::make_shared<BucketServer>();
+        server->drop_end_reply = fault == EndTimeout;
+        auto router = std::make_shared<mi::ServerRouter>(
+            [server](const mi::Member&) { return server; });
+        Select(router, false);
+        auto fs = std::make_unique<BlockedWriteFs>();
+        auto* io = fs.get();
+        io->fail_write = fault == WriteFailed;
+        auto dfs = TestOptions();
+        if (fault == LateWrite) {
+            dfs.dfs_batch_put_timeout_ms = 250;
+            dfs.dfs_batch_timeout_fixed_ms = 0;
+        } else {
+            io->resume.set_value();
+        }
+        const auto options = Setup(dir, router, std::move(fs));
+        auto writer = connect(port, options, dfs);
+        constexpr size_t size = 8 << 20;
+        writer->SetUnifiedDfsBuffer(ClientBufferAllocator::create(size), size);
+        const auto original = "payload-" + key;
+        auto value = original;
+        std::vector<Slice> slices{{value.data(), value.size()}};
+        Check(writer->Put(key, slices, dual).has_value(), "dual Put failed");
+        std::fill(value.begin(), value.end(), '!');
+        if (fault == LateWrite) {
+            Await(io->entered);
+            const auto budget = DfsBatchPutTimeoutMs(
+                dfs.dfs_batch_put_timeout_ms, original.size(),
+                dfs.dfs_batch_timeout_fixed_ms);
+            CheckL3(reader, key, original);
+            std::this_thread::sleep_for(std::chrono::milliseconds(budget) +
+                                        20ms);
+            Check(!server->ends && !server->revokes,
+                  "completion raced in-flight L4 write");
+            io->resume.set_value();
+        }
+        auto check_action = [&](auto& event) {
+            const auto items = Await(event);
+            Check(items.size() == 1 && items.front().key == key &&
+                      items.front().dfs_generation == kBucketOne,
+                  "wrong dual-write completion");
+        };
+        if (fault == EndTimeout) {
+            check_action(server->completed);
+            CheckWriteMetrics(*writer, "end_unknown");
+        } else {
+            check_action(server->revoked);
+            CheckWriteMetrics(*writer, "revoked");
+        }
+        // The channel signals on receipt. Drain the writer before checking
+        // whether a lost End reply triggered a retry or a compensating revoke.
+        writer.reset();
+        Check(server->starts == 1 && server->ends == (fault == EndTimeout) &&
+                  server->revokes == (fault != EndTimeout) &&
+                  io->attempts == 1 && io->writes == (fault != WriteFailed),
+              "unexpected dual-write I/O, retry or completion");
+        if (fault != WriteFailed) {
+            std::string disk(original.size(), '?');
+            std::ifstream file(dir.File(kEpoch));
+            file.read(disk.data(), disk.size());
+            Check(file.good() && disk == original, "wrong staged L4 bytes");
+        }
+        CheckL3(reader, key, original);
+        std::cout << "dual key=" << key << " end_calls=" << server->ends
+                  << " revoke_calls=" << server->revokes << std::endl;
+    };
+    run(ports[3], "write-failed", WriteFailed);
+    run(ports[4], "write-deadline", LateWrite);
+    run(ports[5], "end-timeout", EndTimeout);
+}
 
 void CheckPublicationDeadline() {
     WritePeers peers;
@@ -1577,12 +1768,18 @@ class ReadFaultFs final : public TestFs {
 
 // The CTest environment limits this backend to two reads and one write.
 // Fail direct reads at offset zero to exercise the actual buffered fallback.
-void CheckFdCaches() {
+void CheckFdCaches(bool expand) {
     Directory dir;
     WritePeers peers;
     auto fs = std::make_unique<ReadFaultFs>(ReadFaultFs::BadBuffer);
     auto* io = fs.get();
     auto opts = Setup(dir, peers.router, std::move(fs), true, 8, 0);
+    if (expand) {
+        // Fit all three read modes/paths and both write paths.
+        auto index = std::make_shared<MoonIndexOptions>(*opts.moonindex);
+        index->files = mi::BucketFdConfig{3, 2};
+        opts.moonindex = std::move(index);
+    }
     TestClient client(opts);
     const auto backend = client.GetDedicatedDfsBackend();
     auto slot = [&](const char* epoch, size_t offset) {
@@ -1618,21 +1815,21 @@ void CheckFdCaches() {
     write(kEpoch, true);
     read(kEpoch, 0, true, true);
     read(kEpoch, 0, false, false);
-    // The fallback is most recent. B evicts A's direct read only.
+    // Only the smaller cache evicts A's direct read on opening B.
     read(kOther, kBlock, true, false);
     write(kEpoch, false);
     write(kOther, true);
     read(kOther, kBlock, false, false);
-    read(kEpoch, 0, true, true);
+    read(kEpoch, 0, !expand, !expand);
 
     // Borrowing a different offset hits the same direct FD. Now the
     // buffered FD is the oldest, and only it must reopen on fallback.
     read(kEpoch, kBlock, false, false);
-    read(kOther, kBlock, true, false);
+    read(kOther, kBlock, !expand, false);
     client.SetDfsBatchTimeoutFixedMs(123);
-    read(kEpoch, 0, false, true);
+    read(kEpoch, 0, false, !expand);
     write(kOther, false);
-    write(kEpoch, true);
+    write(kEpoch, !expand);
     Check(!peers.a->feedback && !peers.b->feedback && !peers.a->revokes &&
               !peers.b->revokes,
           "capacity eviction sent a report or revoke");
@@ -1905,8 +2102,8 @@ void OpenReadClient(RealClient& real, const ClientOptions& opts) {
     auto setup = real.setup_internal(
         "127.0.0.1", "P2PHANDSHAKE", 0, 8 << 20, "tcp", "", "", nullptr, "",
         50052, false, false, "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
-        true, true, "", dfs, opts);
-    Check(setup.has_value(), "read client setup");
+        true, false, "", dfs, opts);
+    Check(setup && real.client_->IsL4Only(), "read client setup");
 }
 
 // Distinct values per slot make a misplaced tail visible even though
@@ -2102,6 +2299,62 @@ void CheckAsyncFeedback() {
     Check(peer->feedback == 1, "duplicate feedback work");
 }
 
+auto BeginClose(RealClient& real) {
+    auto closing =
+        std::async(std::launch::async, [&real] { return real.tearDownAll(); });
+    const auto limit = std::chrono::steady_clock::now() + 2s;
+    while (!real.closed_ && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::yield();
+    }
+    Check(real.closed_, "close did not start");
+    return closing;
+}
+
+void CheckWriteShutdown() {
+    EnableHostBuffers();
+    Directory dir;
+    WritePeers peers;
+    Select(peers.router, false);
+    auto& server = *peers.a;
+    auto end = server.completed.get_future();
+    std::promise<void> entered, resume;
+    server.before_start_reply = [&] {
+        entered.set_value();
+        Await(resume);
+    };
+    auto fs = std::make_unique<BlockedWriteFs>();
+    auto* io = fs.get();
+    auto opts = Setup(dir, peers.router, std::move(fs));
+    auto real = RealClient::create();
+    OpenReadClient(*real, opts);
+    auto usage = real->file_storage_->UnifiedBufferUsageTracker();
+    const std::string source = "abc";
+    auto put = [&] { return real->put("a", source); };
+    auto active = std::async(std::launch::async, put);
+    Await(entered);
+    auto closing = BeginClose(*real);
+    const bool waiting = closing.wait_for(20ms) == std::future_status::timeout;
+    const auto late = put();
+    resume.set_value();
+    Check(waiting && late == toInt(ErrorCode::INVALID_PARAMS) &&
+              server.starts == 1,
+          "close lost an active Put or admitted a late one");
+    Await(io->entered);
+    const bool accepted = active.wait_for(2s) == std::future_status::ready;
+    const bool draining =
+        closing.wait_for(20ms) == std::future_status::timeout && usage &&
+        usage->Snapshot().write_bytes;
+    io->resume.set_value();
+    Check(accepted && !active.get() && draining,
+          "close did not retain the admitted write");
+    Check(closing.wait_for(5s) == std::future_status::ready && !closing.get(),
+          "close did not finish after write");
+    Check(end.wait_for(0s) == std::future_status::ready &&
+              end.get().at(0).key == "a" && server.ends == 1 &&
+              !server.revokes && !usage->Snapshot().total_bytes,
+          "close returned before publication or leaked staging");
+}
+
 // Exercise the real read entry points, not just ServerRouter::Shutdown.
 // Keep the backing storage alive to observe any late feedback after close.
 void CheckReadShutdown() {
@@ -2160,16 +2413,10 @@ void CheckReadShutdown() {
         };
         auto active = std::async(std::launch::async, read);
         Await(mode == Lookup ? peer->blocked : io->blocked);
-        auto close = [&] { return real->tearDownAll(); };
-        auto closing = std::async(std::launch::async, close);
-        const auto limit = std::chrono::steady_clock::now() + 2s;
-        while (!real->closed_ && std::chrono::steady_clock::now() < limit) {
-            std::this_thread::yield();
-        }
+        auto closing = BeginClose(*real);
         const int before = peer->gets;
         const auto reads = io->reads.load();
-        Check(real->closed_ && read() == invalid && peer->gets == before &&
-                  io->reads == reads,
+        Check(read() == invalid && peer->gets == before && io->reads == reads,
               "late read entered during shutdown");
         Check(closing.wait_for(20ms) == std::future_status::timeout,
               "closed resources before draining read");
@@ -2195,6 +2442,8 @@ void CheckReadShutdown() {
 
 void CheckRoutedSessions() {
     EnableHostBuffers();
+    EmbeddedMaster master;
+    Check(master.Start(InProcMasterConfigBuilder().build()), "start Master");
     // Both same-numbered files must change for the readback to pass.
     Directory dir("???");
     auto left = std::make_shared<RoutedBucket>(kEpoch);
@@ -2210,17 +2459,19 @@ void CheckRoutedSessions() {
     auto fs = std::make_unique<PausedReadFs>();
     auto* io = fs.get();
     auto opts = Setup(dir, router, std::move(fs));
+    // Explicit L3 writes use the transfer engine even on loopback.
+    opts.memcpy_enabled = false;
     DfsOptions dfs;
     dfs.local_buffer_size = 1 << 20;
     dfs.unified_buffer_size = 1 << 20;
     dfs.read_chunk_size = dfs.write_chunk_size = 4096;
     auto real = RealClient::create();
-    Check(real->setup_internal("127.0.0.1", "P2PHANDSHAKE", 16 << 20, 1 << 20,
-                               "tcp", "", "", nullptr, "", 50052, false, false,
-                               "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
-                               true, true, "", dfs, opts)
-              .has_value(),
-          "routed RealClient setup");
+    const auto address = master.master_address();
+    const auto setup = real->setup_internal(
+        "127.0.0.1", "P2PHANDSHAKE", 16 << 20, 1 << 20, "tcp", "", address,
+        nullptr, "", 50052, false, false, "", "default", false,
+        DEFAULT_CLIENT_HTTP_PORT, true, false, "", dfs, opts);
+    Check(setup && !real->client_->IsL4Only(), "routed hybrid setup");
     auto usage = real->file_storage_->UnifiedBufferUsageTracker();
     Check(usage && real->dfs_prefetch_arena_available(), "no routed arena");
 
@@ -2250,7 +2501,7 @@ void CheckRoutedSessions() {
 
     // Only the heads and K6 are in L3. K3 and K130 need different servers.
     const mi::Keys hot{"K1", "K6", "K129"};
-    Check(real->batch_put_from_multi_buffers_with_routing(
+    Check(real->batch_put_from_multi_buffers_with_policy_and_routing(
               hot, {{data + 6}, {data + 6}, {data + 6}}, {{3}, {3}, {3}},
               ReplicateConfig{},
               {{"K1", 0, 2}, {"K129", 2, 3}}) == std::vector<int>(3, 0),
@@ -2819,12 +3070,11 @@ void CheckPayloadChecksums(bool enabled) {
     dfs.local_buffer_size = dfs.unified_buffer_size = 32 << 20;
     dfs.read_chunk_size = dfs.write_chunk_size = 1 << 20;
     auto real = RealClient::create();
-    Check(real->setup_internal("127.0.0.1", "P2PHANDSHAKE", 16 << 20, 32 << 20,
-                               "tcp", "", "", nullptr, "", 50052, false, false,
-                               "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
-                               true, true, "", dfs, opts)
-              .has_value(),
-          "payload client setup");
+    const auto setup = real->setup_internal(
+        "127.0.0.1", "P2PHANDSHAKE", 0, 32 << 20, "tcp", "", "", nullptr, "",
+        50052, false, false, "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
+        true, false, "", dfs, opts);
+    Check(setup && real->client_->IsL4Only(), "payload client setup");
     mi::Keys keys{"tiny", "page", "tail", "zero", "unchecked"};
     std::vector<std::string> values{"abc", std::string(kBlock, 'p'),
                                     std::string(kBlock + 1, 't'),
@@ -2836,15 +3086,17 @@ void CheckPayloadChecksums(bool enabled) {
         keys.push_back("large-" + std::to_string(i));
         values.emplace_back(stride, 'A' + i);
     }
-    ReplicateConfig cfg;
-    cfg.replica_num = 0;
-    cfg.dfs_replica_num = 1;
     std::vector<std::vector<Slice>> inputs;
     for (auto& value : values) {
         inputs.push_back(
             {{value.data(), 1}, {value.data() + 1, value.size() - 1}});
     }
-    auto put = real->client_->BatchPut(keys, inputs, cfg);
+    ReplicateConfig dfs_only;
+    dfs_only.replica_num = 0;
+    dfs_only.dfs_replica_num = 1;
+    auto put = enabled ? real->client_->BatchPutWithPolicy(keys, inputs,
+                                                           dfs_only, {}, false)
+                       : real->client_->BatchPut(keys, inputs, {});
     Check(put.size() == keys.size(), "write result size");
     for (const auto& item : put) Check(item.has_value(), "write enqueue");
     const auto end = Await(server->completed);
@@ -2905,13 +3157,57 @@ void CheckPayloadChecksums(bool enabled) {
               << " boundaries, CRC=0, padding, corruption, B32 OK\n";
 }
 
+void CheckL4Health(RealClient& real, const Directory& dir,
+                   const std::shared_ptr<mi::ServerRouter>& router) {
+    Check(real.health_check() == HC_HEALTHY, "L4 health without Master");
+    const auto epoch = *mi::ParseServerEpoch(kEpoch);
+    router->Update({{"127.0.0.1:1", epoch, mi::Member::DRAINING}});
+    auto offline = real.client_->Query("a");
+    Check(real.health_check() != HC_HEALTHY && !offline &&
+              offline.error() == ErrorCode::DFS_SERVICE_UNAVAILABLE,
+          "draining membership was treated as READY");
+    Select(router, false);
+    Check(real.health_check() == HC_HEALTHY, "missed READY recovery");
+    const auto marker = dir.root / kDfsRootIdentityFileName;
+    std::ofstream(marker) << SerializeDfsRootIdentity("bad", generate_uuid());
+    Check(real.health_check() != HC_HEALTHY, "changed DFS identity accepted");
+    std::ofstream(marker) << dir.identity;
+    Check(real.health_check() == HC_HEALTHY, "restored root is unhealthy");
+}
+
+void CheckL4Policies(RealClient& real) {
+    const mi::Keys keys{"a"};
+    auto& client = *real.client_;
+    const auto memory = ReadSourcePolicy::MEMORY_ONLY;
+    const auto unsupported = [](const auto& reply) {
+        return reply.size() == 1 && !reply.front() &&
+               reply.front().error() == ErrorCode::NOT_SUPPORTED;
+    };
+    Check(unsupported(client.BatchQuery(keys, memory)) &&
+              unsupported(client.BatchIsExist(keys, memory)) &&
+              unsupported(
+                  client.BatchIsExistByReplicaType(keys, ReplicaType::MEMORY)),
+          "L4-only accepted a memory query");
+    auto session = real.batch_get_session_start_with_policy(keys, memory);
+    Check(session.codes == std::vector<int>{toInt(ErrorCode::NOT_SUPPORTED)},
+          "L4-only accepted a memory session");
+    char data[] = "abc";
+    std::vector<std::vector<Slice>> inputs{{{data, 3}}};
+    ReplicateConfig cfg;
+    for (auto n : {0, 1}) {
+        cfg.dfs_replica_num = n;
+        Check(unsupported(
+                  client.BatchPutWithPolicy(keys, inputs, cfg, {}, false)),
+              "explicit memory write silently changed tier");
+    }
+}
+
 void CheckUnifiedBuffer() {
     EnableHostBuffers();
     Directory dir;
     auto server = std::make_shared<BucketServer>();
     auto router = std::make_shared<mi::ServerRouter>(
         [server](const mi::Member&) { return server; });
-    Select(router, false);
     auto fs = std::make_unique<TestFs>();
     auto* io = fs.get();
     auto opts = Setup(dir, router, std::move(fs));
@@ -2920,11 +3216,24 @@ void CheckUnifiedBuffer() {
     dfs.unified_buffer_size = 1 << 20;
     dfs.read_chunk_size = dfs.write_chunk_size = 4096;
     auto real = RealClient::create();
-    auto setup = real->setup_internal(
-        "127.0.0.1", "P2PHANDSHAKE", 0, 1 << 20, "tcp", "", "", nullptr, "",
-        50052, false, false, "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
-        true, true, "", dfs, opts);
-    Check(setup.has_value(), "RealClient setup");
+    auto setup = [&](const std::string& host, const ClientOptions& options) {
+        return real->setup_internal(
+            host, "P2PHANDSHAKE", 16 << 20, dfs.local_buffer_size, "tcp", "",
+            "", nullptr, "", 50052, false, false, "", "default", false,
+            DEFAULT_CLIENT_HTTP_PORT, true, false, "", dfs, options);
+    };
+    // Force a single startup attempt while there are no READY members.
+    Check(!setup("127.0.0.1:31001", Setup(dir, router)) &&
+              real->health_check() == HC_NOT_INITIALIZED,
+          "pure L4 started without READY members");
+    Select(router, false);
+    Check(setup("127.0.0.1", opts) && real->client_->IsL4Only(),
+          "independent L4 setup");
+    Check(real->segment_ptrs_.empty() && real->hugepage_segment_ptrs_.empty(),
+          "L4-only mounted an L3 segment");
+    CheckL4Health(*real, dir, router);
+    CheckL4Policies(*real);
+    Check(server->starts == 0, "rejected policies allocated DFS space");
     auto info = real->get_dfs_info();
     Check(real->get_dfs_enabled() == 1 && info.enabled &&
               info.root == dir.root.string() && info.fs_adapter == "posix",
@@ -2935,11 +3244,8 @@ void CheckUnifiedBuffer() {
     auto usage = real->file_storage_->UnifiedBufferUsageTracker();
     Check(usage && usage->Snapshot().total_bytes == 0, "arena not empty");
     auto completion = server->completed.get_future();
-    ReplicateConfig config;
-    config.replica_num = 0;
-    config.dfs_replica_num = 1;
     const std::string payload = "abc";
-    Check(real->put("a", payload, config) == 0, "real async put");
+    Check(real->put("a", payload) == 0, "default L4 async put");
     Check(completion.wait_for(3s) == std::future_status::ready &&
               completion.get().size() == 1 && io->writes == 1,
           "real completion");
@@ -2948,9 +3254,14 @@ void CheckUnifiedBuffer() {
           "write did not use and release the unified buffer");
     const std::vector<std::string> keys{"a"};
     const std::vector<int> ok{0};
-    auto session = real->batch_get_session_start_with_policy(
-        keys, ReadSourcePolicy::DFS_ONLY);
-    Check(session.codes == ok, "session start");
+    auto flags = real->client_->BatchIsExist({"a", "missing"});
+    Check(real->isExist("a") == 1 && flags.at(0).value_or(false) &&
+              !flags.at(1).value_or(true),
+          "default L4 existence check");
+    auto session = real->batch_get_session_start_with_sources(keys);
+    Check(session.codes == ok && !session.all_memory, "default L4 session");
+    Check(real->batch_get_session_refresh(keys) == ok,
+          "default L4 session refresh");
     Check(real->batch_get_session_prefetch(keys) == ok, "prefetch");
     const auto cached = usage->Snapshot().prefetch_bytes;
     Check(cached && io->reads == 1, "prefetch did not cache the DFS read");
@@ -2968,7 +3279,18 @@ void CheckUnifiedBuffer() {
     std::cout << "Unified buffer: write peak=" << after_put.peak_total_bytes
               << " cached=" << cached << " reads=" << io->reads
               << " released=" << usage->Snapshot().total_bytes << '\n';
+    std::unordered_map<std::string, std::vector<Slice>> buffers;
+    buffers["a"] = {{out, sizeof(out)}};
+    out[0] = '?';
+    Check(real->client_->Get("a", buffers.at("a")) &&
+              std::string(out, 3) == payload,
+          "default L4 get");
+    out[0] = '?';
+    Check(real->client_->BatchGet(keys, buffers).at(0) &&
+              std::string(out, 3) == payload,
+          "default L4 batch get");
     Check(real->tearDownAll() == 0, "teardown");
+    Check(real->health_check() == HC_NOT_INITIALIZED, "health after teardown");
 }
 
 }  // namespace
@@ -3014,6 +3336,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "shutdown") {
         CheckAsyncFeedback();
         CheckReadShutdown();
+        CheckWriteShutdown();
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "routed") {
@@ -3025,7 +3348,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "fds") {
-        CheckFdCaches();
+        CheckFdCaches(false);
+        CheckFdCaches(true);
         CheckFdSession();
         return 0;
     }
@@ -3035,6 +3359,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "routing") {
+        setenv("MC_STORE_CLIENT_METRIC", "1", 1);
         CheckRouting();
         return 0;
     }

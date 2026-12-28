@@ -4,6 +4,10 @@ target_include_directories(mooncake_store_client_objects PRIVATE include)
 
 # The public hints and existing Store calls must work with either backend.
 if(BUILD_UNIT_TESTS)
+  add_executable(client_options_test tests/client_options_test.cpp)
+  target_link_libraries(client_options_test PRIVATE mooncake_store gtest_main)
+  add_test(NAME client_options_test COMMAND client_options_test)
+
   add_executable(batch_route_hints_test tests/batch_route_hints_test.cpp
                                         tests/batch_route_compat_test.cpp)
   target_link_libraries(batch_route_hints_test PRIVATE mooncake_store
@@ -37,6 +41,12 @@ target_include_directories(mooncake_store PUBLIC include)
 target_compile_definitions(mooncake_store PUBLIC MOONCAKE_WITH_MOONINDEX)
 target_link_libraries(mooncake_store PUBLIC moonindex_types)
 
+if(STORE_USE_ETCD AND TARGET moonindex_registration)
+  if(BUILD_BENCHMARK OR BUILD_UNIT_TESTS)
+    add_subdirectory(benchmarks)
+  endif()
+endif()
+
 if(BUILD_UNIT_TESTS)
   # Explicitly requested by the two-server Python integration test only.
   if(STORE_USE_ETCD)
@@ -59,6 +69,11 @@ if(BUILD_UNIT_TESTS)
   target_link_libraries(moonindex_route_plan_test
                         PRIVATE mooncake_store Mooncake::xxhash gtest_main)
   add_test(NAME moonindex_route_plan_test COMMAND moonindex_route_plan_test)
+  add_executable(moonindex_modes_test tests/client_modes_test.cpp)
+  target_include_directories(moonindex_modes_test PRIVATE src)
+  target_link_libraries(moonindex_modes_test PRIVATE mooncake_store gtest_main)
+  add_test(NAME moonindex_modes_test COMMAND moonindex_modes_test)
+  set_tests_properties(moonindex_modes_test PROPERTIES TIMEOUT 45)
   set_tests_properties(moonindex_route_plan_test PROPERTIES TIMEOUT 45)
 
   add_executable(moonindex_rpc_interop_test tests/rpc_interop_test.cpp)
@@ -104,20 +119,31 @@ if(BUILD_UNIT_TESTS)
   add_test(NAME moonindex_client_test COMMAND moonindex_client_test)
 
   if(STORE_USE_ETCD AND TARGET moonindex_registration)
-    add_executable(moonindex_dfs_process_client tests/dfs_process_client.cpp)
+    add_executable(
+      moonindex_dfs_process_client
+      tests/dfs_process_client.cpp tests/dfs_process_allocation.cpp
+      tests/dfs_process_expiry.cpp tests/dfs_process_rollover.cpp)
     target_link_libraries(moonindex_dfs_process_client PRIVATE mooncake_store)
     if(ETCD_TEST_EXECUTABLE AND MOONINDEX_TEST_PYTHON)
-      add_test(
-        NAME moonindex_dfs_process
-        COMMAND
-          "${MOONINDEX_TEST_PYTHON}"
-          "${CMAKE_CURRENT_SOURCE_DIR}/tests/dfs_process_test.py"
-          "${ETCD_TEST_EXECUTABLE}" $<TARGET_FILE:moonindex_server>
-          $<TARGET_FILE:moonindex_dfs_process_client>)
-      set_tests_properties(
-        moonindex_dfs_process
-        PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 ENVIRONMENT
-                   "PYTHONDONTWRITEBYTECODE=1")
+      function(add_dfs_process_test name)
+        add_test(
+          NAME ${name}
+          COMMAND
+            "${MOONINDEX_TEST_PYTHON}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/dfs_process_test.py"
+            "${ETCD_TEST_EXECUTABLE}" $<TARGET_FILE:moonindex_server>
+            $<TARGET_FILE:moonindex_dfs_process_client> ${ARGN})
+        set_tests_properties(
+          ${name} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 ENVIRONMENT
+                             "PYTHONDONTWRITEBYTECODE=1")
+      endfunction()
+      add_dfs_process_test(moonindex_dfs_process)
+      add_dfs_process_test(moonindex_dfs_partial partial)
+      add_dfs_process_test(moonindex_dfs_allocation allocation)
+      add_dfs_process_test(moonindex_dfs_expiry expiry)
+      add_dfs_process_test(moonindex_dfs_rollover rollover)
+      add_dfs_process_test(moonindex_dfs_collision collision)
+      set_tests_properties(moonindex_dfs_expiry PROPERTIES LABELS "slow")
     endif()
   endif()
 

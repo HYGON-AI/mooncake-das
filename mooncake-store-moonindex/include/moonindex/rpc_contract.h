@@ -34,7 +34,10 @@ struct MoonIndexRpcContract {
         const ReportBucketSummaryRequest&) {
         return {};
     }
-    EvictBucketsResponse EvictBuckets(const EvictBucketsRequest&) { return {}; }
+    ApplyEvictionPolicyResponse ApplyEvictionPolicy(
+        const ApplyEvictionPolicyRequest&) {
+        return {};
+    }
 };
 
 }  // namespace mooncake::moonindex

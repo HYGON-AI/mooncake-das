@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -215,8 +216,10 @@ uint64_t ObjectIndex::HashKey64(std::string_view key) {
     return h;
 }
 
-ObjectIndex::ObjectIndex(LocalBucketTable& bucket_table, size_t shard_count)
+ObjectIndex::ObjectIndex(LocalBucketTable& bucket_table, size_t shard_count,
+                         IndexMetrics* metrics)
     : bucket_table_(bucket_table),
+      metrics_(metrics),
       shard_count_(NormalizeShardCount(shard_count)),
       shard_mask_(shard_count_ - 1),
       shards_(std::make_unique<Shard[]>(shard_count_)) {}
@@ -431,6 +434,9 @@ BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
         return stats;
     }
     stats.valid_state = true;
+    using namespace std::chrono;
+    using Clock = std::chrono::steady_clock;
+    const auto start = metrics_ ? Clock::now() : Clock::time_point{};
     bucket.Arena().ForEachRecord([&](const BucketRecordHeader* record) {
         ++stats.scanned;
         const uint64_t h64 = HashKey64(record->KeyView());
@@ -450,6 +456,14 @@ BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
             ++stats.skipped_superseded;
         }
     });
+    if (metrics_) {
+        const auto ns = duration_cast<nanoseconds>(Clock::now() - start);
+        constexpr auto order = std::memory_order_relaxed;
+        metrics_->cleanup_ns.fetch_add(ns.count(), order);
+        metrics_->cleanup_scanned.fetch_add(stats.scanned, order);
+        metrics_->cleanup_removed.fetch_add(stats.removed, order);
+        metrics_->cleanup_batches.fetch_add(1, order);
+    }
     return stats;
 }
 

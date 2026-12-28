@@ -9,6 +9,49 @@ namespace {
 
 using Keys = std::vector<std::string>;
 using Indices = std::vector<std::size_t>;
+using Head = std::optional<std::string_view>;
+
+auto FromHeads(const Keys& keys, const std::vector<Head>& heads) {
+    return MakeBatchRouteHints(keys, heads.size(),
+                               [&](std::size_t i) { return heads.at(i); });
+}
+
+TEST(BatchRouteHintsTest, OwnsOneStringPerRunAndLeavesHolesForMissingHeads) {
+    const Keys keys{"a", "b", "c", "d"};
+    std::string head(128, 'x');
+    auto hints = FromHeads(keys, {head, head, std::nullopt, head});
+    head.clear();
+    ASSERT_TRUE(hints);
+    ASSERT_EQ(hints->size(), 2u);
+    EXPECT_EQ(hints->front().key, std::string(128, 'x'));
+    EXPECT_EQ(hints->front().start_idx, 0u);
+    EXPECT_EQ(hints->front().end_idx, 2u);
+    EXPECT_EQ(hints->back().start_idx, 3u);
+    EXPECT_EQ(hints->back().end_idx, 4u);
+
+    // Filtering the hole makes the two equal runs adjacent.
+    auto compact = ProjectBatchRouteHints(*hints, keys.size(), {1, 3});
+    ASSERT_TRUE(compact);
+    ASSERT_EQ(compact->size(), 1u);
+    EXPECT_EQ(compact->front().end_idx, 2u);
+    EXPECT_EQ(compact->front().key, hints->front().key);
+}
+
+TEST(BatchRouteHintsTest, RejectsInvalidHeadsAndConflictsAcrossHoles) {
+    const Keys keys{"a", "b", "a"};
+    const auto gap = std::nullopt;
+    EXPECT_TRUE(FromHeads({}, {}).value().empty());
+    EXPECT_TRUE(FromHeads(keys, {gap, gap, gap}).value().empty());
+    EXPECT_FALSE(FromHeads(keys, {}));
+    EXPECT_FALSE(FromHeads(keys, {"x", "x"}));
+    EXPECT_FALSE(FromHeads(keys, {"x", gap, "x", gap}));
+    EXPECT_FALSE(FromHeads(keys, {"x", "", "x"}));
+    EXPECT_FALSE(FromHeads(keys, {"x", gap, "y"}));
+    EXPECT_FALSE(FromHeads(keys, {"x", gap, gap}));
+    EXPECT_FALSE(FromHeads(keys, {gap, gap, "x"}));
+    EXPECT_TRUE(FromHeads(keys, {"a", gap, gap}));
+    EXPECT_TRUE(FromHeads(keys, {"x", gap, "x"}));
+}
 
 TEST(BatchRouteHintsTest, LegacyCallsNeedNoWindows) {
     EXPECT_TRUE(ValidateBatchRouteHints({}, {}));

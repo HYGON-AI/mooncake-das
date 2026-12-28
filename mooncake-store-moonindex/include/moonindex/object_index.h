@@ -51,6 +51,17 @@ struct BucketCleanupStats {
     bool valid_state = false;
 };
 
+// Optional cumulative observations, updated once per batch or drained bucket.
+struct IndexMetrics {
+    std::atomic<uint64_t> lookup_batches{0};
+    std::atomic<uint64_t> lookup_keys{0};
+    std::atomic<uint64_t> lookup_ns{0};
+    std::atomic<uint64_t> cleanup_batches{0};
+    std::atomic<uint64_t> cleanup_scanned{0};
+    std::atomic<uint64_t> cleanup_removed{0};
+    std::atomic<uint64_t> cleanup_ns{0};
+};
+
 // Sharded concurrent in-memory directory mapping full ObjectKeys to stable
 // BucketRecordHeader slots inside per-bucket BucketArenas.
 //
@@ -63,8 +74,10 @@ struct BucketCleanupStats {
 //    admission and removes an entry only when the slot pointer still matches.
 class ObjectIndex {
    public:
+    // The optional metrics sink must outlive the index.
     explicit ObjectIndex(LocalBucketTable& bucket_table,
-                         size_t shard_count = kDefaultObjectIndexShards);
+                         size_t shard_count = kDefaultObjectIndexShards,
+                         IndexMetrics* metrics = nullptr);
     ~ObjectIndex() = default;
 
     ObjectIndex(const ObjectIndex&) = delete;
@@ -74,6 +87,7 @@ class ObjectIndex {
     static uint64_t HashKey64(std::string_view key);
 
     size_t ShardCount() const { return shard_count_; }
+    IndexMetrics* Metrics() const { return metrics_; }
     uint64_t EntryCount() const {
         return entry_count_.load(std::memory_order_relaxed);
     }
@@ -159,6 +173,7 @@ class ObjectIndex {
     void AdjustDirectoryBytes(int64_t delta);
 
     LocalBucketTable& bucket_table_;
+    IndexMetrics* const metrics_;
     const size_t shard_count_;
     const size_t shard_mask_;
     std::unique_ptr<Shard[]> shards_;

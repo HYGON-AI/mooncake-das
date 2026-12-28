@@ -116,6 +116,17 @@ using l4::NextDfsReadTraceId;
 using l4::SameGetSessionSnapshot;
 
 namespace {
+std::pair<int, std::string> ClientHealth(const Client &client) {
+    if (!client.IsL4Only() && !client.is_ping_healthy()) {
+        return {HC_MASTER_UNREACHABLE, "master_unreachable"};
+    }
+    if ((client.IsL4Only() || client.GetDedicatedDfsBackend()) &&
+        !client.MoonIndexReady()) {
+        return {HC_MASTER_UNREACHABLE, "moonindex_unavailable"};
+    }
+    return {HC_HEALTHY, "healthy"};
+}
+
 UUID DfsSessionEpoch(const std::vector<Replica::Descriptor> &replicas) {
     for (const auto &replica : replicas) {
         if (replica.is_dfs_replica())
@@ -1126,6 +1137,15 @@ void RealClient::SetTeUnregisterHookForTesting(
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &local_hostname, const std::string &metadata_server,
     size_t global_segment_size, size_t local_buffer_size,
+    const std::string &protocol, const std::string &rdma_devices) {
+    ConfigDict config{{CONFIG_KEY_METADATA_SERVER, metadata_server}};
+    return setup_with_config(config, local_hostname, global_segment_size,
+                             local_buffer_size, protocol, rdma_devices);
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const std::string &local_hostname, const std::string &metadata_server,
+    size_t global_segment_size, size_t local_buffer_size,
     const std::string &protocol, const std::string &rdma_devices,
     const std::string &master_server_addr,
     const std::shared_ptr<TransferEngine> &transfer_engine,
@@ -1178,21 +1198,22 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &metadata_cluster_id,
     const std::optional<DfsOptions> &options,
     const std::optional<ClientOptions> &client_options) {
-    return setup_internal(EgmStorePoolConfig{}, local_hostname, metadata_server,
-                          global_segment_size, local_buffer_size, protocol,
-                          rdma_devices, master_server_addr, transfer_engine,
-                          ipc_socket_path, local_rpc_port, enable_ssd_offload,
-                          start_offload_rpc_server, ssd_offload_path, tenant_id,
-                          enable_client_http_server, client_http_port,
-                          enable_dfs_prefetch, enable_embedded_master,
-                          metadata_cluster_id, options, client_options);
+    ConfigDict config{{CONFIG_KEY_METADATA_SERVER, metadata_server},
+                      {CONFIG_KEY_MASTER_SERVER_ADDR, master_server_addr}};
+    return setup_with_config(
+        config, local_hostname, global_segment_size, local_buffer_size,
+        protocol, rdma_devices, transfer_engine, ipc_socket_path,
+        local_rpc_port, enable_ssd_offload, start_offload_rpc_server,
+        ssd_offload_path, tenant_id, enable_client_http_server,
+        client_http_port, enable_dfs_prefetch, enable_embedded_master,
+        metadata_cluster_id, options, client_options);
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
-    const EgmStorePoolConfig &egm_config, const std::string &local_hostname,
-    const std::string &metadata_server, size_t global_segment_size,
+    const EgmStorePoolConfig &egm_config, const ClientStartup &startup,
+    const std::string &local_hostname, size_t global_segment_size,
     size_t local_buffer_size, const std::string &protocol,
-    const std::string &rdma_devices, const std::string &master_server_addr,
+    const std::string &rdma_devices,
     const std::shared_ptr<TransferEngine> &transfer_engine,
     const std::string &ipc_socket_path, int local_rpc_port,
     bool enable_ssd_offload, bool start_offload_rpc_server,
@@ -1200,8 +1221,26 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_dfs_prefetch, bool enable_embedded_master,
     const std::string &metadata_cluster_id,
-    const std::optional<DfsOptions> &dfs_options,
-    const std::optional<ClientOptions> &client_options) {
+    const std::optional<DfsOptions> &dfs_options) {
+    const auto &client_options = startup.client_options;
+    using EmbeddedEnv = EmbeddedMasterEnvironmentVariables;
+    if (startup.mode == ClientMode::Legacy && !enable_embedded_master &&
+        Environ::Process().GetTypedOr(
+            EmbeddedEnv::MOONCAKE_ENABLE_EMBEDDED_MASTER, false)) {
+        LOG(INFO) << "enable_embedded_master inferred from "
+                     "MOONCAKE_ENABLE_EMBEDDED_MASTER";
+        enable_embedded_master = true;
+    }
+    if (local_hostname.empty()) {
+        LOG(ERROR) << "local_hostname is empty";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    // Shared engines already own their metadata connection.
+    if (startup.metadata_server.empty() && !enable_embedded_master &&
+        !transfer_engine) {
+        LOG(ERROR) << "metadata_server is empty";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     // Preserve the full legacy config and resolve DFS fields from that
     // snapshot.
     auto legacy_config =
@@ -1211,12 +1250,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                              ? *dfs_options
                              : DfsOptions::FromEnvironment(*legacy_config);
     if (!options.Validate(!legacy_config.has_value())) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    // Re-entry guard (mirrors initAll_internal): a second setup would
-    // overwrite client_ and skip the first instance's ordered cleanup.
-    if (client_) {
-        LOG(ERROR) << "Client is already initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     // A previous teardown that could not release NoF registrations leaves
@@ -1261,14 +1294,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 
     this->protocol = protocol;
     this->ipc_socket_path_ = ipc_socket_path;
-    if (!enable_embedded_master &&
-        Environ::Process().GetTypedOr(
-            EmbeddedMasterEnvironmentVariables::MOONCAKE_ENABLE_EMBEDDED_MASTER,
-            false)) {
-        LOG(INFO) << "enable_embedded_master inferred from "
-                     "MOONCAKE_ENABLE_EMBEDDED_MASTER";
-        enable_embedded_master = true;
-    }
 #ifdef USE_ASCEND_DIRECT
     if (protocol == "ascend" && globalConfig().ascend_agent_mode) {
         auto ascend_setup = setup_ascend_internal(local_buffer_size);
@@ -1290,14 +1315,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
              ? std::nullopt
              : std::make_optional(rdma_devices));
 
-    // Validate required parameters
-    if (local_hostname.empty()) {
-        LOG(ERROR) << "local_hostname is empty";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    std::string resolved_master_server_addr = master_server_addr;
-    std::string resolved_metadata_server = metadata_server;
+    std::string resolved_master_server_addr = startup.master_server_addr;
+    std::string resolved_metadata_server = startup.metadata_server;
     if (enable_embedded_master) {
         auto started = StartEmbeddedMaster(enable_ssd_offload);
         if (!started) {
@@ -1307,11 +1326,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (resolved_metadata_server.empty() && !transfer_engine) {
             resolved_metadata_server = "P2PHANDSHAKE";
         }
-    } else if (resolved_metadata_server.empty() && !transfer_engine) {
-        // An existing transfer engine already owns its metadata connection;
-        // Client::Create reuses it without initialization.
-        LOG(ERROR) << "metadata_server is empty";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
     // Check if hostname already contains a port
@@ -1443,7 +1457,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // If global_segment_size is 0, skip mount segment. Transports with a
     // registration limit split it into balanced chunks; other transports use
     // one segment.
-    if (protocol == "cxl") {
+    if (client_->IsL4Only()) {
+        VLOG(1) << "Skipping L3 segment setup in L4-only mode";
+    } else if (protocol == "cxl") {
         const auto cxl_config = CxlSegmentConfig::FromEnvironment();
         if (!cxl_config.device_size.has_value()) {
             LOG(FATAL) << "MC_CXL_DEV_SIZE not set";
@@ -1855,7 +1871,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 return !*exists;
             });
     }
-    client_requester_ = std::make_shared<ClientRequester>();
+    // L4-only reads never fetch LOCAL_DISK replicas from SSD peers.
+    client_requester_ =
+        client_->IsL4Only() ? nullptr : std::make_shared<ClientRequester>();
     if (enable_ssd_prefetch_) {
         // Prefetch needs the master-facing client for metadata and task
         // registration; local promotion additionally needs file_storage_.
@@ -1893,6 +1911,16 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 
     dfs_info_ready_.store(true, std::memory_order_release);
     return {};
+}
+
+int RealClient::setup_real(const std::string &local_hostname,
+                           const std::string &metadata_server,
+                           size_t segment_size, size_t buffer_size,
+                           const std::string &protocol,
+                           const std::string &rdma_devices) {
+    return to_py_ret(setup_internal(local_hostname, metadata_server,
+                                    segment_size, buffer_size, protocol,
+                                    rdma_devices));
 }
 
 int RealClient::setup_real(
@@ -1982,31 +2010,22 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const ConfigDict &config, const std::optional<DfsOptions> &options,
     const std::optional<ClientOptions> &client_options) {
+    return setup_internal(config, options, client_options, nullptr);
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const ConfigDict &config, const std::optional<DfsOptions> &options,
+    const std::optional<ClientOptions> &client_options,
+    const std::shared_ptr<TransferEngine> &transfer_engine) {
     // Extract required parameters (no defaults)
     std::string local_hostname = get_config(config, CONFIG_KEY_LOCAL_HOSTNAME);
-    std::string metadata_server =
-        get_config(config, CONFIG_KEY_METADATA_SERVER);
     bool enable_embedded_master =
         get_config_bool(config, CONFIG_KEY_ENABLE_EMBEDDED_MASTER, false);
-    if (!enable_embedded_master) {
-        enable_embedded_master = Environ::Process().GetTypedOr(
-            EmbeddedMasterEnvironmentVariables::MOONCAKE_ENABLE_EMBEDDED_MASTER,
-            false);
-    }
 
     // Validate required parameters
     if (local_hostname.empty()) {
         LOG(ERROR) << "Missing required config: " << CONFIG_KEY_LOCAL_HOSTNAME;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (metadata_server.empty()) {
-        if (enable_embedded_master) {
-            metadata_server = "P2PHANDSHAKE";
-        } else {
-            LOG(ERROR) << "Missing required config: "
-                       << CONFIG_KEY_METADATA_SERVER;
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
     }
 
     // Extract optional parameters with defaults
@@ -2027,9 +2046,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     std::string rdma_devices = get_config(config, CONFIG_KEY_RDMA_DEVICES);
     std::string metadata_cluster_id =
         get_config(config, CONFIG_KEY_METADATA_CLUSTER_ID);
-    std::string master_server_addr = get_config(
-        config, CONFIG_KEY_MASTER_SERVER_ADDR,
-        enable_embedded_master ? std::string() : DEFAULT_MASTER_SERVER_ADDR);
     std::string ipc_socket_path =
         get_config(config, CONFIG_KEY_IPC_SOCKET_PATH);
 
@@ -2078,8 +2094,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 
     // SSD prefetch knobs (all default off; see
     // docs/source/design/store/ssd-prefetch.md).
-    enable_ssd_prefetch_ =
-        get_config_bool(config, CONFIG_KEY_ENABLE_SSD_PREFETCH, false);
     auto prefetch_cooldown_opt =
         get_config_size(config, CONFIG_KEY_SSD_PREFETCH_COOLDOWN_SEC,
                         DEFAULT_SSD_PREFETCH_COOLDOWN_SEC);
@@ -2095,24 +2109,81 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     ssd_prefetch_dedup_ttl_sec_ =
         static_cast<int64_t>(prefetch_dedup_ttl_opt.value());
 
+    return setup_with_config(
+        config, local_hostname, global_segment_size, local_buffer_size,
+        protocol, rdma_devices, transfer_engine, ipc_socket_path, 50052,
+        enable_ssd_offload, true, ssd_offload_path, tenant_id,
+        enable_client_http_server, client_http_port, enable_dfs_prefetch,
+        enable_embedded_master, metadata_cluster_id, options, client_options);
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_with_config(
+    const ConfigDict &config, const std::string &local_hostname,
+    size_t global_segment_size, size_t local_buffer_size,
+    const std::string &protocol, const std::string &rdma_devices,
+    const std::shared_ptr<TransferEngine> &transfer_engine,
+    const std::string &ipc_socket_path, int local_rpc_port,
+    bool enable_ssd_offload, bool start_offload_rpc_server,
+    const std::string &ssd_offload_path, const std::string &tenant_id,
+    bool enable_client_http_server, int client_http_port,
+    bool enable_dfs_prefetch, bool enable_embedded_master,
+    const std::string &metadata_cluster_id,
+    const std::optional<DfsOptions> &options,
+    const std::optional<ClientOptions> &client_options) {
+    // A re-entry failure must never tear down the live client.
+    if (client_) {
+        LOG(ERROR) << "Client is already initialized";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    ClientStartup startup;
+    try {
+        std::optional<bool> direct_read;
+        if (options) {
+            direct_read =
+                options->distributed_storage_config.direct_read_enabled;
+        }
+        const bool shared = transfer_engine != nullptr;
+        startup =
+            ResolveClientStartup(config, client_options, shared, direct_read);
+    } catch (const std::invalid_argument &e) {
+        LOG(ERROR) << "Invalid Store setup: " << e.what();
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const bool moonindex = startup.mode != ClientMode::Legacy;
+    if (moonindex && enable_embedded_master) {
+        LOG(ERROR) << "MoonIndex conflicts with enable_embedded_master";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (moonindex && !TenantId(tenant_id).IsDefault()) {
+        LOG(ERROR) << "MoonIndex requires the default tenant";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     auto egm_config =
         ParseEgmStorePoolConfig(config, protocol, global_segment_size);
     if (!egm_config) return tl::unexpected(egm_config.error());
+    enable_ssd_prefetch_ =
+        get_config_bool(config, CONFIG_KEY_ENABLE_SSD_PREFETCH, false);
+    if (startup.mode == ClientMode::L4Only &&
+        (egm_config->enabled || enable_ssd_offload || enable_ssd_prefetch_)) {
+        LOG(ERROR) << "EGM, SSD offload and SSD prefetch require a Master";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const bool cleanup_on_failure = egm_config->enabled || moonindex;
     try {
         auto result = setup_internal(
-            *egm_config, local_hostname, metadata_server, global_segment_size,
-            local_buffer_size, protocol, rdma_devices, master_server_addr,
-            nullptr, ipc_socket_path, 50052, enable_ssd_offload, true,
-            ssd_offload_path, tenant_id, enable_client_http_server,
-            client_http_port, enable_dfs_prefetch, enable_embedded_master,
-            metadata_cluster_id, options, client_options);
-        if (!result && egm_config->enabled) {
+            *egm_config, startup, local_hostname, global_segment_size,
+            local_buffer_size, protocol, rdma_devices, transfer_engine,
+            ipc_socket_path, local_rpc_port, enable_ssd_offload,
+            start_offload_rpc_server, ssd_offload_path, tenant_id,
+            enable_client_http_server, client_http_port, enable_dfs_prefetch,
+            enable_embedded_master, metadata_cluster_id, options);
+        if (!result && cleanup_on_failure) {
             (void)tearDownAll_internal();
         }
         return result;
     } catch (...) {
         // The Python wrapper still owns this client when setup throws.
-        if (egm_config->enabled) (void)tearDownAll_internal();
+        if (cleanup_on_failure) (void)tearDownAll_internal();
         throw;
     }
 }
@@ -2173,9 +2244,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     stop_ipc_server();
     stop_dummy_client_monitor();
     stop_http_server();
-    // New callers observe closed_ and return after entering this shared
-    // lifecycle region. Taking it exclusively drains existing DFS callers
-    // before streams and their pinned sources are released.
+    // Drain reads and both foreground Put branches before releasing
+    // transfer resources. Client destruction drains queued DFS writes.
     std::unique_lock<std::shared_mutex> dfs_read_lock(
         dfs_read_lifecycle_mutex_);
     dfs_read_shutting_down_ = true;
@@ -2434,6 +2504,7 @@ int RealClient::mountSegment(const std::string &path, size_t offset,
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
+    if (client_->IsL4Only()) return toInt(ErrorCode::NOT_SUPPORTED);
 
     size_t page_size = sysconf(_SC_PAGESIZE);
 
@@ -2677,6 +2748,7 @@ int RealClient::allocateAndMountSegment(
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
+    if (client_->IsL4Only()) return toInt(ErrorCode::NOT_SUPPORTED);
 
     if (size == 0) {
         LOG(ERROR) << "size is 0";
@@ -2835,6 +2907,7 @@ int RealClient::drainLocalDiskSegment(uint64_t grace_period_seconds) {
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
+    if (client_->IsL4Only()) return toInt(ErrorCode::NOT_SUPPORTED);
     if (!file_storage_) {
         LOG(WARNING) << "action=drain_local_disk_segment, "
                         "warn=ssd_offload_not_enabled";
@@ -2845,12 +2918,16 @@ int RealClient::drainLocalDiskSegment(uint64_t grace_period_seconds) {
     return result ? 0 : -1;
 }
 
-int RealClient::health_check() {
-    if (closed_.load()) return HC_NOT_INITIALIZED;
-    if (!client_) return HC_NOT_INITIALIZED;
-    if (!client_->is_ping_healthy()) return HC_MASTER_UNREACHABLE;
-    return HC_HEALTHY;
+std::pair<int, std::string> RealClient::GetHealthStatus() const {
+    std::shared_lock lock(dfs_read_lifecycle_mutex_);
+    if (!dfs_info_ready_.load(std::memory_order_acquire) ||
+        closed_.load(std::memory_order_acquire) || !client_) {
+        return {HC_NOT_INITIALIZED, "not_initialized"};
+    }
+    return ClientHealth(*client_);
 }
+
+int RealClient::health_check() { return GetHealthStatus().first; }
 
 std::optional<std::string> RealClient::get_client_metrics() {
     // Teardown takes this lock exclusively before resetting client_.
@@ -2874,22 +2951,7 @@ int RealClient::start_http_server(int port) {
 
     http_server_->set_http_handler<GET>(
         "/health", [this](coro_http_request &req, coro_http_response &resp) {
-            int code = health_check();
-            std::string status_str;
-            switch (code) {
-                case HC_HEALTHY:
-                    status_str = "healthy";
-                    break;
-                case HC_NOT_INITIALIZED:
-                    status_str = "not_initialized";
-                    break;
-                case HC_MASTER_UNREACHABLE:
-                    status_str = "master_unreachable";
-                    break;
-                default:
-                    status_str = "unknown";
-                    break;
-            }
+            auto [code, status_str] = GetHealthStatus();
             std::string body = "{\"status\":\"" + status_str +
                                "\",\"code\":" + std::to_string(code) + "}";
             resp.add_header("Content-Type", "application/json");
@@ -3076,6 +3138,8 @@ tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
 
 int RealClient::put(const std::string &key, std::span<const char> value,
                     const ReplicateConfig &config) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return toInt(ErrorCode::INVALID_PARAMS);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return put_internal(key, value, config, client_buffer_allocator_);
@@ -3187,6 +3251,8 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
 int RealClient::put_batch(const std::vector<std::string> &keys,
                           const std::vector<std::span<const char>> &values,
                           const ReplicateConfig &config) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return toInt(ErrorCode::INVALID_PARAMS);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return put_batch_internal(keys, values, config,
@@ -3290,6 +3356,8 @@ tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
 int RealClient::put_parts(const std::string &key,
                           std::vector<std::span<const char>> values,
                           const ReplicateConfig &config) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return toInt(ErrorCode::INVALID_PARAMS);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return put_parts_internal(key, values, config,
@@ -4311,7 +4379,7 @@ RealClient::DiskReadHealResult RealClient::heal_disk_replica_for_read(
     // restriction: a remote reader heals the owner's dangling replica, and a
     // key with a healthy DFS/DISK fallback still gets evicted so the fallback
     // can serve.
-    if (!client_) {
+    if (!client_ || !client_requester_) {
         return DiskReadHealResult::kUnknown;
     }
     const auto &endpoint =
@@ -6028,11 +6096,20 @@ std::string RealClient::get_hostname() const { return local_hostname; }
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    return batch_put_from_with_routing(keys, buffers, sizes, config, {});
+}
+
+std::vector<int> RealClient::batch_put_from_with_routing(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const ReplicateConfig &config,
+    const BatchRouteHints &hints) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
-            [&]() {
-                return batch_put_from_internal(keys, buffers, sizes, config);
-            },
+            [&]() { return PutFromImpl(keys, buffers, sizes, config, hints); },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
                 std::vector<int> py_results;
@@ -6091,6 +6168,13 @@ RealClient::batch_put_from_dummy_helper(
 std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    return PutFromImpl(keys, buffers, sizes, config, {});
+}
+
+std::vector<tl::expected<void, ErrorCode>> RealClient::PutFromImpl(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const ReplicateConfig &config,
+    const BatchRouteHints &hints) {
     if (config.prefer_alloc_in_same_node) {
         LOG(ERROR) << "prefer_alloc_in_same_node is not supported.";
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -6108,32 +6192,13 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    std::unordered_map<std::string, std::vector<mooncake::Slice>> all_slices;
-
-    // Create slices from user buffers
+    // Keep each buffer paired with its routing slot, even for duplicate keys.
+    std::vector<std::vector<Slice>> slices;
+    slices.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        const std::string &key = keys[i];
-        void *buffer = buffers[i];
-        size_t size = sizes[i];
-
-        all_slices[key] = split_into_slices(buffer, size);
+        slices.emplace_back(split_into_slices(buffers[i], sizes[i]));
     }
-
-    std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
-    ordered_batched_slices.reserve(keys.size());
-    for (const auto &key : keys) {
-        auto it = all_slices.find(key);
-        if (it != all_slices.end()) {
-            ordered_batched_slices.emplace_back(it->second);
-        } else {
-            LOG(ERROR) << "Missing slices for key: " << key;
-            return std::vector<tl::expected<void, ErrorCode>>(
-                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-        }
-    }
-
-    // Call client BatchPut and return the vector<expected> directly
-    return client_->BatchPut(keys, ordered_batched_slices, config);
+    return client_->BatchPutWithRouting(keys, slices, config, hints);
 }
 
 tl::expected<void, ErrorCode> RealClient::put_from_internal(
@@ -6168,6 +6233,8 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
 
 int RealClient::put_from(const std::string &key, void *buffer, size_t size,
                          const ReplicateConfig &config) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) return toInt(ErrorCode::INVALID_PARAMS);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() { return put_from_internal(key, buffer, size, config); },
         [](const auto &ret) { return ret.has_value(); },
@@ -6600,6 +6667,12 @@ int RealClient::upsert_batch(const std::vector<std::string> &keys,
 std::vector<int64_t> RealClient::batch_get_into(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes) {
+    return batch_get_into_with_routing(keys, buffers, sizes, {});
+}
+
+std::vector<int64_t> RealClient::batch_get_into_with_routing(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const BatchRouteHints &hints) {
     auto lifecycle = AcquireReadLock();
     if (!lifecycle) {
         return std::vector<int64_t>(keys.size(),
@@ -6607,7 +6680,7 @@ std::vector<int64_t> RealClient::batch_get_into(
     }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
-            [&]() { return batch_get_into_internal(keys, buffers, sizes); },
+            [&]() { return GetIntoImpl(keys, buffers, sizes, hints); },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
                 std::vector<int64_t> py_results;
@@ -7040,6 +7113,12 @@ std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                                     const std::vector<void *> &buffers,
                                     const std::vector<size_t> &sizes) {
+    return GetIntoImpl(keys, buffers, sizes, {});
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>> RealClient::GetIntoImpl(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const BatchRouteHints &hints) {
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<int64_t, ErrorCode>>(
@@ -7056,7 +7135,8 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         return {};
     }
 
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results =
+        client_->BatchQueryWithRouting(keys, ReadSourcePolicy::DEFAULT, hints);
     return batch_get_into_internal(
         keys, buffers, sizes, query_results,
         [this](const std::string &endpoint, LocalDiskOffloadObjects &objects) {
@@ -7549,7 +7629,8 @@ int RealClient::put_from_with_metadata(const std::string &key, void *buffer,
         LOG(ERROR) << "prefer_alloc_in_same_node is not supported.";
         return -1;
     }
-    if (!client_) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return -1;
     }
@@ -7601,6 +7682,10 @@ std::vector<int> RealClient::batch_put_from_multi_buffers_with_routing(
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config, const BatchRouteHints &hints,
     bool stage_nonlocal) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -7639,6 +7724,10 @@ RealClient::batch_put_from_multi_buffers_with_policy_and_routing(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config, const BatchRouteHints &hints) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
     return execute_timed_operation<std::vector<int>>(
         [&] {
             return ToPyResults(BatchWriteFromMultiBuffers(
@@ -9127,6 +9216,13 @@ std::vector<tl::expected<int64_t, ErrorCode>> RealClient::GetMultiBuffersImpl(
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (all_buffers[i].size() != all_sizes[i].size()) {
+            LOG(ERROR) << "Mismatched buffers and sizes at index " << i;
+            return std::vector<tl::expected<int64_t, ErrorCode>>(
+                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        }
+    }
 
     const size_t num_keys = keys.size();
     std::vector<tl::expected<int64_t, ErrorCode>> results;
@@ -9567,8 +9663,9 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    ClientStatus client_status =
-        client_->is_ping_healthy() ? ClientStatus::OK : ClientStatus::UNDEFINED;
+    ClientStatus client_status = ClientHealth(*client_).first == HC_HEALTHY
+                                     ? ClientStatus::OK
+                                     : ClientStatus::UNDEFINED;
 
     PodUUID pod_client_id = {client_id.first, client_id.second};
     if (!dummy_client_ping_queue_.push(pod_client_id)) {
@@ -10147,6 +10244,7 @@ RealClient::restore_offload_objects(
     const std::unordered_map<std::string, std::vector<Slice>> &objects,
     bool allow_pinned, const std::vector<int64_t> *value_offsets,
     const std::vector<int64_t> *object_sizes) {
+    if (!client_requester_) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (keys.size() != restore_sizes.size() ||
         (value_offsets != nullptr && value_offsets->size() != keys.size()) ||
         (object_sizes != nullptr && object_sizes->size() != keys.size()) ||

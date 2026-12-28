@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "moonindex/types.h"
@@ -14,6 +15,21 @@ namespace mooncake::moonindex {
 std::optional<std::string> EpochDirName(const ServerEpoch& epoch);
 std::optional<std::string> BucketFileName(uint32_t bucket_id);
 std::optional<std::string> BucketRelativePath(const BucketKey& key);
+// Strict canonical naming whitelist parsers for two-tier reconciliation.
+std::optional<ServerEpoch> ParseEpochDirName(std::string_view name);
+std::optional<uint32_t> ParseBucketFileName(std::string_view name);
+
+enum class BucketFileProbeStatus : uint8_t {
+    kExists = 0,
+    kMissing = 1,
+    kUnavailable = 2,
+};
+
+enum class BucketUnlinkResult : uint8_t {
+    kUnlinked = 0,
+    kMountUnhealthy = 1,
+    kIoError = 2,
+};
 
 // Only the creator may remove a file, and only before handing it to a Lane.
 struct BucketFile {

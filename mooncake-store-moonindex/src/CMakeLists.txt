@@ -16,13 +16,18 @@ target_link_libraries(
   PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
   PRIVATE moonindex_bucket_pool glog::glog)
 
+add_library(moonindex_gc_policy STATIC gc_policy.cpp gc_reports.cpp
+                                       gc_selection.cpp)
+target_link_libraries(moonindex_gc_policy PUBLIC moonindex_types
+                                                 Threads::Threads)
+
 add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp
                                  rpc_server.cpp)
 target_link_libraries(
   moonindex_rpc
   PUBLIC moonindex_types asio_shared yalantinglibs::yalantinglibs
          Threads::Threads
-  PRIVATE glog::glog)
+  PRIVATE moonindex_gc_policy glog::glog)
 
 add_library(moonindex_lifecycle STATIC server_lifecycle.cpp)
 target_link_libraries(
@@ -30,11 +35,19 @@ target_link_libraries(
   PUBLIC moonindex_rpc moonindex_index moonindex_bucket_pool
   PRIVATE glog::glog)
 
-add_library(moonindex_data_handlers STATIC data_handlers.cpp)
+add_library(
+  moonindex_data_handlers STATIC
+  data_handlers.cpp
+  directory_reconciler.cpp
+  gc_coordinator.cpp
+  local_memory_guard.cpp
+  local_reclaim_executor.cpp
+  missing_bucket_verifier.cpp
+  server_event_writer.cpp)
 target_link_libraries(
   moonindex_data_handlers
-  PUBLIC moonindex_rpc moonindex_index
-  PRIVATE moonindex_bucket_pool)
+  PUBLIC moonindex_rpc moonindex_index moonindex_gc_policy
+  PRIVATE moonindex_bucket_pool glog::glog)
 
 add_executable(moonindex_server server.cpp)
 target_link_libraries(moonindex_server PRIVATE moonindex_rpc gflags::gflags
@@ -49,15 +62,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     PRIVATE Threads::Threads)
   if(TARGET build_etcd_wrapper)
     set(etcd_dir "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
-    add_library(moonindex_registration STATIC etcd_registration.cpp)
+    add_library(moonindex_registration STATIC etcd_registration.cpp
+                                              etcd_gc_backend.cpp)
     add_dependencies(moonindex_registration build_etcd_wrapper)
     target_include_directories(moonindex_registration BEFORE
                                PRIVATE "${etcd_dir}")
     target_link_libraries(
       moonindex_registration
-      PUBLIC moonindex_lifecycle
-      PRIVATE "${etcd_dir}/libetcd_wrapper.so" glog::glog)
+      PUBLIC moonindex_lifecycle moonindex_data_handlers
+      PRIVATE "${etcd_dir}/libetcd_wrapper.so" JsonCpp::JsonCpp glog::glog)
     target_compile_definitions(moonindex_server PRIVATE MOONINDEX_WITH_ETCD)
+    target_sources(moonindex_server PRIVATE rpc_metrics_writer.cpp)
+    target_link_libraries(moonindex_server PRIVATE JsonCpp::JsonCpp)
     target_link_libraries(
       moonindex_server PRIVATE moonindex_registration moonindex_mount
                                moonindex_data_handlers)

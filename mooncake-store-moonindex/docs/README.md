@@ -2,13 +2,27 @@
 
 ## 单副本方案（当前主线）
 
-单副本按前缀窗口用无权 Rendezvous 哈希（HRW）选址。
+Client 按引擎提供的窗口首选址，未提供的区间按完整 key 选址。
+Python 辅助函数每 128 项划窗。Client 按 etcd 成员快照计算 WRH，
+内置 Server 注册的成员默认等权。
 每台 Server 独占本代桶的正反向内存索引，Client 直接读写共享 DFS。
 分层路径为 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data`。
 
-**GC 采用等深直方图，默认每组 16 桶。** 属主每 5 秒上报容量和带权代表，
-Leader 每 30 秒计算统一阈值，各属主按本地快照选桶并复核。
-常规淘汰只需一轮统计，上下行都不传桶 ID。详见[淘汰与 GC](source/design/eviction.md) §4。
+**当前实现范围**
+
+| 路径 | 当前状态 |
+| --- | --- |
+| 启动与下线 | 已接入挂载检查、etcd 注册续租、预建桶池、终态排空和失租自停 |
+| 写入 | Start 分配，Store 暂存并异步直写，EndV2 或 RevokeV2 定向原进程 |
+| 读取 | Get 和 Exist 查本机索引，Client 复用 Store 的 DFS 读取、校验和预取 |
+| 缺桶 | Client 已按代际反馈。Server 已有入口，文件复核和自动退役待接入 |
+| 空间回收 | 有桶状态和索引清理接口。自动淘汰、延迟删盘、内存自保和对账待接入 |
+
+[生产入口](../src/server.cpp)和[协议说明](source/design/rpc-protocol.md)
+列出了已接入的处理器。[淘汰与 GC](source/design/eviction.md)保留目标设计。
+真实共享 DFS 上的跨机可见性、合并效果和故障表现需要单独验收。
+
+### 设计文档
 
 - [设计基线](source/design/baseline.md)
 - [整体架构设计](source/design/architecture.md)

@@ -11,20 +11,9 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace mooncake {
-class Environ;
-}
+#include "moonindex/bucket_fd_config.h"
 
 namespace mooncake::moonindex {
-
-struct BucketFdConfig {
-    uint32_t read_capacity;
-    uint32_t write_capacity;
-    std::chrono::milliseconds idle_timeout;
-    std::chrono::milliseconds sweep_interval;
-
-    static BucketFdConfig FromEnvironment(const Environ& env);
-};
 
 // One instance per direction. The caller opens a missing file outside
 // the lock and calls Get again to reconcile concurrent opens.

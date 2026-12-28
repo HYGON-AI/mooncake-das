@@ -154,6 +154,15 @@ bool LocalBucket::Seal(uint64_t now_s, Clock::time_point now_mono,
                                      LocalBucketState::SEALED);
 }
 
+bool LocalBucket::SetLowUtilization(bool low_utilization) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (State() != LocalBucketState::SEALED) {
+        return false;
+    }
+    low_utilization_ = low_utilization;
+    return true;
+}
+
 RetireResult LocalBucket::TryRetire(const RetireRequest& request,
                                     Clock::time_point* retired_at_out) {
     std::unique_lock<std::mutex> lock(state_mutex_);
@@ -315,6 +324,12 @@ bool LocalBucketTable::Seal(uint32_t bucket_id, uint64_t now_s,
     return bucket != nullptr && bucket->Seal(now_s, now_mono, low_utilization);
 }
 
+bool LocalBucketTable::SetLowUtilization(uint32_t bucket_id,
+                                         bool low_utilization) {
+    auto bucket = Find(bucket_id);
+    return bucket != nullptr && bucket->SetLowUtilization(low_utilization);
+}
+
 RetireResult LocalBucketTable::TryRetire(uint32_t bucket_id,
                                          const RetireRequest& request,
                                          Clock::time_point* retired_at_out) {
@@ -359,6 +374,24 @@ bool LocalBucketTable::Remove(uint32_t bucket_id) {
     shard.buckets.erase(it);
     size_.fetch_sub(1, std::memory_order_relaxed);
     return true;
+}
+
+std::optional<BucketArenaUsage> LocalBucketTable::TryArenaUsage() const {
+    BucketArenaUsage usage;
+    for (size_t i = 0; i < shard_count_; ++i) {
+        const auto& shard = shards_[i];
+        std::shared_lock lock(shard.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return std::nullopt;
+        // Two atomic loads per bucket. Never acquire bucket or index locks.
+        for (const auto& [id, bucket] : shard.buckets) {
+            const auto used = bucket->Arena().UsedBytes();
+            const auto allocated = bucket->Arena().SlabBytes();
+            if (used > allocated) return std::nullopt;
+            usage.used_bytes += used;
+            usage.fragmentation_bytes += allocated - used;
+        }
+    }
+    return usage;
 }
 
 std::vector<BucketMetaSnapshot> LocalBucketTable::SnapshotAll() const {

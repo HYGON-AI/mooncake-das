@@ -75,6 +75,16 @@ bool BucketPool::LeaseValidForAllocation() {
     return state_.load(std::memory_order_acquire) == State::Running;
 }
 
+std::vector<uint32_t> BucketPool::PrecreatedBucketIds() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<uint32_t> ids;
+    ids.reserve(ready_.size());
+    for (const auto& file : ready_) {
+        ids.push_back(file.key.bucket_id);
+    }
+    return ids;
+}
+
 bool BucketPool::CheckLeaseLocked(Lock& lock) {
     if (state_ == State::Failed || state_ == State::Stopped) {
         return false;
@@ -143,6 +153,7 @@ ErrorCode BucketPool::Acquire(Clock::time_point rpc_deadline, BucketKey& out) {
     if (status == ErrorCode::OK) {
         out = ready_.front().key;
         ready_.pop_front();
+        ready_count_.store(ready_.size(), std::memory_order_relaxed);
         cv_.notify_all();
     }
     return status;
@@ -198,6 +209,7 @@ void BucketPool::Worker() {
         }
         if (state_ == State::Running && !result.error && result.owned) {
             ready_.push_back(*result.owned);
+            ready_count_.store(ready_.size(), std::memory_order_relaxed);
             // An older concurrent success cannot cancel a newer backoff.
             if (sequence == failure_sequence_) {
                 retry_after_ = {};
@@ -261,6 +273,7 @@ void BucketPool::Stop() {
     while (!ready_.empty()) {
         Cleanup(ready_.front());
         ready_.pop_front();
+        ready_count_.store(ready_.size(), std::memory_order_relaxed);
     }
     Lock lock(mutex_);
     if (state_ == State::Stopping) state_ = State::Stopped;
