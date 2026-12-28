@@ -315,8 +315,9 @@ TEST(MoonIndexRpcServer, WriteQueueSaturationDoesNotBlockReadEndOrPing) {
     ASSERT_TRUE(WaitUntil(
         [&]() {
             const auto q = server.MetricsSnapshot().queues;
-            return !q.write_lane_queue_depths.empty() &&
-                   q.write_lane_queue_depths[0] == 1;
+            return q.write_start_queue_depth == 1 &&
+                   q.write_start_in_flight == 1 &&
+                   q.write_lane_in_flight == std::vector<uint64_t>{1};
         },
         5000ms));
 
@@ -446,21 +447,21 @@ TEST(MoonIndexRpcServer, ReadQueueSaturationDoesNotBlockWriteStartEndOrPing) {
     server.Stop();
 }
 
-TEST(MoonIndexRpcServer, LeastQueuedMultiLaneAvoidsBusyLane) {
+TEST(MoonIndexRpcServer, SharedWriteQueueWorkConservingAndBoundedAcrossLanes) {
     auto config = MakeTestConfig();
     config.write_lanes_per_server = 2;
-    config.write_lane_queue_size = 2;
+    config.write_lane_queue_size = 1;
 
-    BlockingGate first_lane_gate;
-    std::atomic<int> blocked_lane{-1};
+    BlockingGate lane_gates[2];
+    std::atomic<bool> block_lane[2] = {true, true};
     auto handlers = MakeOkHandlers();
-    handlers.batch_put_start = [&first_lane_gate, &blocked_lane](
+    handlers.batch_put_start = [&lane_gates, &block_lane](
                                    const RpcCallContext& ctx,
                                    const BatchPutStartRequest& req) {
-        int expected = -1;
-        if (blocked_lane.compare_exchange_strong(
-                expected, static_cast<int>(ctx.lane_index))) {
-            first_lane_gate.EnterAndWait();
+        EXPECT_LT(ctx.lane_index, 2u);
+        if (ctx.lane_index < 2u &&
+            block_lane[ctx.lane_index].exchange(false)) {
+            lane_gates[ctx.lane_index].EnterAndWait();
         }
         BatchPutStartResponse resp;
         resp.status = ErrorCode::OK;
@@ -473,31 +474,86 @@ TEST(MoonIndexRpcServer, LeastQueuedMultiLaneAvoidsBusyLane) {
     };
 
     RpcServer server(config, kLocalEpoch, {"127.0.0.1", 0}, handlers);
+    struct GateCleanup {
+        BlockingGate* gates;
+        ~GateCleanup() {
+            gates[0].Release();
+            gates[1].Release();
+        }
+    } cleanup{lane_gates};
     ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
     const uint16_t port = server.port();
 
-    auto held = std::async(std::launch::async, [port]() {
+    // Occupy both lanes one at a time so queue capacity 1 never rejects held1.
+    auto held0 = std::async(std::launch::async, [port]() {
         return CallRpc<&MoonIndexRpcContract::BatchPutStart>(
-            port, BatchPutStartRequest{"c1", {{"held", 64}}, 0});
+            port, BatchPutStartRequest{"c1", {{"held0", 64}}, 0});
     });
-    ASSERT_TRUE(first_lane_gate.WaitUntilEntered(1, 5000ms));
-    const int busy = blocked_lane.load();
-    ASSERT_TRUE(busy == 0 || busy == 1);
-    const int idle = 1 - busy;
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            return server.MetricsSnapshot().queues.write_start_in_flight == 1;
+        },
+        5000ms));
+    auto held1 = std::async(std::launch::async, [port]() {
+        return CallRpc<&MoonIndexRpcContract::BatchPutStart>(
+            port, BatchPutStartRequest{"c1", {{"held1", 64}}, 0});
+    });
+    ASSERT_TRUE(lane_gates[0].WaitUntilEntered(1, 5000ms));
+    ASSERT_TRUE(lane_gates[1].WaitUntilEntered(1, 5000ms));
 
+    // Queue 1 request in the single shared queue (capacity == 1).
+    auto queued = std::async(std::launch::async, [port]() {
+        return CallRpc<&MoonIndexRpcContract::BatchPutStart>(
+            port, BatchPutStartRequest{"c1", {{"queued", 64}}, 0});
+    });
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            const auto q = server.MetricsSnapshot().queues;
+            return q.write_start_queue_depth == 1 &&
+                   q.write_start_in_flight == 2 &&
+                   q.write_lane_in_flight == (std::vector<uint64_t>{1, 1});
+        },
+        5000ms));
+
+    // Shared queue is full; next request fast-fails despite 2 lanes.
+    auto overflow = CallRpc<&MoonIndexRpcContract::BatchPutStart>(
+        port, BatchPutStartRequest{"c1", {{"overflow", 64}}, 0});
+    ASSERT_TRUE(overflow.has_value());
+    EXPECT_EQ(overflow->status, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    // Release only lane 1; it immediately pulls queued work without waiting on
+    // blocked lane 0 (zero head-of-line blocking).
+    lane_gates[1].Release();
+    auto queued_reply = queued.get();
+    ASSERT_TRUE(queued_reply.has_value());
+    EXPECT_EQ(queued_reply->status, ErrorCode::OK);
+    ASSERT_EQ(queued_reply->allocated_items.size(), 1u);
+    EXPECT_EQ(queued_reply->allocated_items[0].shard_idx, 2);
+
+    // Subsequent requests continue flowing through free lane 1 while lane 0 is
+    // still blocked.
     for (int i = 0; i < 4; ++i) {
         auto reply = CallRpc<&MoonIndexRpcContract::BatchPutStart>(
             port, BatchPutStartRequest{"c1", {{"fast", 64}}, 5000});
         ASSERT_TRUE(reply.has_value());
         EXPECT_EQ(reply->status, ErrorCode::OK);
         ASSERT_EQ(reply->allocated_items.size(), 1u);
-        EXPECT_EQ(reply->allocated_items[0].shard_idx, idle + 1);
+        EXPECT_EQ(reply->allocated_items[0].shard_idx, 2);
     }
 
-    first_lane_gate.Release();
-    auto held_reply = held.get();
-    ASSERT_TRUE(held_reply.has_value());
-    EXPECT_EQ(held_reply->status, ErrorCode::OK);
+    lane_gates[0].Release();
+    auto r0 = held0.get();
+    auto r1 = held1.get();
+    ASSERT_TRUE(r0.has_value());
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_EQ(r0->status, ErrorCode::OK);
+    EXPECT_EQ(r1->status, ErrorCode::OK);
+    EXPECT_NE(r0->allocated_items[0].shard_idx,
+              r1->allocated_items[0].shard_idx);
+    EXPECT_EQ(server.MetricsSnapshot()
+                  .Method(RpcMethod::kBatchPutStart)
+                  .rejected_queue_full_total,
+              1u);
     server.Stop();
 }
 

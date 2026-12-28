@@ -15,7 +15,7 @@ struct ServerConfig {
     // Cluster-wide bucket layout and write lanes.
     uint64_t bucket_capacity = 0;  // Required cluster-wide size in bytes.
     uint64_t alignment = 4096;
-    uint32_t write_lanes_per_server = 2;
+    uint32_t write_lanes_per_server = 8;
     uint32_t bucket_create_concurrency = 2;
     uint32_t bucket_rollover_wait_ms = 200;
     // Fixed-at-startup sharded ObjectIndex stripe count (power of two in
@@ -26,6 +26,7 @@ struct ServerConfig {
     uint32_t rpc_io_threads = 4;
     uint32_t read_pool_threads = 32;
     uint32_t read_pool_queue_size = 2048;
+    // Shared bounded BatchPutStart queue capacity.
     uint32_t write_lane_queue_size = 1024;
     uint32_t write_end_pool_threads = 4;
     uint32_t write_end_queue_size = 2048;

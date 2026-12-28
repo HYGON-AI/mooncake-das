@@ -147,7 +147,8 @@ TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     EXPECT_FALSE(config.Validate());
     config.bucket_capacity = 4ULL << 30;
     EXPECT_TRUE(config.Validate());
-    EXPECT_EQ(config.ReadyBucketTarget(), 4u);
+    EXPECT_EQ(config.write_lanes_per_server, 8u);
+    EXPECT_EQ(config.ReadyBucketTarget(), 16u);
     config.write_lanes_per_server = 3;
     EXPECT_EQ(config.ReadyBucketTarget(), 6u);
     config.write_lanes_per_server = 0;
