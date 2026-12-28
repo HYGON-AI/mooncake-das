@@ -2094,15 +2094,16 @@ void CheckLatePrefetch(RealClient& real, PausedReadFs& io) {
     Check(!real.batch_get_session_end(one), "release replacement prefetch");
 }
 
-void OpenReadClient(RealClient& real, const ClientOptions& opts) {
+void OpenReadClient(RealClient& real, const ClientOptions& opts,
+                    const std::string& offload_path = {}) {
     DfsOptions dfs;
     dfs.local_buffer_size = 8 << 20;
     dfs.unified_buffer_size = 8 << 20;
     dfs.read_chunk_size = dfs.write_chunk_size = 4096;
     auto setup = real.setup_internal(
         "127.0.0.1", "P2PHANDSHAKE", 0, 8 << 20, "tcp", "", "", nullptr, "",
-        50052, false, false, "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
-        true, false, "", dfs, opts);
+        50052, false, false, offload_path, "default", false,
+        DEFAULT_CLIENT_HTTP_PORT, true, false, "", dfs, opts);
     Check(setup && real.client_->IsL4Only(), "read client setup");
 }
 
@@ -2676,6 +2677,79 @@ class PayloadServer final : public BucketServer {
         return result;
     }
 };
+
+void CheckRealClientDirectReads() {
+    // Let the real POSIX adapter choose aligned vs staged reads even on
+    // test filesystems that do not support O_DIRECT.
+    struct DirectFs final : TestFs {
+        tl::expected<int, ErrorCode> OpenFileDirect(
+            const std::string& path) override {
+            return OpenFileReadOnly(path);
+        }
+    };
+    EnableHostBuffers();
+    Directory dir;
+    constexpr size_t bytes = 128 * 1024;
+    const mi::Keys keys{"page"};
+    auto peer = std::make_shared<PayloadServer>();
+    auto loc = mi::test::Location(kEpoch, 1, 0, bytes, ReplicaStatus::COMPLETE,
+                                  {}, kBucketOne);
+    mi::QueryResponse value{std::move(loc), 25000, std::nullopt};
+    peer->items.emplace("page", std::move(value));
+    auto router = std::make_shared<mi::ServerRouter>(
+        [peer](const mi::Member&) { return peer; });
+    Select(router, false);
+    std::atomic<int> direct{0}, staged{0};
+    auto opts = Setup(dir, router, std::make_unique<DirectFs>(), true);
+    auto real = RealClient::create();
+    // A regular file is an invalid offload directory. Only the dedicated
+    // root and its marker matter for MoonIndex.
+    OpenReadClient(*real, opts, dir.File(kEpoch).string());
+    opts.moonindex->backend->SetIoObserver([&](const FsIoObservation& op) {
+        if (op.path == FsIoPath::kDirect) ++direct;
+        if (op.path == FsIoPath::kStaged) ++staged;
+    });
+    auto pool = real->client_buffer_allocator_;
+    Check(reinterpret_cast<uintptr_t>(pool->getBase()) % kBlock == 0,
+          "direct read pool base is not aligned");
+    // Fragment the pool and use a deliberately unaligned user address.
+    auto held = pool->allocate(64);
+    Check(held.has_value(), "fragment read pool");
+    std::vector<char> data(bytes + 2, '?');
+    auto* out = data.data() + 1;
+    Check(!real->register_buffer(data.data(), data.size()), "register");
+    Check(real->get_into("page", out, bytes) == bytes, "single read");
+    Check(real->batch_get_into(keys, {out}, {bytes}).at(0) == bytes,
+          "batch read");
+    Check(real->batch_get_into_multi_buffers(keys, {{out, out + 1}},
+                                             {{1, bytes - 1}}, false)
+                  .at(0) == bytes,
+          "multi-buffer read");
+    auto one = real->get_buffer("page");
+    auto batch = real->batch_get_buffer(keys);
+    Check(one && one->size() == bytes, "unexpected Get buffer size");
+    Check(batch.at(0) && batch[0]->size() == bytes, "bad batch buffer size");
+    Check(direct == 5 && !staged, "aligned objects took the bounce path");
+    one.reset();
+    batch.clear();
+    held.reset();
+
+    // The logical object fits, but an extra alignment gap does not.
+    // Preserve the staged path instead of failing a previously valid Get.
+    std::vector<char> tight(bytes + 1);
+    real->client_buffer_allocator_ =
+        ClientBufferAllocator::create(tight.data() + 1, bytes);
+    std::fill(data.begin(), data.end(), '?');
+    Check(real->batch_get_into(keys, {out}, {bytes}).at(0) == bytes &&
+              staged == 1,
+          "tight read pool lost its staged fallback");
+    real->client_buffer_allocator_ = pool;
+    Check(data.front() == '?' && data.back() == '?' &&
+              std::all_of(out, out + bytes, [](char c) { return c == '!'; }),
+          "bad scatter or padding escaped");
+    Check(!real->unregister_buffer(data.data()) && !real->tearDownAll(),
+          "direct read teardown");
+}
 
 class FdFaultFs final : public TestFs {
    public:
@@ -3319,6 +3393,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "batch") {
         CheckBatchIo();
+        CheckRealClientDirectReads();
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "writes") {

@@ -108,7 +108,7 @@ flowchart TD
   新目录创建前即可查到在线身份，供后续 GC 巡检判活。
 - **桶池准备好后发布 READY**。预建池先备齐 `2 × L` 个桶，
   为 `L` 条 Lane 各激活一个，再把预建池补回 `2 × L`。
-  默认 `L = 2`，共 2 个活跃桶和 4 个预建桶。随后执行事务二。
+  默认 `L = 8`，共 8 个活跃桶和 16 个预建桶。随后执行事务二。
   ```text
   S = servers/{ip:port}
   E = epochs/{uuid}
@@ -238,7 +238,8 @@ else:
 ```mermaid
 flowchart LR
     IN["RPC 入口按方法检查准入和租约"] --> QR["读队列 Get / Exist"]
-    IN --> QWS["写队列 Start → AllocationLane"]
+    IN --> QWS["Start 共享有界队列"]
+    QWS -->|"空闲线程领取整个子批"| LANES["每个线程绑定一条 Lane"]
     IN --> QWE["终态队列 EndV2 / RevokeV2 · 校验代际"]
     IN --> QINV["缺桶反馈队列 · 复核逻辑待接入"]
     IN --> QGC["控制面队列 · GC 处理待接入"]

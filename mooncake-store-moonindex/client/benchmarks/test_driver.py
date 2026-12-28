@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+from queue_metrics import parse_write_queue
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from server_process_test import isolated_etcd, server  # noqa: E402
 
@@ -46,6 +48,12 @@ def check_metrics(path, epoch):
         if row["time_ns"] <= last or row["epoch"] != epoch:
             raise RuntimeError("invalid metrics time or epoch")
         last = row["time_ns"]
+        queue = parse_write_queue(row["queues"])
+        if not queue or queue.queue_model != "shared" or queue.lane_count != 1:
+            raise RuntimeError(f"unexpected single-Lane Start queue: {queue}")
+    # The writer appends a final snapshot after the workers have joined.
+    if queue.queue_depth or queue.in_flight or queue.lane_in_flight != (0,):
+        raise RuntimeError(f"Start queue did not drain: {queue}")
     check_resources(rows)
     methods = rows[-1]["methods"]
     if "BatchPutEnd" in methods:

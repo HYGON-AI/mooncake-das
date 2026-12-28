@@ -10,6 +10,7 @@ import time
 import uuid
 
 from cluster_process import validate_host
+from queue_metrics import parse_write_queue
 
 MAX_SKEW_NS = 100_000_000
 
@@ -162,6 +163,7 @@ def capture(output, run):
     period = run["server_config"]["rpc_metrics_interval_ms"] / 1000
     deadline = time.monotonic() + 3 * period + 3
     counts = []
+    model = None
     for i, server in enumerate(run["servers"]):
         source = Path(server["metrics"])
         dest = output / f"server-{i}.jsonl"
@@ -181,13 +183,15 @@ def capture(output, run):
                     raise ValueError("unexpected snapshot epoch")
                 if row["wall_ns"] < run["started_ns"]:
                     continue
-                lanes = row["queues"].get("write_lane_in_flight")
-                if lanes is None:
-                    lanes = row["queues"]["write_lane_queue_depths"]
+                queue = parse_write_queue(row.get("queues"))
+                _check(queue is not None, "missing write queue metrics")
                 _check(
-                    len(lanes) == run["server_config"]["write_lanes"],
+                    queue.lane_count == run["server_config"]["write_lanes"],
                     "observed Lane count",
                 )
+                if model is None:
+                    model = queue.queue_model
+                _check(model == queue.queue_model, "mixed write queue models")
                 out.write(raw)
                 count += 1
                 if row["wall_ns"] >= cutoff:

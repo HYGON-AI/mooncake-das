@@ -12,7 +12,7 @@ from comparison import summarize
 from server_report import FULL
 import test_report
 from test_report import END, EXIST, GET, MS, REVOKE, START, rpc
-from test_server_report import sample
+from test_server_report import sample, shared_queue
 from workload import write_json_atomic, write_jsonl
 
 
@@ -101,6 +101,58 @@ class ComparisonTest(unittest.TestCase):
                 self.assertEqual(diff["status"], "reference_only")
                 self.assertTrue(diff["reasons"])
                 self.assertIsNone(diff["methods"][GET]["mean_improvement_pct"])
+
+    def read_with_queue(self, queues):
+        path = self.read(15)
+        file = path / "server.jsonl"
+        rows = [json.loads(line) for line in file.read_text().splitlines()]
+        write_jsonl(file, [dict(row, queues=queues) for row in rows])
+        return report(path)
+
+    def test_queue_model_is_distinct_from_width_and_capacity(self):
+        before = report(self.read())
+        after = self.read_with_queue(shared_queue(1))
+        diff = compare(before, after)
+        models = ["per_lane", "shared"]
+        self.assertEqual(diff["environment_changes"], {"queue_model": models})
+        self.assertEqual(diff["status"], "reference_only")
+        self.assertEqual(diff["deltas"][GET]["mean_ms"], -5)
+        self.assertIsNone(diff["methods"][GET]["mean_improvement_pct"])
+        self.assertEqual(compare(after, after)["status"], "comparable")
+        for key in ("write_lanes", "write_lane_queue_size"):
+            changed = deepcopy(before)
+            changed["environment"]["server_config"][key] += 1
+            result = compare(before, changed)
+            self.assertEqual(result["status"], "reference_only")
+            self.assertIsNone(result["methods"][GET]["mean_improvement_pct"])
+            del changed["environment"]["server_config"][key]
+            status = compare(changed, changed)["status"]
+            self.assertEqual(status, "insufficient")
+
+        suite = [report(p) for p in self.normal_paths()]
+        suite[0] = after
+        summary = summarize(suite)
+        self.assertEqual(summary["status"], "unverified")
+        reason = "different candidate environment.queue_model"
+        self.assertIn(reason, summary["reasons"])
+
+    def test_missing_queue_evidence_never_counts_as_same_environment(self):
+        with self.assertRaisesRegex(ValueError, "Lane count"):
+            self.read_with_queue(shared_queue(2))
+        before = self.read_with_queue({"read_queue_depth": 0})
+        self.assertIsNone(before["environment"]["queue_model"])
+        for after in (before, report(self.read())):
+            diff = compare(before, after)
+            self.assertEqual(diff["status"], "insufficient")
+            self.assertIsNone(diff["methods"][GET]["mean_improvement_pct"])
+        status = summarize([before])["methods"][GET]["status"]
+        self.assertEqual(status, "unverified")
+        after = deepcopy(before)
+        after["environment"]["gc_enabled"] = True
+        after["capacity"]["gc"] = dict(status="observed", rounds=[{}])
+        effect = compare(before, after)["gc_effect"]
+        self.assertEqual(effect["status"], "unverified")
+        self.assertIsNone(effect["on_minus_off"])
 
     def test_partial_server_interval_disables_improvement(self):
         baseline = report(self.read())
@@ -269,8 +321,10 @@ class ComparisonTest(unittest.TestCase):
         current = self.read(17)
         output = current / "comparison.json"
         argv = [str(current), "--baseline", str(baseline)]
-        with redirect_stdout(StringIO()):
+        with redirect_stdout(StringIO()) as stdout:
             main([*argv, "--json", str(output)])
+        self.assertIn("queue_model per_lane write_lanes 1", stdout.getvalue())
+        self.assertIn("lane_profile None", stdout.getvalue())
         result = json.loads(output.read_text())
         diff = result["comparison"]
         self.assertEqual(diff["kind"], "same_input")

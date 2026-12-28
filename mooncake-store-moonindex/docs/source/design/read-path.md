@@ -209,7 +209,8 @@ flowchart TD
 ```mermaid
 flowchart LR
     IO["RPC 入口按方法检查准入和租约"] --> QR["Read Pool 有界队列"]
-    IO --> QW["Write Pool 独立队列 (Lanes + End)"]
+    IO --> QW["Start 共享有界队列"]
+    IO --> QE["独立终态队列 EndV2 / RevokeV2"]
     IO --> QINV["低优先级缺失桶复核队列"]
 
     QR --> RW["Read Pool 工作线程 (去重 · 查本机 ObjectIndex)"]
