@@ -12,6 +12,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -87,6 +88,33 @@ BatchRouteHints ParseRouteHints(py::handle value) {
     return hints;
 }
 
+BatchRouteHints ParseRouteKeys(const std::vector<std::string> &keys,
+                               py::handle value) {
+    if (!PyList_Check(value.ptr())) {
+        throw py::type_error("route_keys must be a list of str or None");
+    }
+    // Borrow UTF-8 views only under the GIL. The resulting windows own
+    // their keys, with one string per run of adjacent equal entries.
+    auto at = [&](size_t i) -> std::optional<std::string_view> {
+        auto *item = PyList_GET_ITEM(value.ptr(), i);
+        if (item == Py_None) return std::nullopt;
+        if (!PyUnicode_Check(item)) {
+            throw py::type_error("route_keys entries must be str or None");
+        }
+        Py_ssize_t size;
+        const char *data = PyUnicode_AsUTF8AndSize(item, &size);
+        if (!data) throw py::error_already_set();
+        return std::string_view(data, size);
+    };
+    auto hints = MakeBatchRouteHints(keys, PyList_GET_SIZE(value.ptr()), at);
+    if (!hints) {
+        throw py::value_error(
+            "route_keys length mismatch, empty string or conflicting "
+            "routes for the same key");
+    }
+    return std::move(*hints);
+}
+
 void EnableMoonIndex(ClientOptions &options,
                      const DistributedStorageConfig &storage,
                      const std::string &cluster,
@@ -100,6 +128,62 @@ void EnableMoonIndex(ClientOptions &options,
     throw std::runtime_error(
         "MoonIndex routing requires WITH_MOONINDEX and STORE_USE_ETCD");
 #endif
+}
+
+// ConfigDict stores strings. Keep the explicit block marker even for {},
+// and reject ambiguous nested and dotted definitions before releasing the GIL.
+bool AddSetupKey(ConfigDict &config, const std::string &key, py::handle value,
+                 bool configured) {
+    if (value.is_none() &&
+        (key == "moonindex" || key == CONFIG_KEY_METADATA_SERVER ||
+         key == CONFIG_KEY_MASTER_SERVER_ADDR ||
+         key == "master_server_address")) {
+        return true;
+    }
+    if (configured && (key == "moonindex" || key.starts_with("moonindex."))) {
+        LOG(ERROR) << "Cannot combine moonindex and enable_moonindex()";
+        return false;
+    }
+    if (key == "moonindex") {
+        if (!PyDict_Check(value.ptr())) {
+            LOG(ERROR) << "moonindex must be a configuration dictionary";
+            return false;
+        }
+        config.emplace(key, "");
+        for (auto item : py::reinterpret_borrow<py::dict>(value)) {
+            if (!PyUnicode_Check(item.first.ptr())) {
+                LOG(ERROR) << "MoonIndex field names must be strings";
+                return false;
+            }
+            auto field = "moonindex." + item.first.cast<std::string>();
+            if (!AddSetupKey(config, field, item.second, false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (key.starts_with("moonindex.")) {
+        const bool text =
+            key == "moonindex.cluster" || key == "moonindex.etcd_endpoints" ||
+            key == "moonindex.fsdir" || key == "moonindex.namespace";
+        const bool number = key == "moonindex.bucket_capacity" ||
+                            key == "moonindex.alignment" ||
+                            key == "moonindex.timeout_ms";
+        const bool flag = key == "moonindex.direct_read_enabled";
+        const bool integer =
+            PyLong_Check(value.ptr()) && !PyBool_Check(value.ptr());
+        if (!(text || number || flag) ||
+            !(PyUnicode_Check(value.ptr()) || (number && integer) ||
+              (flag && PyBool_Check(value.ptr())))) {
+            LOG(ERROR) << "Unknown MoonIndex field or invalid type: " << key;
+            return false;
+        }
+    }
+    if (!config.emplace(key, py::str(value).cast<std::string>()).second) {
+        LOG(ERROR) << "Duplicate setup field " << key;
+        return false;
+    }
+    return true;
 }
 
 struct PyTensorInfo {
@@ -622,16 +706,27 @@ class MooncakeStorePyWrapper {
 
     MooncakeStorePyWrapper() = default;
 
-    // Helper to initialize real client and register it
-    std::shared_ptr<RealClient> init_real_client() {
-        auto &resource_tracker = ResourceTracker::getInstance();
-        auto real_client = RealClient::create();
+    // Never block on this mutex with the GIL held. The setup caller
+    // needs the GIL again to publish a fully initialized client.
+    std::mutex setup_mutex_;
+
+    template <class Start>
+    int setup_real(Start start) {
+        std::unique_lock lock(setup_mutex_, std::try_to_lock);
+        if (!lock || is_client_initialized()) {
+            return toInt(ErrorCode::INVALID_PARAMS);
+        }
+        // create() also registers the client with the resource tracker.
+        auto client = RealClient::create();
+        {
+            py::gil_scoped_release release;
+            auto result = start(*client);
+            if (!result) return toInt(result.error());
+        }
         use_dummy_client_ = false;
-        store_ = real_client;
-        real_client_ = real_client;
-        resource_tracker.registerInstance(
-            std::static_pointer_cast<PyClient>(store_));
-        return real_client;
+        store_ = client;
+        real_client_ = std::move(client);
+        return 0;
     }
 
     // Copy under the GIL. close() clears store_ while a read can be
@@ -658,22 +753,32 @@ class MooncakeStorePyWrapper {
         BatchRouteHints hints;
     };
 
-    Routes routes(size_t size, py::handle value) const {
-        auto hints = ParseRouteHints(value);
-        if (hints.empty()) return {};
-        if (!size) {
+    Routes routes(const std::vector<std::string> &keys, py::handle route_keys,
+                  py::handle route_hints = py::none()) const {
+        const bool by_key = !route_keys.is_none();
+        if (by_key && !route_hints.is_none()) {
+            throw py::value_error(
+                "route_keys and route_hints are mutually exclusive");
+        }
+        auto hints = by_key ? ParseRouteKeys(keys, route_keys)
+                            : ParseRouteHints(route_hints);
+        if (!by_key && hints.empty()) return {};
+        if (keys.empty() && !hints.empty()) {
             throw py::value_error("route_hints require a nonempty batch");
         }
         if (!moonindex_enabled()) {
             throw std::runtime_error(
-                "route_hints require an initialized MoonIndex client");
+                "route_keys or route_hints require an initialized MoonIndex "
+                "client");
         }
         return {real_client_, std::move(hints)};
     }
 
     int health_check() {
-        if (!store_) return HC_NOT_INITIALIZED;
-        return store_->health_check();
+        auto store = store_;
+        if (!store) return HC_NOT_INITIALIZED;
+        py::gil_scoped_release release;
+        return store->health_check();
     }
 
     std::vector<int> probe_dfs_health() {
@@ -2867,8 +2972,12 @@ PYBIND11_MODULE(_store, m) {
         .def_static("supports_moonindex_routing",
                     [] { return kMoonIndexRouting; },
                     "Whether this extension supports MoonIndex route_hints.")
+        .def_static("supports_route_keys", [] { return kMoonIndexRouting; },
+                    "Whether this extension supports MoonIndex route_keys.")
         .def("moonindex_enabled", &MooncakeStorePyWrapper::moonindex_enabled,
-             "Whether this client accepts nonempty route_hints. Pass "
+             "Whether this client accepts route_keys or nonempty route_hints. "
+             "Pass one string per key in route_keys, or None to route by "
+             "the full object key. Alternatively, pass route_hints as "
              "(key, start_idx, end_idx) in sorted, non-overlapping "
              "zero-based [start_idx, end_idx) ranges. Gaps route by full "
              "object key.")
@@ -2891,14 +3000,26 @@ PYBIND11_MODULE(_store, m) {
                 result["client_mode"] = embedded ? "embedded" : "standalone";
                 result["rpc_protocol_version"] = GetMooncakeStoreVersion();
                 result["features"] = std::move(features);
-                result["setup_parameters"] = std::vector<std::string>{
-                    "local_hostname", "metadata_server", "global_segment_size",
-                    "local_buffer_size", "protocol", "rdma_devices",
-                    "master_server_addr", "engine", "enable_ssd_offload",
-                    "ssd_offload_path", "tenant_id", "enable_client_http_server",
-                    "client_http_port", "enable_dfs_prefetch",
-                    "enable_embedded_master", "metadata_cluster_id", "dfs_options",
-                    "client_options"};
+                result["setup_parameters"] =
+                    std::vector<std::string>{"local_hostname",
+                                             "metadata_server",
+                                             "global_segment_size",
+                                             "local_buffer_size",
+                                             "protocol",
+                                             "rdma_devices",
+                                             "master_server_addr",
+                                             "engine",
+                                             "enable_ssd_offload",
+                                             "ssd_offload_path",
+                                             "tenant_id",
+                                             "enable_client_http_server",
+                                             "client_http_port",
+                                             "enable_dfs_prefetch",
+                                             "enable_embedded_master",
+                                             "metadata_cluster_id",
+                                             "dfs_options",
+                                             "client_options",
+                                             "moonindex"};
                 return result;
             },
             "Describe optional local APIs and setup parameters without an RPC. "
@@ -2925,50 +3046,56 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "setup",
             [](MooncakeStorePyWrapper &self, const std::string &local_hostname,
-               const std::string &metadata_server,
-               size_t global_segment_size = 1024 * 1024 * 16,
-               size_t local_buffer_size = 1024 * 1024 * 16,
-               const std::string &protocol = "tcp",
-               const std::string &rdma_devices = "",
-               const std::string &master_server_addr = "127.0.0.1:50051",
-               const py::object &engine = py::none(),
-               bool enable_ssd_offload = false,
-               const std::string &ssd_offload_path = "",
-               const std::string &tenant_id = "default",
-               bool enable_client_http_server = false,
-               int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
-               bool enable_dfs_prefetch = true,
-               bool enable_embedded_master = false,
-               const std::string &metadata_cluster_id = "",
-               const std::optional<DfsOptions> &dfs_options = std::nullopt,
-               const std::optional<ClientOptions> &client_options = std::nullopt) {
-                auto real_client = self.init_real_client();
+               const std::optional<std::string> &metadata_server,
+               size_t global_segment_size, size_t local_buffer_size,
+               const std::string &protocol, const std::string &rdma_devices,
+               const std::optional<std::string> &master_server_addr,
+               const py::object &engine, bool enable_ssd_offload,
+               const std::string &ssd_offload_path,
+               const std::string &tenant_id, bool enable_client_http_server,
+               int client_http_port, bool enable_dfs_prefetch,
+               bool enable_embedded_master,
+               const std::string &metadata_cluster_id,
+               const std::optional<DfsOptions> &dfs_options,
+               const std::optional<ClientOptions> &client_options,
+               const py::object &moonindex) {
+                ConfigDict config;
+                if (metadata_server) {
+                    config[CONFIG_KEY_METADATA_SERVER] = *metadata_server;
+                }
+                if (master_server_addr) {
+                    config.emplace(CONFIG_KEY_MASTER_SERVER_ADDR,
+                                   *master_server_addr);
+                }
+                const bool configured =
+                    client_options && client_options->moonindex;
+                if (!AddSetupKey(config, "moonindex", moonindex, configured)) {
+                    return static_cast<int>(ErrorCode::INVALID_PARAMS);
+                }
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
                 if (!engine.is_none()) {
                     transfer_engine =
                         engine.cast<std::shared_ptr<TransferEngine>>();
                 }
-                int ret;
-                {
-                    py::gil_scoped_release release;
-                    auto result = real_client->setup_internal(
-                        local_hostname, metadata_server, global_segment_size,
+                return self.setup_real([&](RealClient &client) {
+                    return client.setup_with_config(
+                        config, local_hostname, global_segment_size,
                         local_buffer_size, protocol, rdma_devices,
-                        master_server_addr, transfer_engine, "", 50052,
-                        enable_ssd_offload, true, ssd_offload_path, tenant_id,
-                        enable_client_http_server, client_http_port,
-                        enable_dfs_prefetch, enable_embedded_master,
-                        metadata_cluster_id, dfs_options, client_options);
-                    ret = result.has_value() ? 0
-                                             : static_cast<int>(result.error());
-                }
-                return ret;
+                        transfer_engine, "", 50052, enable_ssd_offload, true,
+                        ssd_offload_path, tenant_id, enable_client_http_server,
+                        client_http_port, enable_dfs_prefetch,
+                        enable_embedded_master, metadata_cluster_id,
+                        dfs_options, client_options);
+                });
             },
-            py::arg("local_hostname"), py::arg("metadata_server"),
-            py::arg("global_segment_size"), py::arg("local_buffer_size"),
-            py::arg("protocol"), py::arg("rdma_devices"),
-            py::arg("master_server_addr"), py::arg("engine") = py::none(),
+            py::arg("local_hostname"), py::arg("metadata_server") = py::none(),
+            py::arg("global_segment_size") = DEFAULT_GLOBAL_SEGMENT_SIZE,
+            py::arg("local_buffer_size") = DEFAULT_LOCAL_BUFFER_SIZE,
+            py::arg("protocol") = DEFAULT_PROTOCOL,
+            py::arg("rdma_devices") = "",
+            py::arg("master_server_addr") = py::none(),
+            py::arg("engine") = py::none(),
             py::arg("enable_ssd_offload") = false,
             py::arg("ssd_offload_path") = "", py::arg("tenant_id") = "default",
             py::arg("enable_client_http_server") = false,
@@ -2977,41 +3104,44 @@ PYBIND11_MODULE(_store, m) {
             py::arg("enable_embedded_master") = false,
             py::arg("metadata_cluster_id") = "",
             py::arg("dfs_options") = py::none(),
-            py::arg("client_options") = py::none())
+            py::arg("client_options") = py::none(),
+            py::arg("moonindex") = py::none())
         .def(
             "setup",
             [](MooncakeStorePyWrapper &self, const py::dict &config_dict,
                const std::optional<DfsOptions> &dfs_options,
-               const std::optional<ClientOptions> &client_options) {
-                auto real_client = self.init_real_client();
-
-                // Convert py::dict to ConfigDict (all values as strings)
+               const std::optional<ClientOptions> &client_options,
+               const py::object &engine) {
                 ConfigDict config;
+                const bool configured =
+                    client_options && client_options->moonindex;
                 for (auto item : config_dict) {
-                    std::string key = py::str(item.first);
-                    std::string value = py::str(item.second);
-                    config[key] = value;
+                    if (!AddSetupKey(config, py::str(item.first), item.second,
+                                     configured)) {
+                        return static_cast<int>(ErrorCode::INVALID_PARAMS);
+                    }
                 }
-
-                int ret;
-                {
-                    py::gil_scoped_release release;
-                    auto result =
-                        real_client->setup_internal(config, dfs_options, client_options);
-                    ret = result.has_value() ? 0
-                                             : static_cast<int>(result.error());
+                std::shared_ptr<TransferEngine> transfer_engine;
+                if (!engine.is_none()) {
+                    transfer_engine =
+                        engine.cast<std::shared_ptr<TransferEngine>>();
                 }
-                return ret;
+                return self.setup_real([&](RealClient &client) {
+                    return client.setup_internal(
+                        config, dfs_options, client_options, transfer_engine);
+                });
             },
             py::arg("config"), py::kw_only(),
             py::arg("dfs_options") = py::none(),
             py::arg("client_options") = py::none(),
+            py::arg("engine") = py::none(),
             "Setup the store with a configuration dictionary.\n"
             "dfs_options: Explicit DfsOptions (DFS ignores process env); "
             "None keeps legacy environment defaults.\n"
             "Supported keys:\n"
             "  local_hostname (required): Local hostname.\n"
-            "  metadata_server (required): Metadata server address.\n"
+            "  metadata_server: Metadata server for the transfer engine.\n"
+            "  moonindex: Cluster, discovery and POSIX bucket settings.\n"
             "  metadata_cluster_id: Optional classic TE metadata namespace "
             "(empty uses MC_METADATA_CLUSTER_ID).\n"
             "  global_segment_size: Global segment size (default 16MB).\n"
@@ -3048,6 +3178,8 @@ PYBIND11_MODULE(_store, m) {
             "setup_dummy",
             [](MooncakeStorePyWrapper &self, size_t mem_pool_size,
                size_t local_buffer_size, const std::string &server_address) {
+                std::unique_lock lock(self.setup_mutex_, std::try_to_lock);
+                if (!lock) return toInt(ErrorCode::INVALID_PARAMS);
                 auto &resource_tracker = ResourceTracker::getInstance();
                 self.use_dummy_client_ = true;
                 self.store_ = std::make_shared<DummyClient>();
@@ -3173,8 +3305,8 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const ExistOptions &options,
-               const py::object &route_hints) {
-                auto route = self.routes(keys.size(), route_hints);
+               const py::object &route_hints, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys, route_hints);
                 auto client = self.store_;
                 if (!client) return std::vector<int>{};
                 py::gil_scoped_release release;
@@ -3187,6 +3319,7 @@ PYBIND11_MODULE(_store, m) {
             py::arg("keys"), py::arg("options") = ExistOptions{},
             py::kw_only(),
             py::arg("route_hints") = py::none(),
+            py::arg("route_keys") = py::none(),
             "Check if multiple objects exist. When options.prefetch_to_memory "
             "is true (and enable_ssd_prefetch is configured), triggers "
             "best-effort SSD-to-DRAM promotion for keys that only have "
@@ -3234,6 +3367,8 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
+                std::unique_lock lock(self.setup_mutex_, std::try_to_lock);
+                if (!lock) return toInt(ErrorCode::INVALID_PARAMS);
                 int rc = self.store_ ? self.store_->tearDownAll() : 0;
                 self.store_.reset();
                 self.real_client_.reset();
@@ -3245,7 +3380,7 @@ PYBIND11_MODULE(_store, m) {
         .def("health_check", &MooncakeStorePyWrapper::health_check,
              "Health check for store connectivity. "
              "Returns 0 if healthy, 1 if not initialized/closed, "
-             "2 if master unreachable.")
+             "2 if a required Master or MoonIndex backend is unavailable.")
         .def(
             "get_client_metrics",
             [](MooncakeStorePyWrapper &self) -> std::optional<std::string> {
@@ -3721,17 +3856,24 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<uintptr_t> &buffer_ptrs,
-               const std::vector<size_t> &sizes) {
+               const std::vector<size_t> &sizes,
+               const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys);
+                auto client = self.read_client();
+                py::gil_scoped_release release;
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
                 }
-                auto client = self.read_client();
-                py::gil_scoped_release release;
+                if (route.client) {
+                    return route.client->batch_get_into_with_routing(
+                        keys, buffers, sizes, route.hints);
+                }
                 return client->batch_get_into(keys, buffers, sizes);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
+            py::kw_only(), py::arg("route_keys") = py::none(),
             "Get object data directly into pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3745,8 +3887,9 @@ PYBIND11_MODULE(_store, m) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->put_from(key, buffer, size, config);
+                return client->put_from(key, buffer, size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
             py::arg("config") = ReplicateConfig{},
@@ -3764,8 +3907,9 @@ PYBIND11_MODULE(_store, m) {
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
                 void *metadata_buffer =
                     reinterpret_cast<void *>(metadata_buffer_ptr);
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->put_from_with_metadata(
+                return client->put_from_with_metadata(
                     key, buffer, metadata_buffer, size, metadata_size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"),
@@ -3779,18 +3923,24 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const ReplicateConfig &config, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys);
+                auto client = self.read_client();
+                py::gil_scoped_release release;
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
                 }
-                py::gil_scoped_release release;
-                return self.store_->batch_put_from(keys, buffers, sizes,
-                                                   config);
+                if (route.client) {
+                    return route.client->batch_put_from_with_routing(
+                        keys, buffers, sizes, config, route.hints);
+                }
+                return client->batch_put_from(keys, buffers, sizes, config);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = ReplicateConfig{}, py::kw_only(),
+            py::arg("route_keys") = py::none(),
             "Put object data directly from pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3801,8 +3951,9 @@ PYBIND11_MODULE(_store, m) {
                const ReplicateConfig &config = ReplicateConfig{}) {
                 py::buffer_info info = buf.request(/*writable=*/false);
                 const auto value = contiguous_buffer_span(info);
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->put(key, value, config);
+                return client->put(key, value, config);
             },
             py::arg("key"), py::arg("value"),
             py::arg("config") = ReplicateConfig{})
@@ -3830,8 +3981,9 @@ PYBIND11_MODULE(_store, m) {
                 }
 
                 // 2) Call C++ function
+                auto client = self.read_client();
                 py::gil_scoped_release unlock;
-                return self.store_->put_parts(key, spans, config);
+                return client->put_parts(key, spans, config);
             },
             py::arg("key"), py::arg("config") = ReplicateConfig{})
         .def(
@@ -3851,8 +4003,9 @@ PYBIND11_MODULE(_store, m) {
                     spans.emplace_back(contiguous_buffer_span(infos.back()));
                 }
 
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->put_batch(keys, spans, config);
+                return client->put_batch(keys, spans, config);
             },
             py::arg("keys"), py::arg("values"),
             py::arg("config") = ReplicateConfig{})
@@ -3867,8 +4020,8 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
                const ReplicateConfig &config,
-               const py::object &route_hints) {
-                auto route = self.routes(keys.size(), route_hints);
+               const py::object &route_hints, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys, route_hints);
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
@@ -3887,6 +4040,7 @@ PYBIND11_MODULE(_store, m) {
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
             py::arg("config") = ReplicateConfig{}, py::kw_only(),
             py::arg("route_hints") = py::none(),
+            py::arg("route_keys") = py::none(),
             "Put object data directly from multiple pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3897,8 +4051,8 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
                const ReplicateConfig &config,
-               const py::object &route_hints) {
-                auto route = self.routes(keys.size(), route_hints);
+               const py::object &route_hints, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys, route_hints);
                 if (!self.is_client_initialized()) {
                     return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
                 }
@@ -3915,7 +4069,8 @@ PYBIND11_MODULE(_store, m) {
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
             py::arg("config"), py::kw_only(),
-            py::arg("route_hints") = py::none())
+            py::arg("route_hints") = py::none(),
+            py::arg("route_keys") = py::none())
         .def(
             "batch_get_into_multi_buffers",
             [](MooncakeStorePyWrapper &self,
@@ -3923,8 +4078,8 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
                bool prefer_alloc_in_same_node,
-               const py::object &route_hints) {
-                auto route = self.routes(keys.size(), route_hints);
+               const py::object &route_hints, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys, route_hints);
                 auto client = self.store_;
                 if (!client) return std::vector<int>{};
                 py::gil_scoped_release release;
@@ -3941,6 +4096,7 @@ PYBIND11_MODULE(_store, m) {
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
             py::arg("prefer_alloc_in_same_node") = false, py::kw_only(),
             py::arg("route_hints") = py::none(),
+            py::arg("route_keys") = py::none(),
             "Get object data directly into multiple pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3994,8 +4150,8 @@ PYBIND11_MODULE(_store, m) {
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
-               const py::object &route_hints) {
-                auto route = self.routes(keys.size(), route_hints);
+               const py::object &route_hints, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys, route_hints);
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
@@ -4012,6 +4168,7 @@ PYBIND11_MODULE(_store, m) {
             },
             py::arg("keys"), py::kw_only(),
             py::arg("route_hints") = py::none(),
+            py::arg("route_keys") = py::none(),
             "Start a get session: query replicas once and cache them. "
             "Returns SESSION_START_LEASE_EXPIRED (-70702) for an expired query.")
         .def(
@@ -4051,8 +4208,8 @@ PYBIND11_MODULE(_store, m) {
             "batch_get_session_start_with_sources",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
-               const py::object &route_hints) {
-                auto route = self.routes(keys.size(), route_hints);
+               const py::object &route_hints, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys, route_hints);
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::pair<std::vector<int>,
@@ -4071,14 +4228,15 @@ PYBIND11_MODULE(_store, m) {
             },
             py::arg("keys"), py::kw_only(),
             py::arg("route_hints") = py::none(),
+            py::arg("route_keys") = py::none(),
             "Start get sessions and return each result with its selected "
             "source; expired queries return SESSION_START_LEASE_EXPIRED (-70702).")
         .def(
             "batch_get_session_start_with_policy",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys, uint8_t read_policy,
-               const py::object &route_hints) {
-                auto route = self.routes(keys.size(), route_hints);
+               const py::object &route_hints, const py::object &route_keys) {
+                auto route = self.routes(keys, route_keys, route_hints);
                 if (!self.is_client_initialized()) {
                     return std::make_pair(
                         std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)),
@@ -4098,6 +4256,7 @@ PYBIND11_MODULE(_store, m) {
             },
             py::arg("keys"), py::arg("read_policy"), py::kw_only(),
             py::arg("route_hints") = py::none(),
+            py::arg("route_keys") = py::none(),
             "Start get sessions with a source policy: 0 for default selection, "
             "1 for memory only, or 2 for DFS only. "
             "Returns per-key status codes and selected sources. "

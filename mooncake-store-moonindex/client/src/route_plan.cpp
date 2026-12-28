@@ -61,26 +61,22 @@ tl::expected<std::vector<TargetGroup>, mooncake::ErrorCode> BuildRoutePlan(
         if (keys.empty()) return std::vector<TargetGroup>{};
         return tl::unexpected(E::DFS_SERVICE_UNAVAILABLE);
     }
-    const auto pick = snapshot.all_weights_equal ? Pick<false> : Pick<true>;
+    const auto score = snapshot.all_weights_equal ? Pick<false> : Pick<true>;
     std::vector<TargetGroup> groups;
     std::vector<size_t> by_node(snapshot.ready.size(), SIZE_MAX);
     std::string bytes;
-    size_t current = 0;
-    auto add = [&](size_t i, std::string_view route, bool first) {
-        if (first) {
-            const auto node = snapshot.ready.size() == 1
-                                  ? 0
-                                  : pick(snapshot, route, bytes, domain);
-            auto& group = by_node[node];
-            if (group == SIZE_MAX) {
-                group = groups.size();
-                groups.push_back({snapshot.ready[node].target, {}});
-            }
-            current = group;
-        }
-        groups[current].slots.push_back(i);
+    auto pick = [&](std::string_view route) {
+        return score(snapshot, route, bytes, domain);
     };
-    if (!mooncake::detail::VisitBatchRoutes(keys, hints, add)) {
+    auto add = [&](size_t i, size_t node) {
+        auto& group = by_node[node];
+        if (group == SIZE_MAX) {
+            group = groups.size();
+            groups.push_back({snapshot.ready[node].target, {}});
+        }
+        groups[group].slots.push_back(i);
+    };
+    if (!detail::VisitTargets(keys, hints, snapshot.ready.size(), pick, add)) {
         return tl::unexpected(E::INVALID_PARAMS);
     }
     return groups;

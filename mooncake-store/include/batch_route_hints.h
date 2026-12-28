@@ -29,32 +29,44 @@ inline bool ValidRouteWindow(const RouteWindow& window, std::size_t lower,
            window.start_idx < window.end_idx && window.end_idx <= size;
 }
 
+inline void AppendRouteWindow(BatchRouteHints& hints, std::string_view key,
+                              std::size_t start, std::size_t end) {
+    if (!hints.empty() && hints.back().end_idx == start &&
+        hints.back().key == key) {
+        hints.back().end_idx = end;
+    } else {
+        hints.push_back({std::string(key), start, end});
+    }
+}
+
 // Validate while planning. The visitor only stages local results, since a
 // later interval or conflicting duplicate can invalidate the whole batch.
+// The last argument marks changes of effective route, including gaps.
 template <class Visit>
 bool VisitBatchRoutes(const std::vector<std::string>& keys,
                       const BatchRouteHints& hints, Visit visit) {
-    if (hints.empty()) {
-        for (std::size_t i = 0; i < keys.size(); ++i) visit(i, keys[i], true);
-        return true;
-    }
     const bool uniform = hints.size() == 1 && hints.front().start_idx == 0 &&
                          hints.front().end_idx == keys.size();
+    const bool check_duplicates = !hints.empty() && !uniform;
     std::unordered_map<std::string_view, std::string_view> routes;
-    if (!uniform) routes.reserve(keys.size());
+    if (check_duplicates) routes.reserve(keys.size());
     std::size_t i = 0;
-    auto append = [&](const std::string& route, bool first) {
-        if (!uniform) {
+    const std::string* previous = nullptr;
+    auto append = [&](const std::string& route) {
+        if (check_duplicates) {
             const auto [it, added] = routes.try_emplace(keys[i], route);
             if (!added && it->second != route) return false;
         }
+        const bool first =
+            !previous || (previous != &route && *previous != route);
         visit(i, route, first);
+        previous = &route;
         ++i;
         return true;
     };
     auto gap = [&](std::size_t end) {
         while (i < end) {
-            if (!append(keys[i], true)) return false;
+            if (!append(keys[i])) return false;
         }
         return true;
     };
@@ -62,7 +74,7 @@ bool VisitBatchRoutes(const std::vector<std::string>& keys,
         if (!ValidRouteWindow(window, i, keys.size())) return false;
         if (!gap(window.start_idx)) return false;
         while (i < window.end_idx) {
-            if (!append(window.key, i == window.start_idx)) return false;
+            if (!append(window.key)) return false;
         }
     }
     return gap(keys.size());
@@ -75,6 +87,23 @@ bool VisitBatchRoutes(const std::vector<std::string>& keys,
     const std::vector<std::string>& keys, const BatchRouteHints& hints) {
     if (hints.empty()) return true;
     return detail::VisitBatchRoutes(keys, hints, [](auto, auto&, bool) {});
+}
+
+// Read each optional string_view once. The result owns one key per
+// contiguous run, so no borrowed string survives the conversion.
+template <class RouteAt>
+[[nodiscard]] std::optional<BatchRouteHints> MakeBatchRouteHints(
+    const std::vector<std::string>& keys, std::size_t count, RouteAt at) {
+    if (keys.size() != count) return std::nullopt;
+    BatchRouteHints result;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto key = at(i);
+        if (!key) continue;
+        if (key->empty()) return std::nullopt;
+        detail::AppendRouteWindow(result, *key, i, i + 1);
+    }
+    if (!ValidateBatchRouteHints(keys, result)) return std::nullopt;
+    return result;
 }
 
 // Compact a stable subset without manufacturing heads for gaps. Consume
@@ -100,7 +129,9 @@ bool VisitBatchRoutes(const std::vector<std::string>& keys,
         }
         const auto start = j;
         if (!advance(window.end_idx)) return std::nullopt;
-        if (j != start) result.push_back({window.key, start, j});
+        if (j != start) {
+            detail::AppendRouteWindow(result, window.key, start, j);
+        }
         lower = window.end_idx;
     }
     if (!advance(key_count) || j != active.size()) return std::nullopt;

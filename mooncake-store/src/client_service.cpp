@@ -762,6 +762,15 @@ Client::Client(const std::string& local_hostname,
                const std::map<std::string, std::string>& labels,
                const std::string& tenant_id, const DfsOptions& options,
                const ClientOptions& client_options)
+    : Client(local_hostname, metadata_connstring, protocol, labels, tenant_id,
+             options, client_options, false) {}
+
+Client::Client(const std::string& local_hostname,
+               const std::string& metadata_connstring,
+               const std::string& protocol,
+               const std::map<std::string, std::string>& labels,
+               const std::string& tenant_id, const DfsOptions& options,
+               const ClientOptions& client_options, bool l4_only)
     : client_id_(generate_uuid()),
       metrics_(ClientMetric::Create(merge_labels(labels))),
       master_client_(client_id_,
@@ -774,6 +783,7 @@ Client::Client(const std::string& local_hostname,
       protocol_(protocol),
       object_checksum_enabled_(
           ClientObjectChecksumConfig::IsEnabledAtFirstUse()),
+      l4_only_(l4_only),
       dfs_batch_put_timeout_ms_(options.dfs_batch_put_timeout_ms),
       dfs_batch_timeout_fixed_ms_(options.dfs_batch_timeout_fixed_ms),
       dfs_write_arena_wait_(options.dfs_write_arena_wait_ms),
@@ -784,9 +794,13 @@ Client::Client(const std::string& local_hostname,
       write_thread_pool_(options.dfs_write_threads),
       client_options_(client_options),
       dfs_options_(options),
-      task_thread_pool_(4) {
+      task_thread_pool_(l4_only ? 0 : 4),
+      task_running_(!l4_only) {
     if (!options.Validate(false)) {
         throw std::invalid_argument("Invalid Client DFS execution options");
+    }
+    if (l4_only && !client_options.moonindex) {
+        throw std::invalid_argument("L4-only mode requires MoonIndex");
     }
     metadata_client_ = StoreMetadataClient::Create(*this, client_options);
     LOG(INFO) << "client_id=" << client_id_;
@@ -819,6 +833,8 @@ Client::Client(const std::string& local_hostname,
 }
 
 void Client::StopMissingReports() { metadata_client_->StopMissingReports(); }
+
+bool Client::MoonIndexReady() const { return metadata_client_->Ready(); }
 
 Client::~Client() {
     StopMissingReports();
@@ -1666,6 +1682,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     }
     const auto runtime =
         client_options ? *client_options : ClientOptions::FromEnvironment();
+    const bool l4_only = runtime.moonindex && master_server_entry.empty();
     if (!options.Validate(false)) return std::nullopt;
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
@@ -1676,7 +1693,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     std::shared_ptr<Client> client;
     try {
         client.reset(new Client(local_hostname, resolved_metadata, protocol,
-                                labels, tenant_id, options, runtime));
+                                labels, tenant_id, options, runtime, l4_only));
     } catch (const std::invalid_argument& e) {
         LOG(ERROR) << "Invalid client configuration: " << e.what();
         return std::nullopt;
@@ -1690,23 +1707,60 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     }
     client->nof_initiator_ = std::move(nof_initiator);
 
-    ErrorCode err = client->ConnectToMaster(master_server_entry);
-    if (err != ErrorCode::OK) {
+    // An unconnected MasterClient rejects RPCs locally, including admin
+    // methods. Skip Master discovery and L3 registration in L4-only mode.
+    if (l4_only && !client->MoonIndexReady()) {
+        LOG(ERROR) << "MoonIndex is not ready for L4-only mode";
+        return std::nullopt;
+    }
+    if (!l4_only && !client->InitializeMaster(master_server_entry)) {
         return std::nullopt;
     }
 
-    auto config_response = client->master_client_.GetStorageConfig();
+    // this only performs RPC calls
+    if (protocol == "rpc_only") {
+        LOG(INFO) << "Use rpc only. Skip initializing transfer engine.";
+        return client;
+    }
+
+    // Initialize transfer engine
+    if (transfer_engine == nullptr) {
+        client->transfer_engine_ = std::make_shared<TransferEngine>();
+        const auto err = client->InitTransferEngine(
+            local_hostname, metadata_connstring, protocol, device_names,
+            metadata_cluster_id);
+        if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Failed to initialize transfer engine";
+            return std::nullopt;
+        }
+    } else {
+        client->transfer_engine_ = transfer_engine;
+        LOG(INFO) << "Use existing transfer engine instance. Skip its "
+                     "initialization.";
+    }
+
+    client->InitTransferSubmitter();
+    if (!l4_only && client->InitLocalHotCache() != ErrorCode::OK) {
+        LOG(ERROR) << "Failed to initialize local hot cache";
+    }
+
+    return client;
+}
+
+bool Client::InitializeMaster(const std::string& master_server_entry) {
+    if (ConnectToMaster(master_server_entry) != ErrorCode::OK) return false;
+
+    auto config_response = master_client_.GetStorageConfig();
     if (!config_response || !config_response->dfs_config.has_value()) {
         LOG(ERROR)
             << "Master storage config unavailable or DFS extension missing";
-        return std::nullopt;
+        return false;
     }
     const auto& config = *config_response;
     const auto& master_dfs_config = config.dfs_config.value();
-    if (client->metadata_client_->dfs().master_managed &&
-        master_dfs_config.enabled &&
-        !client->ApplyMasterDfsConfig(master_dfs_config))
-        return std::nullopt;
+    if (metadata_client_->dfs().master_managed && master_dfs_config.enabled &&
+        !ApplyMasterDfsConfig(master_dfs_config))
+        return false;
     if (config.fsdir.empty()) {
         LOG(INFO) << "Storage root directory is not set. persisting data is "
                      "disabled.";
@@ -1721,54 +1775,24 @@ std::optional<std::shared_ptr<Client>> Client::Create(
                       << config.enable_disk_eviction;
             LOG(INFO) << "Quota bytes: " << config.quota_bytes;
             // Initialize storage backend with config from master
-            auto prep_err = client->PrepareStorageBackend(
-                storage_root_dir, fs_subdir, config.enable_disk_eviction,
-                config.quota_bytes);
+            auto prep_err = PrepareStorageBackend(storage_root_dir, fs_subdir,
+                                                  config.enable_disk_eviction,
+                                                  config.quota_bytes);
             if (prep_err != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to initialize storage backend: "
                            << prep_err
                            << ". Persistence was requested via storage config "
                               "but is unavailable.";
-                return std::nullopt;
+                return false;
             }
         } else {
             LOG(ERROR) << "Invalid fsdir format: " << config.fsdir;
-            return std::nullopt;
+            return false;
         }
     }
 
-    client->EnterHaRuntimeMode();
-
-    // this only performs RPC calls
-    if (protocol == "rpc_only") {
-        LOG(INFO) << "Use rpc only. Skip initializing transfer engine.";
-        return client;
-    }
-
-    // Initialize transfer engine
-    if (transfer_engine == nullptr) {
-        client->transfer_engine_ = std::make_shared<TransferEngine>();
-        err = client->InitTransferEngine(local_hostname, metadata_connstring,
-                                         protocol, device_names,
-                                         metadata_cluster_id);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to initialize transfer engine";
-            return std::nullopt;
-        }
-    } else {
-        client->transfer_engine_ = transfer_engine;
-        LOG(INFO) << "Use existing transfer engine instance. Skip its "
-                     "initialization.";
-    }
-
-    client->InitTransferSubmitter();
-    // Initialize local hot cache
-    err = client->InitLocalHotCache();
-    if (err != ErrorCode::OK) {
-        LOG(ERROR) << "Failed to initialize local hot cache";
-    }
-
-    return client;
+    EnterHaRuntimeMode();
+    return true;
 }
 
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
@@ -3142,7 +3166,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
     ReplicateConfig client_cfg = AttachConfig(config);
-    if (!metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
+    if (IsL4Only() || !metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
     if (protocol_ == "cxl") {
@@ -4007,7 +4031,8 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
     }
 }
 
-void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
+void Client::WaitForTransfers(std::vector<PutOperation>& ops,
+                              bool drain_sources) {
     for (auto& op : ops) {
         // Skip operations that already failed or completed
         if (op.IsResolved()) {
@@ -4016,7 +4041,9 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
 
         for (size_t i = 0; i < op.pending_transfers.size(); ++i) {
             auto& pending_transfer = op.pending_transfers[i];
-            ErrorCode transfer_result = pending_transfer.future.get();
+            auto& future = pending_transfer.future;
+            auto transfer_result =
+                drain_sources ? future.getAndDrain() : future.get();
             if (transfer_result != ErrorCode::OK) {
                 op.transfer_summary.RecordFailure(pending_transfer.replica_type,
                                                   transfer_result);
@@ -5070,6 +5097,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutImpl(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
     ReplicateConfig client_cfg = AttachConfig(config);
+    const bool master_dfs = metadata_client_->dfs().master_managed;
+    if (!master_dfs) {
+        // MoonIndex owns the separate DFS submission. Even a forced legacy
+        // DFS replica must not turn this memory request into a second write.
+        client_cfg.dfs_replica_num = 0;
+        client_cfg.supports_dfs_only_fallback = false;
+        client_cfg.backfill_missing_replicas = true;
+    }
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -5079,22 +5114,22 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutImpl(
         object_checksum_enabled_ && !client_cfg.prefer_alloc_in_same_node &&
         client_cfg.dfs_replica_num > 0 && dfs_storage_backend_ &&
         dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
-    if (!reuse_dfs_staging) {
-        ComputeBatchObjectChecksums(ops);
-    } else {
-        // Keep checksum's input validation ahead of memory transfers.
+    if (reuse_dfs_staging || (!master_dfs && !object_checksum_enabled_)) {
+        // A bad source must never publish an uninitialized memory replica
+        // while the independent DFS branch rejects the same input.
         for (auto& op : ops) {
             for (const auto& slice : op.slices) {
                 if (slice.size != 0 && slice.ptr == nullptr) {
                     op.service_metric_excluded = true;
                     op.SetTerminalError(ErrorCode::INVALID_PARAMS,
                                         PutOperationState::MASTER_FAILED,
-                                        "Object checksum has a null slice");
+                                        "Write has a null slice");
                     break;
                 }
             }
         }
     }
+    if (!reuse_dfs_staging) ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
             return std::vector<tl::expected<void, ErrorCode>>(
@@ -5107,8 +5142,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutImpl(
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
-    WaitForTransfers(ops);
-    SubmitDfsWrites(ops);
+    // An enqueued MoonIndex write can make the combined result successful
+    // even after an L3 timeout. L3 must first release the caller's buffers.
+    WaitForTransfers(ops, !master_dfs);
+    if (master_dfs) SubmitDfsWrites(ops);
     // Covers missing DFS allocations, staging/enqueue failures and skipped
     // DFS writes. Already computed checksums (including zero) are preserved.
     if (reuse_dfs_staging) ComputeBatchObjectChecksums(ops);
@@ -5200,7 +5237,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicyImpl(
     const auto start = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
-    WaitForTransfers(ops);
+    WaitForTransfers(ops, !metadata_client_->dfs().master_managed);
     if (l4) {
         SubmitDfsWrites(ops);
     }
@@ -5241,7 +5278,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
-    if (!metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
+    if (IsL4Only() || !metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
         return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices, client_cfg);
@@ -5293,7 +5330,7 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
         client_cfg.preferred_segment = local_hostname_;
     }
 
-    if (!metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
+    if (IsL4Only() || !metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
         return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
     }
     std::vector<std::vector<Slice>> batched_slices(keys.size());
@@ -5317,6 +5354,9 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutEnd(
     const std::vector<ObjectMeta>& object_metas, ReplicaType replica_type,
     const std::vector<UUID>& dfs_epochs) {
+    if (IsL4Only()) {
+        return {object_metas.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     return FinalizeSessionsByEpoch(
         object_metas, dfs_epochs, [&](const auto& group, const UUID& epoch) {
             return master_client_.BatchPutEnd(group, replica_type, epoch);
@@ -5326,6 +5366,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutEnd(
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
     const std::vector<std::string>& keys, ReplicaType replica_type,
     const std::vector<UUID>& dfs_epochs) {
+    if (IsL4Only()) {
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     return FinalizeSessionsByEpoch(
         keys, dfs_epochs, [&](const auto& group, const UUID& epoch) {
             return master_client_.BatchPutRevoke(group, replica_type, epoch);
@@ -5333,6 +5376,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
 }
 
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
+    if (IsL4Only()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
         auto results = BatchRemove({key}, force);
         if (results.size() != 1)
@@ -5360,7 +5404,8 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
     // KVCS has no provider-side key listing or conditional bulk delete yet.
     // Removing only Master metadata would skip provider cleanup.
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    if (IsL4Only() ||
+        (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()))
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
@@ -5381,7 +5426,8 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
 }
 
 tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    if (IsL4Only() ||
+        (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()))
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
@@ -5398,6 +5444,9 @@ tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
     const std::vector<ObjectKey>& keys, bool force) {
+    if (IsL4Only()) {
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     if (hot_cache_) {
         hot_cache_->BumpKeyGenerations(keys);
     }
@@ -5518,6 +5567,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
 
 tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
                                                      size_t size) {
+    if (IsL4Only()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.end();
 
@@ -5540,6 +5590,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
 tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     const void* buffer, size_t size, const std::string& protocol,
     const std::string& location) {
+    if (IsL4Only()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     auto check_result = CheckRegisterMemoryParams(buffer, size, protocol);
     if (!check_result) {
         return tl::unexpected(check_result.error());
@@ -5609,6 +5660,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     const UUID& segment_id, uint64_t grace_period_ms,
     std::function<void(const UUID&)> cleanup_callback) {
+    if (IsL4Only()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.find(segment_id);
     if (segment == mounted_segments_.end()) {
@@ -5877,6 +5929,7 @@ void* Client::GetBaseAddr() { return transfer_engine_->getBaseAddr(); }
 
 tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
     bool enable_offloading) {
+    if (IsL4Only()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     auto response =
         master_client_.MountLocalDiskSegment(client_id_, enable_offloading);
 
@@ -5891,6 +5944,7 @@ tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
 }
 
 tl::expected<void, ErrorCode> Client::UnmountLocalDiskSegment() {
+    if (IsL4Only()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     auto response = master_client_.UnmountLocalDiskSegment(client_id_);
     if (!response) {
         LOG(ERROR) << "UnmountLocalDiskSegment failed, error code is "
@@ -8009,6 +8063,9 @@ void Client::SubmitDfsWriteChunk(
         auto& op = ops[op_indices[i]];
         op.transfer_summary.RecordSuccess(ReplicaType::DFS);
         op.transfer_summary.dfs_completion_deferred = true;
+    }
+    if (dfs_metric && !metadata_client_->dfs().master_managed) {
+        dfs_metric->RecordMoonIndexWrites("enqueued", op_indices.size());
     }
 }
 

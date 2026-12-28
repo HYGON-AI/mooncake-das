@@ -916,6 +916,7 @@ void TransferEngineOperationState::check_task_status() {
     }
 
     // All tasks have reached a terminal state.
+    drained_ = true;
     ErrorCode ec = ErrorCode::OK;
     if (!failed_task_ids.empty()) {
         std::ostringstream oss;
@@ -948,6 +949,10 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
 }
 
 void TransferEngineOperationState::wait_for_completion() {
+    wait_for_completion_impl(false);
+}
+
+void TransferEngineOperationState::wait_for_completion_impl(bool cooperative) {
     if (is_completed()) {
         return;
     }
@@ -999,6 +1004,7 @@ void TransferEngineOperationState::wait_for_completion() {
                       : ErrorCode::TRANSFER_FAIL;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (completed) drained_ = true;
             set_result_internal(error_code);
         }
         if (completed) {
@@ -1041,9 +1047,49 @@ void TransferEngineOperationState::wait_for_completion() {
                     << " with result: " << static_cast<int>(result_.value());
             break;
         }
+        if (cooperative && getCurrentTimeInMilli() - start_ts_ > 1) {
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
         // Continue polling
         VLOG(1) << "Transfer engine operation still pending for batch "
                 << batch_id_;
+    }
+}
+
+void TransferEngineOperationState::drain_failed_transfer() {
+    std::unique_lock lock(mutex_);
+    if (drained_) return;
+    LOG(WARNING) << "Draining failed MoonIndex L3 transfer before releasing "
+                    "source buffers, batch="
+                 << batch_id_;
+    // Keep ownership of the batch. freeBatchID can defer cleanup and
+    // invalidate the handle while transports still reference the buffers.
+    // A batch-level failure also does not imply all sibling tasks finished.
+    while (!drained_) {
+        bool pending = false;
+        for (size_t i = 0; i < batch_size_; ++i) {
+            TransferStatus status{};
+            if (!engine_.getTransferStatus(batch_id_, i, status).ok()) {
+                pending = true;
+                continue;
+            }
+            // Classic slice TIMEOUT is advisory. TENT reports TIMEOUT as
+            // a terminal outcome, just like FAILED or CANCELED.
+            if (status.s == TransferStatusEnum::COMPLETED ||
+                status.s == TransferStatusEnum::FAILED ||
+                status.s == TransferStatusEnum::CANCELED ||
+                (tent_engine_ && status.s == TransferStatusEnum::TIMEOUT))
+                continue;
+            pending = true;
+        }
+        if (!pending) {
+            drained_ = true;
+            return;
+        }
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        lock.lock();
     }
 }
 
@@ -1069,6 +1115,15 @@ ErrorCode TransferFuture::wait() {
 }
 
 ErrorCode TransferFuture::get() { return wait(); }
+
+ErrorCode TransferFuture::getAndDrain() {
+    auto* te = dynamic_cast<TransferEngineOperationState*>(state_.get());
+    if (!te) return get();
+    te->wait_for_completion_impl(true);
+    const auto result = te->get_result();
+    if (result != ErrorCode::OK) te->drain_failed_transfer();
+    return result;
+}
 
 TransferStrategy TransferFuture::strategy() const {
     return state_->get_strategy();

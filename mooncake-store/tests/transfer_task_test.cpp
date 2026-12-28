@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -683,6 +684,50 @@ TEST_F(TransferTaskTest, BatchWriteHonorsLocalMemcpySetting) {
     EXPECT_EQ(engine.freeEngine(), 0);
 }
 
+TEST_F(TransferTaskTest, TimedOutPutDrainsEverySourceAndKeepsFailure) {
+    using namespace std::chrono_literals;
+    ScopedEnvVar tent("MC_USE_TENT", nullptr);
+    ScopedEnvVar tev1("MC_USE_TEV1", nullptr);
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_FALSE(engine.isUsingTent());
+    for (bool failed_first : {false, true}) {
+        SCOPED_TRACE(failed_first);
+        const auto id = engine.allocateBatchID(2);
+        ASSERT_NE(id, INVALID_BATCH_ID);
+        // Drive classic TE's counter-based status API without a network
+        // transfer. One task ends early, the other still owns its source.
+        auto& tasks = Transport::toBatchDesc(id).task_list;
+        tasks.resize(2);
+        for (auto& task : tasks) {
+            task.batch_id = id;
+            task.slice_count = 1;
+        }
+        tasks[0].failed_slice_count = failed_first;
+        tasks[0].success_slice_count = !failed_first;
+        auto state = std::make_shared<TransferEngineOperationState>(
+            engine, id, tasks.size(), getCurrentTimeInMilli() - 61000);
+        TransferFuture put(state);
+        auto sibling = put.share();
+        auto strict =
+            std::async(std::launch::async, [&] { return put.getAndDrain(); });
+        const auto end = std::chrono::steady_clock::now() + 2s;
+        while (!sibling.isReady() && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(1ms);
+        }
+        EXPECT_TRUE(sibling.isReady());
+        // Legacy get still returns the timeout without waiting for drain.
+        auto legacy =
+            std::async(std::launch::async, [&] { return sibling.get(); });
+        EXPECT_EQ(legacy.wait_for(1s), std::future_status::ready);
+        EXPECT_EQ(strict.wait_for(30ms), std::future_status::timeout);
+        __atomic_store_n(&tasks[1].success_slice_count, 1, __ATOMIC_RELEASE);
+        EXPECT_EQ(legacy.get(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(strict.get(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(sibling.getAndDrain(), ErrorCode::TRANSFER_FAIL);
+    }
+}
+
 TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
     ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
     ScopedEnvVar tent_config("MC_TENT_CONF", nullptr);
@@ -721,7 +766,9 @@ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
         auto future = submitter.submit(replica, slices, opcode);
         ASSERT_TRUE(future);
         EXPECT_EQ(future->strategy(), TransferStrategy::TRANSFER_ENGINE);
-        ASSERT_EQ(future->get(), ErrorCode::OK);
+        auto result = opcode == TransferRequest::WRITE ? future->getAndDrain()
+                                                       : future->get();
+        ASSERT_EQ(result, ErrorCode::OK);
         EXPECT_EQ(local, remote);
     }
     EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <tuple>
+
+#include "batch_route_hints.h"
 
 namespace mooncake::moonindex::detail {
 
@@ -17,6 +20,19 @@ auto RouteRank(uint64_t hash, std::string_view address, double inverse,
     } else {
         return std::tuple{hash, address};
     }
+}
+
+// Only the current batch and snapshot can share a placement decision.
+template <class Pick, class Visit>
+bool VisitTargets(const std::vector<std::string>& keys,
+                  const BatchRouteHints& hints, std::size_t ready_count,
+                  Pick pick, Visit visit) {
+    std::size_t node = 0;
+    auto add = [&](std::size_t i, std::string_view route, bool first) {
+        if (first && ready_count > 1) node = pick(route);
+        visit(i, node);
+    };
+    return mooncake::detail::VisitBatchRoutes(keys, hints, add);
 }
 
 }  // namespace mooncake::moonindex::detail
