@@ -1,0 +1,142 @@
+# RT012_client_control_plane_partition Client control-plane partition and self-segment reclaim
+#
+# Goal: partition ONLY client-3 (node3, no holder on node3) from the cluster
+# peer IPs for 40s.  client-3 owns an 8GiB memory segment (segment_clients =
+# client-3, so client-1/client-2 mount no segment); total baseline capacity is
+# 136GiB = holder-a 64GiB + holder-b 64GiB + client-3 8GiB.  client-3's process
+# stays alive, its requests time out/fail during the partition (victim excluded
+# from throughput/error aggregation like RT001), the master liveness
+# timeout releases only client-3's 8GiB segment (capacity 136 -> 128GiB), and
+# holder-a/holder-b's 128GiB are untouched.  client-1/client-2 keep running
+# mixed_rw with 2 replicas.  After the qdisc is removed client-3 reconnects and
+# remounts its segment; capacity returns to 136GiB within 60s with no duplicate
+# segment/leak, then client-1 audits replica metadata over the whole shared
+# range.
+#
+# Topology: node1 = master + holder-a + client-1; node2 = holder-b + client-2;
+# node3 = client-3 only (isolated so tc only hits client-3, never a holder).
+#
+# Why duration = 40s: liveness offline reclaim was measured at ~30.4s after
+# loss (RT001); a partition that ends before that never releases the segment.
+# 40s guarantees the drop is sampled while partitioned and leaves enough time
+# for the mixed_rw workload and the 60s recovery window.
+#
+# Checks:
+#   1) fault_survived: client-3 process is alive after the network fault;
+#   2) error_budget: allow transient MISS/-700/-701/-704/-800/-900/-901,
+#      forbid -600/-601/-703/-801, failed ratio <= 5%;
+#   3) capacity_drop: client-3's 8GiB segment is released within 60s (TTL);
+#   4) capacity_recovered: capacity returns to 136GiB within 60s after restore
+#      and stays there (no duplicate segment/capacity leak);
+#   5) max_latency <= 6000ms;
+#   6) replica_audit: no PROCESSING/invalid replica, complete replicas only on
+#      the three known segment endpoints (<=3), >=1500 keys present, and
+#      master_key_count == audited present;
+#   7) master_alive.
+#
+# Cost: about 2 minutes (duration 100s).
+
+[case]
+id       = RT012_client_control_plane_partition
+title    = Client control-plane network partition and self-segment reclaim
+description = Partition only client-3 (self-mounted 8GiB segment) from cluster peers for 40s: its requests fail within budget, the master liveness timeout releases its 8GiB segment (136GiB -> 128GiB) without touching the holders' 128GiB, surviving clients keep serving, and after restore client-3 remounts so capacity returns to 136GiB within 60s with no duplicate segment, no PROCESSING residue, and master alive.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, capacity-eviction
+engine   = store_kv_bench
+scenario = mixed_rw
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node1
+listen  = node1:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol                = rdma
+io_api                  = zcopy
+batch_size              = 8
+value_size              = 65536
+rwmixread               = 95
+nr_objects              = 150000
+prepare_objects         = 500
+duration_sec            = 100
+global_segment_size     = 8GiB
+segment_clients         = client-3
+memory_replica_num      = 2
+post_audit              = true
+post_audit_actor        = client-1
+post_audit_settle_sec   = 5
+put_start_discard_timeout_sec = 10
+put_start_release_timeout_sec = 15
+round_timeout_sec       = 900
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at       = 10s
+action   = network_partition
+target   = client-3
+duration = 40s
+
+[check-1]
+type = fault_survived
+
+[check-2]
+type             = error_budget
+allow            = MISS,-700,-701,-704,-800,-900,-901
+forbid           = -600,-601,-703,-801
+max_failed_ratio = 0.05
+
+[check-3]
+type      = capacity_drop
+target    = client-3
+within    = 60s
+tolerance = 0.02
+
+[check-4]
+type      = capacity_recovered
+within    = 60s
+tolerance = 0.02
+
+[check-5]
+type     = max_latency
+limit_ms = 6000
+
+[check-6]
+type            = replica_audit
+max_processing  = 0
+max_other       = 0
+max_endpoints   = 3
+min_present     = 1500
+match_key_count = true
+
+[check-7]
+type = master_alive

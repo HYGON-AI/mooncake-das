@@ -581,7 +581,17 @@ class Transport {
     };
 
    public:
+    struct ResourceCounts {
+        size_t active_endpoints = 0;
+        size_t active_qps = 0;
+        size_t waiting_endpoints = 0;
+    };
+
     virtual ~Transport() {}
+
+    /// @brief Current local RDMA endpoint/QP resource counts (zero for
+    /// transports without queue pairs). Queried by the /metrics exporter.
+    virtual ResourceCounts getResourceCounts() const { return {}; }
 
     /// @brief Create a batch with specified maximum outstanding transfers.
     virtual BatchID allocateBatchID(size_t batch_size);

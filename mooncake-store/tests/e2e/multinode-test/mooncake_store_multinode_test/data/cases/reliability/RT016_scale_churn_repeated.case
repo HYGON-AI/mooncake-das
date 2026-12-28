@@ -1,0 +1,175 @@
+# RT016_scale_churn_repeated Repeated scale-out/scale-in churn on the same endpoint
+#
+# Goal: run shared mixed_rw (2 replicas, 99% reads, payload verify enabled)
+# while holder-c on node2:17801 is repeatedly started and gracefully stopped
+# three times on the SAME listen endpoint.  MC_ENDPOINT_IDLE_TIMEOUT=15 is
+# enabled, and each stop leaves >=80s before the next start plus a 65s
+# qp_reclaim settle window so the keepalive can retire the stale endpoint/QPs
+# and the survivors return to baseline before the next cycle:
+#   10s start -> 30s stop -> 110s start -> 130s stop -> 210s start -> 230s stop
+# Every scale_start must add exactly holder-c's 64GiB segment and every
+# scale_stop (SIGTERM -> holder store.close() -> UnmountSegment) must release
+# exactly one segment before the next cycle.  The driver waits for the master
+# capacity to reflect each unmount before releasing the stop event, so the
+# next scale_start never races a stale segment.  After the last stop the total
+# capacity is back to 128GiB (holder-a + holder-b), so no duplicate segment or
+# capacity leak remains.  mixed_rw reads/writes keep running throughout; all
+# written keys stay readable with verified payload bytes; a post-workload
+# replica_audit over the whole shared range proves no PROCESSING/other replica
+# residue, no COMPLETE replica on holder-c's old endpoint (<= 2 endpoints),
+# key_count == audited present, and the master is alive.
+#
+# RDMA resource reclamation: every client/holder runs with MC_TE_METRIC=1 on a
+# per-process local port (driver assigns 19100+idx) and a per-node sampler
+# scrapes TE /metrics (mooncake_te_endpoints_active, mooncake_te_qps_active,
+# mooncake_te_endpoints_waiting).  After each scale_stop the surviving
+# client/holder processes must reclaim the endpoints/QPs that pointed at
+# holder-c: within settle_sec of the stop their endpoints/QPs/waiting counts
+# must not exceed the pre-churn baseline (tol_ratio + tol_abs), and must not
+# grow monotonically across the three cycles.
+#
+# Topology: node1 = master + client-1; node2 = holder-a + holder-c (initial
+# false, node2:17801) + client-2; node3 = holder-b + client-3.
+#
+# Cost: about 5.5 minutes (duration 330s + audit).
+
+[case]
+id       = RT016_scale_churn_repeated
+title    = Repeated holder scale-out/scale-in churn on one endpoint
+description = Shared mixed_rw with 2 replicas runs while holder-c (node2:17801, initial=false) is scaled out/stopped three times on the same endpoint: every start adds and every stop removes exactly one 64GiB segment, final capacity returns to 128GiB, errors/p99 stay bounded, all keys remain readable with verified bytes, replica_audit shows no PROCESSING/stale replica or capacity leak, and per-process TE /metrics prove endpoint/QP counts in surviving clients/holders are reclaimed back to baseline after each stop without monotonic growth.
+nodes    = node1,node2,node3
+gates    = release
+tags     = elasticity, capacity-eviction
+engine   = store_kv_bench
+scenario = mixed_rw
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc holder-c]
+node    = node2
+listen  = node2:17801
+segment = 64GiB
+initial = false
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol               = rdma
+io_api                 = zcopy
+batch_size             = 8
+value_size             = 65536
+rwmixread              = 99
+nr_objects             = 80000
+prepare_objects        = 500
+duration_sec           = 330
+memory_replica_num     = 2
+verify                 = true
+post_audit             = true
+post_audit_actor       = client-1
+post_audit_settle_sec  = 5
+
+[round-1]
+name    = churn
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[scale.1]
+at     = 10s
+action = start
+target = holder-c
+
+[scale.2]
+at     = 30s
+action = stop
+target = holder-c
+
+[scale.3]
+at     = 110s
+action = start
+target = holder-c
+
+[scale.4]
+at     = 130s
+action = stop
+target = holder-c
+
+[scale.5]
+at     = 210s
+action = start
+target = holder-c
+
+[scale.6]
+at     = 230s
+action = stop
+target = holder-c
+
+[check-1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703,-801
+max_failed_ratio = 0.05
+
+[check-2]
+type      = capacity_rise
+target    = holder-c
+within    = 20s
+tolerance = 0.02
+
+[check-3]
+type      = capacity_drop
+target    = holder-c
+within    = 20s
+tolerance = 0.02
+
+[check-4]
+type       = capacity_final
+expect_gib = 128
+tolerance  = 0.02
+
+[check-5]
+type           = replica_audit
+max_processing = 0
+max_other      = 0
+max_endpoints  = 2
+min_present    = 1500
+match_key_count = true
+
+[check-6]
+type     = max_latency
+limit_ms = 3000
+
+[check-7]
+type = master_alive
+
+[check-8]
+type        = qp_reclaim
+tol_ratio   = 0.15
+tol_abs     = 1
+settle_sec  = 65
+min_cycles  = 3

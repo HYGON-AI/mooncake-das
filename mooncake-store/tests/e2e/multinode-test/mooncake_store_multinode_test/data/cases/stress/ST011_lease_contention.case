@@ -1,0 +1,279 @@
+# ST011_lease_contention 3-node cross-node lease contention (36C/12H)
+#
+# Goal: 3 nodes, 12 holders x 16GiB and 36 clients (12 per node) exercise
+# cross-node read-lease contention under concurrency:
+#   - each client owns 64 private 4KiB keys: get acquires a read lease,
+#     non-forced remove must return -706 while the lease is live, and after
+#     TTL(2000ms)+50ms the non-forced remove must succeed, then reinsert;
+#   - a shared 4096-key hotspot pool is concurrently read and non-forced
+#     removed by all clients (MISS/-704/-706/0 are counted, not misjudged).
+# Forbidden codes (-801/-901/-600/-601/-703) and private verify failures fail
+# the case.  Master lease TTL is 2000ms; duration 1800s.
+#
+# 3-node mapping from the original 10-node case: node1 runs the master plus
+# 12 clients (no holders); node2/node3 each run 6 holders x 16GiB and 12
+# clients, so every node has clients contending on the same shared hotspot
+# keyspace.  Each client keeps 8 lanes (2x4), 288 cluster lanes total.
+
+[case]
+id          = ST011_lease_contention
+title       = 3-node cross-node lease contention (12H/36C, 30min)
+description = 3 nodes, 12 holders x 16GiB (192GiB) and 36 clients (12/node) run a shared-keyspace lease-contention workload for 1800s: each client has 64 private 4KiB keys with deterministic get->remove(-706)->TTL expiry->remove(0)->reinsert checks, while all 36 clients concurrently hit a shared 4096-key hotspot pool; forbidden codes and private verify failures must be zero.
+nodes       = node1,node2,node3
+gates       = nightly
+tags        = data-protection
+engine      = store_kv_bench
+scenario    = lease_contention
+keyspace    = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc client-1-1]
+node   = node1
+listen = node1:17813
+
+[proc client-1-2]
+node   = node1
+listen = node1:17814
+
+[proc client-1-3]
+node   = node1
+listen = node1:17815
+
+[proc client-1-4]
+node   = node1
+listen = node1:17816
+
+[proc client-1-5]
+node   = node1
+listen = node1:17817
+
+[proc client-1-6]
+node   = node1
+listen = node1:17818
+
+[proc client-1-7]
+node   = node1
+listen = node1:17819
+
+[proc client-1-8]
+node   = node1
+listen = node1:17820
+
+[proc client-1-9]
+node   = node1
+listen = node1:17821
+
+[proc client-1-10]
+node   = node1
+listen = node1:17822
+
+[proc client-1-11]
+node   = node1
+listen = node1:17823
+
+[proc client-1-12]
+node   = node1
+listen = node1:17824
+
+[proc holder-2-1]
+node   = node2
+listen = node2:17800
+segment = 16GiB
+
+[proc holder-2-2]
+node   = node2
+listen = node2:17801
+segment = 16GiB
+
+[proc holder-2-3]
+node   = node2
+listen = node2:17802
+segment = 16GiB
+
+[proc holder-2-4]
+node   = node2
+listen = node2:17803
+segment = 16GiB
+
+[proc holder-2-5]
+node   = node2
+listen = node2:17804
+segment = 16GiB
+
+[proc holder-2-6]
+node   = node2
+listen = node2:17805
+segment = 16GiB
+
+[proc client-2-1]
+node   = node2
+listen = node2:17813
+
+[proc client-2-2]
+node   = node2
+listen = node2:17814
+
+[proc client-2-3]
+node   = node2
+listen = node2:17815
+
+[proc client-2-4]
+node   = node2
+listen = node2:17816
+
+[proc client-2-5]
+node   = node2
+listen = node2:17817
+
+[proc client-2-6]
+node   = node2
+listen = node2:17818
+
+[proc client-2-7]
+node   = node2
+listen = node2:17819
+
+[proc client-2-8]
+node   = node2
+listen = node2:17820
+
+[proc client-2-9]
+node   = node2
+listen = node2:17821
+
+[proc client-2-10]
+node   = node2
+listen = node2:17822
+
+[proc client-2-11]
+node   = node2
+listen = node2:17823
+
+[proc client-2-12]
+node   = node2
+listen = node2:17824
+
+[proc holder-3-1]
+node   = node3
+listen = node3:17800
+segment = 16GiB
+
+[proc holder-3-2]
+node   = node3
+listen = node3:17801
+segment = 16GiB
+
+[proc holder-3-3]
+node   = node3
+listen = node3:17802
+segment = 16GiB
+
+[proc holder-3-4]
+node   = node3
+listen = node3:17803
+segment = 16GiB
+
+[proc holder-3-5]
+node   = node3
+listen = node3:17804
+segment = 16GiB
+
+[proc holder-3-6]
+node   = node3
+listen = node3:17805
+segment = 16GiB
+
+[proc client-3-1]
+node   = node3
+listen = node3:17813
+
+[proc client-3-2]
+node   = node3
+listen = node3:17814
+
+[proc client-3-3]
+node   = node3
+listen = node3:17815
+
+[proc client-3-4]
+node   = node3
+listen = node3:17816
+
+[proc client-3-5]
+node   = node3
+listen = node3:17817
+
+[proc client-3-6]
+node   = node3
+listen = node3:17818
+
+[proc client-3-7]
+node   = node3
+listen = node3:17819
+
+[proc client-3-8]
+node   = node3
+listen = node3:17820
+
+[proc client-3-9]
+node   = node3
+listen = node3:17821
+
+[proc client-3-10]
+node   = node3
+listen = node3:17822
+
+[proc client-3-11]
+node   = node3
+listen = node3:17823
+
+[proc client-3-12]
+node   = node3
+listen = node3:17824
+
+[params]
+protocol                = rdma
+io_api                  = zcopy
+batch_size              = 16
+value_size              = 4096
+nr_objects              = 64
+hotspot_objects         = 4096
+lease_ttl_ms            = 2000
+lease_overwrite_gap_ms  = 50
+memory_replica_num      = 1
+global_segment_size     = 0
+local_buffer_size       = 64MiB
+duration_sec            = 1800
+round_timeout_sec       = 2400
+master_args             = --default_kv_lease_ttl=2000
+
+[round-1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval   = 5
+settle_sec = 2
+
+[check-1]
+type = zero_error
+
+[check-2]
+type                 = lease_contention
+min_private_reject   = 1000
+min_private_win      = 1000
+
+[check-3]
+type     = max_latency
+limit_ms = 10000
+
+[check-4]
+type   = rss_limit
+max_mb = 16384
+
+[check-5]
+type = master_alive

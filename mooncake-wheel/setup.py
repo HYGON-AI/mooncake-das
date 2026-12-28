@@ -191,18 +191,9 @@ def get_version_add() -> None:
     version += f".g{sha}"
 
     new_version_content = f"""
-try:
-    __version__ = "{base_version}"
-    __version_tuple__ = {base_version_tuple!r}
-    __hcu_version__ = f'{base_version}+{version}'
-
-    from mooncake.version import __version__, __version_tuple__, __hcu_version__
-except Exception as e:
-    import warnings
-    warnings.warn(f"Failed to read commit hash:\\n + str(e)",
-                  RuntimeWarning, stacklevel=2)
-    __version__ = "dev"
-    __version_tuple__ = (0, 0, __version__)
+__version__ = "{base_version}"
+__version_tuple__ = {base_version_tuple!r}
+__hcu_version__ = f'{base_version}+{version}'
 
 def _prev_minor_version_was(version_str):
     '''Check whether a given version matches the previous minor version.

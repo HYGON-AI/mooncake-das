@@ -1,0 +1,89 @@
+# RT002_master_restart Master killed and restarted mid read/write
+#
+# Goal: kill -9 the master 10s into a steady write/read workload and restart
+# it with the same arguments.  Non-HA clients detect failed pings, reconnect to
+# the same master address and remount their segments; steady_rw keeps writing
+# to a bounded per-lane key pool (not prepared keys that vanish with master
+# metadata) so reads become valid again after recovery.
+#
+# Checks:
+#   - error_budget: transient RPC/MISS failures are allowed within the budget,
+#     but a dead/hung cluster fails the ratio;
+#   - capacity_recovered: within 45s of the restart the master must again show
+#     the full 128GiB of holder segments and keep it through round end;
+#   - max_latency bounds the tail through the event.
+#
+# Cost: about 1.5 minutes (duration 70s).
+
+[case]
+id       = RT002_master_restart
+title    = Master restart recovery
+description = Kill -9 and restart the master mid steady_rw: clients reconnect and remount segments, capacity returns to 128GiB, and the workload keeps making progress.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault
+engine   = store_kv_bench
+scenario = steady_rw
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol           = rdma
+io_api             = plain
+batch_size         = 8
+value_size         = 4096
+rwmixread          = 50
+nr_objects         = 4000
+memory_replica_num = 1
+duration_sec       = 70
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at     = 10s
+action = restart
+target = master
+
+[check-1]
+type             = error_budget
+allow            = MISS,-200,-600,-601,-700,-701,-704,-800,-900,-901
+max_failed_ratio = 0.30
+
+[check-2]
+type      = capacity_recovered
+within    = 45s
+tolerance = 0.02
+
+[check-3]
+type     = max_latency
+limit_ms = 5000

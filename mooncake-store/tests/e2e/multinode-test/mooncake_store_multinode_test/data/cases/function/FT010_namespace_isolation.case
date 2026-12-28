@@ -1,0 +1,76 @@
+# FT010_namespace_isolation Key-prefix namespace isolation under scoped remove
+#
+# Goal: two key-prefix namespaces written through the same master must be
+# independent: deleting one namespace with RemoveByRegex must leave every key
+# in the sibling namespace byte-identical and every deleted key absent.
+#
+# Note on tenancy: with the default master (enable_multi_tenants=false) the
+# client RemoveAll API is tenant-wide (the single default tenant), so it is
+# not prefix-scoped.  This case uses the prefix-scoped remove_by_regex path to
+# assert namespace isolation without requiring a tenant quota file; a true
+# multi-tenant RemoveAll case can set --enable_multi_tenants=true separately.
+#
+# Shape: each of the three clients writes 2000 keys in its -nsa prefix and
+# 2000 keys in its -nsb prefix, verifies both, waits at the scenario-internal
+# barrier, deletes only -nsa with remove_by_regex, and verifies -nsa residue
+# is zero while -nsb reads back byte for byte.
+#
+# Cost: about 1 minute.
+
+[case]
+id       = FT010_namespace_isolation
+title    = Key-prefix namespace isolation
+description = Three clients write two disjoint key-prefix namespaces each, delete one namespace with remove_by_regex, and verify the sibling namespace is untouched.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = metadata, multi-tenancy
+engine   = store_kv_bench
+scenario = namespace_isolation
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol   = rdma
+io_api     = plain
+batch_size = 8
+value_size = 4096
+nr_objects = 4000
+
+[round-1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check-1]
+type = zero_error
+
+[check-2]
+type = namespace_isolation
+
+[check-3]
+type     = max_latency
+limit_ms = 1000

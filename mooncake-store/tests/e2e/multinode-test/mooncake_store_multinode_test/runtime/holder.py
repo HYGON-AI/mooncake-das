@@ -41,6 +41,10 @@ def main() -> int:
     ap.add_argument("--protocol", default="tcp")
     ap.add_argument("--devices", default="")
     ap.add_argument("--size", required=True, help="segment size, e.g. 16GiB")
+    ap.add_argument("--enable-ssd-offload", action="store_true",
+                    help="let this holder segment offload to local SSD")
+    ap.add_argument("--ssd-offload-path", default="",
+                    help="absolute local directory for holder SSD offload")
     args = ap.parse_args()
 
     stop = threading.Event()
@@ -49,6 +53,10 @@ def main() -> int:
 
     size = parse_size(args.size)
     store = MooncakeDistributedStore()
+    if args.enable_ssd_offload and not args.ssd_offload_path:
+        print("[holder] --enable-ssd-offload requires --ssd-offload-path",
+              flush=True)
+        return 2
     rc = store.setup(
         args.local_hostname,
         args.metadata_server,
@@ -57,6 +65,8 @@ def main() -> int:
         args.protocol,
         args.devices,
         args.master,
+        enable_ssd_offload=bool(args.enable_ssd_offload),
+        ssd_offload_path=args.ssd_offload_path if args.enable_ssd_offload else "",
     )
     print(f"[holder] setup rc={rc} local={args.local_hostname} size={size}", flush=True)
     if rc != 0:

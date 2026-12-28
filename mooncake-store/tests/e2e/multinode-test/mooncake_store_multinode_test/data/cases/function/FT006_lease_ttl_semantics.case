@@ -1,0 +1,92 @@
+# FT006_lease_ttl_semantics Read-lease TTL boundary and expiry error semantics
+#
+# Goal: the read lease granted by a successful get must protect an object from
+# a non-forced remove until its TTL expires, and a read whose lease expires
+# while it is in flight must report LEASE_EXPIRED (-707) rather than a false
+# data-corruption error (CHECKSUM_MISMATCH, -801; MC-FN-13 / #6122).
+#
+# Shape (three clients share one key prefix, keyspace = shared):
+#   node1/client-1 (no holder) = probe_reader: small-key get_into then immediate
+#     remove must return -706 OBJECT_HAS_LEASE and keep the key; after TTL it
+#     must return 0. Later does the large-object get_into read whose lease
+#     expires while the writer overwrites the replica in place.
+#   node2/client-2 = writer: writes the small key, writes the large key with one
+#     memory replica, waits past the lease TTL, then upserts a different payload
+#     into the same buffer (UpsertStart Case B in-place).
+#   node3/client-3 = reader_batch: does the batch_get_into read of the same large
+#     key while the writer overwrites it.
+#
+# The large key has one replica so the in-place overwrite deterministically
+# targets the buffer being read; the small key uses the case's two replicas.
+# Clients run with MOONCAKE_STORE_CHECKSUM=1 (driver injects for this scenario),
+# so the old order (checksum before lease check) returns -801, while the
+# required result is a lease-expiry code (-707 LEASE_EXPIRED, or -70701
+# BATCH_GET_LEASE_EXPIRED on the batch path in newer wheels), never -801. The
+# master's default_kv_lease_ttl is derived by the
+# driver from lease_ttl_ms (100 ms) so the lease expires during the 512MiB
+# transfer instead of the default 10s.
+#
+# Cost: about 1 minute.
+
+[case]
+id       = FT006_lease_ttl_semantics
+title    = Read-lease TTL boundary and expired-read error semantics
+description = Read lease blocks remove with -706 inside TTL and allows it after TTL; an expired lease during a large concurrent read/overwrite must return LEASE_EXPIRED (-707), not CHECKSUM_MISMATCH (-801).
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = data-protection, data-io
+engine   = store_kv_bench
+scenario = lease_ttl
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol                 = rdma
+io_api                   = zcopy
+batch_size               = 1
+value_size               = 536870912
+local_buffer_size        = 640MiB
+nr_objects               = 2
+memory_replica_num       = 2
+lease_ttl_ms             = 100
+lease_overwrite_gap_ms   = 50
+
+[round-1]
+name    = 1 lane
+numjobs = 1
+iodepth = 1
+
+[check-1]
+type = zero_error
+
+[check-2]
+type = lease_ttl
+
+[check-3]
+type     = max_latency
+limit_ms = 5000

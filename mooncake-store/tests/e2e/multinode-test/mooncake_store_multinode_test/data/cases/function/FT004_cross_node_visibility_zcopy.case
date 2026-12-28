@@ -1,4 +1,4 @@
-# FT007_cross_node_visibility_zcopy Cross-client, cross-node visibility of the same key
+# FT004_cross_node_visibility_zcopy Cross-client, cross-node visibility of the same key
 #
 # Goal: an object written by one process must be readable, byte for byte, by a
 # different process on a different machine. Every other case in the suite uses a
@@ -40,11 +40,11 @@
 # Cost: about 1.5 minutes at 4GiB segments (3.66GiB written + 3.66GiB read back).
 
 [case]
-id       = FT007_cross_node_visibility_zcopy
+id       = FT004_cross_node_visibility_zcopy
 title    = Cross-client, cross-node visibility of the same key
 description = Two writers fill disjoint id ranges under one shared prefix; a third client on a holder-less machine reads the whole range and must return every payload intact.
 nodes    = node1,node2,node3
-gates    = release
+gates    = smoke, release
 tags     = data-io
 keyspace = shared
 engine   = store_kv_bench
@@ -77,6 +77,7 @@ node   = node3
 listen = node3:17813
 
 [params]
+protocol           = rdma
 io_api     = zcopy
 batch_size = 8
 value_size = 65536
@@ -91,5 +92,5 @@ iodepth = 4
 type = zero_error
 
 [check-2]
-type     = max_p99
+type     = max_latency
 limit_ms = 1000

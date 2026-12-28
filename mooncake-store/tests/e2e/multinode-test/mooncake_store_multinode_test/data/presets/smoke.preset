@@ -1,5 +1,5 @@
 [preset]
 name        = smoke
-description = Smoke: correctness first, then the orchestration path, within a few minutes
+description = Smoke: all cases whose individual runtime is under 5 minutes
 gates       = smoke
-duration    = 10
+duration    = 300

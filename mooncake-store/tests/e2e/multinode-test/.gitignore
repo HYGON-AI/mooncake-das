@@ -4,3 +4,4 @@ dist/
 build/
 *.egg-info/
 mooncake_store_multinode_test/skill/
+mooncake_store_multinode_test/bench/

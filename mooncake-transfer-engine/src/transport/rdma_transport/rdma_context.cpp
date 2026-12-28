@@ -1162,6 +1162,10 @@ size_t RdmaContext::getTotalQPNumber() const {
     return endpoint_store_->getTotalQPNumber();
 }
 
+size_t RdmaContext::getEndpointCount() const {
+    return endpoint_store_ ? endpoint_store_->getSizeForMetrics() : 0;
+}
+
 std::string RdmaContext::nicPath() const {
     return MakeNicPath(engine_.rdma_server_name_, device_name_);
 }

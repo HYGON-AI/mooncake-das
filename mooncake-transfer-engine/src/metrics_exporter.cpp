@@ -115,6 +115,11 @@ void MetricsExporter::setSummaryProvider(
     summary_provider_ = std::move(provider);
 }
 
+void MetricsExporter::setExtraMetricsProvider(
+    std::function<std::string()> provider) {
+    extra_metrics_provider_ = std::move(provider);
+}
+
 void MetricsExporter::start(const ExporterConfig& config) {
     if (started_.exchange(true)) return;
 
@@ -180,6 +185,7 @@ std::string MetricsExporter::prometheusText() {
         std::string result;
         for (auto* counter : counters_) counter->serialize(result);
         for (auto* entry : histograms_) entry->serialize(result);
+        if (extra_metrics_provider_) result.append(extra_metrics_provider_());
         return result;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to serialize " << name_

@@ -17,7 +17,7 @@ python3 -m mooncake_store_multinode_test conf ensure \
 ```
 
 ```text
-conf ensure: 3 machine(s), container=mooncake_test_ctr, repo=/
+conf ensure: 3 machine(s), container=mooncake_test_ctr, container_work_dir=/tmp/mcs-multinode-test, driver_work_dir=~/multinode_test/runs
   wrote   nodes.conf
 nodes  : node1=10.0.0.1, node2=10.0.0.2, node3=10.0.0.3
 ```
@@ -26,22 +26,23 @@ nodes  : node1=10.0.0.1, node2=10.0.0.2, node3=10.0.0.3
 
 ```ini
 [env]
-access    = ssh
-python    = python3
-container = mooncake_test_ctr
-repo      = /
+access             = ssh
+python             = python3
+container          = mooncake_test_ctr
+container_work_dir = /tmp/mcs-multinode-test
+driver_work_dir    = ~/multinode_test/runs
 
 [node1 10.0.0.1]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node2 10.0.0.2]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node3 10.0.0.3]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 ```
 
 ## 2. Inspect the inventory
@@ -51,13 +52,16 @@ python3 -m mooncake_store_multinode_test conf list
 ```
 
 ```text
-NODE    ADDRESS           CONTAINER               REPO
-node1   10.0.0.1        mooncake_test_ctr        /
-node2   10.0.0.2        mooncake_test_ctr        /
-node3   10.0.0.3        mooncake_test_ctr        /
+NODE    ADDRESS           CONTAINER               CONTAINER_WORK_DIR
+node1   10.0.0.1          mooncake_test_ctr        /tmp/mcs-multinode-test
+node2   10.0.0.2          mooncake_test_ctr        /tmp/mcs-multinode-test
+node3   10.0.0.3          mooncake_test_ctr        /tmp/mcs-multinode-test
+
+driver_work_dir: /root/multinode_test/runs
+file: /root/.config/mooncake/multinode_test/nodes.conf
 ```
 
-Each case owns its process layout. For example `ST003_object_count_ceiling` declares:
+Each case owns its process layout. For example `ST004_object_count_ceiling` declares:
 
 ```ini
 [case]
@@ -91,7 +95,7 @@ checking 3 machine(s) (access=ssh)
 
   case layouts:
   OK   FT001_put_get_verify_zcopy  1 master(10.0.0.1:5001) / 2 holder(s) (128GiB) / 3 client(s)
-  OK   ST003_object_count_ceiling   1 master(10.0.0.1:5001) / 4 holder(s) (32GiB) / 4 client(s)
+  OK   ST004_object_count_ceiling   1 master(10.0.0.1:5001) / 6 holder(s) (384GiB) / 6 client(s)
   ...
 ```
 
@@ -103,7 +107,8 @@ python3 -m mooncake_store_multinode_test run --preset smoke --dry-run
 
 ```text
 nodes  : nodes (3 machine(s) / 3 container(s))  access=ssh
-cases  : FT001_put_get_verify_zcopy, FT003_put_remove_verify, FT005_small_value_64b_zcopy, ST001_concurrency_ladder_zcopy (4)
+dirs   : container_work_dir=/tmp/mcs-multinode-test  driver_work_dir=/root/multinode_test/runs
+cases  : FT001_put_get_verify_zcopy, FT002_put_get_verify_plain, FT003_absent_key_semantics, FT007_multi_replica_consistency, ST001_concurrency_ladder_zcopy, ST005_byte_watermark_eviction (6)
 
   FT001_put_get_verify_zcopy  Write, read back, verify payload
     nodes: node1, node2, node3
@@ -114,7 +119,7 @@ cases  : FT001_put_get_verify_zcopy, FT003_put_remove_verify, FT005_small_value_
     - client-2   client   10.0.0.2:17813
     - client-3   client   10.0.0.3:17813
     round 1: 8 lanes        numjobs=2 iodepth=4 (lanes=8), fresh cluster
-    checks: zero_error, max_p99
+    checks: zero_error, max_latency
     ...
 ```
 
@@ -128,20 +133,20 @@ The driver rebuilds the cluster from each case's `[proc]` sections before every 
 
 ```text
   PASS FT001_put_get_verify_zcopy
-  PASS FT003_put_remove_verify
-  PASS FT005_small_value_64b_zcopy
+  PASS FT003_absent_key_semantics
+  PASS FT002_put_get_verify_plain
   PASS ST001_concurrency_ladder_zcopy
 
-summary -> ~/.local/share/mooncake/multinode_test/runs/smoke-20261210/summary.json
-report  -> ~/.local/share/mooncake/multinode_test/runs/smoke-20261210/report.md
+summary -> ~/multinode_test/runs/smoke-20261210/summary.json
+report  -> ~/multinode_test/runs/smoke-20261210/report.md
 ```
 
 ## 6. Fetch the report
 
 ```bash
-scp host:~/.local/share/mooncake/multinode_test/runs/smoke-20261210/report.md \
-    host:~/.local/share/mooncake/multinode_test/runs/smoke-20261210/summary.json \
-    host:~/.local/share/mooncake/multinode_test/runs/smoke-20261210/plan.json \
+scp host:~/multinode_test/runs/smoke-20261210/report.md \
+    host:~/multinode_test/runs/smoke-20261210/summary.json \
+    host:~/multinode_test/runs/smoke-20261210/plan.json \
     ./mcs_run_result/smoke-20261210/
 ```
 
@@ -162,8 +167,8 @@ python3 -m mooncake_store_multinode_test run --preset smoke --dry-run
 nodes  : nodes (2 machine(s) / 2 container(s))  access=ssh
 cases  :  (0)
          SKIP FT001_put_get_verify_zcopy: needs node3; nodes.conf has node1, node2
-         SKIP FT003_put_remove_verify: needs node3; nodes.conf has node1, node2
-         SKIP FT005_small_value_64b_zcopy: needs node3; nodes.conf has node1, node2
+         SKIP FT003_absent_key_semantics: needs node3; nodes.conf has node1, node2
+         SKIP FT002_put_get_verify_plain: needs node3; nodes.conf has node1, node2
          SKIP ST001_concurrency_ladder_zcopy: needs node3; nodes.conf has node1, node2
 ```
 
@@ -172,7 +177,7 @@ user that smoke needs `node1..node3`, and show the SKIP reasons.
 
 ## 8. Adding a case
 
-1. Pick `functional/`, `stress/` or `reliability/`, then take the next number in that directory
+1. Pick `function/`, `stress/` or `reliability/`, then take the next number in that directory
    (`FTnnn` / `STnnn` / `RTnnn`).
 2. Copy an existing case; name the file `<id>.case`, write the same `id`, and declare
    `nodes = node1,node2,node3` plus its `[proc]` sections.

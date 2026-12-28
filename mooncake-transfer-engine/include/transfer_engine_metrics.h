@@ -16,6 +16,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 
 #include "metrics_exporter.h"
@@ -62,6 +65,17 @@ class TransferEngineMetrics {
     void recordFailed(Direction direction);
     void recordTimeout(Direction direction);
 
+    struct ResourceCounts {
+        uint64_t active_endpoints = 0;
+        uint64_t active_qps = 0;
+        uint64_t waiting_endpoints = 0;
+    };
+    // Live per-process endpoint/QP gauges are summed over every registered
+    // engine/multi-transport on each scrape of /metrics.
+    void registerResourceProvider(const void* key,
+                                  std::function<ResourceCounts()> provider);
+    void unregisterResourceProvider(const void* key);
+
     uint16_t httpPort() const { return exporter_.httpPort(); }
     std::string prometheusText() { return exporter_.prometheusText(); }
     std::string jsonText() { return exporter_.jsonText(); }
@@ -89,11 +103,16 @@ class TransferEngineMetrics {
     TransferEngineMetrics& operator=(const TransferEngineMetrics&) = delete;
 
     std::string buildSummary();
+    std::string buildResourceMetrics();
 
     static std::atomic<bool> collection_enabled_;
 
     DirectionMetrics read_{"read"};
     DirectionMetrics write_{"write"};
+
+    std::mutex resource_providers_mutex_;
+    std::map<const void*, std::function<ResourceCounts()>>
+        resource_providers_;
 
     // Declared last: its destructor stops the threads that read the metrics
     // above.

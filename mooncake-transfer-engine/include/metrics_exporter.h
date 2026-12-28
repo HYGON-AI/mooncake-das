@@ -77,6 +77,9 @@ class MetricsExporter {
     void addCounter(ylt::metric::counter_t* counter);
     void addHistogram(Histogram* histogram);
     void setSummaryProvider(std::function<std::string()> provider);
+    // Optional callback returning extra Prometheus text appended to /metrics
+    // (for live gauges such as TE endpoint/QP counts).
+    void setExtraMetricsProvider(std::function<std::string()> provider);
 
     void start(const ExporterConfig& config);
 
@@ -102,6 +105,7 @@ class MetricsExporter {
     std::vector<ylt::metric::counter_t*> counters_;
     std::vector<Histogram*> histograms_;
     std::function<std::string()> summary_provider_;
+    std::function<std::string()> extra_metrics_provider_;
 
     std::unique_ptr<cinatra::coro_http_server> http_server_;
 };

@@ -13,47 +13,48 @@
 # so a smaller or larger inventory is valid.
 
 [env]
-access    = ssh                          # ssh | exec
-python    = python3
-container = mooncake_test_ctr            # example name; use your own container
-repo      = /                            # working dir inside the container (toolkit is a package)
+access             = ssh                 # ssh | exec
+python             = python3
+container          = mooncake_test_ctr    # example name; use your own container
+container_work_dir = /tmp/mcs-multinode-test  # in-container logs/results/offload root
+driver_work_dir    = ~/multinode_test/runs    # host-side result root (supports ~; only in [env])
 
 [node1 10.0.0.1]
-container = -                            # "-" inherits the [env] default
-repo      = -
+container          = -                   # "-" inherits the [env] default
+container_work_dir = -                   # may override per node if needed
 
 [node2 10.0.0.2]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node3 10.0.0.3]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node4 10.0.0.4]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node5 10.0.0.5]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node6 10.0.0.6]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node7 10.0.0.7]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node8 10.0.0.8]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node9 10.0.0.9]
-container = -
-repo      = -
+container          = -
+container_work_dir = -
 
 [node10 10.0.0.10]
-container = -
-repo      = -
+container          = -
+container_work_dir = -

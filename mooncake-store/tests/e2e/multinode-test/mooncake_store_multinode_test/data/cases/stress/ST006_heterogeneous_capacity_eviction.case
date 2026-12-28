@@ -1,0 +1,893 @@
+# ST006_heterogeneous_capacity_eviction 3-node heterogeneous capacity + hotspot eviction
+#
+# 3-node version of the heterogeneous capacity + hotspot eviction case
+# (replaces the retired 10-node heterogeneous capacity/eviction case):
+# node1 is master-only; node2/node3
+# each host 32 heterogeneous holders (22x4GiB + 10x24GiB = 328GiB; total
+# 64H/656GiB) plus 60 clients (48 writers + 12 dedicated readers; total
+# 120C = 96W+24R).  The same 12M x 1MiB shared keyspace drives global
+# watermark eviction; all checks and role-aware budgets are unchanged, with
+# node-level heterogeneity across the two worker nodes' mixed holder
+# segments instead of nine worker nodes.
+
+[case]
+id          = ST006_heterogeneous_capacity_eviction
+title       = 3-node heterogeneous capacity and hotspot eviction (node1 master, node2/3 workers; 64H/656GiB/120C)
+description = 3 nodes: node1 master-only, node2/node3 workers. Workers host heterogeneous holder segments (each node 22x4GiB + 10x24GiB = 328GiB, total 64H/656GiB) and 60 clients each (48 writers + 12 dedicated readers, total 120 = 96W+24R). Shared 12,000,000 x 1MiB keyspace writes drive repeated global-watermark eviction; role-aware budget allows writer -200 and reader MISS/-704/-703, forbids writer -703 and -901/-600/-601/-801, and requires >=3 eviction rounds, active readers, stable 656GiB capacity, bounded p99/RSS and live master.
+nodes       = node1,node2,node3
+gates       = nightly
+tags        = capacity-eviction
+engine      = store_kv_bench
+scenario    = byte_watermark_eviction
+keyspace    = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-2-1]
+node   = node2
+listen = node2:17800
+segment = 4GiB
+
+[proc holder-2-2]
+node   = node2
+listen = node2:17801
+segment = 4GiB
+
+[proc holder-2-3]
+node   = node2
+listen = node2:17802
+segment = 4GiB
+
+[proc holder-2-4]
+node   = node2
+listen = node2:17803
+segment = 4GiB
+
+[proc holder-2-5]
+node   = node2
+listen = node2:17804
+segment = 4GiB
+
+[proc holder-2-6]
+node   = node2
+listen = node2:17805
+segment = 4GiB
+
+[proc holder-2-7]
+node   = node2
+listen = node2:17806
+segment = 4GiB
+
+[proc holder-2-8]
+node   = node2
+listen = node2:17807
+segment = 4GiB
+
+[proc holder-2-9]
+node   = node2
+listen = node2:17808
+segment = 4GiB
+
+[proc holder-2-10]
+node   = node2
+listen = node2:17809
+segment = 4GiB
+
+[proc holder-2-11]
+node   = node2
+listen = node2:17810
+segment = 4GiB
+
+[proc holder-2-12]
+node   = node2
+listen = node2:17811
+segment = 4GiB
+
+[proc holder-2-13]
+node   = node2
+listen = node2:17812
+segment = 4GiB
+
+[proc holder-2-14]
+node   = node2
+listen = node2:17813
+segment = 4GiB
+
+[proc holder-2-15]
+node   = node2
+listen = node2:17814
+segment = 4GiB
+
+[proc holder-2-16]
+node   = node2
+listen = node2:17815
+segment = 4GiB
+
+[proc holder-2-17]
+node   = node2
+listen = node2:17816
+segment = 4GiB
+
+[proc holder-2-18]
+node   = node2
+listen = node2:17817
+segment = 4GiB
+
+[proc holder-2-19]
+node   = node2
+listen = node2:17818
+segment = 4GiB
+
+[proc holder-2-20]
+node   = node2
+listen = node2:17819
+segment = 4GiB
+
+[proc holder-2-21]
+node   = node2
+listen = node2:17820
+segment = 4GiB
+
+[proc holder-2-22]
+node   = node2
+listen = node2:17821
+segment = 4GiB
+
+[proc holder-2-23]
+node   = node2
+listen = node2:17822
+segment = 24GiB
+
+[proc holder-2-24]
+node   = node2
+listen = node2:17823
+segment = 24GiB
+
+[proc holder-2-25]
+node   = node2
+listen = node2:17824
+segment = 24GiB
+
+[proc holder-2-26]
+node   = node2
+listen = node2:17825
+segment = 24GiB
+
+[proc holder-2-27]
+node   = node2
+listen = node2:17826
+segment = 24GiB
+
+[proc holder-2-28]
+node   = node2
+listen = node2:17827
+segment = 24GiB
+
+[proc holder-2-29]
+node   = node2
+listen = node2:17828
+segment = 24GiB
+
+[proc holder-2-30]
+node   = node2
+listen = node2:17829
+segment = 24GiB
+
+[proc holder-2-31]
+node   = node2
+listen = node2:17830
+segment = 24GiB
+
+[proc holder-2-32]
+node   = node2
+listen = node2:17831
+segment = 24GiB
+
+[proc holder-3-1]
+node   = node3
+listen = node3:17800
+segment = 4GiB
+
+[proc holder-3-2]
+node   = node3
+listen = node3:17801
+segment = 4GiB
+
+[proc holder-3-3]
+node   = node3
+listen = node3:17802
+segment = 4GiB
+
+[proc holder-3-4]
+node   = node3
+listen = node3:17803
+segment = 4GiB
+
+[proc holder-3-5]
+node   = node3
+listen = node3:17804
+segment = 4GiB
+
+[proc holder-3-6]
+node   = node3
+listen = node3:17805
+segment = 4GiB
+
+[proc holder-3-7]
+node   = node3
+listen = node3:17806
+segment = 4GiB
+
+[proc holder-3-8]
+node   = node3
+listen = node3:17807
+segment = 4GiB
+
+[proc holder-3-9]
+node   = node3
+listen = node3:17808
+segment = 4GiB
+
+[proc holder-3-10]
+node   = node3
+listen = node3:17809
+segment = 4GiB
+
+[proc holder-3-11]
+node   = node3
+listen = node3:17810
+segment = 4GiB
+
+[proc holder-3-12]
+node   = node3
+listen = node3:17811
+segment = 4GiB
+
+[proc holder-3-13]
+node   = node3
+listen = node3:17812
+segment = 4GiB
+
+[proc holder-3-14]
+node   = node3
+listen = node3:17813
+segment = 4GiB
+
+[proc holder-3-15]
+node   = node3
+listen = node3:17814
+segment = 4GiB
+
+[proc holder-3-16]
+node   = node3
+listen = node3:17815
+segment = 4GiB
+
+[proc holder-3-17]
+node   = node3
+listen = node3:17816
+segment = 4GiB
+
+[proc holder-3-18]
+node   = node3
+listen = node3:17817
+segment = 4GiB
+
+[proc holder-3-19]
+node   = node3
+listen = node3:17818
+segment = 4GiB
+
+[proc holder-3-20]
+node   = node3
+listen = node3:17819
+segment = 4GiB
+
+[proc holder-3-21]
+node   = node3
+listen = node3:17820
+segment = 4GiB
+
+[proc holder-3-22]
+node   = node3
+listen = node3:17821
+segment = 4GiB
+
+[proc holder-3-23]
+node   = node3
+listen = node3:17822
+segment = 24GiB
+
+[proc holder-3-24]
+node   = node3
+listen = node3:17823
+segment = 24GiB
+
+[proc holder-3-25]
+node   = node3
+listen = node3:17824
+segment = 24GiB
+
+[proc holder-3-26]
+node   = node3
+listen = node3:17825
+segment = 24GiB
+
+[proc holder-3-27]
+node   = node3
+listen = node3:17826
+segment = 24GiB
+
+[proc holder-3-28]
+node   = node3
+listen = node3:17827
+segment = 24GiB
+
+[proc holder-3-29]
+node   = node3
+listen = node3:17828
+segment = 24GiB
+
+[proc holder-3-30]
+node   = node3
+listen = node3:17829
+segment = 24GiB
+
+[proc holder-3-31]
+node   = node3
+listen = node3:17830
+segment = 24GiB
+
+[proc holder-3-32]
+node   = node3
+listen = node3:17831
+segment = 24GiB
+
+[proc client-2-1]
+node   = node2
+listen = node2:18000
+
+[proc client-2-2]
+node   = node2
+listen = node2:18001
+
+[proc client-2-3]
+node   = node2
+listen = node2:18002
+
+[proc client-2-4]
+node   = node2
+listen = node2:18003
+
+[proc client-2-5]
+node   = node2
+listen = node2:18004
+
+[proc client-2-6]
+node   = node2
+listen = node2:18005
+
+[proc client-2-7]
+node   = node2
+listen = node2:18006
+
+[proc client-2-8]
+node   = node2
+listen = node2:18007
+
+[proc client-2-9]
+node   = node2
+listen = node2:18008
+
+[proc client-2-10]
+node   = node2
+listen = node2:18009
+
+[proc client-2-11]
+node   = node2
+listen = node2:18010
+
+[proc client-2-12]
+node   = node2
+listen = node2:18011
+
+[proc client-2-13]
+node   = node2
+listen = node2:18012
+
+[proc client-2-14]
+node   = node2
+listen = node2:18013
+
+[proc client-2-15]
+node   = node2
+listen = node2:18014
+
+[proc client-2-16]
+node   = node2
+listen = node2:18015
+
+[proc client-2-17]
+node   = node2
+listen = node2:18016
+
+[proc client-2-18]
+node   = node2
+listen = node2:18017
+
+[proc client-2-19]
+node   = node2
+listen = node2:18018
+
+[proc client-2-20]
+node   = node2
+listen = node2:18019
+
+[proc client-2-21]
+node   = node2
+listen = node2:18020
+
+[proc client-2-22]
+node   = node2
+listen = node2:18021
+
+[proc client-2-23]
+node   = node2
+listen = node2:18022
+
+[proc client-2-24]
+node   = node2
+listen = node2:18023
+
+[proc client-2-25]
+node   = node2
+listen = node2:18024
+
+[proc client-2-26]
+node   = node2
+listen = node2:18025
+
+[proc client-2-27]
+node   = node2
+listen = node2:18026
+
+[proc client-2-28]
+node   = node2
+listen = node2:18027
+
+[proc client-2-29]
+node   = node2
+listen = node2:18028
+
+[proc client-2-30]
+node   = node2
+listen = node2:18029
+
+[proc client-2-31]
+node   = node2
+listen = node2:18030
+
+[proc client-2-32]
+node   = node2
+listen = node2:18031
+
+[proc client-2-33]
+node   = node2
+listen = node2:18032
+
+[proc client-2-34]
+node   = node2
+listen = node2:18033
+
+[proc client-2-35]
+node   = node2
+listen = node2:18034
+
+[proc client-2-36]
+node   = node2
+listen = node2:18035
+
+[proc client-2-37]
+node   = node2
+listen = node2:18036
+
+[proc client-2-38]
+node   = node2
+listen = node2:18037
+
+[proc client-2-39]
+node   = node2
+listen = node2:18038
+
+[proc client-2-40]
+node   = node2
+listen = node2:18039
+
+[proc client-2-41]
+node   = node2
+listen = node2:18040
+
+[proc client-2-42]
+node   = node2
+listen = node2:18041
+
+[proc client-2-43]
+node   = node2
+listen = node2:18042
+
+[proc client-2-44]
+node   = node2
+listen = node2:18043
+
+[proc client-2-45]
+node   = node2
+listen = node2:18044
+
+[proc client-2-46]
+node   = node2
+listen = node2:18045
+
+[proc client-2-47]
+node   = node2
+listen = node2:18046
+
+[proc client-2-48]
+node   = node2
+listen = node2:18047
+
+[proc client-2-49]
+node   = node2
+listen = node2:18048
+
+[proc client-2-50]
+node   = node2
+listen = node2:18049
+
+[proc client-2-51]
+node   = node2
+listen = node2:18050
+
+[proc client-2-52]
+node   = node2
+listen = node2:18051
+
+[proc client-2-53]
+node   = node2
+listen = node2:18052
+
+[proc client-2-54]
+node   = node2
+listen = node2:18053
+
+[proc client-2-55]
+node   = node2
+listen = node2:18054
+
+[proc client-2-56]
+node   = node2
+listen = node2:18055
+
+[proc client-2-57]
+node   = node2
+listen = node2:18056
+
+[proc client-2-58]
+node   = node2
+listen = node2:18057
+
+[proc client-2-59]
+node   = node2
+listen = node2:18058
+
+[proc client-2-60]
+node   = node2
+listen = node2:18059
+
+[proc client-3-1]
+node   = node3
+listen = node3:18000
+
+[proc client-3-2]
+node   = node3
+listen = node3:18001
+
+[proc client-3-3]
+node   = node3
+listen = node3:18002
+
+[proc client-3-4]
+node   = node3
+listen = node3:18003
+
+[proc client-3-5]
+node   = node3
+listen = node3:18004
+
+[proc client-3-6]
+node   = node3
+listen = node3:18005
+
+[proc client-3-7]
+node   = node3
+listen = node3:18006
+
+[proc client-3-8]
+node   = node3
+listen = node3:18007
+
+[proc client-3-9]
+node   = node3
+listen = node3:18008
+
+[proc client-3-10]
+node   = node3
+listen = node3:18009
+
+[proc client-3-11]
+node   = node3
+listen = node3:18010
+
+[proc client-3-12]
+node   = node3
+listen = node3:18011
+
+[proc client-3-13]
+node   = node3
+listen = node3:18012
+
+[proc client-3-14]
+node   = node3
+listen = node3:18013
+
+[proc client-3-15]
+node   = node3
+listen = node3:18014
+
+[proc client-3-16]
+node   = node3
+listen = node3:18015
+
+[proc client-3-17]
+node   = node3
+listen = node3:18016
+
+[proc client-3-18]
+node   = node3
+listen = node3:18017
+
+[proc client-3-19]
+node   = node3
+listen = node3:18018
+
+[proc client-3-20]
+node   = node3
+listen = node3:18019
+
+[proc client-3-21]
+node   = node3
+listen = node3:18020
+
+[proc client-3-22]
+node   = node3
+listen = node3:18021
+
+[proc client-3-23]
+node   = node3
+listen = node3:18022
+
+[proc client-3-24]
+node   = node3
+listen = node3:18023
+
+[proc client-3-25]
+node   = node3
+listen = node3:18024
+
+[proc client-3-26]
+node   = node3
+listen = node3:18025
+
+[proc client-3-27]
+node   = node3
+listen = node3:18026
+
+[proc client-3-28]
+node   = node3
+listen = node3:18027
+
+[proc client-3-29]
+node   = node3
+listen = node3:18028
+
+[proc client-3-30]
+node   = node3
+listen = node3:18029
+
+[proc client-3-31]
+node   = node3
+listen = node3:18030
+
+[proc client-3-32]
+node   = node3
+listen = node3:18031
+
+[proc client-3-33]
+node   = node3
+listen = node3:18032
+
+[proc client-3-34]
+node   = node3
+listen = node3:18033
+
+[proc client-3-35]
+node   = node3
+listen = node3:18034
+
+[proc client-3-36]
+node   = node3
+listen = node3:18035
+
+[proc client-3-37]
+node   = node3
+listen = node3:18036
+
+[proc client-3-38]
+node   = node3
+listen = node3:18037
+
+[proc client-3-39]
+node   = node3
+listen = node3:18038
+
+[proc client-3-40]
+node   = node3
+listen = node3:18039
+
+[proc client-3-41]
+node   = node3
+listen = node3:18040
+
+[proc client-3-42]
+node   = node3
+listen = node3:18041
+
+[proc client-3-43]
+node   = node3
+listen = node3:18042
+
+[proc client-3-44]
+node   = node3
+listen = node3:18043
+
+[proc client-3-45]
+node   = node3
+listen = node3:18044
+
+[proc client-3-46]
+node   = node3
+listen = node3:18045
+
+[proc client-3-47]
+node   = node3
+listen = node3:18046
+
+[proc client-3-48]
+node   = node3
+listen = node3:18047
+
+[proc client-3-49]
+node   = node3
+listen = node3:18048
+
+[proc client-3-50]
+node   = node3
+listen = node3:18049
+
+[proc client-3-51]
+node   = node3
+listen = node3:18050
+
+[proc client-3-52]
+node   = node3
+listen = node3:18051
+
+[proc client-3-53]
+node   = node3
+listen = node3:18052
+
+[proc client-3-54]
+node   = node3
+listen = node3:18053
+
+[proc client-3-55]
+node   = node3
+listen = node3:18054
+
+[proc client-3-56]
+node   = node3
+listen = node3:18055
+
+[proc client-3-57]
+node   = node3
+listen = node3:18056
+
+[proc client-3-58]
+node   = node3
+listen = node3:18057
+
+[proc client-3-59]
+node   = node3
+listen = node3:18058
+
+[proc client-3-60]
+node   = node3
+listen = node3:18059
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 4
+value_size         = 1048576
+nr_objects         = 12000000
+shared_writers     = client-2-1,client-2-2,client-2-3,client-2-4,client-2-5,client-2-6,client-2-7,client-2-8,client-2-9,client-2-10,client-2-11,client-2-12,client-2-13,client-2-14,client-2-15,client-2-16,client-2-17,client-2-18,client-2-19,client-2-20,client-2-21,client-2-22,client-2-23,client-2-24,client-2-25,client-2-26,client-2-27,client-2-28,client-2-29,client-2-30,client-2-31,client-2-32,client-2-33,client-2-34,client-2-35,client-2-36,client-2-37,client-2-38,client-2-39,client-2-40,client-2-41,client-2-42,client-2-43,client-2-44,client-2-45,client-2-46,client-2-47,client-2-48,client-3-1,client-3-2,client-3-3,client-3-4,client-3-5,client-3-6,client-3-7,client-3-8,client-3-9,client-3-10,client-3-11,client-3-12,client-3-13,client-3-14,client-3-15,client-3-16,client-3-17,client-3-18,client-3-19,client-3-20,client-3-21,client-3-22,client-3-23,client-3-24,client-3-25,client-3-26,client-3-27,client-3-28,client-3-29,client-3-30,client-3-31,client-3-32,client-3-33,client-3-34,client-3-35,client-3-36,client-3-37,client-3-38,client-3-39,client-3-40,client-3-41,client-3-42,client-3-43,client-3-44,client-3-45,client-3-46,client-3-47,client-3-48
+memory_replica_num = 1
+global_segment_size = 0
+local_buffer_size  = 256MiB
+duration_sec       = 0
+reader_timeout_sec = 4200
+round_timeout_sec  = 4500
+
+
+[round-1]
+name    = 4 lanes
+numjobs = 2
+iodepth = 2
+
+
+[metrics]
+interval   = 5
+settle_sec = 2
+
+
+[check-1]
+type       = eviction_rounds
+min_rounds = 3
+min_drop   = 0.01
+
+
+[check-2]
+type          = error_budget
+allow_writer  = -200
+allow_reader  = MISS,-704,-703
+forbid_writer = -703
+forbid        = -901,-600,-601,-801
+
+
+[check-3]
+type           = reader_activity
+min_probes     = 100
+min_active_sec = 60
+max_p99_ms     = 10000
+
+
+[check-4]
+type         = capacity_stable
+expect_gib   = 656
+tolerance    = 0.02
+
+
+[check-5]
+type           = rss_limit
+max_mb         = 8192
+max_kb_per_key = 4.0
+
+
+[check-6]
+type     = max_latency
+limit_ms = 10000
+
+
+[check-7]
+type = master_alive

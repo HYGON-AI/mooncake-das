@@ -1,0 +1,133 @@
+# RT010_client_graceful_close Client graceful close during mixed_rw
+#
+# Goal: three clients (client-1/node1, client-2/node2, client-3/node3) each
+# mount an 8GiB own segment and continuously run mixed_rw reads+writes (90%
+# reads, 8 lanes each) while holder-a (node2, 64GiB) and holder-b (node3,
+# 64GiB) serve 2 replicas. At ~10s the driver sends SIGUSR1 ONLY to client-3
+# (fault action = grace_close). The bench installs a SIGUSR1 handler: its
+# lanes stop at the next safe point, the main thread joins them and calls
+# store.close() explicitly, which gracefully unmounts client-3's 8GiB segment
+# and exits with rc=0 and a valid summary. It is NOT SIGKILL, client-1/client-2
+# are never paused/stopped, and holder-b is untouched.
+#
+# Keyspace: shared prefix with disjoint per-client id ranges (span = 500
+# prepared + 80000 mixed-write ids per client, 241500 keys total). After the
+# round, client-1 (post_audit_actor) waits 5s for peers to settle and audits
+# replica metadata over the whole range:
+#   - no PROCESSING replica and no other/invalid replica status remains;
+#   - no COMPLETE replica remains on client-3's endpoint (>4 endpoints fails);
+#   - match_key_count is intentionally not used here: client-1/client-2 own
+#     self segments too and exit/gracefully unmount after this audit, which
+#     legitimately removes their replicas and lowers master_key_count.
+#
+# Checks:
+#   1) fault_executed: grace_close delivered SIGUSR1, client-3 exited cleanly
+#      with a summary on disk (implicit);
+#   2) error_budget: allow MISS/-704/-800 transiently, forbid
+#      -901/-600/-601/-703/-801, failed ratio <= 1%;
+#   3) capacity_drop: client-3's 8GiB segment disappears within 20s (graceful
+#      unmount, not the client liveness TTL);
+#   4) max_latency <= 2000ms;
+#   5) replica_audit: max_processing=0, max_other=0, max_endpoints=4,
+#      min_present=1500;
+#   6) capacity_final: after all clients exit, final capacity is 128GiB
+#      (holder-a + holder-b still mounted, all three client segments gone);
+#   7) master_alive.
+#
+# Cost: about 1.5 minutes (duration 32s + 5s settle + audit).
+
+[case]
+id       = RT010_client_graceful_close
+title    = Client graceful close during mixed_rw
+description = Three clients each mount an 8GiB segment and run mixed_rw with 2 replicas; at 10s only client-3 receives SIGUSR1 and explicitly calls store.close() to unmount its segment gracefully while client-1/client-2 and holders keep serving: capacity drops by 8GiB within 20s, errors stay within 1%, p99 <= 2000ms, no PROCESSING/invalid replica residue remains, and holder-b stays mounted.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, data-protection, metadata
+engine   = store_kv_bench
+scenario = mixed_rw
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol               = rdma
+io_api                 = zcopy
+batch_size             = 8
+value_size             = 65536
+rwmixread              = 90
+nr_objects             = 80000
+prepare_objects        = 500
+duration_sec           = 32
+global_segment_size    = 8GiB
+memory_replica_num     = 2
+post_audit             = true
+post_audit_actor       = client-1
+post_audit_settle_sec  = 5
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at     = 10s
+action = grace_close
+target = client-3
+
+[check-1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703,-801
+max_failed_ratio = 0.01
+
+[check-2]
+type      = capacity_drop
+target    = client-3
+within    = 20s
+tolerance = 0.02
+
+[check-3]
+type     = max_latency
+limit_ms = 2000
+
+[check-4]
+type           = replica_audit
+max_processing = 0
+max_other      = 0
+max_endpoints  = 4
+min_present    = 1500
+
+[check-5]
+type       = capacity_final
+expect_gib = 128
+tolerance  = 0.02
+
+[check-6]
+type = master_alive

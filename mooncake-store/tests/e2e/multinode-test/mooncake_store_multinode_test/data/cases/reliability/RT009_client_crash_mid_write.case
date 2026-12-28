@@ -1,0 +1,116 @@
+# RT009_client_crash_mid_write Writer client killed during RDMA before PutEnd
+#
+# Goal: deterministically SIGKILL the writer client-3 after PutStart for all 8
+# keys and while its RDMA transfers are still in flight, before PutEnd. The
+# writer uses put_crash_phase = mid_rdma: every key completes PutStart
+# (objects enter PROCESSING), then a worker thread keeps
+# batch_put_from_multi_buffer_ranges transferring 32MiB x 4 chunks in a loop
+# and the main thread signals the 'during_rdma' sync barrier while those
+# transfers are running. The driver kills client-3 at during_rdma before PutEnd
+# is ever sent, so some payload bytes may already be in the staged buffers.
+#
+# Observers (client-1/client-2) verify:
+#   - during the PutStart timeout window the objects remain PROCESSING and
+#     unreadable: no COMPLETE replica, reads return -703/-704/MISS and never a
+#     partial/dirty payload (no_dirty_read);
+#   - after post_fault_wait_sec=120s (discard=30s + release=45s + periodic
+#     reaper scan) the master PutStart reaper deleted all replicas and
+#     ObjectMetadata: no descriptors remain, reads return -704/MISS
+#     (processing_reaped), key_count = 0 (key_count_final), and
+#     master_allocated_bytes returns to its pre-PutStart baseline
+#     (used_capacity_recovered, 120s window after the kill);
+#   - errors stay in -703/-704/MISS (no -801/-901/-600/-601) and the master
+#     stays alive (master_alive).
+#
+# Cost: about 2.5 minutes after cluster startup (120s post-fault wait).
+
+[case]
+id       = RT009_client_crash_mid_write
+title    = Writer client killed during RDMA before PutEnd
+description = Writer completes PutStart for 8 x 32MiB keys and is SIGKILLed while RDMA transfers are still in flight and before PutEnd: objects stay PROCESSING and unreadable with no dirty read, then the master PutStart reaper (discard=30s, release=45s) deletes all metadata, returns allocated bytes to baseline, key_count=0, and the master stays alive.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, metadata, capacity-eviction
+engine   = store_kv_bench
+scenario = put_crash_after_rdma
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol                      = rdma
+io_api                        = zcopy
+batch_size                    = 4
+value_size                    = 33554432
+local_buffer_size             = 192MiB
+memory_replica_num            = 2
+nr_objects                    = 8
+shared_writers                = client-3
+put_crash_phase               = mid_rdma
+post_fault_wait_sec           = 120
+put_start_discard_timeout_sec = 30
+put_start_release_timeout_sec = 45
+
+[round-1]
+name    = steady
+numjobs = 1
+iodepth = 1
+
+[metrics]
+interval = 1
+
+[fault.1]
+at_sync = during_rdma
+action  = kill
+target  = client-3
+signal  = KILL
+
+[check-1]
+type   = error_budget
+allow  = -703,-704,MISS
+forbid = -801,-901,-600,-601
+
+[check-2]
+type  = no_dirty_read
+allow = -703,-704,MISS
+
+[check-3]
+type  = processing_reaped
+allow = -704,MISS
+
+[check-4]
+type      = key_count_final
+expect    = 0
+tolerance = 0
+
+[check-5]
+type      = used_capacity_recovered
+within    = 120s
+tolerance = 0.05
+
+[check-6]
+type = master_alive

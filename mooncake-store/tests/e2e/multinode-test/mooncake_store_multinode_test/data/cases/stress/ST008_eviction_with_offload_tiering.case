@@ -1,0 +1,100 @@
+# ST008_eviction_with_offload_tiering Eviction with SSD offload tiering
+#
+# Goal: fill memory beyond the cluster memory capacity with SSD offload
+# enabled, in both master offload modes:
+#   round-1 put_end:  every PutEnd queues the object to its owner's local SSD
+#                     (offload_on_evict=false, the default);
+#   round-2 eviction: offload is deferred to memory-pressure eviction
+#                     (round master_args = --offload_on_evict=true).
+#
+# Each of three clients owns a 64MiB memory segment and its own local SSD
+# offload directory; 2048 x 64KiB objects per client (128MiB/client, 384MiB
+# total) overfills the 192MiB of memory.  The bench retries transient
+# capacity-pressure put failures (e.g. -200) while the master evicts/offloads.
+# Every key must remain readable byte-for-byte (both memory-backed and
+# LOCAL_DISK-only keys), with no PROCESSING/other replica residue and no stale
+# LOCAL_DISK metadata.  Master offload counters and file-byte accounting are
+# checked against the final LOCAL_DISK replicas.
+#
+# The eviction_tiering check also validates both modes are present (multi-round
+# coverage), uses per-key replica histograms for memory/local-disk accounting
+# (so configured memory replicas are not assumed to equal memory_keys), and
+# requires enough LOCAL_DISK-only keys in eviction mode to prove eviction.
+#
+# Cost: about 2-3 minutes (two rounds, each with offload waits).
+
+[case]
+id       = ST008_eviction_with_offload_tiering
+title    = Eviction with SSD offload tiering (put_end and eviction modes)
+description = Three clients each own a 64MiB segment and local SSD offload directory and write 2048 x 64KiB objects (128MiB/client) in two rounds: put_end mode and offload_on_evict eviction mode. All keys must stay readable byte-for-byte, LOCAL_DISK replicas/offload metrics/file bytes must be accounted for, eviction must free memory into LOCAL_DISK-only keys, and no PROCESSING/stale replica or forbidden error code may remain.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = tiered-storage, capacity-eviction
+engine   = store_kv_bench
+scenario = eviction_with_offload_tiering
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol                        = rdma
+io_api                          = plain
+batch_size                      = 8
+value_size                      = 65536
+nr_objects                      = 2048
+global_segment_size             = 64MiB
+memory_replica_num              = 1
+master_args                     = --enable_offload=true --allocation_strategy=local_first
+enable_ssd_offload              = true
+offload_heartbeat_interval_sec  = 1
+offload_flush_partial_buckets   = true
+round_timeout_sec               = 900
+bench_extra_args                = --offload-wait-sec 120 --offload-settle-sec 8 --eviction-write-timeout-sec 180 --eviction-min-disk-only-ratio 0.1
+
+[round-1]
+name    = put_end
+numjobs = 2
+iodepth = 4
+
+[round-2]
+name        = eviction
+numjobs     = 2
+iodepth     = 4
+master_args = --offload_on_evict=true
+
+[metrics]
+interval   = 1
+settle_sec = 2
+
+[check-1]
+type          = error_budget
+allow         = -200
+forbid        = -901,-600,-601,-703,-801
+max_failed_ratio = 0.5
+
+[check-2]
+type                = eviction_tiering
+min_offloaded       = 1024
+min_disk_only       = 512
+min_disk_only_ratio = 0.1
+tolerance           = 0.1
+
+[check-3]
+type     = max_latency
+limit_ms = 10000
+
+[check-4]
+type = master_alive

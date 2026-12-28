@@ -16,7 +16,7 @@
 # below the 90% byte watermark, so no -200 eviction noise leaks into zero_error.
 #
 # Why 1 replica: this case checks the data path itself. With two replicas a corrupted copy
-# could be masked by the healthy one; replication under failure is RT001/RT002's job.
+# could be masked by the healthy one; replication under failure is covered by the RT cases.
 #
 # Not covered: cross-client reuse (write from client-1, read from client-2). The bench gives
 # every client its own key prefix by design, so this case does not pretend to test shared
@@ -61,6 +61,7 @@ node   = node3
 listen = node3:17813
 
 [params]
+protocol           = rdma
 io_api             = zcopy
 batch_size         = 8
 value_size         = 65536
@@ -76,5 +77,5 @@ iodepth = 4
 type = zero_error
 
 [check-2]
-type     = max_p99
+type     = max_latency
 limit_ms = 1000

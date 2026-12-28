@@ -1,0 +1,104 @@
+# RT004_holder_hard_kill_mid_write Hard kill a holder during continuous writes
+#
+# Goal: continuously overwrite a bounded key range (write_perf, zcopy/RDMA,
+# 64KiB, 2 replicas) and SIGKILL holder-b 10s into the round. The holder cannot
+# unmount gracefully; master liveness must offboard it, release its 64GiB
+# segment within 60s, clean metadata/replicas of the dead holder, and writes
+# must keep failing within the 5% error budget with bounded p99.
+#
+# write_wrap keeps the workload running through the liveness/offboarding window
+# (duration 80s). post_audit inspects all keys after the workload: no PROCESSING
+# replica residue and complete replicas only on the surviving holder-a endpoint.
+#
+# Checks:
+#   1) error_budget: allow MISS/-704/-800, forbid -901/-600/-601/-703,
+#      failed ratio <= 5%;
+#   2) capacity_drop: holder-b's 64GiB segment disappears within 60s;
+#   3) max_latency <= 3000ms;
+#   4) replica_audit: max_processing=0, max_endpoints=1 (metadata cleanup).
+#
+# Cost: about 1.5 minutes (duration 80s).
+
+[case]
+id       = RT004_holder_hard_kill_mid_write
+title    = Hard kill holder-b during continuous write_perf
+description = SIGKILL holder-b 10s into continuous write_perf with 2 replicas: liveness must offboard the holder, release its segment within 60s, clean dead-holder replicas/PROCESSING leftovers, keep failed ratio <= 5%, and p99 <= 3000ms.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, data-protection
+engine   = store_kv_bench
+scenario = write_perf
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+memory_replica_num = 2
+duration_sec       = 80
+nr_objects         = 20000
+write_wrap         = true
+post_audit         = true
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at     = 10s
+action = kill
+target = holder-b
+signal = KILL
+
+[check-1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703
+max_failed_ratio = 0.05
+
+[check-2]
+type      = capacity_drop
+target    = holder-b
+within    = 60s
+tolerance = 0.02
+
+[check-3]
+type     = max_latency
+limit_ms = 3000
+
+[check-4]
+type             = replica_audit
+max_processing   = 0
+max_endpoints    = 1
+min_present      = 1
+match_key_count  = true

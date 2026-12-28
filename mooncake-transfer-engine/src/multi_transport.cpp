@@ -94,9 +94,22 @@
 namespace mooncake {
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
                                std::string& local_server_name)
-    : metadata_(metadata), local_server_name_(local_server_name) {}
+    : metadata_(metadata), local_server_name_(local_server_name) {
+#ifdef WITH_METRICS
+    TransferEngineMetrics::instance().registerResourceProvider(
+        this, [this]() {
+            auto counts = getResourceCounts();
+            return TransferEngineMetrics::ResourceCounts{
+                counts.active_endpoints, counts.active_qps,
+                counts.waiting_endpoints};
+        });
+#endif
+}
 
 MultiTransport::~MultiTransport() {
+#ifdef WITH_METRICS
+    TransferEngineMetrics::instance().unregisterResourceProvider(this);
+#endif
     {
         std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
         stop_deferred_cleanup_ = true;
@@ -1124,6 +1137,18 @@ std::vector<Transport*> MultiTransport::listTransports() {
     for (auto& entry : transport_map_)
         transport_list.push_back(entry.second.get());
     return transport_list;
+}
+
+Transport::ResourceCounts MultiTransport::getResourceCounts() const {
+    Transport::ResourceCounts total;
+    for (const auto& entry : transport_map_) {
+        if (!entry.second) continue;
+        auto part = entry.second->getResourceCounts();
+        total.active_endpoints += part.active_endpoints;
+        total.active_qps += part.active_qps;
+        total.waiting_endpoints += part.waiting_endpoints;
+    }
+    return total;
 }
 
 void* MultiTransport::getBaseAddr() {

@@ -1,6 +1,6 @@
 ---
 name: mooncake-store-multinode-test
-description: Run and interpret the Mooncake Store multi-node test suite (functional correctness, concurrency ladder, capacity/metadata limits, reliability/fault injection). Use this skill whenever the user asks to run multi-node load/stability tests, find the concurrency knee, run the smoke/release/nightly gate, reproduce a suspected stability regression, or explain a stability test failure. Trigger on phrases like "跑多机压测", "跑稳定性测试", "跑一下 FT007_cross_node_visibility_zcopy", "跑 smoke", "跑 release 门禁", "跑 nightly", "stability test", "multinode load test", "why did the stability run fail".
+description: Run and interpret the Mooncake Store multi-node test suite (functional correctness, concurrency ladder, capacity/metadata limits, reliability/fault injection). Use this skill whenever the user asks to run multi-node load/stability tests, find the concurrency knee, run the smoke/release/nightly gate, reproduce a suspected stability regression, or explain a stability test failure. Trigger on phrases like "跑多机压测", "跑稳定性测试", "跑一下 FT004_cross_node_visibility_zcopy", "跑 smoke", "跑 release 门禁", "跑 nightly", "stability test", "multinode load test", "why did the stability run fail".
 ---
 
 # Mooncake Store Multi-node Test Suite
@@ -30,7 +30,7 @@ export PYTHONPATH=${MCS_HOME:-$HOME/.local/share/mooncake/multinode_test}${PYTHO
 | skill (this file) | installed package: `<site-packages>/mooncake_store_multinode_test/skill/SKILL.md` |
 | host driver | copied package dir `~/.local/share/mooncake/multinode_test/mooncake_store_multinode_test/` (on `PYTHONPATH`), run as `python3 -m mooncake_store_multinode_test` |
 | node inventory | `~/.config/mooncake/multinode_test/nodes.conf` on the runner (override: `--nodes-file`, `MCS_CONF_DIR`) |
-| results | `~/.local/share/mooncake/multinode_test/runs/<run_id>/` on the runner (override: `--out`, `MCS_OUT`) |
+| results | `~/multinode_test/runs/<run_id>/` on the runner (override: `--out` > `MCS_OUT` > `nodes.conf` `driver_work_dir`) |
 
 The agent usually runs on a workstation and reaches the runner by ssh:
 
@@ -58,7 +58,11 @@ python3 -m mooncake_store_multinode_test conf ensure \
 ```
 
 - Writes `~/.config/mooncake/multinode_test/nodes.conf` with `node1..nodeN` in the order given.
-- `--repo` is no longer required: the toolkit is a package, not a repo checkout (`repo` defaults to `/`).
+- There is no `repo` field: the toolkit is a package, not a repo checkout. `[env]` carries
+  `container_work_dir = /tmp/mcs-multinode-test` (in-container logs/results/offload root) and
+  `driver_work_dir = ~/multinode_test/runs` (host result root); override with
+  `--container-work-dir` / `--driver-work-dir`. The driver runs `docker exec <container>` without
+  `-w`, relying on absolute paths.
 - There are no tiers and no process layouts in conf; every case carries its own `[proc]` sections.
 - An existing file with the same nodes/container is left untouched.
 - `conf list` shows the node mapping (`node1 -> 10.0.0.1`, ...).
@@ -101,7 +105,8 @@ empty log does **not** mean it is stuck; wait for `summary.json` / `report.md` t
 
 ### 5. Read the report
 
-Results land on the runner at `~/.local/share/mooncake/multinode_test/runs/<run_id>/`:
+Results land on the runner at `<driver_work_dir>/<run_id>/` (default
+`~/multinode_test/runs/<run_id>/`):
 
 ```text
 report.md      human readable (Chinese by default; --lang en)
@@ -122,7 +127,7 @@ from each case's `[proc]` sections.
 
 ## Case categories and ids
 
-`cases/` has three directions: `functional/` (the store contract, no pressure), `stress/`
+`cases/` has three directions: `function/` (the store contract, no pressure), `stress/`
 (concurrency, capacity, scale) and `reliability/` (unmount, disconnect, restart, failover).
 Ids are `<FT|ST|RT><NNN>_<lower_snake_case_name>` (per-directory number) and the file stem must
 equal `[case] id`. Never guess an id: `cases list` prints the current allocation.
@@ -153,18 +158,18 @@ Do **not** install packages, rebuild wheels, or change system libraries.
 
 | Gate | Cases | Budget |
 |---|---|---|
-| `smoke` | `FT001_put_get_verify_zcopy`, `FT003_put_remove_verify`, `FT005_small_value_64b_zcopy`, `ST001_concurrency_ladder_zcopy` | ~7 min, `node1..node3` |
-| `release` | `FT001, FT003, FT004, FT005, FT007, FT009`, `ST001_concurrency_ladder_zcopy`, `RT001/RT002` | ~15-20 min, `node1..node3` |
-| `nightly` | `ST003_object_count_ceiling` (plus future metadata/soak cases) | tens of minutes, `node1..node3` (1 master + 4 holders + 4 clients) |
+| `smoke` | every case carrying `gates` containing `smoke`: all 32 cases whose individual runtime is under 5 minutes (excludes `ST003`, `ST004`, `ST006`, `ST009`, `ST011`, `ST012`, `ST013`, and `RT016_scale_churn_repeated`) | per-case < 5 min, `node1..node3` |
+| `release` | every case carrying `release`: **all 34 cases** (`FT001..FT010`, `ST001`, `ST002`, `ST004`, `ST005`, `ST007`, `ST008`, `ST010`, `RT001..RT017`) | release suite, `node1..node3` |
+| `nightly` | every case carrying `nightly`: `ST003`, `ST004`, `ST006`, `ST009`, `ST011`, `ST012`, `ST013` (long-running/high-cost 3-node stress cases) | tens of minutes, `node1..node3` |
 
 Gates are the user-facing vocabulary. `--gate` selects by the case's `gates` marker; `--cases`
 selects exact ids.
 
 ## Reading the result
 
-Read `report.md` first. It contains the run metadata, one row per case (throughput, p99, error
-codes), the check-by-check verdict with measured numbers, one row per round, and skipped cases
-with reasons. `summary.json` is the machine-readable source of truth.
+Read `report.md` first. It contains the run metadata, one row per case (p99, error codes, cost),
+the check-by-check verdict with measured numbers, one row per round, and skipped cases with
+reasons. `summary.json` is the machine-readable source of truth.
 
 ```json
 {
@@ -195,6 +200,18 @@ Report with numbers, not adjectives. Mention the report path.
 | `pam_slurm_adopt: no active jobs` | login requires a job allocation | allocate a job, or use `access = exec` with srun |
 | `undefined symbol ... FLAGS_stop_logging_if_full_disk` | stale prebuilt wheel | environment issue; ask the user for the matching build |
 | `p99` grows with lanes but `p99/lane` is flat | pure queueing, healthy | do not report as a regression |
+| `qp_reclaim` fails with missing/shifted TE metrics | client/holder TE `/metrics` not scraped; needs `MC_TE_METRIC=1` + per-process port and the product wheel with TE resource gauges | use the current product wheel; do not relax thresholds |
+| `qp_reclaim` fails with endpoints/QPs growing monotonically per `scale_start` (e.g. 2->3->4->5, waiting=0) | surviving client EndpointStore retains the endpoint/QP of the stopped holder; metrics are valid | report as a product endpoint-retention leak; do not relax thresholds |
+| `eviction_tiering` fails `local_disk_only_keys < required` | eviction mode did not offload/free enough memory; `--eviction-min-disk-only-ratio` not met | inspect offload counters and SSD offload logs; do not claim put_end coverage proves eviction |
+
+## Nightly stress cases
+
+The `nightly` gate contains the long-running/high-cost 3-node stress cases (see
+`cases/README.md`): cross-node all-to-all steady_rw (`ST003`), object-count ceiling (`ST004`),
+heterogeneous capacity/eviction (`ST006`), cross-node tiered LOCAL_DISK reads (`ST009`), cross-node
+lease contention (`ST011`), holder+client scale waves (`ST012`), and capacity pressure expansion +
+node drain (`ST013`). ST004 also carries `release`; the other six carry only `nightly`. All stress
+cases are now 3-node; the long cases set explicit `duration_sec`/`round_timeout_sec` (30~60 min).
 
 ## Things not to do
 

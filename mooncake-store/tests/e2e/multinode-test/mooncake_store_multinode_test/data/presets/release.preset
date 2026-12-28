@@ -7,8 +7,5 @@ duration    = 30
 # Fault cases need a longer window than a throughput case: TTL reclamation was
 # measured at ~32s, so a 30s round ends before capacity_drop can see it. Every
 # round restarts master/holders first, so the victim is always freshly started.
-[override RT001_holder_graceful_unmount]
-duration_sec = 90
-
-[override RT002_client_disconnect]
+[override RT001_client_disconnect]
 duration_sec = 90

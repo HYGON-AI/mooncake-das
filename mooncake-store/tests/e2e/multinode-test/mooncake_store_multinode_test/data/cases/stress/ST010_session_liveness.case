@@ -1,0 +1,133 @@
+# ST010_session_liveness Session liveness must not misjudge active clients
+#
+# Goal (#6155 / MC-ST-08): a healthy client that keeps serving high-concurrency
+# load must never be misclassified as suspected/offline. Use short TTLs
+# (5s active / 5s suspicion instead of the 10s/20s defaults) while six clients
+# each run 32-lane steady_rw (4 x 8 lanes per client, bounded per-lane key pool,
+# plain 4KiB values) and six 64GiB holders serve the cluster. Each client also
+# mounts an 8GiB memory segment so each client and holder has a real master
+# liveness record.
+#
+# Topology:
+#   node1 = master only
+#   node2 = 3 holders x 64GiB + 3 clients
+#   node3 = 3 holders x 64GiB + 3 clients
+#   Total: 6 holders / 6 clients / 192 cluster lanes (32 per client).
+#
+# Pass criteria:
+#   - zero errors across all 6 clients;
+#   - no holder/client session ever transitions to suspected/offline or remounts;
+#   - peak active liveness records cover all clients + holders;
+#   - bounded master RSS and p99, and master stays alive.
+#
+# Duration: 30s.
+# Cost: about 1-2 minutes (duration 30s + cluster startup).
+
+[case]
+id       = ST010_session_liveness
+title    = Session liveness under high concurrency
+description = Six clients run 32-lane steady_rw with short client liveness TTL (5s/5s) against six 64GiB holders: active sessions must stay ACTIVE with zero suspected/offline transitions, zero remounts, zero errors, bounded RSS/p99, and no client crash.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault
+engine   = store_kv_bench
+scenario = steady_rw
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a1]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-a2]
+node    = node2
+listen  = node2:17801
+segment = 64GiB
+
+[proc holder-a3]
+node    = node2
+listen  = node2:17802
+segment = 64GiB
+
+[proc holder-b1]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc holder-b2]
+node    = node3
+listen  = node3:17801
+segment = 64GiB
+
+[proc holder-b3]
+node    = node3
+listen  = node3:17802
+segment = 64GiB
+
+[proc client-1]
+node   = node2
+listen = node2:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17814
+
+[proc client-3]
+node   = node2
+listen = node2:17815
+
+[proc client-4]
+node   = node3
+listen = node3:17813
+
+[proc client-5]
+node   = node3
+listen = node3:17814
+
+[proc client-6]
+node   = node3
+listen = node3:17815
+
+[params]
+protocol            = rdma
+io_api              = plain
+batch_size          = 8
+value_size          = 4096
+rwmixread           = 50
+nr_objects          = 4000
+memory_replica_num  = 1
+duration_sec        = 30
+global_segment_size = 8GiB
+master_args         = --client_active_ttl_sec=5 --client_suspicion_ttl_sec=5
+
+[round-1]
+name    = 32 lanes
+numjobs = 4
+iodepth = 8
+
+[metrics]
+interval   = 1
+settle_sec = 2
+
+[check-1]
+type = zero_error
+
+[check-2]
+type          = session_liveness
+max_remounts  = 0
+max_suspected = 0
+max_offline   = 0
+
+[check-3]
+type     = max_latency
+limit_ms = 5000
+
+[check-4]
+type   = rss_limit
+max_mb = 8192
+
+[check-5]
+type = master_alive

@@ -1,0 +1,85 @@
+# RT003_master_freeze Master SIGSTOP freeze for 20s and recovery
+#
+# Goal: freeze the master process with SIGSTOP for 20s during steady_rw and
+# resume it with SIGCONT.  Clients must respect timeouts during the freeze,
+# reconnect afterwards, and the master's capacity view must return to the full
+# 128GiB within the recovery window.
+#
+# Checks: error_budget, capacity_recovered (45s after the 20s freeze ends),
+# and max_latency.
+#
+# Cost: about 1.5 minutes (duration 70s).
+
+[case]
+id       = RT003_master_freeze
+title    = Master freeze (SIGSTOP 20s) and recovery
+description = Freeze the master for 20s mid steady_rw: RPCs time out within budget, then clients reconnect and capacity is restored without a hang.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault
+engine   = store_kv_bench
+scenario = steady_rw
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol           = rdma
+io_api             = plain
+batch_size         = 8
+value_size         = 4096
+rwmixread          = 50
+nr_objects         = 4000
+memory_replica_num = 1
+duration_sec       = 70
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at       = 10s
+action   = stop
+target   = master
+duration = 20s
+
+[check-1]
+type             = error_budget
+allow            = MISS,-600,-601,-700,-701,-704,-800,-901
+max_failed_ratio = 0.30
+
+[check-2]
+type      = capacity_recovered
+within    = 45s
+tolerance = 0.02
+
+[check-3]
+type     = max_latency
+limit_ms = 6000
