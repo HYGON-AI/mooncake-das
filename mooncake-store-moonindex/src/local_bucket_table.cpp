@@ -361,6 +361,24 @@ bool LocalBucketTable::Remove(uint32_t bucket_id) {
     return true;
 }
 
+std::optional<BucketArenaUsage> LocalBucketTable::TryArenaUsage() const {
+    BucketArenaUsage usage;
+    for (size_t i = 0; i < shard_count_; ++i) {
+        const auto& shard = shards_[i];
+        std::shared_lock lock(shard.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return std::nullopt;
+        // Two atomic loads per bucket. Never acquire bucket or index locks.
+        for (const auto& [id, bucket] : shard.buckets) {
+            const auto used = bucket->Arena().UsedBytes();
+            const auto allocated = bucket->Arena().SlabBytes();
+            if (used > allocated) return std::nullopt;
+            usage.used_bytes += used;
+            usage.fragmentation_bytes += allocated - used;
+        }
+    }
+    return usage;
+}
+
 std::vector<BucketMetaSnapshot> LocalBucketTable::SnapshotAll() const {
     std::vector<std::shared_ptr<LocalBucket>> buckets;
     buckets.reserve(Size());

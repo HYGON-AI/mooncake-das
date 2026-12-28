@@ -215,6 +215,12 @@ class LocalBucket {
     BucketArena arena_;
 };
 
+// Registered arenas only. Unused tails exclude records awaiting reclamation.
+struct BucketArenaUsage {
+    uint64_t used_bytes = 0;
+    uint64_t fragmentation_bytes = 0;
+};
+
 // Sharded table of buckets created by the current server epoch. Shard locks
 // are never held while acquiring LocalBucket::state_mutex_ or draining.
 class LocalBucketTable {
@@ -252,6 +258,7 @@ class LocalBucketTable {
     bool Remove(uint32_t bucket_id);
 
     std::vector<BucketMetaSnapshot> SnapshotAll() const;
+    std::optional<BucketArenaUsage> TryArenaUsage() const;
 
    private:
     struct alignas(64) Shard {

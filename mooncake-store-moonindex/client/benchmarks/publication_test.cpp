@@ -11,6 +11,27 @@ namespace {
 using E = mooncake::ErrorCode;
 using namespace std::chrono_literals;
 
+TEST(Publication, RestoresOnlyAnUnambiguousTerminalBatch) {
+    Publication tracker;
+    auto watch = [&](uint64_t id, const Keys& keys) {
+        RpcBatchScope scope(id);
+        return tracker.Watch(keys);
+    };
+    auto first = watch(0, {"a", "b"});
+    auto other = watch(9, {"c"});
+    auto identify = [&](const Keys& keys) {
+        std::vector<RevokeObjectMetaV2> items;
+        for (const auto& key : keys) items.push_back({key, 1});
+        return tracker.TerminalId(items);
+    };
+    EXPECT_EQ(identify({"c"}), 9u);
+    EXPECT_EQ(identify({"b", "a"}), 0u);
+    EXPECT_FALSE(identify({"a", "c"}));
+    EXPECT_FALSE(identify({"a", "unknown"}));
+    first.reset();
+    EXPECT_FALSE(identify({"b"}));
+}
+
 TEST(Publication, MatchesEarlyLateAndReorderedActions) {
     Publication tracker;
     auto first = tracker.Watch({"a", "b", "c"});

@@ -6,18 +6,22 @@ import json
 from pathlib import Path
 import re
 
+import capacity
+import client_evidence
+import fault_report
+import measurements
 import run_benchmark as runner
+import scale
+from comparison import LIMITS, NORMAL_LIMITS, REVOKE, compare, summarize
 from server_report import END, METHODS, READS, START, server_summary
 from workload import load
 
-REVOKE = "BatchPutRevokeV2"
 REQUIRED = {
     "get": (READS[0],),
     "exist": (READS[1],),
     "put": (START, END),
     "revoke": (START, REVOKE),
 }
-LIMITS = {READS[0]: 20, READS[1]: 20, START: 100, END: 100}
 UNSENT = ("Throttled", "NotSent")
 BUSINESS = ("BatchError", "ItemError")
 TRANSPORT = ("Timeout", "Disconnected", "InvalidResponse")
@@ -39,6 +43,15 @@ ENV_FIELDS = (
     "server_config",
     "max_write_bytes",
     "max_dfs_bytes",
+    "clients",
+    "workers",
+    "topology",
+    "dfs_write_threads",
+    "dfs_identity",
+    "network",
+    "build_options",
+    "client_settings",
+    "collect_resources",
 )
 
 
@@ -73,7 +86,8 @@ def _verify_run(run, manifest):
     args.start_queue_size = flags["write_lane_queue_size"]
     args.end_queue_size = flags["write_end_queue_size"]
     args.metrics_interval_ms = flags["rpc_metrics_interval_ms"]
-    expected = runner.preflight(args, manifest)
+    deployment = run.get("deployment")
+    expected = runner.preflight(args, manifest, deployment)
     expected["status"] = "completed"
     codes = run["client_exit_codes"]
     _check(
@@ -90,11 +104,17 @@ def _verify_run(run, manifest):
         )
     for key, value in runner.CLIENT_ENV.items():
         _check(run["client_env"][key] == value, f"invalid {key}")
-    for key in ("epoch", "client_version", "server_version"):
+    for key in ("client_version", "server_version"):
         _check(isinstance(run[key], str) and run[key], f"invalid {key}")
     for name in ("client", "server", "etcd"):
         digest = run["binaries"][name]["sha256"]
         _check(re.fullmatch("[0-9a-f]{64}", digest), f"invalid {name} sha256")
+        if deployment and name != "client":
+            _check(digest == deployment[name + "_sha256"], "binary mismatch")
+    if deployment:
+        return {s["address"]: s["epoch"] for s in run["servers"]}
+    _check(isinstance(run["epoch"], str) and run["epoch"], "invalid epoch")
+    return {}
 
 
 def _numbers(row, *fields):
@@ -138,7 +158,9 @@ def _rpc(row, epoch):
     n = row["key_count"]
     _check(
         row["method"] in METHODS
-        and row["epoch"] == epoch
+        and isinstance(row["epoch"], str)
+        and row["epoch"]
+        and (epoch is None or row["epoch"] == epoch)
         and isinstance(row["address"], str)
         and row["address"]
         and n
@@ -165,7 +187,7 @@ def _rpc(row, epoch):
     )
 
 
-def _client(stream, run, client, plan, phases):
+def _client(stream, run, client, plan, phases, epochs):
     # The recorder emits exactly one block per phase, even on idle clients.
     rows = (json.loads(line, object_pairs_hook=_unique) for line in stream)
     for phase in runner.PHASES:
@@ -179,6 +201,8 @@ def _client(stream, run, client, plan, phases):
         header = take()
         _check(header["kind"] == "phase", "missing phase header")
         _numbers(header, "start_ns", "elapsed_ns")
+        if "clock_offset_ns" in header:
+            _numbers(header, "clock_offset_ns")
         start = header["start_ns"]
         end = start + header["elapsed_ns"]
         _check(start and end > start, "invalid phase duration")
@@ -190,11 +214,17 @@ def _client(stream, run, client, plan, phases):
             t = row["start_ns"]
             _check(start <= t <= t + row["latency_ns"] <= end, "bad timing")
 
+        current = {}
         for req in plan[client, phase]:
             row = take()
             _check(row["kind"] == "batch", "missing batch")
             timed(row)
             _batch(row, req, run["value_bytes"], start)
+            current[row["id"]] = row
+            for name in measurements.BATCH_TIMES.get(row["op"], ()):
+                if name in row:
+                    _numbers(row, name)
+                    _check(row[name] <= row["latency_ns"], "bad batch stage")
             for method in REQUIRED[row["op"]]:
                 needed[method, "ok"] += row["ok"]
                 needed[method, "miss"] += row["miss"]
@@ -202,7 +232,15 @@ def _client(stream, run, client, plan, phases):
         row = take()
         while row["kind"] == "rpc":
             timed(row)
-            _rpc(row, run["epoch"])
+            if "batch_id" in row:
+                _numbers(row, "batch_id")
+                batch = current[row["batch_id"]]
+                measurements.validate_link(row, batch)
+            if epochs:
+                _check(row["address"] in epochs, "unknown RPC target")
+                _rpc(row, epochs[row["address"]])
+            else:
+                _rpc(row, run["epoch"])
             observed[row["method"], "ok"] += row["succeeded"]
             observed[row["method"], "miss"] += row["misses"]
             data["rpc"].append(row)
@@ -213,6 +251,10 @@ def _client(stream, run, client, plan, phases):
                 row = take()
             _check(row["kind"] == "io" and row["write"] is write, "bad I/O")
             _numbers(row, *IO_FIELDS)
+            if any(k in row for k in measurements.PATHS):
+                _numbers(row, *measurements.PATHS)
+                total = sum(row[k] for k in measurements.PATHS)
+                _check(total == row["calls"], "I/O path count mismatch")
             _check(row["failed"] <= row["calls"], "bad I/O failures")
             data["io"].append(row)
     for _ in rows:
@@ -234,7 +276,7 @@ def _latency(rows, key="latency_ns"):
     }
 
 
-def _method(rows, seconds, limit, missing):
+def _method(rows, seconds, limit=None, missing=None):
     outcomes = Counter(r["outcome"] for r in rows)
     attempted = [r for r in rows if r["outcome"] not in UNSENT]
     stats = _latency(attempted)
@@ -246,6 +288,8 @@ def _method(rows, seconds, limit, missing):
     statuses = Counter(str(r["status"]) for r in rows if r["status"])
     return {
         **stats,
+        "keys": sum(r["key_count"] for r in attempted),
+        "latency_ns": sum(r["latency_ns"] for r in attempted),
         "rpc_per_s": n / seconds,
         "timeouts": timeouts,
         "timeout_rate": timeouts / n if n else None,
@@ -262,7 +306,25 @@ def _method(rows, seconds, limit, missing):
     }
 
 
-def _phase(data, run, name):
+def _targets(rows, epochs, seconds):
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["address"]].append(row)
+    targets = {}
+    for address, epoch in epochs.items():
+        calls = grouped[address]
+        targets[address] = {
+            **_method(calls, seconds),
+            "epoch": epoch,
+            "methods": {
+                m: _method([r for r in calls if r["method"] == m], seconds)
+                for m in METHODS
+            },
+        }
+    return targets
+
+
+def _phase(data, run, name, epochs):
     start = data["phase"][0]["start_ns"]
     _check(all(r["start_ns"] == start for r in data["phase"]), "start skew")
     elapsed = max(r["elapsed_ns"] for r in data["phase"])
@@ -270,9 +332,9 @@ def _phase(data, run, name):
     limits = {}
     if name == "measure":
         if run["run_kind"] == "normal":
-            limits = LIMITS
+            limits = NORMAL_LIMITS
         elif run["run_kind"] == "revoke":
-            limits = {REVOKE: 100}
+            limits = {REVOKE: LIMITS[REVOKE]}
     methods = {}
     gaps = data["missing"]
     for method in METHODS:
@@ -281,6 +343,7 @@ def _phase(data, run, name):
         methods[method] = _method(rows, seconds, limits.get(method), missing)
 
     batches = data["batch"]
+    planned = Counter(m for r in batches for m in REQUIRED[r["op"]])
     n = len(batches)
     correct = sum(not r["failed"] for r in batches)
     count = n * run["manifest"]["config"]["batch_size"]
@@ -304,13 +367,18 @@ def _phase(data, run, name):
     for write, direction in ((False, "read"), (True, "write")):
         obs = [r for r in data["io"] if r["write"] == write]
         io[direction] = {k: sum(r[k] for r in obs) for k in IO_FIELDS}
+        if all("direct_calls" in r for r in obs):
+            for k in measurements.PATHS:
+                io[direction][k] = sum(r[k] for r in obs)
         io[direction]["calls_per_s"] = io[direction]["calls"] / seconds
         io[direction]["bytes_per_s"] = io[direction]["bytes"] / seconds
-    return {
+    result = {
         "start_ns": start,
         "end_ns": start + elapsed,
         "elapsed_ns": elapsed,
         "methods": methods,
+        "planned_methods": planned,
+        "routing_and_io": measurements.stages(batches, data["rpc"]),
         "batches": {
             **_latency(batches),
             "batches_per_s": n / seconds,
@@ -325,6 +393,10 @@ def _phase(data, run, name):
         "readback": throughput("get"),
         "io": io,
     }
+    if epochs:
+        result["rpc"] = _method(data["rpc"], seconds)
+        result["targets"] = _targets(data["rpc"], epochs, seconds)
+    return result
 
 
 def report(directory):
@@ -336,18 +408,18 @@ def report(directory):
     raw = (directory / "run.json").read_bytes()
     run = json.loads(raw, object_pairs_hook=_unique)
     try:
-        _verify_run(run, manifest)
+        epochs = _verify_run(run, manifest)
         data = {phase: defaultdict(list) for phase in runner.PHASES}
         names = {f"client-{i}.jsonl" for i in range(run["clients"])}
         actual = {p.name for p in directory.glob("client-*.jsonl")}
         _check(actual == names, "missing or extra client samples")
         for client in range(run["clients"]):
             with (directory / f"client-{client}.jsonl").open() as stream:
-                _client(stream, run, client, plan, data)
+                _client(stream, run, client, plan, data, epochs)
         phases = {}
         previous = 0
         for name in runner.PHASES:
-            phase = _phase(data[name], run, name)
+            phase = _phase(data[name], run, name, epochs)
             _check(phase["start_ns"] >= previous, "overlapping phases")
             phases[name] = phase
             previous = phase["end_ns"]
@@ -360,6 +432,25 @@ def report(directory):
         span = end - phases["prepare"]["start_ns"]
         _check(span < run["run_timeout_s"] * 10**9, "run exceeded timeout")
         server = server_summary(directory, run, start, end)
+        measure["write_trace"] = measurements.write_trace(
+            directory, run, data["measure"]["phase"]
+        )
+        collect = client_evidence.report
+        measure["resources"] = collect(directory, run, start, end)
+        coverage = scale.analyze(directory, run, start, end)
+        memory = capacity.analyze(directory, run, start, end)
+        incident = fault_report.analyze(directory, run, start, end)
+        if incident is not None:
+            for method in measure["methods"].values():
+                method.update(limit_ms=None, margin_ms=None, passed=None)
+        observed = measurements.file_io(directory, run, start, end)
+        if observed:
+            measure["io"]["observed"] = observed
+            if "device_ops" in observed:
+                measure["io"]["physical_iops"] = {
+                    op: observed["device_ops"][op]["ops_per_s"]
+                    for op in ("read", "write")
+                }
     except (TypeError, KeyError, IndexError) as exc:
         raise ValueError(f"invalid run or sample: {exc}") from exc
     versions = {k: run[k] for k in ("client_version", "server_version")}
@@ -367,51 +458,15 @@ def report(directory):
         versions[f"{role}_sha256"] = run["binaries"][role]["sha256"]
     return {
         "scenario": manifest["config"]["scenario"],
-        "run_kind": run["run_kind"],
+        "run_kind": run["run_kind"] if incident is None else "fault",
+        "coverage": coverage,
+        "capacity": memory,
+        "fault": incident,
         "manifest": manifest,
         "environment": {k: run.get(k) for k in ENV_FIELDS},
         "versions": versions,
         "phases": phases,
         "server": server,
-    }
-
-
-def compare(before, after):
-    """Compare measured methods and disclose any changes in conditions."""
-    scenarios = before["scenario"], after["scenario"]
-    pressure = scenarios == ("read", "start_full")
-    a, b = before["manifest"], after["manifest"]
-    _check(pressure or a == b, "baseline and run have different inputs")
-
-    def changes(left, right):
-        return {k: [v, right[k]] for k, v in left.items() if v != right[k]}
-
-    def delta(method, field):
-        x = before["phases"]["measure"]["methods"][method][field]
-        y = after["phases"]["measure"]["methods"][method][field]
-        return y - x if x is not None and y is not None else None
-
-    fields = (
-        "mean_ms",
-        "p99_ms",
-        "p999_ms",
-        "samples",
-        "timeout_rate",
-        "failures",
-        "business_errors",
-        "rpc_per_s",
-    )
-    methods = READS if pressure else METHODS
-    if pressure:
-        fields = ("p99_ms",)
-    env = changes(before["environment"], after["environment"])
-    return {
-        "kind": "read_vs_start_full" if pressure else "same_input",
-        "baseline_sha256": a["sha256"],
-        "config_changes": changes(a["config"], b["config"]),
-        "version_changes": changes(before["versions"], after["versions"]),
-        "environment_changes": env,
-        "deltas": {m: {k: delta(m, k) for k in fields} for m in methods},
     }
 
 
@@ -422,6 +477,15 @@ def overview(result):
         stats = phase[name]
         print(name, stats["samples"], "accuracy", stats["accuracy"])
     print("batches/s", phase["batches"]["batches_per_s"])
+    print("routing and I/O", phase["routing_and_io"])
+    coverage = result["coverage"]
+    for metric in ("c_group", "target_scale", "capacity"):
+        print(metric, coverage[metric]["status"], *coverage[metric]["gaps"])
+    print("gc", result["capacity"]["gc"]["status"])
+    if result["fault"]:
+        incident = result["fault"]
+        print(incident["event"], incident["status"], incident["recovery_ms"])
+        print("segments", *incident["segments"])
     fields = (
         "samples",
         "mean_ms",
@@ -447,26 +511,84 @@ def overview(result):
         print("FsIoObserver", key, phase["io"][key]["calls_per_s"], "calls/s")
     for key in ("isolation", "coverage_ns"):
         print(key, result["server"].get(key))
+    if "targets" in phase:
+        print("target rpc keys mean_ms coverage_ns clock_drift_ns")
+        for address, stats in phase["targets"].items():
+            node = result["server"]["nodes"][address]
+            print(
+                address,
+                stats["samples"],
+                stats["keys"],
+                stats["mean_ms"],
+                node["coverage_ns"],
+                node["clock_drift_ns"],
+            )
     if "comparison" in result:
-        print(json.dumps(result["comparison"], indent=2))
+        show_comparison(result["comparison"])
+
+
+def show_comparison(diff):
+    print(diff["kind"], diff["status"], *diff["reasons"])
+    if "gc_effect" in diff:
+        print("gc_effect", diff["gc_effect"]["status"])
+    for key in ("config_changes", "environment_changes", "version_changes"):
+        if diff[key]:
+            print(key, json.dumps(diff[key]))
+    print("method status metric delta_ms mean_improvement_pct")
+    for name, stats in diff["methods"].items():
+        delta = stats["delta"]
+        field = "mean_ms" if "mean_ms" in delta else "p99_ms"
+        change = stats["mean_improvement_pct"]
+        print(name, stats["status"], field, delta[field], change)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run", type=Path)
-    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("run", type=Path, nargs="+")
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        action="append",
+        help="One baseline per run, in matching order",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Check all five limits across candidate runs",
+    )
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
     try:
-        result = report(args.run)
+        if len(args.run) > 1 and not args.summary:
+            parser.error("multiple runs require --summary")
+        if args.baseline and len(args.baseline) != len(args.run):
+            parser.error("supply one --baseline for each candidate")
+        candidates = [report(path) for path in args.run]
+        result = summarize(candidates) if args.summary else candidates[0]
         if args.baseline:
-            result["comparison"] = compare(report(args.baseline), result)
+            diffs = [
+                compare(report(path), run)
+                for path, run in zip(args.baseline, candidates)
+            ]
+            if args.summary:
+                result["comparisons"] = diffs
+            else:
+                result["comparison"] = diffs[0]
         if args.json:
             with args.json.open("x") as output:
                 print(json.dumps(result, indent=2), file=output)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    overview(result)
+    if args.summary:
+        print("candidate", result["status"], *result["reasons"])
+        for method, stats in result["methods"].items():
+            print(method, stats["status"], stats["limit_ms"], "ms")
+        for run in result["runs"]:
+            print(run["scenario"], run["methods"], *run["reasons"])
+        for diff in result.get("comparisons", []):
+            show_comparison(diff)
+    else:
+        overview(result)
 
 
 if __name__ == "__main__":

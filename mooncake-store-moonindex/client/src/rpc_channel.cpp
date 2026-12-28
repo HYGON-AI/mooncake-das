@@ -121,6 +121,9 @@ class Observation {
             observer_ = observer;
             sample_->epoch = target.epoch;
             sample_->outcome = outcome;
+            if (method != ClientRpcMethod::BatchInvalidateDfsBuckets) {
+                sample_->batch_id = RpcBatchScope::Current();
+            }
             sample_->start = std::chrono::steady_clock::now();
         } catch (...) {
             // A dropped sample must not prevent a send.

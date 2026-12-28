@@ -162,7 +162,9 @@ int Serve(const ServerConfig& config, const std::string& address,
          [&](BucketPool::FatalError) { watch.Fail(); }});
     BucketSlabPool slabs;
     LocalBucketTable table(slabs);
-    ObjectIndex index(table, config.object_index_shards);
+    IndexMetrics activity;
+    ObjectIndex index(table, config.object_index_shards,
+                      FLAGS_rpc_metrics_file.empty() ? nullptr : &activity);
     std::vector<std::unique_ptr<AllocationLane>> owners;
     std::vector<AllocationLane*> lanes;
     for (uint32_t i = 0; i < config.write_lanes_per_server; ++i) {
@@ -197,7 +199,8 @@ int Serve(const ServerConfig& config, const std::string& address,
     }
     watch.SetDeadline(Clock::time_point::max());
     // Joins after service.Stop(), while the drained dispatcher is alive.
-    RpcMetricsWriter metrics(rpc, FLAGS_rpc_metrics_file,
+    const RpcMetricsWriter::Sources sources{index, table, slabs};
+    RpcMetricsWriter metrics(rpc, sources, FLAGS_rpc_metrics_file,
                              Ms(FLAGS_rpc_metrics_interval_ms));
     if (pool.LeaseValidForAllocation() && !stop_requested.load()) {
         const auto host = address.find(':') == std::string::npos

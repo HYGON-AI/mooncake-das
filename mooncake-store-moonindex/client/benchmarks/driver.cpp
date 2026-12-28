@@ -21,7 +21,13 @@ namespace {
 
 using Code = mooncake::ErrorCode;
 using Status = std::vector<Code>;
+using Clock = std::chrono::steady_clock;
 constexpr auto kDfs = ReadSourcePolicy::DFS_ONLY;
+
+uint64_t ElapsedNs(Clock::time_point start) {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(Clock::now() - start).count();
+}
 
 ReplicateConfig DfsOnly() {
     ReplicateConfig cfg;
@@ -30,21 +36,26 @@ ReplicateConfig DfsOnly() {
     return cfg;
 }
 
-DfsOptions WriterOptions() {
+DfsOptions WriterOptions(size_t threads) {
     DfsOptions dfs;
-    dfs.dfs_write_threads = 1;
+    dfs.dfs_write_threads = threads;
     return dfs;
+}
+
+std::string ClientAddress(const Options& cfg) {
+    if (!cfg.client_address.empty()) return cfg.client_address;
+    return "127.0.0.1:" + std::to_string(::getpid() % 30000 + 20000);
 }
 
 class DfsClient final : public Client {
    public:
-    DfsClient(const ClientOptions& options, size_t capacity, FsIoObserver io)
-        : Client("127.0.0.1:" + std::to_string(::getpid() % 30000 + 20000),
-                 "P2PHANDSHAKE", "tcp", {}, "default", WriterOptions(),
-                 options) {
+    DfsClient(const ClientOptions& opts, const Options& cfg, FsIoObserver io)
+        : Client(ClientAddress(cfg), "P2PHANDSHAKE", "tcp", {}, "default",
+                 WriterOptions(cfg.dfs_write_threads), opts) {
         auto backend = GetDedicatedDfsBackend();
         if (!backend) throw std::runtime_error("missing DFS backend");
         backend->SetIoObserver(std::move(io));
+        const auto capacity = cfg.buffer_bytes;
         SetUnifiedDfsBuffer(ClientBufferAllocator::create(capacity), capacity);
     }
 };
@@ -93,7 +104,7 @@ struct Engine::Impl {
         : bytes(cfg.value_bytes),
           deadline(cfg.deadline),
           options(OpenClient(cfg, std::move(observer), tracker)),
-          client(options, cfg.buffer_bytes, std::move(io)),
+          client(options, cfg, std::move(io)),
           index(options.moonindex->router, client.getClientId(),
                 options.moonindex->capacity, options.moonindex->alignment,
                 options.moonindex->timeout_ms,
@@ -109,13 +120,13 @@ struct Engine::Impl {
         auto start = steady_clock::now();
         auto puts = client.BatchPutWithRouting(req.keys, batch.slices,
                                                DfsOnly(), req.route_hints);
-        result.accepted_ns =
-            duration_cast<nanoseconds>(steady_clock::now() - start).count();
+        result.accepted_ns = ElapsedNs(start);
         result.accepted = std::count_if(puts.begin(), puts.end(),
                                         [](auto& p) { return p.has_value(); });
         const auto left =
             duration_cast<milliseconds>(deadline - steady_clock::now());
         const auto terminal = pending->Wait(puts, left);
+        result.terminal_ns = ElapsedNs(start);
         for (size_t i = 0; i < status.size(); ++i) {
             if (!terminal.at(i)) status[i] = terminal[i].error();
         }
@@ -135,9 +146,11 @@ struct Engine::Impl {
         }
     }
 
-    void Get(const Request& req, Status& status) {
+    void Get(const Request& req, Status& status, Result& result) {
+        const auto start = Clock::now();
         const auto reply =
             client.BatchQueryWithRouting(req.keys, kDfs, req.route_hints);
+        result.query_ns = ElapsedNs(start);
         Keys hits;
         std::vector<QueryResult> locations;
         std::vector<size_t> slots;
@@ -165,8 +178,10 @@ struct Engine::Impl {
         }
         if (hits.empty()) return;
         Buffers out(hits.size(), bytes, index.alignment());
+        const auto read_start = Clock::now();
         auto reads =
             client.BatchGet(hits, locations, out.slices, true, &out.owners);
+        result.dfs_read_ns = ElapsedNs(read_start);
         std::string expected(bytes, '\0');
         for (size_t j = 0; j < hits.size(); ++j) {
             const auto i = slots[j];
@@ -226,12 +241,13 @@ Result Engine::Run(const Request& req) {
     if (req.keys.empty() || req.hits.size() != req.keys.size()) {
         throw std::invalid_argument("invalid replay batch");
     }
+    RpcBatchScope scope(req.id);
     Result result;
     Status status(req.keys.size(), Code::OK);
     if (req.op == "put") {
         impl_->Put(req, status, result);
     } else if (req.op == "get") {
-        impl_->Get(req, status);
+        impl_->Get(req, status, result);
     } else if (req.op == "exist") {
         impl_->Exist(req, status);
     } else if (req.op == "revoke") {

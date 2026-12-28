@@ -118,7 +118,10 @@ mi::Batch<T> RouteBatch(
             pending.push_back(i);
         }
     }
+    const auto batch_id = mi::RpcBatchScope::Current();
     auto run = [&](size_t index, mi::Reply<void> admission) {
+        std::optional<mi::RpcBatchScope> scope;
+        if (batch_id) scope.emplace(batch_id);
         const auto i = pending[index];
         const auto& group = (*plan)[i];
         if (!admission) {

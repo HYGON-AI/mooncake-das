@@ -42,6 +42,7 @@ class PublishChannel final : public tools::ForwardingChannel {
                                    const std::vector<ObjectMetaV2>& items,
                                    ReplicaType type, const std::string& tenant,
                                    const UUID& epoch) override {
+        RpcBatchScope scope(tracker_.TerminalId(items));
         auto reply =
             rpc_->BatchPutEndV2(deadline, client, items, type, tenant, epoch);
         Finish(items, reply, E::OK);
@@ -52,6 +53,7 @@ class PublishChannel final : public tools::ForwardingChannel {
         Deadline deadline, const ChannelContext& client,
         const std::vector<RevokeObjectMetaV2>& items, ReplicaType type,
         const std::string& tenant, const UUID& epoch) override {
+        RpcBatchScope scope(tracker_.TerminalId(items));
         auto reply = rpc_->BatchPutRevokeV2(deadline, client, items, type,
                                             tenant, epoch);
         Finish(items, reply, E::FILE_WRITE_FAIL);
@@ -80,6 +82,7 @@ class PublishChannel final : public tools::ForwardingChannel {
 
 std::shared_ptr<Publication::Pending> Publication::Watch(const Keys& keys) {
     auto pending = std::make_shared<Pending>();
+    pending->batch_id_ = RpcBatchScope::Current();
     pending->codes_.resize(keys.size());
     pending->allocated_.resize(keys.size());
     pending->outstanding_ = keys.size();

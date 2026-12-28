@@ -1,10 +1,12 @@
 #include "rpc_metrics_writer.h"
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <condition_variable>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -17,6 +19,7 @@
 #include <json/json.h>
 #endif
 
+#include "moonindex/object_index.h"
 #include "moonindex/rpc_server.h"
 
 namespace mooncake::moonindex {
@@ -24,14 +27,17 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Ms = std::chrono::milliseconds;
+using Sources = RpcMetricsWriter::Sources;
 
 struct Sample {
     Clock::time_point time;
+    std::chrono::system_clock::time_point wall;
     RpcMetricsSnapshot snapshot;
 };
 
 Sample Capture(const RpcServer& rpc) {
-    return {Clock::now(), rpc.MetricsSnapshot()};
+    return {Clock::now(), std::chrono::system_clock::now(),
+            rpc.MetricsSnapshot()};
 }
 
 Json::Value Array(const auto& values) {
@@ -80,12 +86,65 @@ Json::Value Queues(const RpcQueueMetricsSnapshot& q) {
     return row;
 }
 
-std::string Encode(const Sample& sample, const std::string& epoch) {
+Json::Value Resources(const Sources& sources) {
+    Json::Value row;
+    auto& rss = row["rss_bytes"];
+    auto& peak = row["peak_rss_bytes"];
+    auto& cpu = row["cpu_us"];
+    uint64_t pages, resident;
+    if (std::ifstream("/proc/self/statm") >> pages >> resident) {
+        rss = resident * BucketSlabPool::SystemPageSize();
+    }
+    struct rusage usage{};
+    if (::getrusage(RUSAGE_SELF, &usage) == 0) {
+        auto micros = [](timeval value) {
+            return uint64_t(value.tv_sec) * 1000000 + value.tv_usec;
+        };
+        cpu = micros(usage.ru_utime) + micros(usage.ru_stime);
+        peak = uint64_t(usage.ru_maxrss) * 1024;  // Linux reports KiB.
+    }
+
+    row["index_entries"] = sources.index.EntryCount();
+    row["directory_bytes"] = sources.index.DirectoryBytes();
+    const auto slabs = sources.slabs.Stats();
+    row["slab_size"] = Json::UInt64(slabs.slab_size);
+    row["active_slabs"] = slabs.active_slabs;
+    row["cached_slabs"] = slabs.cached_slabs;
+    row["active_bytes"] = slabs.active_bytes;
+    row["cached_bytes"] = slabs.cached_bytes;
+    row["total_bytes"] = slabs.total_bytes;
+    row["os_allocated_slabs_total"] = slabs.os_allocated_slabs_total;
+    row["os_unmapped_slabs_total"] = slabs.os_unmapped_slabs_total;
+    row["reclaimed_bytes_total"] = slabs.reclaimed_bytes_total;
+    auto& used = row["used_bytes"];
+    auto& slack = row["fragmentation_bytes"];
+    if (const auto arenas = sources.table.TryArenaUsage()) {
+        used = arenas->used_bytes;
+        slack = arenas->fragmentation_bytes;
+    }
+    if (const auto* m = sources.index.Metrics()) {
+        constexpr auto order = std::memory_order_relaxed;
+        row["lookup_batches"] = m->lookup_batches.load(order);
+        row["lookup_keys"] = m->lookup_keys.load(order);
+        row["lookup_ns"] = m->lookup_ns.load(order);
+        row["cleanup_batches"] = m->cleanup_batches.load(order);
+        row["cleanup_scanned"] = m->cleanup_scanned.load(order);
+        row["cleanup_removed"] = m->cleanup_removed.load(order);
+        row["cleanup_ns"] = m->cleanup_ns.load(order);
+    }
+    return row;
+}
+
+std::string Encode(const Sample& sample, const std::string& epoch,
+                   const Sources& sources) {
     using namespace std::chrono;
     Json::Value row;
     const auto elapsed = sample.time.time_since_epoch();
     row["time_ns"] = duration_cast<nanoseconds>(elapsed).count();
+    const auto wall = sample.wall.time_since_epoch();
+    row["wall_ns"] = duration_cast<nanoseconds>(wall).count();
     row["epoch"] = epoch;
+    row["resources"] = Resources(sources);
     row["queues"] = Queues(sample.snapshot.queues);
     for (size_t i = 0; i < kLatencyBucketCount; ++i) {
         row["bucket_upper_us"].append(LatencyBucketUpperBoundUs(i));
@@ -102,8 +161,8 @@ std::string Encode(const Sample& sample, const std::string& epoch) {
     return Json::writeString(writer, row) + '\n';
 }
 
-void Export(std::stop_token stop, const RpcServer& rpc, const Sample& first,
-            const std::string& path, Ms interval) {
+void Export(std::stop_token stop, const RpcServer& rpc, Sources sources,
+            const Sample& first, const std::string& path, Ms interval) {
     const int flags = O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC;
     const int fd = ::open(path.c_str(), flags, 0600);
     if (fd < 0) {
@@ -114,7 +173,7 @@ void Export(std::stop_token stop, const RpcServer& rpc, const Sample& first,
         const auto epoch = FormatServerEpoch(rpc.local_epoch()).value();
         off_t offset = 0;
         auto append = [&](const Sample& sample) {
-            const auto line = Encode(sample, epoch);
+            const auto line = Encode(sample, epoch, sources);
             ssize_t n;
             do {
                 n = ::write(fd, line.data(), line.size());
@@ -149,7 +208,7 @@ void Export(std::stop_token stop, const RpcServer& rpc, const Sample& first,
 
 }  // namespace
 
-RpcMetricsWriter::RpcMetricsWriter(const RpcServer& rpc,
+RpcMetricsWriter::RpcMetricsWriter(const RpcServer& rpc, Sources sources,
                                    const std::string& path, Ms interval) {
     if (path.empty()) return;
     if (interval <= Ms::zero()) {
@@ -157,8 +216,8 @@ RpcMetricsWriter::RpcMetricsWriter(const RpcServer& rpc,
     }
     try {
         // Capture at READY. All encoding and file I/O run off-thread.
-        worker_ =
-            std::jthread(Export, std::cref(rpc), Capture(rpc), path, interval);
+        worker_ = std::jthread(Export, std::cref(rpc), sources, Capture(rpc),
+                               path, interval);
     } catch (const std::exception& e) {
         LOG(WARNING) << "Cannot start RPC metrics export for " << path << ": "
                      << e.what();

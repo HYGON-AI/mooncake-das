@@ -260,6 +260,25 @@ TEST_F(Routing, InFlightGroupsAreParallelAndKeepDuplicatePositions) {
     EXPECT_EQ(right->exists, 1);
 }
 
+TEST_F(Routing, ConcurrentReadsOfSameKeysKeepTheirBatchIds) {
+    left->on_exist = right->on_exist = [](const Keys& subset) {
+        auto id = RpcBatchScope::Current();
+        EXPECT_TRUE(id);
+        return BatchReply<bool>(Batch<bool>(subset.size(), id == 0));
+    };
+    auto read = [&](uint64_t id) {
+        RpcBatchScope scope(id);
+        auto result = client.BatchExistKeyWithRouting(keys, kDfs, runs);
+        EXPECT_EQ(result, Batch<bool>(keys.size(), id == 0));
+    };
+    auto first = std::async(std::launch::async, read, 0);
+    read(1);
+    first.get();
+    EXPECT_FALSE(RpcBatchScope::Current());
+    EXPECT_EQ(left->exists, 2);
+    EXPECT_EQ(right->exists, 2);
+}
+
 TEST_F(Routing, BadSubBatchDoesNotPoisonOtherOwners) {
     right->bad_size = true;
     auto put = client.BatchPutStartWithRouting(keys, lengths, config, runs);
