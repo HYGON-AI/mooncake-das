@@ -125,6 +125,49 @@ def server(binary, url, capacity=8192, grace_ms=400):
             print(log.read_text()[-2000:], flush=True)
 
 
+def check_collision(binary, endpoint, trigger):
+    """Force an exclusive-create collision during a real bucket refill."""
+    with server(binary, endpoint, capacity=4 << 20) as info:
+        proc, root, _, _, _, epoch = info
+        directory = root / f"epoch_{epoch}"
+
+        def snapshot():
+            files = {}
+            for path in directory.glob("bucket_*.data"):
+                st = path.lstat()
+                files[path] = (st.st_dev, st.st_ino, st.st_size)
+            return files
+
+        # READY leaves one active bucket and two reserves. Creation order
+        # can differ from ID order because the pool has two workers.
+        initial = snapshot()
+        if len(initial) != 3:
+            raise RuntimeError("unexpected bucket count before collision")
+        last_id = max(int(p.stem.split("_")[1]) for p in initial)
+        collision_id = last_id + 1
+        sentinel = directory / f"bucket_{collision_id:06d}.data"
+        payload = f"collision sentinel for {epoch}\n".encode()
+        with sentinel.open("xb") as stream:
+            stream.write(payload)
+        before = snapshot()
+
+        trigger(info, collision_id)
+        status = proc.wait(timeout=10)
+        log = (root.parent / "server.log").read_text()
+        failure = (
+            "MoonIndex stopped without clean deregistration, "
+            f"status=-1010 epoch={epoch}"
+        )
+        if status <= 0 or failure not in log:
+            raise RuntimeError(f"expected bucket pool failure, exit={status}")
+        if snapshot() != before or sentinel.read_bytes() != payload:
+            raise RuntimeError("bucket or collision sentinel changed")
+        print(
+            f"collision epoch={epoch} bucket={collision_id} exit={status} "
+            f"sentinel_inode={before[sentinel][1]} files_kept={len(before)}"
+        )
+
+
 def check_lifecycle(binary, endpoint):
     with server(binary, endpoint, grace_ms=1000) as (
         proc,
