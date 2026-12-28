@@ -70,6 +70,9 @@ class Pipeline(unittest.TestCase):
         phase = result["phases"]["measure"]
         self.assertEqual(phase["keys"]["accuracy"], 1)
         self.assertEqual(phase["batches"]["samples"], 20)
+        route = phase["routing_and_io"]
+        self.assertEqual(route["linked_batches"], 20)
+        self.assertEqual(route["fanout"]["p99"], 1)
         self.assertEqual(result["manifest"]["rows"], 24)
 
     def test_detached_callback_prevents_following_phase(self):

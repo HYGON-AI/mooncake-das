@@ -4,6 +4,8 @@
 etcd、一个单 Lane Server 和默认两个客户端进程。使用共享 DFS、CPU 主机缓冲及
 Store 真实读写路径，启用校验，关闭 DFE 和自动淘汰。未接入生产流量或真实引擎。
 
+[M13 复测和集群回放](M13.md)说明如何判断版本是否可比、区分实测与未验证。
+
 ## 编译和离线检查
 
 Linux 下使用启用 WITH_STORE、WITH_MOONINDEX、STORE_USE_ETCD、

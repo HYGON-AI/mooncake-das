@@ -182,6 +182,10 @@ class RunnerTest(unittest.TestCase):
             + [
                 "--metrics-interval-ms",
                 "200",
+                "--build-options",
+                "release",
+                "--dfs-identity",
+                "test-volume",
                 "--read-queue-size",
                 "3",
                 "--start-queue-size",
@@ -191,6 +195,10 @@ class RunnerTest(unittest.TestCase):
             ]
         )
         result = self.recorded()
+        self.assertEqual(result["topology"]["servers"], 1)
+        self.assertEqual(result["build_options"], "release")
+        self.assertEqual(result["dfs_identity"], "test-volume")
+        self.assertEqual(result["dfs_write_threads"], 1)
         self.assertEqual(result["server_config"]["read_pool_threads"], 2)
         self.assertEqual(result["server_config"]["write_lanes"], 1)
         self.assertEqual(result["server_config"]["write_end_pool_threads"], 4)

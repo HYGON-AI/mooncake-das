@@ -493,7 +493,8 @@ TEST(ObjectIndexTest, CleanupGuardsStateAndPreservesSupersededEntries) {
     BucketSlabPool pool(BucketSlabPool::Options{
         .slab_size = TestSlabSize(), .max_cached_slabs = 0});
     LocalBucketTable table(pool, 4);
-    ObjectIndex index(table, 16);
+    IndexMetrics metrics;
+    ObjectIndex index(table, 16, &metrics);
 
     auto pre = table.RegisterPrecreated(10, kBucketCap);
     EXPECT_FALSE(index.CleanupRetiredBucket(*pre).valid_state);
@@ -559,15 +560,29 @@ TEST(ObjectIndexTest, CleanupGuardsStateAndPreservesSupersededEntries) {
         index.CompletePending(MakeEndItem("k_rew", 2, r_rew2.offset, 42ULL)),
         ErrorCode::OK);
 
+    EXPECT_EQ(metrics.cleanup_batches.load(), 0u);
     const auto stats = index.CleanupRetiredBucket(*b1);
     EXPECT_TRUE(stats.valid_state);
     EXPECT_EQ(stats.scanned, 5u);
     EXPECT_EQ(stats.removed, 2u);
     EXPECT_EQ(stats.skipped_superseded, 3u);
     EXPECT_EQ(index.EntryCount(), 1u);
+    EXPECT_EQ(metrics.cleanup_batches.load(), 1u);
+    EXPECT_EQ(metrics.cleanup_scanned.load(), stats.scanned);
+    EXPECT_EQ(metrics.cleanup_removed.load(), stats.removed);
+    EXPECT_GT(metrics.cleanup_ns.load(), 0u);
+    auto usage = table.TryArenaUsage();
+    ASSERT_TRUE(usage);
+    EXPECT_EQ(usage->used_bytes,
+              b1->Arena().UsedBytes() + b2->Arena().UsedBytes());
+    EXPECT_EQ(usage->used_bytes + usage->fragmentation_bytes,
+              pool.ActiveSlabBytes());
 
     // Immediately unmap b1's slabs; k_rew in b2 must remain intact.
     EXPECT_GT(b1->Arena().ReleaseAll(), 0u);
+    usage = table.TryArenaUsage();
+    ASSERT_TRUE(usage);
+    EXPECT_EQ(usage->used_bytes, b2->Arena().UsedBytes());
     const auto hit = index.Lookup("k_rew", 200);
     ASSERT_TRUE(hit.has_value());
     EXPECT_EQ(hit->bucket_id, 2u);

@@ -7,11 +7,21 @@
 namespace mooncake::moonindex {
 
 class RpcServer;
+class ObjectIndex;
+class LocalBucketTable;
+class BucketSlabPool;
 
 // Construct after READY and destroy after draining, before the server.
 class RpcMetricsWriter {
    public:
-    RpcMetricsWriter(const RpcServer& rpc, const std::string& path,
+    struct Sources {
+        const ObjectIndex& index;
+        const LocalBucketTable& table;
+        const BucketSlabPool& slabs;
+    };
+
+    RpcMetricsWriter(const RpcServer& rpc, Sources sources,
+                     const std::string& path,
                      std::chrono::milliseconds interval);
     RpcMetricsWriter(const RpcMetricsWriter&) = delete;
     RpcMetricsWriter& operator=(const RpcMetricsWriter&) = delete;

@@ -7,7 +7,7 @@ import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from workload import Config, load, save
+from workload import Config, iter_requests, load, save
 
 
 class WorkloadTest(unittest.TestCase):
@@ -197,6 +197,18 @@ class WorkloadTest(unittest.TestCase):
                     save(path, Config())
                 self.assertEqual(list(path.iterdir()), [original])
                 self.assertEqual(original.read_bytes(), b"keep")
+
+    def test_stream_checks_trailing_rows_and_digest(self):
+        path, meta, rows = self.plan(Config())
+        self.assertEqual(list(iter_requests(path)), rows)
+        meta["sha256"] = "0" * 64
+        (path / "manifest.json").write_text(json.dumps(meta))
+        with self.assertRaisesRegex(ValueError, "sha256"):
+            list(iter_requests(path))
+        with (path / "requests.jsonl").open("ab") as out:
+            out.write(b"{}\n")
+        with self.assertRaisesRegex(ValueError, "extra request"):
+            list(iter_requests(path))
 
     def test_missing_files(self):
         for name in ("manifest.json", "requests.jsonl"):

@@ -1,7 +1,10 @@
 #pragma once
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "client_service.h"
@@ -18,6 +21,8 @@ struct Options {
     uint32_t timeout_ms;
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    std::string client_address{};
+    size_t dfs_write_threads = 1;
 };
 
 struct Result {
@@ -25,6 +30,7 @@ struct Result {
     uint64_t accepted = 0, accepted_ns = 0;
     int error = 0;
     bool detached = false;
+    std::optional<uint64_t> query_ns, dfs_read_ns, terminal_ns;
 };
 
 class Engine {

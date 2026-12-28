@@ -199,8 +199,7 @@ def _unique_fields(pairs):
     return record
 
 
-def load(directory, expected=None):
-    """Validate all inputs before returning (manifest, requests) for replay."""
+def _open(directory, expected=None):
     directory = Path(directory)
     try:
         raw = (directory / "manifest.json").read_bytes()
@@ -215,24 +214,37 @@ def load(directory, expected=None):
         _validate(expected)
         if expected != config:
             raise ValueError("unexpected workload config")
-    rows = []
+    return manifest, _verified_rows(directory, config, manifest)
+
+
+def _verified_rows(directory, config, manifest):
     digest = hashlib.sha256()
     with (directory / "requests.jsonl").open("rb") as stream:
-        for request in _requests(config):
+        for i, request in enumerate(_requests(config), 1):
             raw = stream.readline()
             # Schema v1 uses write_jsonl's canonical encoding. Compare bytes
             # to catch e.g. true vs 1 and duplicate fields, even if rehashed.
             if raw != _encoded(request) + b"\n":
-                raise ValueError(f"invalid request at row {len(rows) + 1}")
+                raise ValueError(f"invalid request at row {i}")
             digest.update(raw)
-            rows.append(json.loads(raw))
+            yield request
         if stream.read(1):
             raise ValueError("extra request data")
     verified = _manifest(config)
     verified["sha256"] = digest.hexdigest()
     if _encoded(manifest) != _encoded(verified):
         raise ValueError("invalid manifest, budget or sha256")
-    return manifest, rows
+
+
+def iter_requests(directory):
+    """For offline analysis only. Exhaust the iterator to verify the digest."""
+    return _open(directory)[1]
+
+
+def load(directory, expected=None):
+    """Validate all inputs before returning (manifest, requests) for replay."""
+    manifest, requests = _open(directory, expected)
+    return manifest, list(requests)
 
 
 def main():

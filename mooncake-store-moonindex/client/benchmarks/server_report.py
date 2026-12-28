@@ -5,6 +5,8 @@ from collections import Counter
 import json
 from pathlib import Path
 
+from cluster_config import MAX_SKEW_NS
+
 START = "BatchPutStart"
 END = "BatchPutEndV2"
 READS = ("BatchGetReplicaList", "BatchExistKey")
@@ -109,28 +111,75 @@ def isolation(path, run, timeline):
     }
 
 
-def server_summary(directory, run, start_ns, end_ns):
+def server_resources(rows, clock):
+    data = [r.get("resources") for r in rows]
+    if len(data) < 2 or not all(data):
+        return None
+    first, last = data[0], data[-1]
+
+    def change(field):
+        a, b = first.get(field), last.get(field)
+        if a is None or b is None:
+            return None
+        if type(a) is not int or type(b) is not int or not 0 <= a <= b:
+            raise ValueError(f"server counter reset: {field}")
+        return b - a
+
+    # Wall time aligns hosts. Compute CPU only against the local clock.
+    span = rows[-1]["time_ns"] - rows[0]["time_ns"]
+    cpu = change("cpu_us")
+    result = {
+        "first": first,
+        "last": last,
+        "interval_ns": rows[-1][clock] - rows[0][clock],
+        "cpu_pct": cpu * 100000 / span if cpu is not None else None,
+        "sampled_rss_peak_bytes": max(
+            (v["rss_bytes"] for v in data if v.get("rss_bytes") is not None),
+            default=None,
+        ),
+        "reclaimed_bytes": change("reclaimed_bytes_total"),
+    }
+    for kind in ("lookup", "cleanup"):
+        n = change(kind + "_batches")
+        duration = change(kind + "_ns")
+        result[kind] = {
+            "batches": n,
+            "total_ns": duration,
+            "mean_ns": duration / n if n and duration is not None else None,
+        }
+    for name in ("lookup_keys", "cleanup_scanned", "cleanup_removed"):
+        result[name] = change(name)
+    return result
+
+
+def _snapshots(file, count, epoch, warmup, start_ns, end_ns, clock):
     """Include boundary samples only from the two idle barrier gaps."""
-    path = Path(directory)
-    with (path / "server.jsonl").open() as stream:
+    with file.open() as stream:
         samples = [json.loads(line) for line in stream]
-    if not samples or len(samples) != run["server_snapshots"]:
-        raise ValueError("missing server snapshots")
+    if not samples or type(count) is not int or len(samples) != count:
+        raise ValueError(f"missing server snapshots in {file}")
     bounds = samples[0]["bucket_upper_us"]
     if not bounds or any(type(v) is not int or v <= 0 for v in bounds):
         raise ValueError("bad histogram bounds")
     if bounds != sorted(set(bounds)):
         raise ValueError("unordered histogram bounds")
-    previous = 0
+    previous = tick = 0
+    offsets = []
     before = after = None
     rows = []
     for item in samples:
-        stamp = item["time_ns"]
-        if item["epoch"] != run["epoch"] or item["bucket_upper_us"] != bounds:
+        stamp = item[clock]
+        if item["epoch"] != epoch or item["bucket_upper_us"] != bounds:
             raise ValueError("server identity or histogram changed")
         if type(stamp) is not int or stamp <= previous:
             raise ValueError("non-increasing server time")
-        if run.get("warmup_done_ns", start_ns) <= stamp <= start_ns:
+        if clock == "wall_ns":
+            monotonic = item["time_ns"]
+            if type(monotonic) is not int or monotonic <= tick:
+                raise ValueError("non-increasing server time_ns")
+            tick = monotonic
+            offsets.append(stamp - tick)
+        if warmup <= stamp <= start_ns:
             before = item
         elif start_ns < stamp < end_ns:
             rows.append(item)
@@ -138,6 +187,9 @@ def server_summary(directory, run, start_ns, end_ns):
             after = item
         previous = stamp
 
+    drift = max(offsets) - min(offsets) if offsets else 0
+    if drift > MAX_SKEW_NS:
+        raise ValueError(f"server clock drift exceeds limit in {file}")
     if before is not None:
         rows.insert(0, before)
     if after is not None:
@@ -147,8 +199,8 @@ def server_summary(directory, run, start_ns, end_ns):
         stats = summarize_methods(first, last, bounds)
         timeline.append(
             {
-                "start_ns": max(first["time_ns"], start_ns),
-                "end_ns": min(last["time_ns"], end_ns),
+                "start_ns": max(first[clock], start_ns),
+                "end_ns": min(last[clock], end_ns),
                 "queues": last["queues"],
                 "rejections": {k: v[FULL] for k, v in stats.items()},
                 "queue_wait_us": {
@@ -158,7 +210,7 @@ def server_summary(directory, run, start_ns, end_ns):
         )
     peaks = {}
     for row in rows:
-        if not start_ns <= row["time_ns"] <= end_ns:
+        if not start_ns <= row[clock] <= end_ns:
             continue
         for name, value in row["queues"].items():
             values = value if isinstance(value, list) else [value]
@@ -166,11 +218,73 @@ def server_summary(directory, run, start_ns, end_ns):
     methods = {}
     if timeline:
         methods = summarize_methods(rows[0], rows[-1], bounds)
-    return {
+    result = {
         "intervals": timeline,
+        "resources": server_resources(rows, clock),
         "coverage_ns": sum(d["end_ns"] - d["start_ns"] for d in timeline),
         "sampled_peaks": peaks,
         "bucket_upper_us": bounds,
         "methods": methods,
-        "isolation": isolation(path, run, timeline),
+    }
+    if clock == "wall_ns":
+        # A constant offset between hosts cannot be inferred from these
+        # samples. Measure changes against this host's monotonic clock.
+        result.update(epoch=epoch, clock_drift_ns=drift)
+    return result
+
+
+def server_summary(directory, run, start_ns, end_ns):
+    path = Path(directory)
+    counts = run["server_snapshots"]
+    if run.get("profile") != "existing-cluster":
+        result = _snapshots(
+            path / "server.jsonl",
+            counts,
+            run["epoch"],
+            run.get("warmup_done_ns", start_ns),
+            start_ns,
+            end_ns,
+            "time_ns",
+        )
+        result["isolation"] = isolation(path, run, result["intervals"])
+        result["complete"] = result["coverage_ns"] == end_ns - start_ns
+        return result
+
+    servers = run["servers"]
+    if run["clock"] != "unix" or not servers or not isinstance(counts, list):
+        raise ValueError("invalid cluster snapshot metadata")
+    if len(counts) != len(servers):
+        raise ValueError("wrong number of server snapshot counts")
+    nodes = {}
+    left, right = start_ns, end_ns
+    for i, server in enumerate(servers):
+        address = server["address"]
+        stats = _snapshots(
+            path / f"server-{i}.jsonl",
+            counts[i],
+            server["epoch"],
+            run["warmup_done_ns"],
+            start_ns,
+            end_ns,
+            "wall_ns",
+        )
+        if not stats["intervals"]:
+            raise ValueError(f"no measurement coverage for {address}")
+        left = max(left, stats["intervals"][0]["start_ns"])
+        right = min(right, stats["intervals"][-1]["end_ns"])
+        nodes[address] = stats
+    if right <= left:
+        raise ValueError("no common measurement interval")
+    # Keep each node's counters and histograms in its own time window.
+    # Only queue rejections feed the control-run exclusion in comparison.
+    return {
+        "clock": "unix",
+        "nodes": nodes,
+        "coverage_ns": right - left,
+        "complete": left == start_ns and right == end_ns,
+        "methods": {
+            m: {FULL: sum(n["methods"][m][FULL] for n in nodes.values())}
+            for m in METHODS
+        },
+        "isolation": {},
     }

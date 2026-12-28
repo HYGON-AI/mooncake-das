@@ -281,6 +281,25 @@ TEST(DataHandlerExpansion, EachDistinctKeyIncludingMissIsReadOnce) {
     EXPECT_EQ(out, (std::vector<uint8_t>{1, 0, 1, 1, 0, 1}));
 }
 
+TEST_F(DataHandlersTest, IndexMetricsCountOnlyAdmittedLookupBatches) {
+    EXPECT_EQ(index.Metrics(), nullptr);
+    IndexMetrics metrics;
+    ObjectIndex measured(table, config.object_index_shards, &metrics);
+    AllocationLane a(pool, table, measured);
+    AllocationLane b(pool, table, measured);
+    auto reads = MakeDataHandlers(pool, measured, {&a, &b});
+    RpcCallContext ctx;
+    const Keys keys{"x", "x", "y"};
+    EXPECT_EQ(reads.batch_get_replica_list(ctx, {"c", keys}).status, kOk);
+    EXPECT_EQ(reads.batch_exist_key(ctx, {"c", keys}).status, kOk);
+    ctx.deadline = Clock::now();
+    EXPECT_EQ(reads.batch_exist_key(ctx, {"c", keys}).status,
+              ErrorCode::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(metrics.lookup_batches.load(), 2u);
+    EXPECT_EQ(metrics.lookup_keys.load(), 6u);
+    EXPECT_GT(metrics.lookup_ns.load(), 0u);
+}
+
 TEST_F(DataHandlersTest, RejectsInvalidBindingsLaneIndexAndExpiredBudget) {
     ObjectIndex foreign(table, config.object_index_shards);
     EXPECT_THROW(MakeDataHandlers(pool, foreign, {&left, &right}),

@@ -1,6 +1,7 @@
 """Check a workload offline. Only --execute starts the real DFS clients."""
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -11,10 +12,16 @@ import subprocess
 import sys
 import time
 
+import cluster_config as cluster
 from workload import ALIGNMENT, load, write_json_atomic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
-from server_process_test import isolated_etcd, server  # noqa: E402
+from server_process_test import (  # noqa: E402
+    encode,
+    isolated_etcd,
+    post,
+    server,
+)
 
 sys.path.pop(0)
 
@@ -43,10 +50,15 @@ def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("plan", type=Path)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--collect-resources", action="store_true")
+    parser.add_argument("--trace-write", action="store_true")
+    parser.add_argument("--deployment", type=Path)
     for name in ("output", "etcd", "server", "client"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--client-version")
     parser.add_argument("--server-version")
+    parser.add_argument("--build-options", help="build profile for A/B")
+    parser.add_argument("--dfs-identity", help="stable filesystem label")
     parser.add_argument("--capacity", type=int, default=4 << 30)
     parser.add_argument("--buffer-bytes", type=int, default=256 << 20)
     parser.add_argument("--max-write-bytes", type=int, default=1 << 30)
@@ -81,7 +93,7 @@ def server_config(args, scenario):
     return flags
 
 
-def preflight(args, manifest):
+def preflight(args, manifest, deployment=None):
     config = manifest["config"]
     size = config["value_bytes"]
     aligned = (size + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
@@ -97,6 +109,8 @@ def preflight(args, manifest):
     counts.append(config["batches"])
     scheduled = sum(max(0, n - 1) for n in counts) * config["interval_us"]
     minimum = scheduled * 1000 + START_DELAY_NS * len(PHASES)
+    if deployment is not None:
+        minimum = scheduled * 1000 + 10**9 * len(PHASES)
     minimum += args.metrics_interval_ms * 1_000_000
     if not minimum < timeout < 2**63 - time.monotonic_ns():
         raise ValueError("invalid run_timeout_s")
@@ -111,7 +125,7 @@ def preflight(args, manifest):
         raise ValueError("aligned writes exceed --max-write-bytes")
     if peak > args.max_dfs_bytes or buckets >= 2**31:
         raise ValueError("logical bucket footprint exceeds DFS budget")
-    return {
+    record = {
         "status": "dry-run",
         "profile": "single-server-single-lane",
         "run_kind": RUN_KINDS[config["scenario"]],
@@ -130,6 +144,9 @@ def preflight(args, manifest):
         "max_dfs_bytes": args.max_dfs_bytes,
         "peak_dfs_bytes": peak,
     }
+    if deployment is not None:
+        cluster.configure(record, deployment, usable)
+    return record
 
 
 def check_dfs(output, peak):
@@ -163,7 +180,12 @@ def binary_info(path):
 
 
 def clients(output, run, proc):
+    import client_evidence
+
+    collect = run.get("collect_resources", False)
     children = []
+    distributed = run["profile"] == "existing-cluster"
+    clock = time.time_ns if distributed else time.monotonic_ns
     # All clients share the absolute limit. Leave time to save failures.
     deadline = time.monotonic() + run["run_timeout_s"] + 5
 
@@ -172,7 +194,7 @@ def clients(output, run, proc):
         while True:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"timeout waiting for {stage}")
-            if proc.poll() is not None:
+            if proc is not None and proc.poll() is not None:
                 raise RuntimeError(f"server exit={proc.returncode} at {stage}")
             complete = True
             for i, child in enumerate(children):
@@ -189,9 +211,26 @@ def clients(output, run, proc):
 
     try:
         client = run["binaries"]["client"]["path"]
+        settings = client_evidence.settings(run) if collect else None
         env = dict(os.environ, **run["client_env"])
         for i in range(run["clients"]):
             with (output / f"client-{i}.log").open("x") as log:
+                if distributed:
+                    from cluster_process import launch
+
+                    child = launch(
+                        run["topology"]["client_hosts"][i],
+                        client,
+                        output,
+                        i,
+                        run["client_env"],
+                        log,
+                        max(1, int(deadline - time.monotonic())),
+                        run["binaries"]["client"]["sha256"],
+                        evidence=settings,
+                    )
+                    children.append(child)
+                    continue
                 child = subprocess.Popen(
                     [client, str(output), str(i)],
                     env=env,
@@ -199,19 +238,23 @@ def clients(output, run, proc):
                     stderr=subprocess.STDOUT,
                 )
                 children.append(child)
-        for phase in PHASES:
-            wait_for(f"ready-{phase}")
-            start = time.monotonic_ns() + START_DELAY_NS
-            if phase == "measure":
-                # Leave a quiet interval for a post-warmup server snapshot.
-                run["warmup_done_ns"] = time.monotonic_ns()
-                period = run["server_config"]["rpc_metrics_interval_ms"]
-                start += period * 1_000_000
-            temp = output / f"go-{phase}.tmp"
-            temp.write_text(str(start))
-            temp.replace(output / f"go-{phase}")
-            wait_for(f"done-{phase}")
-        wait_for()
+        watcher = nullcontext()
+        if collect:
+            watcher = client_evidence.observe(output, run, children)
+        with watcher:
+            for phase in PHASES:
+                wait_for(f"ready-{phase}")
+                start = clock() + (10**9 if distributed else START_DELAY_NS)
+                if phase == "measure":
+                    # Leave a quiet interval for a post-warmup server snapshot.
+                    run["warmup_done_ns"] = clock()
+                    period = run["server_config"]["rpc_metrics_interval_ms"]
+                    start += period * 1_000_000
+                temp = output / f"go-{phase}.tmp"
+                temp.write_text(str(start))
+                temp.replace(output / f"go-{phase}")
+                wait_for(f"done-{phase}")
+            wait_for()
         for i in range(len(children)):
             path = output / f"client-{i}.jsonl"
             if not path.is_file() or not path.stat().st_size:
@@ -221,6 +264,10 @@ def clients(output, run, proc):
             if child.poll() is None:
                 child.kill()
         run["client_exit_codes"] = [c.wait(timeout=5) for c in children]
+        if distributed:
+            for child in children:
+                if child.stdin:
+                    child.stdin.close()
 
 
 def snapshot_count(path, epoch):
@@ -257,7 +304,7 @@ def execute(args, output, run):
             extra_args=(*flags, f"--rpc_metrics_file={metrics}"),
             log_path=output / "server.log",
         ) as info:
-            proc, root, cluster, _, _, epoch = info
+            proc, root, cluster, member, _, epoch = info
             run.update(
                 status="running",
                 deadline_ns=time.monotonic_ns() + args.run_timeout_s * 10**9,
@@ -265,6 +312,7 @@ def execute(args, output, run):
                 cluster=cluster,
                 endpoints=endpoint,
                 epoch=epoch,
+                server_address=member.rsplit("/", 1)[-1],
                 server_argv=list(map(str, proc.args)),
             )
             write_json_atomic(output / "run.json", run)
@@ -274,16 +322,41 @@ def execute(args, output, run):
     run["server_snapshots"] = snapshot_count(metrics, epoch)
 
 
+def execute_cluster(output, run):
+    for node in run["servers"]:
+        if not Path(node["metrics"]).is_file():
+            raise ValueError(f"missing metrics for {node['address']}")
+    run["revision_before"] = cluster.check_members(run, post, encode)
+    run.update(
+        status="running",
+        deadline_ns=time.time_ns() + run["run_timeout_s"] * 10**9,
+    )
+    write_json_atomic(output / "run.json", run)
+    clients(output, run, None)
+    run["revision_after"] = cluster.check_members(run, post, encode)
+    cluster.capture(output, run)
+
+
 def run(argv):
     args = parse(argv)
     manifest = load(args.plan)[0]
-    record = preflight(args, manifest)
+    spec = None
+    if args.deployment:
+        spec = json.loads(args.deployment.read_text())
+        if not isinstance(spec, dict) or args.server or args.etcd:
+            raise ValueError("use a deployment instead of local services")
+    record = preflight(args, manifest, spec)
     if not args.execute:
         return record
-    if not all((args.output, args.etcd, args.server, args.client)):
-        raise ValueError("supply --output, --etcd, --server and --client")
+    if not args.output or not args.client:
+        raise ValueError("supply --output and --client")
+    if not spec and not (args.server and args.etcd):
+        raise ValueError("supply --etcd and --server or --deployment")
     output = args.output.absolute()
-    free = check_dfs(output, record["peak_dfs_bytes"])
+    if spec:
+        free = cluster.check_storage(output, record)
+    else:
+        free = check_dfs(output, record["peak_dfs_bytes"])
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     machine = os.uname()
     # Keep the environment snapshot limited to the benchmark knobs.
@@ -296,6 +369,7 @@ def run(argv):
         "MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS",
     )
     env = {k: os.environ[k] for k in knobs if k in os.environ}
+    parent = record.get("root") or os.getenv("MOONINDEX_TEST_DFS_PARENT")
     record.update(
         status="starting",
         started_ns=time.time_ns(),
@@ -305,23 +379,44 @@ def run(argv):
         kernel=machine.release,
         machine=machine.machine,
         cpu_count=os.cpu_count(),
+        build_options=args.build_options,
+        network="cluster-tcp" if spec else "loopback-tcp",
+        dfs_identity=args.dfs_identity or parent,
+        dfs_write_threads=record.get("dfs_write_threads", 1),
+        client_settings={"mode": "DFS_ONLY", "allocator": "host"},
         python=sys.version,
-        client_env={**env, **CLIENT_ENV},
+        collect_resources=args.collect_resources,
+        client_env={
+            **env,
+            **CLIENT_ENV,
+            "MC_STORE_DFS_READ_TRACE": "1" if args.trace_write else "0",
+        },
         dfs_free_bytes=free,
+    )
+    record.setdefault(
+        "topology", {"servers": 1, "etcd": 1, "clients": record["clients"]}
     )
     try:
         for name in ("manifest.json", "requests.jsonl"):
             shutil.copyfile(args.plan / name, output / name)
         if load(output)[0] != manifest:
             raise ValueError("plan changed during copy")
-        record["binaries"] = {"etcd": binary_info(args.etcd)}
-        for name in ("server", "client"):
-            binary = binary_info(getattr(args, name))
+        record["binaries"] = {}
+        for name in ("etcd", "server", "client"):
+            if spec and name != "client":
+                binary = {"sha256": spec[name + "_sha256"], "declared": True}
+            else:
+                binary = binary_info(getattr(args, name))
             record["binaries"][name] = binary
+            if name == "etcd":
+                continue
             version = name + "_version"
             record[version] = getattr(args, version) or binary["sha256"]
         write_json_atomic(output / "run.json", record)
-        execute(args, output, record)
+        if spec:
+            execute_cluster(output, record)
+        else:
+            execute(args, output, record)
         record["status"] = "completed"
     except BaseException as exc:
         record.update(status="failed", error=f"{type(exc).__name__}: {exc}")

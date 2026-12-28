@@ -2,7 +2,10 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "moonindex/error_code.h"
 #include "moonindex/types.h"
@@ -31,6 +34,22 @@ enum class RpcOutcome {
     NotSent
 };
 
+// Local diagnostic context. A worker borrows its caller's ID for one
+// synchronous group, then restores its own context even on early return.
+class RpcBatchScope {
+   public:
+    using Id = std::optional<uint64_t>;
+    explicit RpcBatchScope(Id id) : saved_(std::exchange(current_, id)) {}
+    ~RpcBatchScope() { current_ = saved_; }
+    RpcBatchScope(const RpcBatchScope&) = delete;
+    RpcBatchScope& operator=(const RpcBatchScope&) = delete;
+    static Id Current() { return current_; }
+
+   private:
+    inline static thread_local Id current_{};
+    Id saved_;
+};
+
 struct RpcSample {
     ClientRpcMethod method;
     std::string address;
@@ -45,6 +64,7 @@ struct RpcSample {
     size_t misses = 0;
     size_t failed = 0;
     ServerEpoch epoch{};
+    std::optional<uint64_t> batch_id{};
 
     // Connection attempts count even if the server never received a packet.
     bool Attempted() const {

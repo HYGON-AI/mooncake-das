@@ -368,6 +368,7 @@ class RpcTimingTest : public RpcChannelTest {
 };
 
 TEST_F(RpcTimingTest, RecordsFiveMethodsAndFeedbackPerWireBatch) {
+    RpcBatchScope scope(42);
     const auto before = Clock::now();
     ASSERT_TRUE(Reserve().at(0));
     auto end = writer.BatchPutEndV2({{"a", kCrc, kFirst}, {"", 0, kFirst}},
@@ -384,6 +385,8 @@ TEST_F(RpcTimingTest, RecordsFiveMethodsAndFeedbackPerWireBatch) {
 
     const auto& samples = recorder->samples;
     ASSERT_EQ(samples.size(), 6u);
+    for (size_t i = 0; i < 5; ++i) EXPECT_EQ(samples[i].batch_id, 42u);
+    EXPECT_FALSE(samples[5].batch_id);
     auto previous = before;
     const auto member = server.Ready();
     for (const auto& sample : samples) {

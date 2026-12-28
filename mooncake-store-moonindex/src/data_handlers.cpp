@@ -22,7 +22,8 @@ Response Failure(ErrorCode code) {
 }
 
 template <typename Item, typename ReadOne>
-ErrorCode ReadBatch(BucketPool& pool, const RpcCallContext& ctx,
+ErrorCode ReadBatch(BucketPool& pool, IndexMetrics* metrics,
+                    const RpcCallContext& ctx,
                     const std::vector<ObjectKey>& keys, std::vector<Item>& out,
                     ReadOne&& read_one) {
     if (!pool.LeaseValidForAllocation() || !pool.MountHealthy()) {
@@ -31,7 +32,18 @@ ErrorCode ReadBatch(BucketPool& pool, const RpcCallContext& ctx,
     if (ctx.IsExpired(RpcCallContext::Clock::now())) {
         return ErrorCode::DFS_NETWORK_TIMEOUT;
     }
+    // Include deduplication and result expansion. Count original keys.
+    using Clock = RpcCallContext::Clock;
+    const auto start = metrics ? Clock::now() : Clock::time_point{};
     auto status = detail::ReadDistinct(keys, out, read_one);
+    if (metrics) {
+        using namespace std::chrono;
+        const auto ns = duration_cast<nanoseconds>(Clock::now() - start);
+        constexpr auto order = std::memory_order_relaxed;
+        metrics->lookup_ns.fetch_add(ns.count(), order);
+        metrics->lookup_keys.fetch_add(keys.size(), order);
+        metrics->lookup_batches.fetch_add(1, order);
+    }
     if (!pool.LeaseValidForAllocation() || !pool.MountHealthy()) {
         status = kUnavailable;
     }
@@ -107,8 +119,8 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
                        hit->checksum};
                 return ErrorCode::OK;
             };
-            response.status =
-                ReadBatch(pool, ctx, req.keys, response.items, lookup);
+            response.status = ReadBatch(pool, index.Metrics(), ctx, req.keys,
+                                        response.items, lookup);
             if (response.status == ErrorCode::OK) {
                 response.read_protection_window_ms =
                     cfg.read_protection_window_ms;
@@ -125,8 +137,8 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
             out = index.Exists(key);
             return ErrorCode::OK;
         };
-        response.status =
-            ReadBatch(pool, ctx, req.keys, response.exists, exists);
+        response.status = ReadBatch(pool, index.Metrics(), ctx, req.keys,
+                                    response.exists, exists);
         return response;
     };
     return handlers;

@@ -2,20 +2,26 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
-#include <atomic>
 #include <cstdlib>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 namespace mooncake::moonindex::bench {
 namespace {
 
 struct Counter final : RpcObserver {
-    std::array<std::atomic<size_t>, 6> methods{};
+    using Calls = std::vector<std::pair<ClientRpcMethod, RpcBatchScope::Id>>;
+    std::mutex mutex;
+    Calls calls;
+
     void Observe(const RpcSample& sample) override {
-        if (sample.Attempted()) ++methods[static_cast<size_t>(sample.method)];
+        std::lock_guard lock(mutex);
+        calls.emplace_back(sample.method, sample.batch_id);
     }
-    size_t Count(ClientRpcMethod method) const {
-        return methods[static_cast<size_t>(method)];
+    Calls Snapshot() {
+        std::lock_guard lock(mutex);
+        return calls;
     }
 };
 
@@ -32,6 +38,9 @@ TEST(Driver, PublishCheckMissAndRevoke) {
     ASSERT_EQ(written.failed, 0u);
     EXPECT_EQ(written.accepted, 1u);
     EXPECT_EQ(written.bytes, cfg.value_bytes);
+    ASSERT_TRUE(written.terminal_ns);
+    EXPECT_GE(*written.terminal_ns, written.accepted_ns);
+    ++req.id;
     req.keys = {"b"};
     req.op = "revoke";
     ASSERT_EQ(engine.Run(req).ok, 1u);
@@ -39,26 +48,35 @@ TEST(Driver, PublishCheckMissAndRevoke) {
     req.hits = {false, true};
     req.route_hints = {{"w", 0, 2}};
     for (auto op : {"get", "exist"}) {
+        ++req.id;
         req.op = op;
         const auto result = engine.Run(req);
         EXPECT_EQ(result.miss, 1u);
         EXPECT_EQ(result.ok, 1u);
         EXPECT_EQ(result.failed, 0u);
+        EXPECT_EQ(result.query_ns.has_value(), req.op == "get");
+        EXPECT_EQ(result.dfs_read_ns.has_value(), req.op == "get");
+        EXPECT_FALSE(result.terminal_ns);
     }
     using M = ClientRpcMethod;
-    EXPECT_EQ(counter->Count(M::BatchPutStart), 2u);
-    EXPECT_EQ(counter->Count(M::BatchPutEndV2), 1u);
-    EXPECT_EQ(counter->Count(M::BatchPutRevokeV2), 1u);
-    EXPECT_EQ(counter->Count(M::BatchGetReplicaList), 1u);
-    EXPECT_EQ(counter->Count(M::BatchExistKey), 1u);
+    Counter::Calls expected{
+        {M::BatchPutStart, 0},       {M::BatchPutEndV2, 0},
+        {M::BatchPutStart, 1},       {M::BatchPutRevokeV2, 1},
+        {M::BatchGetReplicaList, 2}, {M::BatchExistKey, 3}};
+    EXPECT_EQ(counter->Snapshot(), expected);
+    ++req.id;
     req.hits[0] = true;
     EXPECT_EQ(engine.Run(req).failed, 1u);
+    ++req.id;
     req.op = "put";
     req.keys = {"a"};
     req.hits = {true};
     req.route_hints.clear();
     EXPECT_EQ(engine.Run(req).failed, 1u);
-    EXPECT_EQ(counter->Count(M::BatchPutEndV2), 1u);
+    expected.emplace_back(M::BatchExistKey, 4);
+    expected.emplace_back(M::BatchPutStart, 5);
+    EXPECT_EQ(counter->Snapshot(), expected);
+    EXPECT_FALSE(RpcBatchScope::Current());
 }
 
 }  // namespace
