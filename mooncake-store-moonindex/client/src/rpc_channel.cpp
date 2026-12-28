@@ -108,15 +108,114 @@ RpcFailure Failure(const coro_rpc::rpc_error& error) {
     return RpcFailure::InvalidResponse;
 }
 
+// Time only SendRpcOnce, then classify the validated response. A malformed
+// response can exit any decoder early, so publish once at scope exit.
+class Observation {
+   public:
+    void Begin(RpcObserver* observer, ClientRpcMethod method,
+               const Member& target, size_t count,
+               RpcOutcome outcome = RpcOutcome::InvalidResponse) noexcept {
+        if (!observer) return;
+        try {
+            sample_.emplace(RpcSample{method, target.address, count, {}});
+            observer_ = observer;
+            sample_->epoch = target.epoch;
+            sample_->outcome = outcome;
+            sample_->start = std::chrono::steady_clock::now();
+        } catch (...) {
+            // A dropped sample must not prevent a send.
+        }
+    }
+
+    ~Observation() {
+        if (!sample_) return;
+        try {
+            observer_->Observe(*sample_);
+        } catch (...) {
+            // Diagnostics must not change a successful write into a failure.
+        }
+    }
+
+    void Stop() {
+        if (sample_) {
+            sample_->latency =
+                std::chrono::steady_clock::now() - sample_->start;
+        }
+    }
+
+    void Failed(RpcFailure failure) {
+        if (!sample_) return;
+        if (failure == RpcFailure::Deadline ||
+            failure == RpcFailure::NoServer) {
+            sample_->outcome = RpcOutcome::NotSent;
+            sample_->latency = {};
+        } else if (failure == RpcFailure::Timeout) {
+            sample_->outcome = RpcOutcome::Timeout;
+        } else if (failure == RpcFailure::Disconnected) {
+            sample_->outcome = RpcOutcome::Disconnected;
+        }
+    }
+
+    void Status(ErrorCode status) {
+        if (!sample_ || status == ErrorCode::OK) return;
+        sample_->outcome = RpcOutcome::BatchError;
+        sample_->status = status;
+        sample_->failed = sample_->key_count;
+    }
+
+    template <class T>
+    void Items(const Batch<T>& results,
+               const std::vector<size_t>& indices = {}) {
+        if (!sample_ || sample_->status != ErrorCode::OK) return;
+        auto& sample = *sample_;
+        for (size_t i = 0; i < sample.key_count; ++i) {
+            const auto& item = results[indices.empty() ? i : indices[i]];
+            if constexpr (std::is_same_v<T, QueryResponse>) {
+                if (!item && item.error() == StoreError::OBJECT_NOT_FOUND) {
+                    ++sample.misses;
+                    continue;
+                }
+            } else if constexpr (std::is_same_v<T, bool>) {
+                if (item && !*item) {
+                    ++sample.misses;
+                    continue;
+                }
+            }
+            if (item) {
+                ++sample.succeeded;
+            } else if (++sample.failed == 1) {
+                sample.status = static_cast<ErrorCode>(item.error());
+            }
+        }
+        sample.outcome = sample.failed   ? RpcOutcome::ItemError
+                         : sample.misses ? RpcOutcome::Miss
+                                         : RpcOutcome::Success;
+    }
+
+   private:
+    RpcObserver* observer_ = nullptr;
+    std::optional<RpcSample> sample_;
+};
+
 class RpcChannel final : public Channel {
    public:
-    RpcChannel(std::string address, std::shared_ptr<const RpcPoolLease> lease)
-        : address_(std::move(address)), lease_(std::move(lease)) {}
+    RpcChannel(const Member& target, std::shared_ptr<const RpcPoolLease> lease,
+               std::shared_ptr<RpcObserver> observer)
+        : target_(target),
+          lease_(std::move(lease)),
+          observer_(std::move(observer)) {}
 
     ~RpcChannel() override {
         if (!drain_.drain_for(std::chrono::seconds(30))) {
-            LOG(ERROR) << "MoonIndex RPCs still in flight: " << address_;
+            LOG(ERROR) << "MoonIndex RPCs still in flight: "
+                       << this->target_.address;
         }
+    }
+
+    void Unsent(ClientRpcMethod method, size_t count,
+                RpcOutcome outcome) const noexcept override {
+        Observation trace;
+        trace.Begin(observer_.get(), method, target_, count, outcome);
     }
 
     BatchReply<Replicas> BatchPutStart(Deadline deadline,
@@ -141,9 +240,13 @@ class RpcChannel final : public Channel {
             request.items.push_back({keys[i], totals[i]});
         }
         request.rpc_timeout_ms = QueueBudget(deadline);
-        auto reply = Send<&Service::BatchPutStart>(deadline, request);
+        Observation trace;
+        auto reply =
+            Send<&Service::BatchPutStart>(deadline, request, count, trace);
         if (!reply) return tl::unexpected(reply.error());
-        return StartResults(std::move(*reply), totals, client.layout);
+        auto result = StartResults(std::move(*reply), totals, client.layout);
+        if (result) trace.Items(*result);
+        return result;
     }
 
     BatchReply<QueryResponse> BatchGetReplicaList(
@@ -156,7 +259,9 @@ class RpcChannel final : public Channel {
         if (!count) return Batch<QueryResponse>{};
         BatchGetReplicaListRequest req{UuidToString(client.client_id), keys,
                                        QueueBudget(deadline)};
-        auto reply = Send<&Service::BatchGetReplicaList>(deadline, req);
+        Observation trace;
+        auto reply =
+            Send<&Service::BatchGetReplicaList>(deadline, req, count, trace);
         if (!reply) return tl::unexpected(reply.error());
         if (reply->status != ErrorCode::OK) {
             return Errors<QueryResponse>(count, reply->status);
@@ -180,6 +285,7 @@ class RpcChannel final : public Channel {
             hit.resolved_tenant_id = tenant;
             results.emplace_back(std::move(hit));
         }
+        trace.Items(results);
         return results;
     }
 
@@ -194,7 +300,9 @@ class RpcChannel final : public Channel {
         if (!count) return Batch<bool>{};
         BatchExistKeyRequest request{UuidToString(client.client_id), keys,
                                      QueueBudget(deadline)};
-        auto reply = Send<&Service::BatchExistKey>(deadline, request);
+        Observation trace;
+        auto reply =
+            Send<&Service::BatchExistKey>(deadline, request, count, trace);
         if (!reply) return tl::unexpected(reply.error());
         if (reply->status != ErrorCode::OK) {
             return Errors<bool>(count, reply->status);
@@ -216,6 +324,7 @@ class RpcChannel final : public Channel {
                 results.emplace_back(reply->exists[i] != 0);
             }
         }
+        trace.Items(results);
         return results;
     }
 
@@ -257,8 +366,9 @@ class RpcChannel final : public Channel {
             request.reports.push_back({owner, static_cast<uint32_t>(id)});
         }
         if (indices.empty()) return results;
-        auto reply =
-            Send<&Service::BatchInvalidateDfsBuckets>(deadline, request);
+        Observation trace;
+        auto reply = Send<&Service::BatchInvalidateDfsBuckets>(
+            deadline, request, indices.size(), trace);
         if (!reply) return tl::unexpected(reply.error());
         const auto& codes = reply->key_status;
         if (reply->status == ErrorCode::OK &&
@@ -279,6 +389,7 @@ class RpcChannel final : public Channel {
                 results[indices[i]] = reply->results[i];
             }
         }
+        trace.Items(results, indices);
         return results;
     }
 
@@ -315,7 +426,8 @@ class RpcChannel final : public Channel {
             }
         }
         if (indices.empty()) return results;
-        auto reply = Send<Method>(deadline, request);
+        Observation trace;
+        auto reply = Send<Method>(deadline, request, indices.size(), trace);
         if (!reply) return tl::unexpected(reply.error());
         if (reply->status == ErrorCode::OK &&
             reply->key_status.size() != indices.size()) {
@@ -332,24 +444,39 @@ class RpcChannel final : public Channel {
                 result = tl::unexpected(static_cast<StoreError>(code));
             }
         }
+        trace.Items(results, indices);
         return results;
     }
 
     template <auto Method, class Request>
-    auto Send(Deadline deadline, const Request& request) -> Reply<
-        std::invoke_result_t<decltype(Method), Service&, const Request&>> {
+    auto Send(Deadline deadline, const Request& request, size_t count,
+              Observation& trace)
+        -> Reply<
+            std::invoke_result_t<decltype(Method), Service&, const Request&>> {
         using Response =
             std::invoke_result_t<decltype(Method), Service&, const Request&>;
         RpcDrainGuard::ScopedCall call(drain_);
-        if (!call.ok()) return tl::unexpected(RpcFailure::NoServer);
+        trace.Begin(observer_.get(), ClientMethod<Service, Method>(), target_,
+                    count);
+        if (!call.ok()) {
+            trace.Failed(RpcFailure::NoServer);
+            return tl::unexpected(RpcFailure::NoServer);
+        }
         auto result = detail::SendRpcOnce<Method, Response>(
             lease_->pool(), deadline, [] {}, request);
-        if (!result) return tl::unexpected(Failure(result.error()));
+        trace.Stop();
+        if (!result) {
+            const auto failure = Failure(result.error());
+            trace.Failed(failure);
+            return tl::unexpected(failure);
+        }
+        trace.Status(result->status);
         return std::move(*result);
     }
 
-    const std::string address_;
+    const Member target_;
     const std::shared_ptr<const RpcPoolLease> lease_;
+    const std::shared_ptr<RpcObserver> observer_;
     RpcDrainGuard drain_;
 };
 
@@ -401,13 +528,19 @@ RpcPoolLease::~RpcPoolLease() {
 }
 
 ServerRouter::Factory MakeRpcChannelFactory() {
-    return [config = detail::MakeMasterRpcClientPoolConfig()](
+    return MakeRpcChannelFactory(nullptr);
+}
+
+ServerRouter::Factory MakeRpcChannelFactory(
+    std::shared_ptr<RpcObserver> observer) {
+    return [config = detail::MakeMasterRpcClientPoolConfig(),
+            observer = std::move(observer)](
                const Member& member) -> std::shared_ptr<Channel> {
         if (member.address.empty() || !FormatServerEpoch(member.epoch)) {
             return nullptr;
         }
         return std::make_shared<RpcChannel>(
-            member.address, RpcPoolLease::Acquire(member, config));
+            member, RpcPoolLease::Acquire(member, config), observer);
     };
 }
 

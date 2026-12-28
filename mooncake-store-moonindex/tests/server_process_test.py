@@ -58,7 +58,15 @@ def wait_ready(proc, log):
 
 
 @contextmanager
-def server(binary, url, capacity=8192, grace_ms=400):
+def server(
+    binary,
+    url,
+    capacity=8192,
+    grace_ms=400,
+    *,
+    extra_args=(),
+    log_path=None,
+):
     parent = os.getenv("MOONINDEX_TEST_DFS_PARENT")
     with tempfile.TemporaryDirectory(dir=parent, prefix="mi-") as workdir:
         work = Path(workdir)
@@ -85,8 +93,9 @@ def server(binary, url, capacity=8192, grace_ms=400):
             f"--dfs_root={root}",
             f"--etcd_endpoints={url}",
             f"--terminal_grace_ms={grace_ms}",
+            *extra_args,
         ]
-        log = work / "server.log"
+        log = log_path or work / "server.log"
         with log.open("w") as stream:
             proc = subprocess.Popen(
                 args, env=env, stdout=stream, stderr=subprocess.STDOUT

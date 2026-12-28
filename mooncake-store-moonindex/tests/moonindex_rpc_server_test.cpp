@@ -215,6 +215,12 @@ TEST(MoonIndexRpcServer, DataAndControlQueuesRoundTrip) {
     ASSERT_TRUE(put_end.has_value());
     EXPECT_EQ(put_end->status, ErrorCode::OK);
 
+    auto revoke = CallRpc<&MoonIndexRpcContract::BatchPutRevokeV2>(
+        server.port(),
+        BatchPutRevokeV2Request{"c1", kLocalEpoch, {{"k2", 1, 4096}}});
+    ASSERT_TRUE(revoke);
+    EXPECT_EQ(revoke->status, ErrorCode::OK);
+
     auto get = CallRpc<&MoonIndexRpcContract::BatchGetReplicaList>(
         server.port(), BatchGetReplicaListRequest{"c1", {"k1", "k2"}, 5000});
     ASSERT_TRUE(get.has_value());
@@ -251,16 +257,21 @@ TEST(MoonIndexRpcServer, DataAndControlQueuesRoundTrip) {
                  "ApplyEvictionPolicy");
     EXPECT_STREQ(RpcMethodName(RpcMethod::kReportBucketSummary),
                  "ReportBucketSummary");
+    EXPECT_STREQ(RpcMethodName(RpcMethod::kBatchPutEndV2), "BatchPutEndV2");
+    EXPECT_STREQ(RpcMethodName(RpcMethod::kBatchPutRevokeV2),
+                 "BatchPutRevokeV2");
 
     const auto snap = server.MetricsSnapshot();
     for (size_t i = 0; i < kRpcMethodCount; ++i) {
         const auto method = static_cast<RpcMethod>(i);
-        EXPECT_EQ(snap.Method(method).accepted_total, 1u)
-            << RpcMethodName(method);
-        EXPECT_EQ(snap.Method(method).completed_total, 1u)
-            << RpcMethodName(method);
-        EXPECT_EQ(snap.Method(method).total.count, 1u)
-            << RpcMethodName(method);
+        SCOPED_TRACE(RpcMethodName(method));
+        const auto count = method == RpcMethod::kBatchPutEnd ? 2u : 1u;
+        const auto& row = snap.Method(method);
+        EXPECT_EQ(row.accepted_total, count);
+        EXPECT_EQ(row.completed_total, count);
+        EXPECT_EQ(row.queue_wait.count, count);
+        EXPECT_EQ(row.handler_exec.count, count);
+        EXPECT_EQ(row.total.count, count);
     }
 
     server.Stop();
@@ -347,6 +358,11 @@ TEST(MoonIndexRpcServer, WriteQueueSaturationDoesNotBlockReadEndOrPing) {
     const auto snap = server.MetricsSnapshot();
     EXPECT_EQ(snap.Method(RpcMethod::kBatchPutStart).rejected_queue_full_total,
               1u);
+    const auto& get_metrics = snap.Method(RpcMethod::kBatchGetReplicaList);
+    EXPECT_EQ(get_metrics.completed_total, 1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchExistKey).completed_total, 1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutEndV2).completed_total, 1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutRevokeV2).completed_total, 0u);
     server.Stop();
 }
 
@@ -424,6 +440,9 @@ TEST(MoonIndexRpcServer, ReadQueueSaturationDoesNotBlockWriteStartEndOrPing) {
         1u);
     EXPECT_EQ(snap.Method(RpcMethod::kBatchExistKey).rejected_queue_full_total,
               1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutStart).completed_total, 1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutEndV2).completed_total, 1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutRevokeV2).completed_total, 0u);
     server.Stop();
 }
 
@@ -562,6 +581,12 @@ TEST(MoonIndexRpcServer, ServingStatesLeaseAndPostHandlerLeaseRecheck) {
     EXPECT_EQ(reply->status, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_TRUE(reply->allocated_items.empty());
 
+    const auto snap = server.MetricsSnapshot();
+    const auto& end = snap.Method(RpcMethod::kBatchPutEndV2);
+    const auto& revoke = snap.Method(RpcMethod::kBatchPutRevokeV2);
+    EXPECT_EQ(end.rejected_unavailable_total, 2u);
+    EXPECT_EQ(end.completed_total, 1u);
+    EXPECT_EQ(revoke.rejected_unavailable_total, 0u);
     server.Stop();
 }
 
@@ -701,6 +726,12 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
     const auto snap = server.MetricsSnapshot();
     const auto& end_metrics = snap.Method(RpcMethod::kBatchPutEnd);
     EXPECT_EQ(end_metrics.rejected_epoch_mismatch_total, 2u);
+    const auto& published = snap.Method(RpcMethod::kBatchPutEndV2);
+    const auto& revoked = snap.Method(RpcMethod::kBatchPutRevokeV2);
+    EXPECT_EQ(published.rejected_epoch_mismatch_total, 1u);
+    EXPECT_EQ(revoked.rejected_epoch_mismatch_total, 1u);
+    EXPECT_EQ(published.completed_total, 1u);  // Empty End.
+    EXPECT_EQ(revoked.completed_total, 0u);
     const auto& reports = snap.Method(RpcMethod::kReportBucketSummary);
     const auto& policies = snap.Method(RpcMethod::kApplyEvictionPolicy);
     EXPECT_EQ(reports.rejected_epoch_mismatch_total, 1u);
@@ -836,6 +867,68 @@ TEST(MoonIndexRpcServer, FullControlQueueAndLeaseLossBeforeDequeue) {
     EXPECT_EQ(policies.rejected_unavailable_total, 1u);
 }
 
+TEST(MoonIndexRpcServer, SharedTerminalQueueCountsOnlyRejectedMethod) {
+    auto config = MakeTestConfig();
+    config.write_end_pool_threads = 1;
+    config.write_end_queue_size = 1;
+    std::promise<void> entered, release;
+    auto gate = release.get_future().share();
+    auto handlers = MakeOkHandlers();
+    handlers.batch_put_end = [&](const RpcCallContext&,
+                                 const BatchPutEndRequest& req) {
+        if (req.items.front().action == PutAction::END) {
+            entered.set_value();
+            EXPECT_EQ(gate.wait_for(5s), std::future_status::ready);
+        }
+        return BatchPutEndResponse{ErrorCode::OK, {ErrorCode::OK}};
+    };
+    RpcServer server(config, kLocalEpoch, {"127.0.0.1", 0}, handlers);
+    ASSERT_EQ(server.Start(true), ErrorCode::OK);
+    const auto port = server.port();
+    using Wire = MoonIndexRpcContract;
+    auto running = std::async(std::launch::async, [port] {
+        return CallRpc<&Wire::BatchPutEndV2>(
+            port, BatchPutEndV2Request{"c1", kLocalEpoch, {{"a", 1, 0, 0}}});
+    });
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    auto revoke = [port] {
+        return CallRpc<&Wire::BatchPutRevokeV2>(
+            port, BatchPutRevokeV2Request{"c1", kLocalEpoch, {{"b", 2, 0}}});
+    };
+    auto queued = std::async(std::launch::async, revoke);
+    auto full = [&] {
+        return server.MetricsSnapshot().queues.write_end_queue_depth == 1;
+    };
+    ASSERT_TRUE(WaitUntil(full, 2s));
+    auto rejected = revoke();
+    auto read = CallRpc<&Wire::BatchExistKey>(
+        port, BatchExistKeyRequest{"c1", {"k"}, 5000});
+    auto start = CallRpc<&Wire::BatchPutStart>(
+        port, BatchPutStartRequest{"c1", {{"k", 64}}, 5000});
+    release.set_value();
+    auto end = running.get();
+    auto accepted = queued.get();
+    ASSERT_TRUE(rejected && read && start && end && accepted);
+    EXPECT_EQ(rejected->status, kUnavailable);
+    EXPECT_EQ(read->status, ErrorCode::OK);
+    EXPECT_EQ(start->status, ErrorCode::OK);
+    EXPECT_EQ(end->status, ErrorCode::OK);
+    EXPECT_EQ(accepted->status, ErrorCode::OK);
+
+    const auto snap = server.MetricsSnapshot();
+    const auto& published = snap.Method(RpcMethod::kBatchPutEndV2);
+    const auto& revoked = snap.Method(RpcMethod::kBatchPutRevokeV2);
+    const auto& both = snap.Method(RpcMethod::kBatchPutEnd);
+    EXPECT_EQ(published.rejected_queue_full_total, 0u);
+    EXPECT_EQ(revoked.rejected_queue_full_total, 1u);
+    EXPECT_EQ(both.rejected_queue_full_total, 1u);
+    EXPECT_EQ(published.completed_total, 1u);
+    EXPECT_EQ(revoked.completed_total, 1u);
+    EXPECT_EQ(both.accepted_total, 2u);
+    EXPECT_GT(published.handler_exec.max_us, 0u);
+    EXPECT_GT(revoked.queue_wait.max_us, 0u);
+}
+
 TEST(MoonIndexRpcServer, V2ActionsAndInvalidPositionsStayIsolated) {
     auto handlers = MakeOkHandlers();
     std::atomic<int> calls{0};
@@ -882,6 +975,13 @@ TEST(MoonIndexRpcServer, V2ActionsAndInvalidPositionsStayIsolated) {
     ASSERT_TRUE(zero);
     EXPECT_EQ(zero->status, bad);
     EXPECT_EQ(calls.load(), 2);
+    const auto snap = server.MetricsSnapshot();
+    const auto& published = snap.Method(RpcMethod::kBatchPutEndV2);
+    const auto& revoked = snap.Method(RpcMethod::kBatchPutRevokeV2);
+    EXPECT_EQ(published.completed_total, 1u);
+    EXPECT_EQ(revoked.completed_total, 1u);
+    EXPECT_EQ(published.rejected_invalid_params_total, 0u);
+    EXPECT_EQ(revoked.rejected_invalid_params_total, 1u);
 }
 
 TEST(MoonIndexRpcServer, ParameterValidationAndQueueTimeoutPruning) {
@@ -970,6 +1070,27 @@ TEST(MoonIndexRpcServer, ParameterValidationAndQueueTimeoutPruning) {
     EXPECT_GT(snap.Method(RpcMethod::kBatchGetReplicaList).queue_wait.max_us,
               0u);
     server.Stop();
+}
+
+TEST(MoonIndexRpcServer, TerminalTotalIncludesLegacyAndBothWireHistograms) {
+    RpcMetrics metrics;
+    metrics.RecordCompleted(RpcMethod::kBatchPutEnd, 1, 2, 3);
+    metrics.RecordCompleted(RpcMethod::kBatchPutEndV2, 10, 20, 30);
+    metrics.RecordCompleted(RpcMethod::kBatchPutRevokeV2, 100, 200, 300);
+    const auto snap = metrics.Snapshot();
+    const auto& both = snap.Method(RpcMethod::kBatchPutEnd);
+    EXPECT_EQ(both.completed_total, 3u);
+    EXPECT_EQ(both.queue_wait.sum_us, 111u);
+    EXPECT_EQ(both.handler_exec.sum_us, 222u);
+    EXPECT_EQ(both.total.sum_us, 333u);
+    EXPECT_EQ(both.total.max_us, 300u);
+    EXPECT_EQ(both.total.buckets[0], 1u);
+    EXPECT_EQ(both.total.buckets[1], 1u);
+    EXPECT_EQ(both.total.buckets[5], 1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutEndV2).total.sum_us, 30u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutRevokeV2).total.sum_us, 300u);
+    EXPECT_EQ(metrics.Snapshot().Method(RpcMethod::kBatchPutEnd).total.count,
+              3u);
 }
 
 TEST(MoonIndexRpcServer, StagedLatencyMetricsAndSafeStopWithQueuedWork) {

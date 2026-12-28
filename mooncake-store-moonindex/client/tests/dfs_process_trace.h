@@ -1,23 +1,8 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <filesystem>
-#include <memory>
 #include <mutex>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
 
-#include "client_options.h"
-#include "etcd_helper.h"
-#include "moonindex/client.h"
-#include "moonindex/setup.h"
-#include "storage/distributed/dfs_root_identity.h"
-#include "storage/distributed/distributed_storage_backend.h"
-#include "storage/distributed/posix_fs_adapter.h"
+#include "../tools/dfs_client.h"
 
 namespace mooncake::moonindex::test {
 
@@ -76,10 +61,10 @@ class RpcTrace {
 
 // Keep the channel's original replies before Store moves the descriptors
 // into the write queue. Never hold the trace lock during a network call.
-class TracedChannel final : public Channel {
+class TracedChannel final : public tools::ForwardingChannel {
    public:
     TracedChannel(std::shared_ptr<Channel> rpc, std::shared_ptr<RpcTrace> log)
-        : rpc_(std::move(rpc)), trace_(std::move(log)) {}
+        : ForwardingChannel(std::move(rpc)), trace_(std::move(log)) {}
 
     BatchReply<Replicas> BatchPutStart(Deadline deadline,
                                        const ChannelContext& client,
@@ -126,29 +111,7 @@ class TracedChannel final : public Channel {
         return reply;
     }
 
-    BatchReply<QueryResponse> BatchGetReplicaList(
-        Deadline deadline, const ChannelContext& client, const Keys& keys,
-        const std::string& tenant, ReadSourcePolicy policy) override {
-        return rpc_->BatchGetReplicaList(deadline, client, keys, tenant,
-                                         policy);
-    }
-
-    BatchReply<bool> BatchExistKey(Deadline deadline,
-                                   const ChannelContext& client,
-                                   const Keys& keys, const std::string& tenant,
-                                   ReadSourcePolicy policy) override {
-        return rpc_->BatchExistKey(deadline, client, keys, tenant, policy);
-    }
-
-    BatchReply<Verify> BatchInvalidateDfsBucketsV2(
-        Deadline deadline, const ChannelContext& context, const Reports& batch,
-        const std::string& tenant, const UUID& epoch) override {
-        return rpc_->BatchInvalidateDfsBucketsV2(deadline, context, batch,
-                                                 tenant, epoch);
-    }
-
    private:
-    std::shared_ptr<Channel> rpc_;
     std::shared_ptr<RpcTrace> trace_;
 };
 
@@ -161,46 +124,14 @@ inline ClientOptions TracedOptions(const DistributedStorageConfig& storage,
         throw std::invalid_argument("missing DFS adapter or RPC trace");
     }
     constexpr uint32_t timeout_ms = 5000;
-    ClientOptions options;
-    ConfigureMoonIndex(options, storage, cluster, endpoints, "default",
-                       timeout_ms);
-
-    // OpenMoonIndex creates its own adapter. Bind the injected POSIX
-    // adapter to the same validated cluster marker before starting I/O.
-    const auto marker = storage.fsdir + "/" + kDfsRootIdentityFileName;
-    if (!std::filesystem::is_regular_file(
-            std::filesystem::symlink_status(marker))) {
-        throw std::runtime_error("missing DFS root identity");
-    }
-    std::string data(kMaxDfsRootIdentitySize + 1, '\0');
-    std::string identity;
-    auto n = adapter->ReadFile(marker, data.data(), data.size());
-    if (!n || !ParseDfsRootIdentity(std::string_view(data.data(), *n), cluster,
-                                    identity)) {
-        throw std::runtime_error("invalid DFS root identity");
-    }
-    auto backend = std::make_shared<DistributedStorageBackend>(
-        FileStorageConfig{}, storage, std::move(adapter), std::move(identity));
-    if (!backend->Init()) {
-        throw std::runtime_error("cannot initialize DFS backend");
-    }
-
-    if (EtcdHelper::ConnectToEtcdStoreClient(endpoints) !=
-        mooncake::ErrorCode::OK) {
-        throw std::runtime_error("cannot initialize MoonIndex etcd");
-    }
-    auto router = std::make_shared<ServerRouter>(
+    return tools::DfsClientOptions(
+        storage, cluster, endpoints, std::move(adapter), timeout_ms,
         [trace, make = MakeRpcChannelFactory()](
             const Member& member) -> std::shared_ptr<Channel> {
             auto rpc = make(member);
             if (!rpc) return nullptr;
             return std::make_shared<TracedChannel>(std::move(rpc), trace);
         });
-    router->Start(cluster, EtcdMembership(endpoints));
-    options.moonindex = std::make_shared<MoonIndexOptions>(
-        MoonIndexOptions{router, backend, storage.bucket_capacity,
-                         storage.alignment, timeout_ms, "default"});
-    return options;
 }
 
 // Replay with the writer's identity and the router that bound the owner.

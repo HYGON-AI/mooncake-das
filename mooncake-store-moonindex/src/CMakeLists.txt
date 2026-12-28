@@ -63,6 +63,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       PUBLIC moonindex_lifecycle
       PRIVATE "${etcd_dir}/libetcd_wrapper.so" glog::glog)
     target_compile_definitions(moonindex_server PRIVATE MOONINDEX_WITH_ETCD)
+    target_sources(moonindex_server PRIVATE rpc_metrics_writer.cpp)
+    target_link_libraries(moonindex_server PRIVATE JsonCpp::JsonCpp)
     target_link_libraries(
       moonindex_server PRIVATE moonindex_registration moonindex_mount
                                moonindex_data_handlers)

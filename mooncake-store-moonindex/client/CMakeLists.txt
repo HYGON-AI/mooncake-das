@@ -37,6 +37,12 @@ target_include_directories(mooncake_store PUBLIC include)
 target_compile_definitions(mooncake_store PUBLIC MOONCAKE_WITH_MOONINDEX)
 target_link_libraries(mooncake_store PUBLIC moonindex_types)
 
+if(STORE_USE_ETCD AND TARGET moonindex_registration)
+  if(BUILD_BENCHMARK OR BUILD_UNIT_TESTS)
+    add_subdirectory(benchmarks)
+  endif()
+endif()
+
 if(BUILD_UNIT_TESTS)
   # Explicitly requested by the two-server Python integration test only.
   if(STORE_USE_ETCD)

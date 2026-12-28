@@ -26,6 +26,7 @@
 #include "moonindex/etcd_registration.h"
 #include "moonindex/server_lifecycle.h"
 #include "moonindex/server_mount.h"
+#include "rpc_metrics_writer.h"
 #endif
 
 DEFINE_bool(check, false, "Check MoonIndex server initialization and exit");
@@ -42,6 +43,9 @@ DEFINE_uint64(bucket_capacity, 0,
               "Cluster-wide bucket capacity in bytes (required to start)");
 DEFINE_uint64(alignment, 4096, "Cluster-wide bucket alignment in bytes");
 DEFINE_uint32(rpc_io_threads, 4, "Number of coro_rpc IO threads");
+DEFINE_string(rpc_metrics_file, "",
+              "New JSONL file for RPC snapshots (empty disables export)");
+DEFINE_uint32(rpc_metrics_interval_ms, 1000, "RPC snapshot interval (ms)");
 DEFINE_uint32(read_pool_threads, 32, "Number of read worker pool threads");
 DEFINE_uint32(read_pool_queue_size, 2048, "Read worker pool queue capacity");
 DEFINE_uint32(write_lanes, 2, "Number of write allocation lanes per server");
@@ -192,6 +196,9 @@ int Serve(const ServerConfig& config, const std::string& address,
         return EXIT_FAILURE;
     }
     watch.SetDeadline(Clock::time_point::max());
+    // Joins after service.Stop(), while the drained dispatcher is alive.
+    RpcMetricsWriter metrics(rpc, FLAGS_rpc_metrics_file,
+                             Ms(FLAGS_rpc_metrics_interval_ms));
     if (pool.LeaseValidForAllocation() && !stop_requested.load()) {
         const auto host = address.find(':') == std::string::npos
                               ? address
@@ -247,6 +254,11 @@ int main(int argc, char* argv[]) {
     if (FLAGS_listen_port < 0 ||
         FLAGS_listen_port > std::numeric_limits<uint16_t>::max()) {
         LOG(ERROR) << "Invalid --listen_port: " << FLAGS_listen_port;
+        return EXIT_FAILURE;
+    }
+
+    if (!FLAGS_rpc_metrics_interval_ms) {
+        LOG(ERROR) << "--rpc_metrics_interval_ms must be positive";
         return EXIT_FAILURE;
     }
 

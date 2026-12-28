@@ -476,30 +476,37 @@ void RpcDispatcher::DispatchBatchPutStart(
 }
 
 void RpcDispatcher::DispatchBatchPutEnd(
-    BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply) {
+    BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply,
+    std::optional<PutAction> wire_action) {
     const auto received_at = Clock::now();
+    auto method = RpcMethod::kBatchPutEnd;
+    if (wire_action == PutAction::END) {
+        method = RpcMethod::kBatchPutEndV2;
+    } else if (wire_action == PutAction::REVOKE) {
+        method = RpcMethod::kBatchPutRevokeV2;
+    }
     if (!AdmitState(/*allow_draining=*/true)) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+        metrics_.RecordRejectedUnavailable(method);
         reply(MakeErrorResponse<BatchPutEndResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
     for (const auto& item : request.items) {
         if (item.server_epoch == ServerEpoch{} || request.client_id.empty()) {
-            metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedInvalidParams(method);
             reply({ErrorCode::INVALID_PARAMS, {}});
             return;
         }
         if (item.server_epoch != local_epoch_) {
-            metrics_.RecordRejectedEpochMismatch(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedEpochMismatch(method);
             reply({ErrorCode::INVALID_WRITE, {}});
             return;
         }
     }
     if (request.items.empty()) {
-        metrics_.RecordAccepted(RpcMethod::kBatchPutEnd);
+        metrics_.RecordAccepted(method);
         const uint64_t exec_us = ElapsedUs(received_at, Clock::now());
-        metrics_.RecordCompleted(RpcMethod::kBatchPutEnd, 0, exec_us, exec_us);
+        metrics_.RecordCompleted(method, 0, exec_us, exec_us);
         reply(BatchPutEndResponse{ErrorCode::OK, {}});
         return;
     }
@@ -515,12 +522,12 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state, method]() {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
                 if (!AdmitState(/*allow_draining=*/true)) {
-                    metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+                    metrics_.RecordRejectedUnavailable(method);
                     state->reply(MakeErrorResponse<BatchPutEndResponse>(
                         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
                     return;
@@ -545,14 +552,13 @@ void RpcDispatcher::DispatchBatchPutEnd(
                 }
                 const auto finished_at = Clock::now();
                 metrics_.RecordCompleted(
-                    RpcMethod::kBatchPutEnd, queue_wait_us,
-                    ElapsedUs(dequeued_at, finished_at),
+                    method, queue_wait_us, ElapsedUs(dequeued_at, finished_at),
                     ElapsedUs(state->call_ctx.received_at, finished_at));
                 state->reply(std::move(response));
             },
         .cancel =
-            [this, state]() {
-                metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+            [this, state, method]() {
+                metrics_.RecordRejectedUnavailable(method);
                 state->reply(MakeErrorResponse<BatchPutEndResponse>(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
             },
@@ -560,15 +566,15 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
     if (!write_end_pool_ || !write_end_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
-            metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedUnavailable(method);
         } else {
-            metrics_.RecordRejectedQueueFull(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedQueueFull(method);
         }
         state->reply(MakeErrorResponse<BatchPutEndResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    metrics_.RecordAccepted(RpcMethod::kBatchPutEnd);
+    metrics_.RecordAccepted(method);
 }
 
 void RpcDispatcher::DispatchBatchGetReplicaList(

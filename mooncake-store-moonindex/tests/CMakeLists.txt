@@ -81,6 +81,10 @@ if(TARGET moonindex_mount)
 endif()
 
 if(TARGET moonindex_registration)
+  add_test(NAME moonindex_bad_interval COMMAND moonindex_server --check
+                                               --rpc_metrics_interval_ms=0)
+  set_tests_properties(moonindex_bad_interval PROPERTIES WILL_FAIL TRUE)
+
   add_executable(moonindex_registration_test moonindex_registration_test.cpp)
   add_dependencies(moonindex_registration_test build_etcd_wrapper)
   set(etcd_dir "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
