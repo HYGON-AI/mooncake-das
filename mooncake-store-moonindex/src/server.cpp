@@ -23,7 +23,9 @@
 #include "moonindex/allocation_lane.h"
 #include "moonindex/bucket_pool.h"
 #include "moonindex/data_handlers.h"
+#include "moonindex/etcd_gc_backend.h"
 #include "moonindex/etcd_registration.h"
+#include "moonindex/gc_coordinator.h"
 #include "moonindex/local_memory_guard.h"
 #include "moonindex/local_reclaim_executor.h"
 #include "moonindex/missing_bucket_verifier.h"
@@ -216,6 +218,28 @@ int Serve(const ServerConfig& config, const std::string& address,
                     const BatchInvalidateDfsBucketsRequest& req) {
             return verifier.HandleBatch(ctx, req);
         };
+    EtcdGcBackend gc_backend(config, FLAGS_cluster_id);
+    std::atomic<GcCoordinator*> gc_ptr{nullptr};
+    handlers.report_bucket_summary =
+        [&gc_ptr](const RpcCallContext& ctx,
+                  const ReportBucketSummaryRequest& req) {
+            auto* gc = gc_ptr.load(std::memory_order_acquire);
+            if (!gc) {
+                return ReportBucketSummaryResponse{
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, 0};
+            }
+            return gc->HandleReportBucketSummary(ctx, req);
+        };
+    handlers.apply_eviction_policy =
+        [&gc_ptr](const RpcCallContext& ctx,
+                  const ApplyEvictionPolicyRequest& req) {
+            auto* gc = gc_ptr.load(std::memory_order_acquire);
+            if (!gc) {
+                return ApplyEvictionPolicyResponse{
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS};
+            }
+            return gc->HandleApplyEvictionPolicy(ctx, req);
+        };
     const auto port = static_cast<uint16_t>(FLAGS_listen_port);
     RpcServer rpc(config, epoch, {address, port}, std::move(handlers),
                   {[&] { return pool.LeaseValidForAllocation(); },
@@ -243,19 +267,35 @@ int Serve(const ServerConfig& config, const std::string& address,
         return EXIT_FAILURE;
     }
     watch.SetDeadline(Clock::time_point::max());
+    const auto host = address.find(':') == std::string::npos
+                          ? address
+                          : "[" + address + "]";
+    const std::string server_id = host + ":" + std::to_string(rpc.port());
+    GcCoordinator::Hooks gc_hooks;
+    gc_hooks.lease_valid = [&] { return pool.LeaseValidForAllocation(); };
+    gc_hooks.serving_ready = [&] {
+        return rpc.GetServingState() == ServingState::READY;
+    };
+    gc_hooks.unregistered_precreated_count = [&] { return pool.ReadyCount(); };
+    gc_backend.BindCoordinatorHooks(gc_hooks);
+    GcCoordinator gc(config, server_id, epoch, table, reclaim,
+                     std::move(gc_hooks));
+    gc_ptr.store(&gc, std::memory_order_release);
+    if (gc.Start() != ErrorCode::OK) {
+        LOG(WARNING) << "Failed to start GcCoordinator, epoch=" << *uuid;
+    }
     // Joins after service.Stop(), while the drained dispatcher is alive.
     RpcMetricsWriter metrics(rpc, FLAGS_rpc_metrics_file,
                              Ms(FLAGS_rpc_metrics_interval_ms));
     if (pool.LeaseValidForAllocation() && !stop_requested.load()) {
-        const auto host = address.find(':') == std::string::npos
-                              ? address
-                              : "[" + address + "]";
-        std::cout << "MoonIndex READY address=" << host << ":" << rpc.port()
+        std::cout << "MoonIndex READY address=" << server_id
                   << " epoch=" << *uuid << std::endl;
     }
     while (!stop_requested.load() && !watch.Failed()) {
         std::this_thread::sleep_for(Ms(20));
     }
+    gc.Stop();
+    gc_ptr.store(nullptr, std::memory_order_release);
     const Ms grace(FLAGS_terminal_grace_ms);
     const auto stop_by = Clock::now() + grace + Ms(config.server_lease_ttl_ms);
     watch.SetDeadline(stop_by);

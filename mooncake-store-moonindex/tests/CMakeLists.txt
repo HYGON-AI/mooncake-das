@@ -103,6 +103,14 @@ if(NOT WIN32)
                                               moonindex_lifecycle gtest_main)
   add_test(NAME moonindex_local_memory_guard_test
            COMMAND moonindex_local_memory_guard_test)
+
+  add_executable(moonindex_gc_coordinator_test
+                 moonindex_gc_coordinator_test.cpp)
+  target_link_libraries(
+    moonindex_gc_coordinator_test PRIVATE moonindex_data_handlers
+                                          moonindex_lifecycle gtest_main)
+  add_test(NAME moonindex_gc_coordinator_test
+           COMMAND moonindex_gc_coordinator_test)
 endif()
 
 if(TARGET moonindex_mount)

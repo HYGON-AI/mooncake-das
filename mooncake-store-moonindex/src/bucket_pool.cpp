@@ -143,6 +143,7 @@ ErrorCode BucketPool::Acquire(Clock::time_point rpc_deadline, BucketKey& out) {
     if (status == ErrorCode::OK) {
         out = ready_.front().key;
         ready_.pop_front();
+        ready_count_.store(ready_.size(), std::memory_order_relaxed);
         cv_.notify_all();
     }
     return status;
@@ -198,6 +199,7 @@ void BucketPool::Worker() {
         }
         if (state_ == State::Running && !result.error && result.owned) {
             ready_.push_back(*result.owned);
+            ready_count_.store(ready_.size(), std::memory_order_relaxed);
             // An older concurrent success cannot cancel a newer backoff.
             if (sequence == failure_sequence_) {
                 retry_after_ = {};
@@ -261,6 +263,7 @@ void BucketPool::Stop() {
     while (!ready_.empty()) {
         Cleanup(ready_.front());
         ready_.pop_front();
+        ready_count_.store(ready_.size(), std::memory_order_relaxed);
     }
     Lock lock(mutex_);
     if (state_ == State::Stopping) state_ = State::Stopped;
