@@ -12,6 +12,9 @@ package main
 #ifndef MOONCAKE_ETCD_CALLBACK_TRAMPOLINES
 #define MOONCAKE_ETCD_CALLBACK_TRAMPOLINES
 
+enum { MC_LEASE_GRANT, MC_LEASE_RENEW, MC_LEASE_REVOKE };
+enum { MC_OWNER_CHECK, MC_OWNER_PUT_LAST, MC_OWNER_DELETE };
+
 typedef void (*watch_cb_t)(void* ctx,
                              const char* key, size_t keySize,
                              const char* value, size_t valueSize,
@@ -583,6 +586,115 @@ func EtcdStoreGetWrapper(key *C.char, keySize C.int, value **C.char,
 		*revisionId = kv.CreateRevision
 		return 0
 	}
+}
+
+// One bounded RPC, returning the confirmed TTL in seconds on grant or
+// renewal. A transport error (-1) is distinct from a lost lease (-2).
+//
+//export EtcdStoreLeaseStep
+func EtcdStoreLeaseStep(action C.int, id, ttl *C.int64_t,
+	timeoutMs C.int) C.int {
+	cli := getStoreClient()
+	if cli == nil || id == nil || ttl == nil || timeoutMs <= 0 {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	lease := clientv3.LeaseID(*id)
+	var err error
+	switch action {
+	case C.MC_LEASE_GRANT:
+		var reply *clientv3.LeaseGrantResponse
+		reply, err = cli.Grant(ctx, int64(*ttl))
+		if err == nil {
+			*id, *ttl = C.int64_t(reply.ID), C.int64_t(reply.TTL)
+		}
+	case C.MC_LEASE_RENEW:
+		var reply *clientv3.LeaseKeepAliveResponse
+		reply, err = cli.KeepAliveOnce(ctx, lease)
+		if err == nil {
+			if reply.ID != lease || reply.TTL <= 0 {
+				return -2
+			}
+			*ttl = C.int64_t(reply.TTL)
+		}
+	case C.MC_LEASE_REVOKE:
+		_, err = cli.Revoke(ctx, lease)
+	default:
+		return -1
+	}
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+		return -2
+	}
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
+// Compare one or two textual keys atomically. A nil expected value
+// requires absence. Present keys must match both value and lease.
+// CHECK is a linearizable read. DELETE requires both keys to be owned.
+//
+//export EtcdStoreOwnerTxn
+func EtcdStoreOwnerTxn(action C.int, id C.int64_t, timeoutMs C.int,
+	key, value, second, other, next *C.char) C.int {
+	cli := getStoreClient()
+	if cli == nil || id == 0 || key == nil || timeoutMs <= 0 {
+		return -1
+	}
+	lease := clientv3.LeaseID(id)
+	var checks []clientv3.Cmp
+	compare := func(k string, want *C.char) {
+		if want == nil {
+			absent := clientv3.Compare(clientv3.Version(k), "=", 0)
+			checks = append(checks, absent)
+			return
+		}
+		checks = append(checks,
+			clientv3.Compare(clientv3.Value(k), "=", C.GoString(want)),
+			clientv3.Compare(clientv3.LeaseValue(k), "=", lease))
+	}
+	first := C.GoString(key)
+	last := first
+	compare(first, value)
+	if second != nil {
+		last = C.GoString(second)
+		compare(last, other)
+	}
+	var ops []clientv3.Op
+	switch action {
+	case C.MC_OWNER_CHECK:
+		ops = append(ops, clientv3.OpGet(first))
+	case C.MC_OWNER_PUT_LAST:
+		if next == nil {
+			return -1
+		}
+		ops = append(ops, clientv3.OpPut(last, C.GoString(next),
+			clientv3.WithLease(lease)))
+	case C.MC_OWNER_DELETE:
+		if second == nil || value == nil || other == nil {
+			return -1
+		}
+		ops = append(ops, clientv3.OpDelete(first), clientv3.OpDelete(last))
+	default:
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	reply, err := cli.Txn(ctx).If(checks...).Then(ops...).Commit()
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+		return -2
+	}
+	if err != nil {
+		return -1
+	}
+	if !reply.Succeeded {
+		return -2
+	}
+	return 0
 }
 
 //export EtcdStoreGrantLeaseWrapper

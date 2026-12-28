@@ -7,9 +7,10 @@
 #include <set>
 
 #ifndef _WIN32
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+
+#include "scoped_temp_dir.h"
 #endif
 
 #include "moonindex/bucket_pool.h"
@@ -19,6 +20,43 @@ namespace mooncake::moonindex {
 class BucketPoolTestPeer {
    public:
     static void StartAtLastId(BucketPool& pool) { pool.next_id_ = INT32_MAX; }
+
+    static size_t Ready(BucketPool& pool) {
+        std::lock_guard lock(pool.mutex_);
+        return pool.ready_.size();
+    }
+
+    static uint64_t Failures(BucketPool& pool) {
+        std::lock_guard lock(pool.mutex_);
+        return pool.failure_sequence_;
+    }
+
+    static bool WaitForIdle(BucketPool& pool) {
+        std::unique_lock lock(pool.mutex_);
+        return pool.cv_.wait_for(lock, std::chrono::seconds(2),
+                                 [&] { return pool.in_flight_ == 0; });
+    }
+
+    static bool WaitForFailure(BucketPool& pool) {
+        std::unique_lock lock(pool.mutex_);
+        return pool.cv_.wait_for(lock, std::chrono::seconds(2), [&] {
+            return pool.state_ == BucketPool::State::Failed;
+        });
+    }
+
+    // Advance the actual retry gate without sleeping through the 30s cap.
+    static void AdvanceRetry(BucketPool& pool, uint64_t failures,
+                             std::chrono::seconds delay) {
+        std::unique_lock lock(pool.mutex_);
+        ASSERT_TRUE(pool.cv_.wait_for(lock, std::chrono::seconds(2), [&] {
+            return pool.failure_sequence_ == failures;
+        }));
+        const auto remaining = pool.retry_after_ - BucketPool::Clock::now();
+        EXPECT_LE(remaining, delay);
+        EXPECT_GT(remaining, delay - std::chrono::seconds(1));
+        pool.retry_after_ = {};
+        pool.cv_.notify_all();
+    }
 };
 
 namespace {
@@ -63,15 +101,17 @@ class BucketPoolTest : public ::testing::Test, public BucketFiles {
     std::mutex removed_mutex;
     std::set<uint32_t> removed;
     std::function<int(uint32_t)> create_error = [](uint32_t) { return 0; };
+    std::function<bool()> health = [this] { return mounted.load(); };
+    std::function<bool(const std::function<bool()>&)> allow_resize;
+    std::function<void()> before_unlink;
 
     BucketPool MakePool() {
-        return BucketPool(
-            config, kEpoch, *this,
-            {[this] { return lease.load(); }, [this] { return mounted.load(); },
-             [this](FatalError error) {
-                 reason = error;
-                 ++failures;
-             }});
+        return BucketPool(config, kEpoch, *this,
+                          {[this] { return lease.load(); }, health,
+                           [this](FatalError error) {
+                               reason = error;
+                               ++failures;
+                           }});
     }
 
     BucketCreation Create(const BucketKey& key, uint64_t capacity) override {
@@ -79,15 +119,27 @@ class BucketPoolTest : public ::testing::Test, public BucketFiles {
         EXPECT_EQ(key.server_epoch, kEpoch);
         ++creates;
         const int error = create_error(key.bucket_id);
-        if (error == EEXIST) {
+        // ENOSPC fails at open. EFBIG fails after open, during resize.
+        if (error == EEXIST || error == ENOSPC) {
             return {error, std::nullopt};
         }
         return {error, BucketFile{key, 1, key.bucket_id}};
     }
 
+    BucketCreation CreateGuarded(
+        const BucketKey& key, uint64_t capacity,
+        const std::function<bool()>& can_create) override {
+        auto result = BucketFiles::CreateGuarded(key, capacity, can_create);
+        if (result.owned && allow_resize && !allow_resize(can_create)) {
+            result.error = ECANCELED;
+        }
+        return result;
+    }
+
     int Remove(const BucketFile& file,
                const std::function<bool()>& can_remove) override {
-        EXPECT_TRUE(can_remove());
+        if (before_unlink) before_unlink();
+        if (!can_remove()) return ECANCELED;
         std::lock_guard lock(removed_mutex);
         EXPECT_TRUE(removed.insert(file.key.bucket_id).second);
         return 0;
@@ -99,6 +151,236 @@ TEST_F(BucketPoolTest, RejectsInvalidCapacityBeforeCreation) {
     auto pool = MakePool();
     EXPECT_EQ(pool.Start(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(creates, 0u);
+}
+
+TEST_F(BucketPoolTest, StartupRequiresHealthyMountAndLease) {
+    auto pool = MakePool();
+    mounted = false;
+    EXPECT_EQ(pool.Start(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(creates, 0u);
+    EXPECT_EQ(failures, 0u);
+    mounted = true;
+    lease = false;
+    EXPECT_EQ(pool.Start(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+    EXPECT_EQ(failures, 1u);
+    lease = true;
+    EXPECT_EQ(pool.Start(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    pool.Stop();
+    EXPECT_EQ(creates, 0u);
+}
+
+TEST_F(BucketPoolTest, BadMountBlocksReadyAndHandoffUntilRecovery) {
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    mounted = false;
+    BucketKey out{kEpoch, 71};
+    EXPECT_EQ(pool.WaitUntilReady(Clock::now() + 1s),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(pool.Acquire(Clock::now() + 1s, out),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(out.bucket_id, 71u);
+    EXPECT_EQ(BucketPoolTestPeer::Ready(pool), config.ReadyBucketTarget());
+    mounted = true;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, out), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    pool.Stop();
+    EXPECT_FALSE(removed.contains(out.bucket_id));
+    EXPECT_EQ(failures, 0u);
+}
+
+TEST_F(BucketPoolTest, MountLostDuringCreateDiscardsUncertainFile) {
+    config.bucket_create_concurrency = 1;
+    std::promise<void> lost;
+    create_error = [&](uint32_t id) {
+        if (id == 1) {
+            mounted = false;
+            lost.set_value();
+        }
+        return 0;
+    };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(lost.get_future().wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(BucketPoolTestPeer::WaitForIdle(pool));
+    EXPECT_EQ(pool.WaitUntilReady(Clock::now() + 1s),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(BucketPoolTestPeer::Ready(pool), 0u);
+    EXPECT_EQ(creates, 1u);
+    mounted = true;
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    BucketKey key;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, key), ErrorCode::OK);
+    EXPECT_EQ(key.bucket_id, 2u);
+    pool.Stop();
+    EXPECT_FALSE(removed.contains(1));
+    EXPECT_FALSE(removed.contains(2));
+    EXPECT_EQ(failures, 0u);
+}
+
+TEST_F(BucketPoolTest, FastMountRecoveryDoesNotReclassifyCancelledResize) {
+    config.bucket_create_concurrency = 1;
+    std::promise<void> recovered;
+    allow_resize = [&](const auto& can_create) {
+        if (creates != 1) return can_create();
+        mounted = false;
+        const bool allowed = can_create();
+        mounted = true;
+        recovered.set_value();
+        return allowed;
+    };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(recovered.get_future().wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    EXPECT_EQ(BucketPoolTestPeer::Failures(pool), 0u);
+    BucketKey key;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, key), ErrorCode::OK);
+    EXPECT_EQ(key.bucket_id, 2u);
+    pool.Stop();
+    EXPECT_FALSE(removed.contains(1));
+    EXPECT_FALSE(removed.contains(2));
+}
+
+TEST_F(BucketPoolTest, LossDuringHealthCheckFencesHandoff) {
+    const auto caller = std::this_thread::get_id();
+    std::atomic<bool> invalidate{false};
+    health = [&] {
+        if (std::this_thread::get_id() == caller && invalidate) {
+            lease = false;
+        }
+        return true;
+    };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    invalidate = true;
+    BucketKey key{};
+    EXPECT_EQ(pool.Acquire(Clock::now() + 1s, key),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(key.bucket_id, 0u);
+    pool.Stop();
+    EXPECT_TRUE(removed.empty());
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+}
+
+TEST_F(BucketPoolTest, FullPoolNoticesLeaseLossWithoutANewRequest) {
+    config.lease_watchdog_interval_ms = 10;
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    mounted = false;
+    lease = false;
+    EXPECT_TRUE(BucketPoolTestPeer::WaitForFailure(pool));
+    pool.Stop();
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+    EXPECT_TRUE(removed.empty());
+}
+
+TEST_F(BucketPoolTest, LostLeaseWakesWaiterDuringBlockedCreate) {
+    config.bucket_create_concurrency = 1;
+    config.lease_watchdog_interval_ms = 10;
+    std::promise<void> entered, resume;
+    auto gate = resume.get_future().share();
+    create_error = [&](uint32_t) {
+        entered.set_value();
+        gate.wait_for(5s);
+        return 0;
+    };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    auto waiting = std::async(std::launch::async, [&] {
+        return pool.WaitUntilReady(Clock::now() + 4s);
+    });
+    EXPECT_EQ(waiting.wait_for(30ms), std::future_status::timeout);
+    lease = false;
+    EXPECT_EQ(waiting.wait_for(1s), std::future_status::ready);
+    resume.set_value();
+    EXPECT_EQ(waiting.get(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    pool.Stop();
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+    EXPECT_TRUE(removed.empty());
+}
+
+TEST_F(BucketPoolTest, WatchdogFencesStartupDuringMountCheck) {
+    BucketPool* starting = nullptr;
+    health = [&] {
+        starting->NotifyLeaseLost();
+        return true;
+    };
+    auto pool = MakePool();
+    starting = &pool;
+    EXPECT_EQ(pool.Start(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(pool.Start(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+    EXPECT_EQ(creates, 0u);
+}
+
+TEST_F(BucketPoolTest, WatchdogFencesBlockedWorkersAndNotifiesOnce) {
+    std::promise<void> blocked, release;
+    auto gate = release.get_future().share();
+    std::atomic<int> entered{0};
+    create_error = [&](uint32_t) {
+        if (++entered == 2) blocked.set_value();
+        gate.wait_for(5s);
+        return 0;
+    };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(blocked.get_future().wait_for(2s), std::future_status::ready);
+    // The local snapshot can lag a definitive lease loss notification.
+    pool.NotifyLeaseLost();
+    pool.NotifyLeaseLost();
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+    BucketKey key{};
+    EXPECT_EQ(pool.Acquire(Clock::now() + 1s, key),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    release.set_value();
+    pool.Stop();
+    EXPECT_TRUE(removed.empty());
+    EXPECT_EQ(creates, 2u);
+    EXPECT_EQ(failures, 1u);
+}
+
+TEST_F(BucketPoolTest, WatchdogCancelsCleanupAlreadyInProgress) {
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    before_unlink = [&] { pool.NotifyLeaseLost(); };
+    pool.Stop();
+    EXPECT_TRUE(removed.empty());
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+}
+
+TEST_F(BucketPoolTest, MountLostImmediatelyBeforeUnlinkPreservesFiles) {
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    before_unlink = [&] { mounted = false; };
+    pool.Stop();
+    EXPECT_FALSE(mounted);
+    EXPECT_TRUE(removed.empty());
+    EXPECT_EQ(failures, 0u);
+}
+
+TEST_F(BucketPoolTest, LeaseLostImmediatelyBeforeUnlinkIsFatalOnce) {
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    before_unlink = [&] { lease = false; };
+    pool.Stop();
+    EXPECT_FALSE(lease);
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(reason, FatalError::LeaseLost);
+    EXPECT_TRUE(removed.empty());
 }
 
 TEST_F(BucketPoolTest, ConcurrentLanesRefillAndTransferOwnershipOnce) {
@@ -135,14 +417,16 @@ TEST_F(BucketPoolTest, ConcurrentLanesRefillAndTransferOwnershipOnce) {
 }
 
 TEST_F(BucketPoolTest, LastIdCanBeTakenOnceWithoutWraparound) {
+    config.bucket_rollover_wait_ms = 3000;
     auto pool = MakePool();
     BucketPoolTestPeer::StartAtLastId(pool);
     ASSERT_EQ(pool.Start(), ErrorCode::OK);
     BucketKey key;
     EXPECT_EQ(pool.Acquire(Clock::now() + 2s, key), ErrorCode::OK);
     EXPECT_EQ(key.bucket_id, INT32_MAX);
-    EXPECT_EQ(pool.Acquire(Clock::now() + 2s, key),
-              ErrorCode::NO_AVAILABLE_HANDLE);
+    const auto start = Clock::now();
+    EXPECT_EQ(pool.Acquire(start + 2s, key), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_LT(Clock::now() - start, 1s);
     pool.Stop();
     EXPECT_EQ(creates, 1u);
     EXPECT_TRUE(removed.empty());
@@ -177,7 +461,7 @@ TEST_F(BucketPoolTest, EmptyPoolHonorsBothBudgetsAndKeepsLateCreation) {
 TEST_F(BucketPoolTest, PartialFileFailureBacksOffThenRecovers) {
     config.bucket_create_concurrency = 1;
     config.bucket_rollover_wait_ms = 3000;
-    create_error = [](uint32_t id) { return id == 1 ? ENOSPC : 0; };
+    create_error = [](uint32_t id) { return id == 1 ? EFBIG : 0; };
     auto pool = MakePool();
     auto start = Clock::now();
     ASSERT_EQ(pool.Start(), ErrorCode::OK);
@@ -192,6 +476,57 @@ TEST_F(BucketPoolTest, PartialFileFailureBacksOffThenRecovers) {
     EXPECT_EQ(key.bucket_id, 2u);
     pool.Stop();
     EXPECT_TRUE(removed.contains(1));
+    EXPECT_FALSE(removed.contains(2));
+    EXPECT_EQ(failures, 0u);
+}
+
+TEST_F(BucketPoolTest, DiskFullBackoffCapsAndFailedIdsStayConsumed) {
+    config.bucket_create_concurrency = 1;
+    create_error = [](uint32_t id) { return id <= 7 ? ENOSPC : 0; };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    unsigned attempt = 0;
+    for (auto delay : {1s, 2s, 4s, 8s, 16s, 30s, 30s}) {
+        ASSERT_NO_FATAL_FAILURE(
+            BucketPoolTestPeer::AdvanceRetry(pool, ++attempt, delay));
+    }
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    BucketKey key;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, key), ErrorCode::OK);
+    EXPECT_EQ(key.bucket_id, 8u);
+    pool.Stop();
+    for (uint32_t id = 1; id <= 8; ++id) EXPECT_FALSE(removed.contains(id));
+    EXPECT_EQ(failures, 0u);
+}
+
+TEST_F(BucketPoolTest, LateSuccessCannotCancelBackoffOrDuplicateProbe) {
+    // Two creates are in flight. The second fails before the first
+    // returns. Only one recovery probe may run after the backoff.
+    config.lease_watchdog_interval_ms = 10;
+    std::promise<void> release_first, probing, finish;
+    auto first = release_first.get_future().share();
+    auto gate = finish.get_future().share();
+    create_error = [&](uint32_t id) {
+        if (id == 1) first.wait_for(5s);
+        if (id == 2) return ENOSPC;
+        if (id == 3) {
+            probing.set_value();
+            gate.wait_for(5s);
+        }
+        return 0;
+    };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_NO_FATAL_FAILURE(BucketPoolTestPeer::AdvanceRetry(pool, 1, 1s));
+    release_first.set_value();
+    ASSERT_EQ(probing.get_future().wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(pool.WaitUntilReady(Clock::now() + 60ms),
+              ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(creates, 3u);
+    EXPECT_EQ(BucketPoolTestPeer::Ready(pool), 1u);
+    finish.set_value();
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    pool.Stop();
     EXPECT_FALSE(removed.contains(2));
     EXPECT_EQ(failures, 0u);
 }
@@ -274,27 +609,30 @@ TEST_F(BucketPoolTest, StopWakesWaiterBeforeBlockedWorkerReturns) {
 }
 
 #ifndef _WIN32
-class ScopedTempDir {
-   public:
-    ScopedTempDir() {
-        char tmpl[] = "/tmp/moonindex-XXXXXX";
-        char* created = ::mkdtemp(tmpl);
-        if (created != nullptr) {
-            path_ = created;
-        }
-    }
-    ~ScopedTempDir() {
-        if (!path_.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(path_, ec);
-        }
-    }
+TEST(BucketFileTest, RechecksBeforeMkdirOpenAndResize) {
+    ScopedTempDir temp;
+    ASSERT_FALSE(temp.path().empty());
+    PosixBucketFiles files(temp.path().string());
+    const BucketKey key{kEpoch, 1};
+    const auto path = temp.path() / *BucketRelativePath(key);
+    const auto dir = path.parent_path();
 
-    const std::filesystem::path& path() const { return path_; }
-
-   private:
-    std::filesystem::path path_;
-};
+    auto denied = files.CreateGuarded(key, 4096, [] { return false; });
+    EXPECT_EQ(denied.error, ECANCELED);
+    EXPECT_FALSE(std::filesystem::exists(dir));
+    auto no_open = files.CreateGuarded(
+        key, 4096, [&] { return !std::filesystem::exists(dir); });
+    EXPECT_EQ(no_open.error, ECANCELED);
+    EXPECT_TRUE(std::filesystem::is_directory(dir));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    auto no_resize = files.CreateGuarded(
+        key, 4096, [&] { return !std::filesystem::exists(path); });
+    ASSERT_EQ(no_resize.error, ECANCELED);
+    ASSERT_TRUE(no_resize.owned);
+    EXPECT_EQ(std::filesystem::file_size(path), 0u);
+    EXPECT_EQ(files.Remove(*no_resize.owned, [] { return false; }), ECANCELED);
+    EXPECT_TRUE(std::filesystem::exists(path));
+}
 
 TEST(BucketFileTest, ExclusiveCreateAndGuardedRemoval) {
     ScopedTempDir temp;
@@ -393,6 +731,28 @@ TEST(BucketFileTest, EpochDirSafetyAndTrailingSlashRoot) {
     const auto bucket_path = dir / *BucketRelativePath({kEpoch, 1});
     EXPECT_EQ(std::filesystem::file_size(bucket_path), 4096u);
     EXPECT_EQ(files.Remove(*created.owned, [] { return true; }), 0);
+}
+
+TEST(BucketPoolPosixTest, UnhealthyStartLeavesRootUntouchedAndCanRetry) {
+    ScopedTempDir temp;
+    ASSERT_FALSE(temp.path().empty());
+    PosixBucketFiles files(temp.path().string());
+    ServerConfig config{.bucket_capacity = 4096};
+    std::atomic<bool> mounted{false};
+    BucketPool pool(config, kEpoch, files,
+                    {[] { return true; }, [&] { return mounted.load(); },
+                     [](FatalError) { ADD_FAILURE() << "unexpected fatal"; }});
+    EXPECT_EQ(pool.Start(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_TRUE(std::filesystem::is_empty(temp.path()));
+    mounted = true;
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    mounted = false;
+    pool.Stop();
+    const auto dir = temp.path() / *EpochDirName(kEpoch);
+    auto entries = std::filesystem::directory_iterator(dir);
+    EXPECT_EQ(std::distance(entries, std::filesystem::directory_iterator{}),
+              config.ReadyBucketTarget());
 }
 
 TEST(BucketPoolPosixTest, ConcurrentPoolCreatesInEpochDirAndCleansUnhanded) {

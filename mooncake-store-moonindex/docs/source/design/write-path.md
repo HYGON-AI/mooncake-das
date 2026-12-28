@@ -188,15 +188,42 @@ flowchart LR
     QEND --> IDX
 ```
 
-共享预建桶池直接复用并适配现有 [src/bucket_pool.cpp](../../../src/bucket_pool.cpp) 实现：
+[AllocationLane](../../../src/allocation_lane.cpp) 可直接绑定本代共享的
+[BucketPool](../../../src/bucket_pool.cpp)、本机桶表和对象索引。
+所有 Lane 使用池的配置、代际和本地租约检查。首桶激活与切桶沿用同一取桶入口，
+原样传入截止时间。取桶成功即转移文件归属，激活失败也不还池，未确认归属的文件保留待核对。
+池、桶表和索引须比 Lane 存活更久。
+
+桶恰好写满时保留当前桶，下一次需要分配且空间不足时才封桶。
+切桶失败后旧桶保持封存，已分配项仍可提交或撤销。后续请求可以再取新桶。
+若发放位置前失租，整批不返回位置。即使活动桶仍有空间，也须复查本代是否有效。
+相关用例见[写入通道与真实桶池组合测试](../../../tests/moonindex_pooled_lane_test.cpp)。
 
 1. **目录与排他预建**：启动先在 etcd 占住 `epochs/{local_epoch}` 并创建 `{root}/epoch_{local_epoch}/` 目录后启动 `BucketPool`。后台线程（默认并发 2）原子递增本机 `bucket_id`（上限 `INT32_MAX`），以 `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` + `ftruncate(bucket_capacity)` 创建 `bucket_{bucket_id:06d}.data`，保持目标储备 `ready_bucket_target = 2 × write_lanes_per_server`（默认 4）。每条 Lane 激活首桶并备足共享预建池后才写入 `servers/{ip:port} = READY`。
 2. **致命错误与指数退避**：
    - `O_EXCL` 返回 `EEXIST` 视为路径冲突，触发 `FatalError::NameCollision`，保留原文件并退出进程；
-   - 创建/扩容期间及入池前检查本地 12 秒租约，失租触发 `FatalError::LeaseLost` 停止补桶并退出；
-   - 其他 I/O 错误（如 `ENOSPC`）按 1 秒起指数退避至 30 秒，递增 `failure_sequence_`；半成品文件仅在租约仍有效、挂载健康且 `lstat` 核对 `st_dev`/`st_ino` 一致时清理。
+   - 启动、创建目录、排他打开、定长、入池和交付前检查挂载健康及本地租约安全截止点。
+     `mount_healthy` 在池锁外读取原挂载和根身份的健康快照，实际探测由外部完成。
+     挂载异常时不建桶、不交付、不删除，等待就绪或取桶返回 `UNAVAILABLE_IN_CURRENT_STATUS`。
+     启动被拒后可在恢复时重试，运行中恢复后继续补池。状态不明的创建结果留给对账，桶号不复用。
+   - 等待线程与空闲工作线程按 `lease_watchdog_interval_ms`（默认 100 ms）复查本地状态。
+     所有工作线程都阻塞在 DFS 时，外部租约监控可调用 [BucketPool::NotifyLeaseLost](../../../include/moonindex/bucket_pool.h)。
+     失租触发一次 `FatalError::LeaseLost`，唤醒等待者并永久停用该代。正在执行的系统调用可返回，结果不得入池。
+     进程退出仍由 Server 负责，致命回调只通知，不能在建桶线程内等待自身退出。
+   - 其他 I/O 错误（如 `ENOSPC`）按 1、2、4、8、16、30 秒退避，30 秒封顶。退避结束后只允许一个试建，较早发起的建桶迟到成功不能取消新退避。
+     对于半成品和未交付的空桶，先核对租约与挂载，使用 `fstatat` 核对普通文件及 `st_dev`、`st_ino`，在 `unlinkat` 前再核对租约与挂载。
 3. **切桶耗尽有界等待与前缀截断**：Lane 切桶调用 `BucketPool::Acquire` 时，若共享池为空且无在途建桶（处于失败退避期或桶号耗尽），立即快速失败返回 `NO_AVAILABLE_HANDLE`；否则最多等待 `min(bucket_rollover_wait_ms, 剩余 RPC 预算)`（默认 200 ms），超时仍无可用桶则保留旧桶已分配前缀，触发切桶的对象及同子批后续项全部截断。
-4. **优雅下线清理**：`DRAINING` 阶段调用 `BucketPool::Stop()` 停止补桶，逐一核对租约、挂载及 `st_dev`/`st_ino` 后删除尚未交付给任何 Lane 的空预建文件；已激活的桶封存为 `SEALED`。
+4. **启动与下线**由 [ServerLifecycle](../../../src/server_lifecycle.cpp)
+   协调，注册事务见[服务发现](routing.md)。
+   - 先监听并关闭业务准入。占代确认后启动预建池，先等共享储备建好，再逐条激活
+     Lane，最后等共享储备重新补满。确认注册为 `READY` 并复核保护条件后才开放准入。
+     写注册结果不明时只回查归属，不重发。激活失败或无法确认归属时停止本次启动。
+   - 正常下线先确认 `DRAINING`，拒绝新分配和读取。等已接收的 Start 完成后，
+     给仍在写 DFS 的客户端保留终态提交窗口。即使队列暂时为空，也不能提前关闭
+     EndV2 和 RevokeV2。窗口结束后关闭入队，排空已接收的终态，复核注册归属。
+   - 封存活动桶，停止补桶，只清理身份相符且未移交的预建文件，按归属注销双键再撤租。
+     确认失租或无法确认归属时停止服务，保留文件，不以旧身份注销。
+     运行中的文件系统调用可能阻塞，失租强制退出由进程级监控负责。
 
 ## 6. 异常场景汇总矩阵
 

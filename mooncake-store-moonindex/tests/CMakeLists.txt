@@ -31,6 +31,62 @@ target_link_libraries(moonindex_allocation_lane_test PRIVATE moonindex_index
 add_test(NAME moonindex_allocation_lane_test
          COMMAND moonindex_allocation_lane_test)
 
+if(NOT WIN32)
+  add_executable(moonindex_pooled_lane_test moonindex_pooled_lane_test.cpp)
+  target_link_libraries(
+    moonindex_pooled_lane_test PRIVATE moonindex_index moonindex_bucket_pool
+                                       gtest_main)
+  add_test(NAME moonindex_pooled_lane_test COMMAND moonindex_pooled_lane_test)
+
+  add_executable(moonindex_server_lifecycle_test
+                 moonindex_server_lifecycle_test.cpp)
+  target_link_libraries(moonindex_server_lifecycle_test
+                        PRIVATE moonindex_lifecycle gtest_main)
+  add_test(NAME moonindex_server_lifecycle_test
+           COMMAND moonindex_server_lifecycle_test)
+
+  add_executable(moonindex_data_handlers_test moonindex_data_handlers_test.cpp)
+  target_link_libraries(
+    moonindex_data_handlers_test PRIVATE moonindex_data_handlers
+                                         moonindex_lifecycle gtest_main)
+  add_test(NAME moonindex_data_handlers_test
+           COMMAND moonindex_data_handlers_test)
+endif()
+
+if(TARGET moonindex_mount)
+  add_executable(moonindex_server_mount_test moonindex_server_mount_test.cpp)
+  target_link_libraries(moonindex_server_mount_test PRIVATE moonindex_mount
+                                                            gtest_main)
+  add_test(NAME moonindex_mount_test COMMAND moonindex_server_mount_test)
+endif()
+
+if(TARGET moonindex_registration)
+  add_executable(moonindex_registration_test moonindex_registration_test.cpp)
+  add_dependencies(moonindex_registration_test build_etcd_wrapper)
+  set(etcd_dir "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+  target_include_directories(moonindex_registration_test BEFORE
+                             PRIVATE "${etcd_dir}")
+  target_link_libraries(moonindex_registration_test
+                        PRIVATE moonindex_registration gtest_main)
+  find_program(ETCD_TEST_EXECUTABLE NAMES etcd)
+  find_program(MOONINDEX_TEST_PYTHON NAMES python3)
+  if(ETCD_TEST_EXECUTABLE AND MOONINDEX_TEST_PYTHON)
+    add_test(
+      NAME moonindex_registration_test
+      COMMAND
+        "${MOONINDEX_TEST_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/etcd_test.py"
+        "${ETCD_TEST_EXECUTABLE}" $<TARGET_FILE:moonindex_registration_test>)
+    set_tests_properties(moonindex_registration_test PROPERTIES TIMEOUT 90)
+    add_test(
+      NAME moonindex_server_process
+      COMMAND
+        "${MOONINDEX_TEST_PYTHON}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/server_process_test.py"
+        "${ETCD_TEST_EXECUTABLE}" $<TARGET_FILE:moonindex_server>)
+    set_tests_properties(moonindex_server_process PROPERTIES TIMEOUT 90)
+  endif()
+endif()
+
 add_test(NAME moonindex_check COMMAND moonindex_server --check)
 
 add_test(NAME moonindex_start_unavailable COMMAND moonindex_server)

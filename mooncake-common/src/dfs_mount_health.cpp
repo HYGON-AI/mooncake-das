@@ -1,4 +1,4 @@
-#include "storage/distributed/dfs_mount_health.h"
+#include "dfs_mount_health.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "storage/distributed/dfs_filesystem.h"
+#include "dfs_filesystem.h"
 
 namespace mooncake {
 namespace {
@@ -33,7 +33,7 @@ bool IsDirectory(const fs::directory_entry& entry) {
 }
 
 DfsMountCheckResult CheckVendorSource(const std::string& expected_source,
-                                     const std::string& storage_path) {
+                                      const std::string& storage_path) {
     std::error_code ec;
     fs::directory_iterator numbers(storage_path, ec);
     if (ec == std::errc::no_such_file_or_directory) {
@@ -74,12 +74,12 @@ DfsMountCheckResult CheckVendorSource(const std::string& expected_source,
                 if (sysname.empty()) continue;
                 const auto source = sysname + "_" + cache;
                 if (source == expected_source) {
-                    return {DfsMountStatus::kPresent,
-                            "source=" + source +
-                                " proc=" + child.path().string()};
+                    return {
+                        DfsMountStatus::kPresent,
+                        "source=" + source + " proc=" + child.path().string()};
                 }
             } catch (const fs::filesystem_error&) {
-                // Missing/unreadable sysname entries are skipped, as in SGLang.
+                // Skip missing or unreadable sysnames, as in SGLang.
                 continue;
             }
         }
@@ -93,8 +93,8 @@ DfsMountCheckResult CheckVendorSource(const std::string& expected_source,
 }  // namespace
 
 DfsMountCheckResult CheckDfsMount(const std::string& root, int root_fd,
-                                 const std::string& mounts_path,
-                                 const std::string& storage_path) {
+                                  const std::string& mounts_path,
+                                  const std::string& storage_path) {
     try {
         if (root.empty() || root.front() != '/' ||
             root.find('\0') != std::string::npos)
@@ -139,15 +139,18 @@ DfsMountCheckResult CheckDfsMount(const std::string& root, int root_fd,
                 point = DecodeDfsMountField(point);
                 if (ancestors.count(point) && point.size() >= selected_depth) {
                     selected_depth = point.size();
-                    selected = {{}, DecodeDfsMountField(type),
+                    selected = {{},
+                                DecodeDfsMountField(type),
                                 DecodeDfsMountField(source)};
                 }
             }
             if (mounts.bad())
                 throw std::runtime_error("Cannot read mount table");
         }
-        if (selected.fs_type.empty())
-            return {DfsMountStatus::kMissing, "Cannot identify DFS root mount"};
+        if (selected.fs_type.empty()) {
+            constexpr auto missing = DfsMountStatus::kMissing;
+            return {missing, "Cannot identify DFS root mount"};
+        }
         const auto& actual = selected.fs_type;
         const char* configured = std::getenv("MOONCAKE_DFS_ALLOWED_FS_TYPES");
         const std::string allowed = configured ? configured : kDefaultTypes;

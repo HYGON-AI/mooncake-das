@@ -1,0 +1,170 @@
+"""Launch the real MoonIndex binary and check both registration keys."""
+
+import base64
+from contextlib import contextmanager
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from etcd_test import isolated_etcd
+
+
+def post(url, method, data):
+    conn = HTTPConnection(url.split("://", 1)[1], timeout=3)
+    try:
+        conn.request(
+            "POST",
+            "/v3/kv/" + method,
+            json.dumps(data),
+            {"Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(response.read())
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def encode(value):
+    return base64.b64encode(value.encode()).decode()
+
+
+def entry(url, key):
+    rows = post(url, "range", {"key": encode(key)}).get("kvs", [])
+    if not rows:
+        return None, None
+    return base64.b64decode(rows[0]["value"]).decode(), rows[0].get("lease")
+
+
+def wait_ready(proc, log):
+    until = time.monotonic() + 30
+    while proc.poll() is None and time.monotonic() < until:
+        match = re.search(
+            r"MoonIndex READY address=(\S+) epoch=([0-9a-f-]{36})",
+            log.read_text(),
+        )
+        if match:
+            return match.groups()
+        time.sleep(0.05)
+    raise RuntimeError("No READY message: " + log.read_text()[-2000:])
+
+
+@contextmanager
+def server(binary, url, capacity=8192, grace_ms=400):
+    parent = os.getenv("MOONINDEX_TEST_DFS_PARENT")
+    with tempfile.TemporaryDirectory(dir=parent, prefix="mi-") as workdir:
+        work = Path(workdir)
+        root = work / "buckets"
+        root.mkdir()
+        cluster = "test-" + uuid.uuid4().hex
+        marker = root / ".mooncake_dfs_root_identity"
+        marker.write_text(f"mooncake-dfs-root-identity-v1\n{cluster}\n11-22\n")
+        env = os.environ.copy()
+        if not parent:
+            # Only the disposable test root may use a non-vendor filesystem.
+            env["MOONCAKE_DFS_ALLOWED_FS_TYPES"] = subprocess.check_output(
+                ["findmnt", "-n", "-o", "FSTYPE", "-T", str(root)], text=True
+            ).strip()
+        args = [
+            binary,
+            "--listen_address=127.0.0.1",
+            "--listen_port=0",
+            "--write_lanes=1",
+            "--object_index_shards=16",
+            "--read_pool_threads=2",
+            f"--bucket_capacity={capacity}",
+            f"--cluster_id={cluster}",
+            f"--dfs_root={root}",
+            f"--etcd_endpoints={url}",
+            f"--terminal_grace_ms={grace_ms}",
+        ]
+        log = work / "server.log"
+        with log.open("w") as stream:
+            proc = subprocess.Popen(
+                args, env=env, stdout=stream, stderr=subprocess.STDOUT
+            )
+        try:
+            address, epoch = wait_ready(proc, log)
+            prefix = f"/moonindex/{cluster}"
+            member = f"{prefix}/servers/{address}"
+            owner = f"{prefix}/epochs/{epoch}"
+            value, lease = entry(url, member)
+            if not lease or not value:
+                raise RuntimeError("missing leased member")
+            state = json.loads(value)
+            if state["state"] != "READY" or state["server_epoch"] != epoch:
+                raise RuntimeError("inconsistent member identity")
+            if entry(url, owner) != (address, lease):
+                raise RuntimeError("epoch and member have different owners")
+            files = list((root / f"epoch_{epoch}").glob("bucket_*.data"))
+            sizes = [p.stat().st_size for p in files]
+            if sizes != [capacity] * 3:
+                raise RuntimeError("READY without 1 active + 2 ready files")
+            print(
+                f"server_pid={proc.pid} endpoint={address} epoch={epoch} "
+                f"cluster={cluster} root={root} lease={lease} files=3",
+                flush=True,
+            )
+            yield proc, root, cluster, member, owner, epoch
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            print(log.read_text()[-2000:], flush=True)
+
+
+def check_lifecycle(binary, endpoint):
+    with server(binary, endpoint, grace_ms=1000) as (
+        proc,
+        root,
+        _,
+        member,
+        owner,
+        epoch,
+    ):
+        proc.terminate()
+        deadline = time.monotonic() + 3
+        while proc.poll() is None and time.monotonic() < deadline:
+            value, lease = entry(endpoint, member)
+            if value and json.loads(value)["state"] == "DRAINING":
+                if not lease or entry(endpoint, owner)[1] != lease:
+                    raise RuntimeError("lost ownership while draining")
+                break
+            time.sleep(0.02)
+        else:
+            raise RuntimeError("missing DRAINING transition")
+        if proc.wait(timeout=10) != 0:
+            raise RuntimeError("graceful exit failed")
+        if any(entry(endpoint, k)[0] for k in (member, owner)):
+            raise RuntimeError("registration still present")
+        if len(list((root / f"epoch_{epoch}").glob("bucket_*.data"))) != 1:
+            raise RuntimeError("incorrect cleanup of unassigned files")
+        print("DRAINING observed, both keys released, active file retained")
+
+    with server(binary, endpoint) as (proc, root, _, member, owner, epoch):
+        # Keep the value, drop its lease. Comparing just the value is unsafe.
+        value, lease = entry(endpoint, owner)
+        post(endpoint, "put", {"key": encode(owner), "value": encode(value)})
+        status = proc.wait(timeout=20)
+        if status <= 0 or entry(endpoint, owner) != (value, None):
+            raise RuntimeError("failed to fence a replaced epoch")
+        if len(list((root / f"epoch_{epoch}").glob("bucket_*.data"))) != 3:
+            raise RuntimeError("deleted files after ownership loss")
+        print(f"lost original lease={lease}, exit={status}, all files kept")
+
+
+if __name__ == "__main__":
+    with isolated_etcd(sys.argv[1]) as url:
+        check_lifecycle(sys.argv[2], url)
