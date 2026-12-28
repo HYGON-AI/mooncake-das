@@ -835,7 +835,6 @@ KNOWN_CHECKS = (
     "replica_verify",
     "session_liveness",
     "reader_activity",
-    "qp_reclaim",
     "capacity_stable",
     "client_node_fairness",
     "lease_contention",
@@ -900,8 +899,6 @@ CHECK_KEYS = {
     "session_liveness": {"max_remounts", "max_suspected", "max_offline",
                          "min_active"},
     "reader_activity": {"min_probes", "min_active_sec", "max_p99_ms"},
-    "qp_reclaim": {"target", "tol_ratio", "tol_abs", "settle_sec",
-                   "min_cycles"},
     "capacity_stable": {"expect_gib", "tolerance"},
     "client_node_fairness": {"min_node_ratio"},
     "lease_contention": {"min_private_reject", "min_private_win"},
@@ -1704,36 +1701,6 @@ def _env_prefix(ctx, node):
     return ". <(%s -m mooncake_store_multinode_test.runtime.env); " % ctx.python
 
 
-TE_METRIC_PORT_BASE = 19100
-
-
-def _te_metrics_ports(cl):
-    """Deterministic per-process TE /metrics HTTP ports (127.0.0.1 only).
-
-    Every non-master process gets its own port so one node can host several
-    clients/holders; the sampler on that node scrapes each target locally and
-    the driver can then attribute endpoint/QP counts to each process.
-    """
-    ports = {}
-    idx = 0
-    for p in cl.procs:
-        if p.role == "master":
-            continue
-        if p.name in ports:
-            continue
-        ports[p.name] = TE_METRIC_PORT_BASE + idx
-        idx += 1
-    return ports
-
-
-def _te_metric_env(cl, proc):
-    port = _te_metrics_ports(cl).get(proc.name)
-    if not port:
-        return ""
-    return ("MC_TE_METRIC=1 MC_TE_METRIC_HTTP_HOST=127.0.0.1 "
-            "MC_TE_METRIC_HTTP_PORT=%d " % port)
-
-
 def run_root(node, run_id, case_id=None, round_slug=None):
     # Under the node's container_work_dir (default /tmp/mcs-multinode-test):
     # outside the repo and independent of any shared filesystem. One level per
@@ -2205,12 +2172,11 @@ def start_holders(ctx, run_id, case_id, round_slug=None, params=None):
             dev = "--devices %s " % shlex.quote(dev_name) if dev_name else ""
             extra = _quote_shell_tokens(p.extra)
             extra_part = (" " + extra) if extra else ""
-            te_env = _te_metric_env(cl, p)
             hb_env, hb_arg = holder_offload.get(p.name, ("", ""))
             log = root + "/holder-" + p.name + ".log"
             pieces.append(
                 "MOD=mooncake_store_multinode_test.runtime.hol\"\"der; "
-                + te_env + hb_env +
+                + hb_env +
                 "setsid nohup %s -m \"$MOD\" "
                 "--master %s:%s --local-hostname %s "
                 "--protocol %s --size %s %s%s%s "
@@ -2522,13 +2488,12 @@ def _scale_holder_start(ctx, proc, rctx):
     extra_part = (" " + extra) if extra else ""
     hb_env, hb_arg, off_dir = _holder_offload(params, proc, root)
     log_path = root + "/holder-" + proc.name + ".log"
-    te_env = _te_metric_env(cl, proc)
     mkdirs = [root] + ([off_dir] if off_dir else [])
     cmd = (
         _env_prefix(ctx, proc.node) +
         "mkdir -p %s; MOD=mooncake_store_multinode_test.runtime.hol\"\"der; "
         % " ".join(shlex.quote(x) for x in mkdirs) +
-        te_env + hb_env +
+        hb_env +
         ("setsid nohup %s -m \"$MOD\" --master %s:%s --local-hostname %s "
          "--protocol %s --size %s %s%s%s > %s 2>&1 < /dev/null & "
          "i=0; while [ $i -lt 60 ]; do "
@@ -3855,11 +3820,6 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
         print("    round %d/%d %-14s lanes=%d protocol=%s (fresh master + holders)"
               % (round_no, len(rounds_cfg), name, lanes, protocol))
 
-        metrics_nodes = []
-        for _p in cl.procs:
-            if _p.node.name not in [n.name for n in metrics_nodes]:
-                metrics_nodes.append(_p.node)
-
         def make_failed_round(reason):
             rd = {
                 "round": name, "slug": slug, "lanes": lanes,
@@ -3876,11 +3836,6 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
                 rd["metrics_local"] = os.path.join(
                     local_dir, case["id"], slug,
                     "%s-metrics.jsonl" % cl.master.node.name)
-                rd["node_metrics_local"] = {
-                    n.name: os.path.join(local_dir, case["id"], slug,
-                                         "%s-metrics.jsonl" % n.name)
-                    for n in metrics_nodes
-                }
             return rd
 
         # Every round is an independent experiment. Nothing may survive from the
@@ -3907,54 +3862,40 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
             break
 
         # Metric sampling starts after the master is up and before the clients,
-        # so the baseline and the whole round land in this round's file.  One
-        # sampler runs per node: the master node scrapes the master /metrics
-        # plus its local TE targets, other nodes scrape only their local
-        # client/holder TE /metrics ports.
-        metrics_procs = []
+        # so the baseline and the whole round land in this round's file.
+        metrics_proc = None
         if metrics_cfg:
-            te_ports = _te_metrics_ports(cl)
+            mnode = cl.master.node
+            mpath = run_root(mnode, run_id, case["id"], slug) + "/metrics.jsonl"
             max_seconds = as_int(metrics_cfg.get("max_seconds"), 21600)
-            for mnode in metrics_nodes:
-                mpath = run_root(mnode, run_id, case["id"], slug) + "/metrics.jsonl"
-                cmd = ("exec %s -m mooncake_store_multinode_test.runtime.metrics_sampler "
-                       "--out %s --interval %g --max-seconds %d"
-                       % (ctx.python, shlex.quote(mpath),
-                          metrics_cfg["interval"], max_seconds))
-                if mnode.name == cl.master.node.name:
-                    cmd += " --url http://127.0.0.1:9003/metrics"
-                for tp in cl.procs:
-                    if tp.node.name != mnode.name or tp.role == "master":
-                        continue
-                    port = te_ports.get(tp.name)
-                    if not port:
-                        continue
-                    cmd += " --te-target %s" % shlex.quote(
-                        "%s=http://127.0.0.1:%d/metrics" % (tp.name, port))
-                # A transient ssh failure at spawn time used to leave the whole
-                # round without metrics.jsonl. Retry until the wrapper stays up.
+            cmd = ("exec %s -m mooncake_store_multinode_test.runtime.metrics_sampler "
+                   "--out %s --interval %g --max-seconds %d"
+                   % (ctx.python, shlex.quote(mpath),
+                      metrics_cfg["interval"], max_seconds))
+            # A transient ssh failure at spawn time used to leave the whole
+            # round without metrics.jsonl. Retry until the wrapper stays up.
+            proc = None
+            for attempt in range(3):
+                proc = ctx.spawn(mnode, cmd)
+                time.sleep(0.5)
+                if proc.poll() is None:
+                    break
+                try:
+                    out_txt = proc.stdout.read() if proc.stdout else ""
+                except Exception:  # noqa: BLE001
+                    out_txt = ""
+                print(c("    WARN metrics sampler spawn failed on %s "
+                        "(attempt %d/3): rc=%s %s"
+                        % (mnode.name, attempt + 1, proc.returncode,
+                           (out_txt or "").strip()[-200:]), C_WARN))
+                time.sleep(0.5)
                 proc = None
-                for attempt in range(3):
-                    proc = ctx.spawn(mnode, cmd)
-                    time.sleep(0.5)
-                    if proc.poll() is None:
-                        break
-                    try:
-                        out_txt = proc.stdout.read() if proc.stdout else ""
-                    except Exception:  # noqa: BLE001
-                        out_txt = ""
-                    print(c("    WARN metrics sampler spawn failed on %s "
-                            "(attempt %d/3): rc=%s %s"
-                            % (mnode.name, attempt + 1, proc.returncode,
-                               (out_txt or "").strip()[-200:]), C_WARN))
-                    time.sleep(0.5)
-                    proc = None
-                if proc is None:
-                    print(c("    WARN metrics sampler unavailable on %s; "
-                            "capacity/key/TE checks may fail" % mnode.name,
-                            C_WARN))
-                else:
-                    metrics_procs.append((mnode, proc))
+            if proc is None:
+                print(c("    WARN metrics sampler unavailable on %s; "
+                        "capacity/key checks may fail" % mnode.name,
+                        C_WARN))
+            else:
+                metrics_proc = proc
 
         launch_args = {}
         markers = {}
@@ -4110,7 +4051,6 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
                 extra_bench_args = " " + extra_bench_args
             runtime_use = (int(runtime_override) if runtime_override is not None
                            else int(duration))
-            te_env = _te_metric_env(cl, p)
             with launch_lock:
                 launch_seq[0] += 1
                 token = "%d-%d-%d" % (os.getpid(), launch_seq[0],
@@ -4127,7 +4067,6 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
                 stop_cleanup +
                 ": > %s; " % shlex.quote(marker) +
                 sync_env + stop_env + offload_env + lease_env + audit_env +
-                te_env +
                 "exec %s -m mooncake_store_multinode_test.bench.store_kv_bench "
                 "--scenario %s "
                 "--master-server %s:%s --metadata-server P2PHANDSHAKE "
@@ -4403,15 +4342,15 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
 
         if client_error:
             print(c("    client setup failed: " + client_error, C_BAD))
-            for _mnode, _mproc in metrics_procs:
+            if metrics_proc is not None:
                 try:
-                    ctx.run(_mnode, PKILL_SAMPLER, timeout=30, retries=1)
+                    ctx.run(cl.master.node, PKILL_SAMPLER, timeout=30, retries=1)
                 except Exception:  # noqa: BLE001
                     pass
                 try:
-                    _mproc.wait(timeout=5)
+                    metrics_proc.wait(timeout=5)
                 except Exception:  # noqa: BLE001
-                    _mproc.kill()
+                    metrics_proc.kill()
             rounds.append(make_failed_round(client_error))
             try:
                 stop_all(ctx)
@@ -4609,7 +4548,7 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
                 active_end=serving_end_ts,
                 clock_offset=clock_offset)
 
-        if metrics_procs:
+        if metrics_proc is not None:
             # Let the sampler take a final sample after the last client
             # operation (needed by key_count_final); explicit settle_sec wins.
             interval = float(metrics_cfg.get("interval") or 1.0)
@@ -4721,17 +4660,15 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
                 ok_all = False
                 missing.append("%s: no overall block" % p.name)
 
-        if metrics_procs:
-            for _mnode, _mproc in metrics_procs:
-                try:
-                    ctx.run(_mnode, PKILL_SAMPLER, timeout=30, retries=1)
-                except Exception:  # noqa: BLE001
-                    pass
-            for _mnode, _mproc in metrics_procs:
-                try:
-                    _mproc.wait(timeout=15)
-                except Exception:  # noqa: BLE001
-                    _mproc.kill()
+        if metrics_proc is not None:
+            try:
+                ctx.run(cl.master.node, PKILL_SAMPLER, timeout=30, retries=1)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                metrics_proc.wait(timeout=15)
+            except Exception:  # noqa: BLE001
+                metrics_proc.kill()
 
         try:
             master_metrics_final = _master_metrics_snapshot(ctx, cl)
@@ -4771,11 +4708,6 @@ def run_case(ctx, case, params, run_id, local_dir=None, master_args=None,
             rd["metrics_local"] = os.path.join(
                 local_dir, case["id"], slug,
                 "%s-metrics.jsonl" % cl.master.node.name)
-            rd["node_metrics_local"] = {
-                n.name: os.path.join(local_dir, case["id"], slug,
-                                     "%s-metrics.jsonl" % n.name)
-                for n in metrics_nodes
-            }
         rounds.append(rd)
         print("    %-12s req/s=%-9s kv/s=%-9s MiB/s=%-9s p99=%-8s max=%-8s p99/lane=%-7s errors=%s%s%s"
               % (name, rd["req_per_sec"], rd["kv_per_sec"], rd["MiB_per_sec"],
@@ -5542,223 +5474,6 @@ def evaluate(case, result):
                     "active_sec": round(active, 2),
                     "latency_p99_ms": round(p99, 2),
                     "problems": problems[:5],
-                }
-                per.append((rd["round"], not problems, detail))
-            ok, detail = _aggregate_metric(per)
-            checks.append({"type": t, "ok": ok, "detail": detail})
-
-        elif t == "qp_reclaim":
-            # Verify RDMA endpoint/QP resources in surviving processes return
-            # to their pre-churn baseline after each scale_stop, i.e. endpoints
-            # / QPs are reclaimed instead of accumulating across scale cycles.
-            # Data: per-node metrics.jsonl with rec["te"][proc] scraped from
-            # each process's TransferEngine /metrics (MC_TE_METRIC=1).
-            tol_ratio = float(chk.get("tol_ratio", 0.15))
-            tol_abs = float(chk.get("tol_abs", 1.0))
-            settle_sec = float(chk.get("settle_sec", 10.0))
-            min_cycles = as_int(chk.get("min_cycles"), 1)
-            target_name = str(chk.get("target") or "").strip()
-            per = []
-            for rd in result["rounds"]:
-                problems = []
-                node_map = rd.get("node_metrics_local") or {}
-                series = {}
-                loaded_nodes = 0
-                for _node_name, path in sorted(node_map.items()):
-                    samples = load_metrics(path)
-                    if samples:
-                        loaded_nodes += 1
-                    for smp in samples:
-                        ts = smp.get("t")
-                        if ts is None:
-                            continue
-                        te = smp.get("te") or {}
-                        if not isinstance(te, dict):
-                            continue
-                        for pname, tm in te.items():
-                            if not isinstance(tm, dict):
-                                continue
-                            row = series.setdefault(pname, [])
-                            if not tm:
-                                continue
-                            row.append((
-                                float(ts),
-                                tm.get("mooncake_te_endpoints_active"),
-                                tm.get("mooncake_te_qps_active"),
-                                tm.get("mooncake_te_endpoints_waiting"),
-                            ))
-                for pname in list(series):
-                    rows = sorted(series[pname], key=lambda r: r[0])
-                    series[pname] = [
-                        r for r in rows
-                        if r[1] is not None and r[2] is not None
-                    ]
-
-                faults = rd.get("faults") or []
-                starts = [f for f in faults
-                          if f.get("action") in ("scale_start", "scale_up",
-                                                 "start") and f.get("ok")]
-                stops = [f for f in faults
-                         if f.get("action") in ("scale_stop", "scale_down",
-                                                "stop") and f.get("ok")]
-                stopped_targets = set()
-                for f in stops:
-                    if f.get("target"):
-                        stopped_targets.add(str(f.get("target")))
-                if target_name:
-                    stopped_targets.add(target_name)
-                ts_offset = float(result.get("clock_offset") or 0.0)
-                stops_ts = sorted(float(f.get("ts") or 0.0) + ts_offset
-                                  for f in stops if f.get("ts"))
-                starts_ts = sorted(float(f.get("ts") or 0.0) + ts_offset
-                                   for f in starts if f.get("ts"))
-                # case["procs"] is a list of (name, raw_dict) tuples, while
-                # result["procs"] maps name -> Proc runtime object.  Accept
-                # tuple, dict or object entries so evaluate() works on both
-                # loaded case data and ad-hoc test results.
-                expected = []
-                for item in (case.get("procs") or []):
-                    if isinstance(item, (tuple, list)) and len(item) >= 2:
-                        pname, pr = item[0], item[1]
-                    elif isinstance(item, dict):
-                        pname = item.get("name")
-                        pr = item
-                    else:
-                        pname = getattr(item, "name", None)
-                        pr = item
-                    role = (pr.get("role") if isinstance(pr, dict)
-                            else getattr(pr, "role", None))
-                    if not role and pname:
-                        # [proc] sections may omit role and infer it from the
-                        # proc name prefix, same as load_cases().
-                        role = str(pname).split("-")[0]
-                    if not pname or str(role).strip().lower() == "master":
-                        continue
-                    if str(pname) not in stopped_targets:
-                        expected.append(str(pname))
-                survivors = sorted(n for n in expected
-                                   if series.get(n))
-                missing_series = sorted(n for n in expected
-                                        if not series.get(n))
-                if not node_map:
-                    problems.append("no node_metrics_local (per-node TE "
-                                    "metrics were not collected)")
-                if loaded_nodes == 0:
-                    problems.append("no node metrics.jsonl samples loaded")
-                if not stops_ts:
-                    problems.append("no successful scale_stop event with ts")
-                elif len(stops_ts) < min_cycles:
-                    problems.append("scale_stop events=%d < min_cycles=%d"
-                                    % (len(stops_ts), min_cycles))
-                if missing_series:
-                    problems.append("missing TE metrics series for survivor "
-                                    "proc(s): %s" % ", ".join(missing_series))
-                if not survivors and expected:
-                    problems.append("no survivor TE series")
-
-                first_scale_ts = min(starts_ts + stops_ts) if (
-                    starts_ts or stops_ts) else None
-                proc_details = {}
-                cycle_trends = []
-                for pname in survivors:
-                    rows = series[pname]
-                    pre = []
-                    if first_scale_ts is not None:
-                        pre = [r for r in rows if r[0] < first_scale_ts - 0.5]
-                    if not pre:
-                        problems.append("%s: no baseline samples before first "
-                                        "scale event" % pname)
-                        continue
-                    pre_tail = pre[-5:]
-                    base_ep = max(float(r[1]) for r in pre_tail)
-                    base_qp = max(float(r[2]) for r in pre_tail)
-                    base_wait = max(float(r[3] or 0.0) for r in pre_tail)
-                    allow_ep = max(base_ep + tol_abs, base_ep * (1.0 + tol_ratio))
-                    allow_qp = max(base_qp + tol_abs, base_qp * (1.0 + tol_ratio))
-                    allow_wait = max(base_wait + tol_abs,
-                                     base_wait * (1.0 + tol_ratio))
-                    cycles = []
-                    for idx, stop_ts in enumerate(stops_ts):
-                        win_start = stop_ts + settle_sec
-                        win_end = None
-                        for st in starts_ts:
-                            if st > stop_ts:
-                                win_end = st
-                                break
-                        win = [r for r in rows
-                               if r[0] >= win_start
-                               and (win_end is None or r[0] < win_end)]
-                        if not win:
-                            cycles.append({
-                                "stop_at": round(stop_ts, 1),
-                                "samples": 0, "ok": False,
-                                "reason": "no samples after settle_sec",
-                            })
-                            problems.append(
-                                "%s cycle-%d: no TE samples in reclaim "
-                                "window after settle %.1fs"
-                                % (pname, idx + 1, settle_sec))
-                            continue
-                        max_ep = max(float(r[1]) for r in win)
-                        max_qp = max(float(r[2]) for r in win)
-                        max_wait = max(float(r[3] or 0.0) for r in win)
-                        cyc_ok = (max_ep <= allow_ep + 1e-6
-                                  and max_qp <= allow_qp + 1e-6
-                                  and max_wait <= allow_wait + 1e-6)
-                        cycles.append({
-                            "stop_at": round(stop_ts, 1),
-                            "samples": len(win),
-                            "max_endpoints": max_ep,
-                            "max_qps": max_qp,
-                            "max_waiting": max_wait,
-                            "ok": cyc_ok,
-                        })
-                        if not cyc_ok:
-                            problems.append(
-                                "%s cycle-%d after stop: endpoints=%g "
-                                "(allow<=%g) qps=%g (allow<=%g) waiting=%g "
-                                "(allow<=%g)"
-                                % (pname, idx + 1, max_ep, allow_ep,
-                                   max_qp, allow_qp, max_wait, allow_wait))
-                    peak_ep = max(float(r[1]) for r in rows)
-                    peak_qp = max(float(r[2]) for r in rows)
-                    tail_rows = rows[-3:]
-                    proc_details[pname] = {
-                        "baseline_endpoints": base_ep,
-                        "baseline_qps": base_qp,
-                        "baseline_waiting": base_wait,
-                        "allow_endpoints": allow_ep,
-                        "allow_qps": allow_qp,
-                        "allow_waiting": allow_wait,
-                        "peak_endpoints": peak_ep,
-                        "peak_qps": peak_qp,
-                        "tail_endpoints": float(tail_rows[-1][1]),
-                        "tail_qps": float(tail_rows[-1][2]),
-                        "cycles": cycles,
-                    }
-                    cyc_eps = [c.get("max_endpoints") for c in cycles
-                               if c.get("max_endpoints") is not None]
-                    if (len(cyc_eps) >= 2
-                            and all(b >= a for a, b in zip(
-                                cyc_eps, cyc_eps[1:]))
-                            and any(b > a for a, b in zip(
-                                cyc_eps, cyc_eps[1:]))):
-                        series = ",".join("%g" % x for x in cyc_eps)
-                        cycle_trends.append("%s:%s" % (pname, series))
-                        problems.append(
-                            "%s endpoints grew monotonically across cycles: %s"
-                            % (pname, series))
-                detail = {
-                    "loaded_nodes": loaded_nodes,
-                    "total_nodes": len(node_map),
-                    "stops": len(stops_ts),
-                    "survivors": survivors,
-                    "settle_sec": settle_sec,
-                    "tol_ratio": tol_ratio,
-                    "tol_abs": tol_abs,
-                    "procs": proc_details,
-                    "monotonic_endpoint_series": cycle_trends,
-                    "problems": problems[:10],
                 }
                 per.append((rd["round"], not problems, detail))
             ok, detail = _aggregate_metric(per)

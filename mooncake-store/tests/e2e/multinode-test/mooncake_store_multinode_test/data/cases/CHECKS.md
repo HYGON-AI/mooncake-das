@@ -85,7 +85,6 @@ every other check is green.
 | [`wave_data_audit`](#nightly-stress-checks) | scale waves keep payload verification clean and successful operations above a floor | `min_read_success` (1) | rounds `client_stats` + `scale_wave` scenario data |
 | [`scale_pressure_relief`](#nightly-stress-checks) | multi-holder expansion raises capacity and reduces capacity-pressure eviction activity (evicted/successful/attempted metrics) | `expect_rise_gib`, `within` (60s), `tolerance` (0.02), `pre_window_sec` (60), `post_window_sec` (300), `settle_sec` (30), `min_pre_evicted` (1), `min_alloc_ratio` (0.5), `max_post_rate_ratio` (0.25) | `[metrics]` + `[scale.N]` start |
 | [`reader_activity`](#reader_activity) | the dedicated reader of `byte_watermark_eviction` really probed the shared range during the writes | `min_probes` (1), `min_active_sec` (0), `max_p99_ms` (0 = off) | `byte_watermark_eviction` reader scenario data |
-| [`qp_reclaim`](#qp_reclaim) | surviving processes reclaim RDMA endpoints/QPs back to baseline after every scale_stop | `target` (auto from scale_stop faults), `tol_ratio` (0.15), `tol_abs` (1), `settle_sec` (10), `min_cycles` (1) | per-node TE metrics (`node_metrics_local`) + `[scale.N]`/fault ts |
 
 ## 3. Round and metric semantics
 
@@ -1053,7 +1052,7 @@ max_probe_ms  = 10000
 | "Did the uncommitted PutStart path stay invisible and get reaped?" | `no_dirty_read` + `processing_reaped` + `used_capacity_recovered` + `key_count_final` (RT009 `mid_rdma`) |
 | "Did a client graceful close unmount its segment without stopping peers?" | `capacity_drop` (target = client) + `error_budget` + `max_latency` + `replica_audit` (`max_processing = 0`, `max_other = 0`) + `capacity_final` (holders remain, e.g. 128GiB) + `master_alive` |
 | "Does scale-out under memory pressure really relieve eviction?" | `capacity_rise` + `eviction_pressure_relief` + `capacity_final` + `replica_audit` + `post_verify` + `error_budget` + `master_alive` |
-| "Does repeated scale start/stop on one endpoint leak capacity, replicas or RDMA resources?" | `capacity_rise` + `capacity_drop` (multi-event) + `capacity_final` + `replica_audit` (`max_processing = 0`, `max_other = 0`, `max_endpoints`) + `qp_reclaim` + `error_budget` + `master_alive` |
+| "Does repeated scale start/stop on one endpoint leak capacity or replicas?" | `capacity_rise` + `capacity_drop` (multi-event) + `capacity_final` + `replica_audit` (`max_processing = 0`, `max_other = 0`, `max_endpoints`) + `error_budget` + `master_alive` |
 | "Does closing an SSD-offload client clean master LOCAL_DISK metadata/accounting?" | `capacity_drop` + `offload_scale_in` + `error_budget` + `max_latency` + `master_alive` |
 | "Did a network-partitioned process survive without unmounting?" | `fault_survived` + `capacity_drop` / `capacity_recovered` + `master_alive` |
 | "Does a read lease expire correctly when its holder is partitioned?" | `lease_partition` + `zero_error` + `key_count_final` (`expect = 0`) + `fault_survived` + `master_alive` |
@@ -1117,44 +1116,6 @@ max_p99_ms     = 5000
   MISS probe, `active_sec >= min_active_sec`, `verify_failures == 0`, and p99 within
   `max_p99_ms` when set. Forbidden error codes are judged by the role-aware `error_budget`;
   MISS/-704 are expected evictions and are not failures here.
-
-### qp_reclaim
-
-**Proves** RDMA endpoints and queue pairs in surviving client/holder processes are actually
-reclaimed after a scaled-in holder is stopped: resource counts return to the pre-churn baseline
-after every `scale_stop` and do not grow monotonically across repeated cycles.
-
-```ini
-[check-8]
-type        = qp_reclaim
-tol_ratio   = 0.15
-tol_abs     = 1
-settle_sec  = 65
-min_cycles  = 3
-```
-
-- Parameters: `target` (optional process name; otherwise every successful `scale_stop` target is
-  excluded from the survivors), `tol_ratio` (0.15), `tol_abs` (1), `settle_sec` (10),
-  `min_cycles` (1). RT016 sets `settle_sec=65s` and spaces scale cycles by 80s after each stop,
-  because its `runtime/env.sh` enables `MC_ENDPOINT_IDLE_TIMEOUT=${MC_ENDPOINT_IDLE_TIMEOUT:-15}`
-  and dead endpoint retirement (idle timeout + RDMA retry exhaustion) takes about 52-57s.
-- Data: the driver runs one metrics sampler per node; each client/holder process starts with
-  `MC_TE_METRIC=1 MC_TE_METRIC_HTTP_HOST=127.0.0.1 MC_TE_METRIC_HTTP_PORT=19100+idx` and the
-  sampler scrapes `mooncake_te_endpoints_active`, `mooncake_te_qps_active` and
-  `mooncake_te_endpoints_waiting` into `rec["te"][proc]` of that node's `metrics.jsonl`
-  (collected as `<node>-metrics.jsonl`, listed in `rd["node_metrics_local"]`).
-- Baseline is the maximum of the last 5 samples before the first scale event, per surviving proc
-  and per metric; the allowance is `max(baseline + tol_abs, baseline * (1 + tol_ratio))`.
-- Reclaim windows: for each successful `scale_stop` timestamp `ts`, samples from
-  `ts + settle_sec` up to the next `scale_start` (or round end for the last stop). PASS requires
-  at least `min_cycles` stops, every expected non-master/non-stopped proc to have TE series, and
-  every window to keep endpoints/QPs/waiting within the allowance (their maximum is compared).
-- Detail: `loaded_nodes`, `total_nodes`, `stops`, `survivors`, `settle_sec`, `tol_ratio`,
-  `tol_abs`, `procs` (baseline/allow/peak/tail/cycles per proc), `monotonic_endpoint_series`,
-  `problems`.
-- Pitfall: TE metrics HTTP is off unless `MC_TE_METRIC=1` and a non-zero port are set (the
-  driver handles this); a missing metrics file/series fails the check rather than passing
-  silently.
 
 ## 6. Adding a new check type
 

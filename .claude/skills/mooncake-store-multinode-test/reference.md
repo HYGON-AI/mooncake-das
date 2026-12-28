@@ -171,7 +171,6 @@ in the same file. The file stem must equal `[case] id`, the id must match
 | `rss_limit` | master RSS peak within `max_mb` / `max_growth` / `max_kb_per_key` | those three |
 | `eviction_tiering` | two-round put_end/eviction SSD offload: replica histograms, byte verification, offload bytes/counters, disk-only ratio | `min_offloaded`, `min_disk_only`, `min_disk_only_ratio`, `tolerance` |
 | `reader_activity` | dedicated reader of byte-watermark eviction kept probing/verifying during writes | `min_probes`, `min_active_sec`, `max_p99_ms` |
-| `qp_reclaim` | surviving clients/holders return TE endpoints/QPs to baseline after every scale_stop | `tol_ratio`, `tol_abs`, `settle_sec`, `min_cycles` |
 | `session_liveness` | no false suspected/offline/remount for healthy sessions | `max_remounts`, `max_suspected`, `max_offline`, `min_active` |
 | `offload_scale_in` | gracefully closed offload client loses metadata/file capacity/allocated bytes; victim keys absent; survivors verified | `target`, `within`, `tolerance`, `allow`, `min_offloaded`, `max_probe_ms` |
 | `offload_conservation` | SSD offload lifecycle leaves no key/accounting residue | `max_final_files` |
@@ -216,14 +215,10 @@ multiple faults on the same point are released together. RT009 case params
 `put_start_discard_timeout_sec` / `put_start_release_timeout_sec` are appended to the master
 command line (positive, release > discard). RT017's `offload_scale_in` uses `within=45s` because
 master file/LOCAL_DISK accounting is cleaned by liveness offboarding (~30s after close), while
-`capacity_drop` still checks the 8GiB memory segment within 20s. RT016 runs per-node per-process
-TE `/metrics` scraped by the metrics sampler (`MC_TE_METRIC=1`, port `19100+idx`, gauges
-`mooncake_te_*`) for `qp_reclaim` with scale cycles at 10/30/110/130/210/230s and
-`settle_sec=65s`; `runtime/env.sh` exports
+`capacity_drop` still checks the 8GiB memory segment within 20s. RT016 runs scale cycles at
+10/30/110/130/210/230s; `runtime/env.sh` exports
 `MC_ENDPOINT_IDLE_TIMEOUT=${MC_ENDPOINT_IDLE_TIMEOUT:-15}` so the keepalive retires stale
-endpoints/QPs (~52-57s after stop) before each check window. Without this timeout (or with
-cycles too short to cover idle-timeout + retry exhaustion) surviving client endpoints grow
-monotonically (e.g. 2->3->4->5, waiting=0).
+endpoints before each cycle.
 
 ## 6. presets
 

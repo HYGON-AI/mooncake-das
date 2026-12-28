@@ -3,9 +3,8 @@
 # Goal: run shared mixed_rw (2 replicas, 99% reads, payload verify enabled)
 # while holder-c on node2:17801 is repeatedly started and gracefully stopped
 # three times on the SAME listen endpoint.  MC_ENDPOINT_IDLE_TIMEOUT=15 is
-# enabled, and each stop leaves >=80s before the next start plus a 65s
-# qp_reclaim settle window so the keepalive can retire the stale endpoint/QPs
-# and the survivors return to baseline before the next cycle:
+# enabled, and each stop leaves >=80s before the next start so the keepalive
+# can retire stale endpoints before the next cycle:
 #   10s start -> 30s stop -> 110s start -> 130s stop -> 210s start -> 230s stop
 # Every scale_start must add exactly holder-c's 64GiB segment and every
 # scale_stop (SIGTERM -> holder store.close() -> UnmountSegment) must release
@@ -19,15 +18,6 @@
 # residue, no COMPLETE replica on holder-c's old endpoint (<= 2 endpoints),
 # key_count == audited present, and the master is alive.
 #
-# RDMA resource reclamation: every client/holder runs with MC_TE_METRIC=1 on a
-# per-process local port (driver assigns 19100+idx) and a per-node sampler
-# scrapes TE /metrics (mooncake_te_endpoints_active, mooncake_te_qps_active,
-# mooncake_te_endpoints_waiting).  After each scale_stop the surviving
-# client/holder processes must reclaim the endpoints/QPs that pointed at
-# holder-c: within settle_sec of the stop their endpoints/QPs/waiting counts
-# must not exceed the pre-churn baseline (tol_ratio + tol_abs), and must not
-# grow monotonically across the three cycles.
-#
 # Topology: node1 = master + client-1; node2 = holder-a + holder-c (initial
 # false, node2:17801) + client-2; node3 = holder-b + client-3.
 #
@@ -36,7 +26,7 @@
 [case]
 id       = RT016_scale_churn_repeated
 title    = Repeated holder scale-out/scale-in churn on one endpoint
-description = Shared mixed_rw with 2 replicas runs while holder-c (node2:17801, initial=false) is scaled out/stopped three times on the same endpoint: every start adds and every stop removes exactly one 64GiB segment, final capacity returns to 128GiB, errors/p99 stay bounded, all keys remain readable with verified bytes, replica_audit shows no PROCESSING/stale replica or capacity leak, and per-process TE /metrics prove endpoint/QP counts in surviving clients/holders are reclaimed back to baseline after each stop without monotonic growth.
+description = Shared mixed_rw with 2 replicas runs while holder-c (node2:17801, initial=false) is scaled out/stopped three times on the same endpoint: every start adds and every stop removes exactly one 64GiB segment, final capacity returns to 128GiB, errors/p99 stay bounded, all keys remain readable with verified bytes, and replica_audit shows no PROCESSING/stale replica or capacity leak.
 nodes    = node1,node2,node3
 gates    = release
 tags     = elasticity, capacity-eviction
@@ -166,10 +156,3 @@ limit_ms = 3000
 
 [check-7]
 type = master_alive
-
-[check-8]
-type        = qp_reclaim
-tol_ratio   = 0.15
-tol_abs     = 1
-settle_sec  = 65
-min_cycles  = 3

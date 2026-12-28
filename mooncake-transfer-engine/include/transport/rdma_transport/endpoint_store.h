@@ -57,9 +57,6 @@ class EndpointStore {
     // non-reentrant, so recursive acquisition deadlocks).
     virtual void reclaimEndpoint() = 0;
     virtual size_t getSize() = 0;
-    // Locked snapshot for observability (/metrics); safe while peers mutate
-    // the endpoint map on the transfer path.
-    virtual size_t getSizeForMetrics() = 0;
 
     virtual int destroyQPs() = 0;
     virtual int disconnectQPs() = 0;
@@ -95,7 +92,6 @@ class FIFOEndpointStore : public EndpointStore {
     void evictEndpoint() override;
     void reclaimEndpoint() override;
     size_t getSize() override;
-    size_t getSizeForMetrics() override;
 
     int destroyQPs() override;
     int disconnectQPs() override;
@@ -139,7 +135,6 @@ class SIEVEEndpointStore : public EndpointStore {
     void evictEndpoint() override;
     void reclaimEndpoint() override;
     size_t getSize() override;
-    size_t getSizeForMetrics() override;
 
     int destroyQPs() override;
     int disconnectQPs() override;

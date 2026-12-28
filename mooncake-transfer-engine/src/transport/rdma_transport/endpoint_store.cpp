@@ -148,11 +148,6 @@ void FIFOEndpointStore::reclaimEndpoint() {
 
 size_t FIFOEndpointStore::getSize() { return endpoint_map_.size(); }
 
-size_t FIFOEndpointStore::getSizeForMetrics() {
-    RWSpinlock::ReadGuard guard(endpoint_map_lock_);
-    return endpoint_map_.size();
-}
-
 int FIFOEndpointStore::destroyQPs() {
     RWSpinlock::WriteGuard guard(endpoint_map_lock_);
     int ret = 0;
@@ -385,11 +380,6 @@ int SIEVEEndpointStore::disconnectQPs() {
 
 size_t SIEVEEndpointStore::getSize() { return endpoint_map_.size(); }
 
-size_t SIEVEEndpointStore::getSizeForMetrics() {
-    RWSpinlock::ReadGuard guard(endpoint_map_lock_);
-    return endpoint_map_.size();
-}
-
 void SIEVEEndpointStore::testOnlyInsertWaiting(
     std::shared_ptr<RdmaEndPoint> ep) {
     RWSpinlock::WriteGuard guard(endpoint_map_lock_);
@@ -409,10 +399,14 @@ size_t SIEVEEndpointStore::getTotalQPNumber() {
     RWSpinlock::ReadGuard guard(endpoint_map_lock_);
     size_t total_qps = 0;
 
-    // Count QPs in active endpoints only; waiting endpoints are reported
-    // separately via waitingListSize().
+    // Count QPs in active endpoints
     for (const auto &kv : endpoint_map_) {
         total_qps += kv.second.first->getQPNumber();
+    }
+
+    // Count QPs in waiting list
+    for (const auto &endpoint : waiting_list_) {
+        total_qps += endpoint->getQPNumber();
     }
 
     return total_qps;

@@ -456,14 +456,8 @@ last stop. `replica_audit` over the whole shared range requires no PROCESSING/ot
 residue, COMPLETE replicas on at most the two surviving holder endpoints (<= 2), `min_present =
 1500` and `key_count == present`; `error_budget` allows transient MISS/-704/-800, forbids
 -901/-600/-601/-703/-801, and `master_alive` + `max_latency <= 3000ms` guard liveness/latency.
-`qp_reclaim` (new) additionally uses per-process TransferEngine `/metrics` enabled by the driver
-(`MC_TE_METRIC=1`, `MC_TE_METRIC_HTTP_PORT=19100+idx`) and scraped per node into `rec["te"][proc]`
-as `mooncake_te_endpoints_active` / `mooncake_te_qps_active` /
-`mooncake_te_endpoints_waiting`; `runtime/env.sh` exports
-`MC_ENDPOINT_IDLE_TIMEOUT=${MC_ENDPOINT_IDLE_TIMEOUT:-15}` so dead endpoints are retired by the
-keepalive. After every `scale_stop`, a 65s settle window must show every surviving client/holder
-within `max(baseline + tol_abs, baseline * (1 + tol_ratio))` (`tol_ratio=0.15`, `tol_abs=1`) of
-its pre-churn baseline, with no monotonic endpoint growth across the three cycles.
+`runtime/env.sh` exports `MC_ENDPOINT_IDLE_TIMEOUT=${MC_ENDPOINT_IDLE_TIMEOUT:-15}` so dead
+endpoints are retired by the keepalive before the next cycle.
 
 ST005 (`ST005_byte_watermark_eviction`) fills a 96GiB cluster (three 32GiB holders) with
 ~195GiB of 1MiB objects (200,000 shared keys from four writers) while two dedicated readers on

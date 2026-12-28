@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
-"""Scrape the master's /metrics, per-process TransferEngine /metrics and RSS
-into jsonl at a fixed interval (a time series, not aggregates).
+"""Scrape the master's /metrics plus process RSS and write jsonl at a fixed interval
+(a time series, not aggregates).
 
 Usage:
   python3 metrics_sampler.py --out <run_root>/metrics.jsonl [--interval 1]
-  python3 metrics_sampler.py --out <run_root>/metrics.jsonl \
-      --te-target client-1=http://127.0.0.1:19100/metrics
 
 Design notes:
-- one sampler runs per node and only accesses 127.0.0.1, so it does not require
+- runs on the master node and only accesses 127.0.0.1, so it does not require
   cross-node HTTP reachability;
-- `--url` (repeatable) scrapes the master metrics into rec["metrics"]; when no
-  --url/--te-target is supplied the default master URL is used, preserving the
-  old single-master behavior;
-- `--te-target NAME=URL` (repeatable) scrapes a process-local TransferEngine
-  `/metrics` endpoint (enabled with MC_TE_METRIC=1 MC_TE_METRIC_HTTP_PORT=...)
-  and stores the parsed gauges in rec["te"][NAME]; extra gauges include
-  mooncake_te_endpoints_active / mooncake_te_qps_active /
-  mooncake_te_endpoints_waiting;
-- RSS is not in /metrics, so it is read from VmRSS in /proc/<pid>/status;
+- `--url` (repeatable) scrapes the master metrics into rec["metrics"]; when
+  omitted, the default master URL is used;
+- RSS is not in /metrics, so it can only be read from VmRSS in /proc/<pid>/status;
 - a temporarily unavailable endpoint does not exit the sampler; it records an
-  empty dict (and an error field) and keeps sampling;
+  error line and keeps sampling;
 - exits cleanly on SIGTERM; the driver stops it when the case ends.
 """
 
@@ -68,16 +60,6 @@ KEEP = (
     "master_put_start_discard_cnt",
     "master_put_start_release_cnt",
     "master_put_start_discarded_staging_size",
-    # TransferEngine resource gauges (one process per TE metrics port)
-    "mooncake_te_endpoints_active",
-    "mooncake_te_qps_active",
-    "mooncake_te_endpoints_waiting",
-)
-
-TE_KEEP = (
-    "mooncake_te_endpoints_active",
-    "mooncake_te_qps_active",
-    "mooncake_te_endpoints_waiting",
 )
 
 _STOP = False
@@ -150,27 +132,11 @@ def _scrape(url):
         return resp.read().decode("utf-8", "replace")
 
 
-def _parse_te_targets(items):
-    targets = []
-    for item in items or []:
-        if "=" not in item:
-            raise SystemExit("bad --te-target %r (expected NAME=URL)" % item)
-        name, url = item.split("=", 1)
-        name = name.strip()
-        url = url.strip()
-        if not name or not url:
-            raise SystemExit("bad --te-target %r (expected NAME=URL)" % item)
-        targets.append((name, url))
-    return targets
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", action="append", default=[],
-                    help="master /metrics URL (repeatable; default master URL "
-                         "when neither --url nor --te-target is given)")
-    ap.add_argument("--te-target", action="append", default=[],
-                    help="NAME=URL of a process-local TransferEngine /metrics")
+                    help="master /metrics URL (repeatable; defaults to "
+                         "http://127.0.0.1:9003/metrics)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--max-seconds", type=float, default=3600.0)
@@ -178,8 +144,7 @@ def main():
     args = ap.parse_args()
 
     urls = list(args.url)
-    te_targets = _parse_te_targets(args.te_target)
-    if not urls and not te_targets:
+    if not urls:
         urls = ["http://127.0.0.1:9003/metrics"]
 
     signal.signal(signal.SIGTERM, _on_signal)
@@ -197,37 +162,19 @@ def main():
             if elapsed >= args.max_seconds:
                 break
             rec = {"t": round(time.time(), 3), "elapsed": round(elapsed, 3)}
-            if urls:
-                merged = {}
-                errors = []
-                for url in urls:
-                    try:
-                        merged.update(parse_metrics(_scrape(url)))
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(type(exc).__name__)
-                rec["metrics"] = merged
-                if errors:
-                    rec["error"] = ",".join(errors)
-            else:
-                rec["metrics"] = {}
-            if te_targets:
-                te = {}
-                te_errors = {}
-                for name, turl in te_targets:
-                    try:
-                        te[name] = parse_metrics(_scrape(turl), TE_KEEP)
-                    except Exception as exc:  # noqa: BLE001
-                        te[name] = {}
-                        te_errors[name] = type(exc).__name__
-                rec["te"] = te
-                if te_errors:
-                    rec["te_errors"] = te_errors
-            if urls:
-                if not pid or not os.path.exists("/proc/%d" % pid):
-                    pid = find_pid(args.pattern)
-                rec["rss_mb"] = rss_mb(pid)
-            else:
-                rec["rss_mb"] = None
+            merged = {}
+            errors = []
+            for url in urls:
+                try:
+                    merged.update(parse_metrics(_scrape(url)))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(type(exc).__name__)
+            rec["metrics"] = merged
+            if errors:
+                rec["error"] = ",".join(errors)
+            if not pid or not os.path.exists("/proc/%d" % pid):
+                pid = find_pid(args.pattern)
+            rec["rss_mb"] = rss_mb(pid)
             out.write(json.dumps(rec, separators=(",", ":")) + "\n")
             time.sleep(max(0.05, args.interval))
     return 0

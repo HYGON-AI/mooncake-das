@@ -83,15 +83,9 @@ holder/client 进程级故障用例：`RT004` 使用 `write_perf`（`--write-wra
   `capacity_rise` / `capacity_drop` 已扩展为逐个校验目标上的每个事件，且 `scale_stop` 会等待
   进程退出和 master 容量回落后再返回；`capacity_final = 128GiB` 校验无重复段/容量泄漏，
   `replica_audit` 校验无 PROCESSING/stale 副本、COMPLETE 端点 <=2（无旧 holder-c）、
-  `match_key_count`。新增 RDMA 资源回收验证：driver 为每个 client/holder 注入
-  `MC_TE_METRIC=1 MC_TE_METRIC_HTTP_HOST=127.0.0.1 MC_TE_METRIC_HTTP_PORT=19100+idx`，每节点
-  sampler 额外抓取各进程 TransferEngine `/metrics` 的 `mooncake_te_endpoints_active` /
-  `mooncake_te_qps_active` / `mooncake_te_endpoints_waiting`（写入 `rec["te"][proc]`，收集为
-  `<node>-metrics.jsonl` 并记录在 `node_metrics_local`）；`runtime/env.sh` 默认
-  `MC_ENDPOINT_IDLE_TIMEOUT=${MC_ENDPOINT_IDLE_TIMEOUT:-15}` 开启 endpoint keepalive，新 check
-  `qp_reclaim` 在每次 `scale_stop` 后 `settle_sec=65s` 的窗口内比较存活进程
-  （client-1/2/3、holder-a/b）的峰值与抖动前基线（`max(baseline + tol_abs, baseline * (1 + tol_ratio))`，
-  `tol_ratio=0.15`、`tol_abs=1`），3 轮都必须回到基线附近且不得单调增长。
+  `match_key_count`。`runtime/env.sh` 默认
+  `MC_ENDPOINT_IDLE_TIMEOUT=${MC_ENDPOINT_IDLE_TIMEOUT:-15}` 开启 endpoint keepalive，
+  让已停止 holder 对应的空闲 endpoint 能被及时回收。
 - `RT017_scale_in_offload_client`：新增 scenario `offload_scale_in`（3 个 client 各自 8GiB
   内存段 + 本地 SSD offload 目录，master `--enable_offload=true --allocation_strategy=local_first`）。
   先写各自共享区间初始 key 并等全部产生 LOCAL_DISK replica，过 `offloaded` barrier 后持续

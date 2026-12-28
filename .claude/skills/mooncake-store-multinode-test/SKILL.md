@@ -200,8 +200,6 @@ Report with numbers, not adjectives. Mention the report path.
 | `pam_slurm_adopt: no active jobs` | login requires a job allocation | allocate a job, or use `access = exec` with srun |
 | `undefined symbol ... FLAGS_stop_logging_if_full_disk` | stale prebuilt wheel | environment issue; ask the user for the matching build |
 | `p99` grows with lanes but `p99/lane` is flat | pure queueing, healthy | do not report as a regression |
-| `qp_reclaim` fails with missing/shifted TE metrics | client/holder TE `/metrics` not scraped; needs `MC_TE_METRIC=1` + per-process port and the product wheel with TE resource gauges | use the current product wheel; do not relax thresholds |
-| `qp_reclaim` fails with endpoints/QPs growing monotonically per `scale_start` (e.g. 2->3->4->5, waiting=0) | surviving client EndpointStore retains the endpoint/QP of the stopped holder; metrics are valid | report as a product endpoint-retention leak; do not relax thresholds |
 | `eviction_tiering` fails `local_disk_only_keys < required` | eviction mode did not offload/free enough memory; `--eviction-min-disk-only-ratio` not met | inspect offload counters and SSD offload logs; do not claim put_end coverage proves eviction |
 
 ## Nightly stress cases

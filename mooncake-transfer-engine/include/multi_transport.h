@@ -96,8 +96,6 @@ class MultiTransport {
 
     std::vector<Transport *> listTransports();
 
-    Transport::ResourceCounts getResourceCounts() const;
-
     void *getBaseAddr();
 
    private:

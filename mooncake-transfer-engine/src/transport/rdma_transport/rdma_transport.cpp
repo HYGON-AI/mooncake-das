@@ -1852,15 +1852,4 @@ int RdmaTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
     return selectDevice(desc, offset, length, "", buffer_id, device_id,
                         retry_count, hint_buffer_id, hint_device_id);
 }
-Transport::ResourceCounts RdmaTransport::getResourceCounts() const {
-    Transport::ResourceCounts out;
-    for (const auto& ctx : context_list_) {
-        if (!ctx) continue;
-        out.active_endpoints += ctx->getEndpointCount();
-        out.active_qps += ctx->getTotalQPNumber();
-        out.waiting_endpoints += ctx->waitingListSize();
-    }
-    return out;
-}
-
 }  // namespace mooncake

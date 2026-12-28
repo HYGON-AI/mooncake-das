@@ -76,48 +76,6 @@ TransferEngineMetrics::TransferEngineMetrics() {
         exporter_.addHistogram(&dir->size_bytes);
     }
     exporter_.setSummaryProvider([this]() { return buildSummary(); });
-    exporter_.setExtraMetricsProvider(
-        [this]() { return buildResourceMetrics(); });
-}
-
-void TransferEngineMetrics::registerResourceProvider(
-    const void* key, std::function<ResourceCounts()> provider) {
-    std::lock_guard<std::mutex> lock(resource_providers_mutex_);
-    resource_providers_[key] = std::move(provider);
-}
-
-void TransferEngineMetrics::unregisterResourceProvider(const void* key) {
-    std::lock_guard<std::mutex> lock(resource_providers_mutex_);
-    resource_providers_.erase(key);
-}
-
-std::string TransferEngineMetrics::buildResourceMetrics() {
-    ResourceCounts total;
-    {
-        std::lock_guard<std::mutex> lock(resource_providers_mutex_);
-        for (const auto& entry : resource_providers_) {
-            if (!entry.second) continue;
-            auto part = entry.second();
-            total.active_endpoints += part.active_endpoints;
-            total.active_qps += part.active_qps;
-            total.waiting_endpoints += part.waiting_endpoints;
-        }
-    }
-    std::ostringstream oss;
-    oss << "# HELP mooncake_te_endpoints_active Current active RDMA "
-           "endpoints in this process\n";
-    oss << "# TYPE mooncake_te_endpoints_active gauge\n";
-    oss << "mooncake_te_endpoints_active " << total.active_endpoints << "\n";
-    oss << "# HELP mooncake_te_qps_active Current active RDMA queue pairs "
-           "in this process\n";
-    oss << "# TYPE mooncake_te_qps_active gauge\n";
-    oss << "mooncake_te_qps_active " << total.active_qps << "\n";
-    oss << "# HELP mooncake_te_endpoints_waiting RDMA endpoints waiting for "
-           "reclaim in this process\n";
-    oss << "# TYPE mooncake_te_endpoints_waiting gauge\n";
-    oss << "mooncake_te_endpoints_waiting " << total.waiting_endpoints
-        << "\n";
-    return oss.str();
 }
 
 void TransferEngineMetrics::initializeFromEnv() {
