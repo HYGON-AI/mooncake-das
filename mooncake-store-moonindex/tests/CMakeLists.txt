@@ -83,6 +83,18 @@ if(NOT WIN32)
   endif()
   add_test(NAME moonindex_missing_bucket_verifier_test
            COMMAND moonindex_missing_bucket_verifier_test)
+
+  add_executable(moonindex_local_reclaim_executor_test
+                 moonindex_local_reclaim_executor_test.cpp)
+  target_link_libraries(
+    moonindex_local_reclaim_executor_test
+    PRIVATE moonindex_data_handlers moonindex_lifecycle gtest_main)
+  if(TARGET moonindex_mount)
+    target_link_libraries(moonindex_local_reclaim_executor_test
+                          PRIVATE moonindex_mount)
+  endif()
+  add_test(NAME moonindex_local_reclaim_executor_test
+           COMMAND moonindex_local_reclaim_executor_test)
 endif()
 
 if(TARGET moonindex_mount)

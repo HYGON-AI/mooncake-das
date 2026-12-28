@@ -262,6 +262,16 @@ bool AllocationLane::SealActiveBucket() {
     return sealed;
 }
 
+bool AllocationLane::DropRetiredActiveBucket(uint32_t bucket_id) {
+    std::lock_guard<std::mutex> lock(lane_mutex_);
+    if (active_bucket_ == nullptr || active_bucket_->BucketId() != bucket_id ||
+        active_bucket_->State() == LocalBucketState::ACTIVE) {
+        return false;
+    }
+    active_bucket_.reset();
+    return true;
+}
+
 uint32_t AllocationLane::ActiveBucketId() const {
     std::lock_guard<std::mutex> lock(lane_mutex_);
     return active_bucket_ != nullptr ? active_bucket_->BucketId() : 0;

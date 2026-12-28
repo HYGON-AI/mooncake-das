@@ -21,6 +21,12 @@ enum class BucketFileProbeStatus : uint8_t {
     kUnavailable = 2,
 };
 
+enum class BucketUnlinkResult : uint8_t {
+    kUnlinked = 0,
+    kMountUnhealthy = 1,
+    kIoError = 2,
+};
+
 // Only the creator may remove a file, and only before handing it to a Lane.
 struct BucketFile {
     BucketKey key;

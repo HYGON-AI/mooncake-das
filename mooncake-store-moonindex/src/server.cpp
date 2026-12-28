@@ -24,6 +24,7 @@
 #include "moonindex/bucket_pool.h"
 #include "moonindex/data_handlers.h"
 #include "moonindex/etcd_registration.h"
+#include "moonindex/local_reclaim_executor.h"
 #include "moonindex/missing_bucket_verifier.h"
 #include "moonindex/server_lifecycle.h"
 #include "moonindex/server_mount.h"
@@ -170,12 +171,36 @@ int Serve(const ServerConfig& config, const std::string& address,
         owners.push_back(std::make_unique<AllocationLane>(pool, table, index));
         lanes.push_back(owners.back().get());
     }
+    LocalReclaimExecutor reclaim(
+        config, epoch, table, index,
+        {.lease_valid = [&] { return pool.LeaseValidForAllocation(); },
+         .unlink_bucket_file =
+             [&](const BucketKey& key) {
+                 return mount.UnlinkBucketFile(key);
+             },
+         .on_bucket_retired =
+             [&lanes](uint32_t bucket_id) {
+                 for (auto* lane : lanes) {
+                     lane->DropRetiredActiveBucket(bucket_id);
+                 }
+             }});
+    if (reclaim.Start() != ErrorCode::OK) {
+        LOG(ERROR) << "Failed to start LocalReclaimExecutor";
+        return EXIT_FAILURE;
+    }
     MissingBucketVerifier verifier(
         config, epoch, table,
         {.lease_valid = [&] { return pool.LeaseValidForAllocation(); },
          .probe_bucket_file =
              [&](const BucketKey& key) {
                  return mount.ProbeBucketFile(key);
+             },
+         .on_bucket_retired =
+             [&reclaim](uint32_t bucket_id,
+                        LocalReclaimExecutor::Clock::time_point retired_at) {
+                 reclaim.SubmitAlreadyRetired(
+                     bucket_id, retired_at, ReclaimTrigger::kMissingBucket,
+                     /*round_id=*/0, /*skip_disk_unlink=*/true);
              }});
     auto handlers = MakeDataHandlers(pool, index, lanes);
     handlers.batch_invalidate_dfs_buckets =

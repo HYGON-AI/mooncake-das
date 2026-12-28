@@ -27,6 +27,9 @@ class ServerMount {
     // Fresh synchronous mount, root-identity, and bucket-file stat probe.
     // Re-verifies the mount and root identity after observing ENOENT.
     BucketFileProbeStatus ProbeBucketFile(const BucketKey& key) const noexcept;
+    // Fresh synchronous mount + root-identity check followed by unlinkat.
+    // Treats ENOENT as idempotent kUnlinked.
+    BucketUnlinkResult UnlinkBucketFile(const BucketKey& key) const noexcept;
 
    private:
     friend class ServerMountTestPeer;

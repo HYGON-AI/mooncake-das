@@ -212,6 +212,53 @@ BucketFileProbeStatus ServerMount::ProbeBucketFile(
     }
 }
 
+BucketUnlinkResult ServerMount::UnlinkBucketFile(
+    const BucketKey& key) const noexcept {
+    try {
+        std::shared_ptr<const Binding> expected;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !original_) {
+                return BucketUnlinkResult::kMountUnhealthy;
+            }
+            expected = original_;
+        }
+
+        const auto epoch_dir = EpochDirName(key.server_epoch);
+        const auto file_name = BucketFileName(key.bucket_id);
+        if (!epoch_dir || !file_name) {
+            return BucketUnlinkResult::kIoError;
+        }
+
+        Binding live;
+        if (!live.Probe(root_, cluster_id_, expected.get())) {
+            return BucketUnlinkResult::kMountUnhealthy;
+        }
+
+        Fd dir(::openat(live.root.value, epoch_dir->c_str(), kDirFlags));
+        if (dir.value < 0) {
+            if (errno == ENOENT) {
+                return Binding{}.Probe(root_, cluster_id_, expected.get())
+                           ? BucketUnlinkResult::kUnlinked
+                           : BucketUnlinkResult::kMountUnhealthy;
+            }
+            return BucketUnlinkResult::kIoError;
+        }
+
+        if (::unlinkat(dir.value, file_name->c_str(), 0) == 0) {
+            return BucketUnlinkResult::kUnlinked;
+        }
+        if (errno == ENOENT) {
+            return Binding{}.Probe(root_, cluster_id_, expected.get())
+                       ? BucketUnlinkResult::kUnlinked
+                       : BucketUnlinkResult::kMountUnhealthy;
+        }
+        return BucketUnlinkResult::kIoError;
+    } catch (...) {
+        return BucketUnlinkResult::kIoError;
+    }
+}
+
 bool ServerMount::Start() {
     if (stopping_ || worker_.joinable()) return false;
     // Keep the original root open to prevent inode reuse after replacement.
