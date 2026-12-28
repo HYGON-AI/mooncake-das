@@ -50,6 +50,8 @@
 #include "common/mmap_aligned.h"
 #include "registered_pinned_memory.h"
 #include "client_buffer.h"
+#include "aligned_client_buffer.h"
+#include "storage/distributed/fs_adapter.h"
 #include "replica_selection.h"
 #include "batch_read_fanout.h"
 #include "common.h"
@@ -116,6 +118,27 @@ using l4::NextDfsReadTraceId;
 using l4::SameGetSessionSnapshot;
 
 namespace {
+bool UseDirectBucketReads(const Client &client) {
+    const auto &dfs = client.GetEffectiveDfsConfig();
+    return dfs && dfs->distributed_storage_config.direct_read_enabled &&
+           client.GetDedicatedDfsBackend();
+}
+
+std::optional<BufferHandle> AllocateReplicaBuffer(
+    const Client &client, ClientBufferAllocator &allocator,
+    const Replica::Descriptor &replica, size_t size) {
+    // Mixed-size allocations can leave an unaligned slot even in a
+    // page-aligned pool. Never expose bucket padding to the caller.
+    if (replica.is_dfs_replica() && size % kDfsDirectIoAlignment == 0 &&
+        UseDirectBucketReads(client)) {
+        auto aligned = allocator.allocate_aligned(size, kDfsDirectIoAlignment);
+        if (aligned) return aligned;
+        // A tight pool may only fit the original request. Preserve the
+        // adapter's staged read in that case.
+    }
+    return allocator.allocate(size);
+}
+
 std::pair<int, std::string> ClientHealth(const Client &client) {
     if (!client.IsL4Only() && !client.is_ping_healthy()) {
         return {HC_MASTER_UNREACHABLE, "master_unreachable"};
@@ -1419,9 +1442,21 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // through to exactly the same path as use_spdk_dma=false today
     // (protocol-specific allocation -> VRAM -> aligned_alloc).
     try {
-        client_buffer_allocator_ = ClientBufferAllocator::create(
-            local_buffer_size, this->protocol, use_hugepage_for_client_buffer,
-            nof_runtime_.initiator ? nof_runtime_.dma_allocator : nullptr);
+        const auto bytes = local_buffer_size;
+        const bool page_sized = bytes && bytes % kDfsDirectIoAlignment == 0;
+        if (page_sized && !nof_runtime_.initiator &&
+            UseDirectBucketReads(*client_)) {
+            // Align the pool once so full pages need no per-object padding.
+            client_buffer_allocator_ = AlignedClientBufferAllocator::create(
+                local_buffer_size, this->protocol,
+                use_hugepage_for_client_buffer);
+            if (!client_buffer_allocator_) throw std::bad_alloc();
+        } else {
+            client_buffer_allocator_ = ClientBufferAllocator::create(
+                local_buffer_size, this->protocol,
+                use_hugepage_for_client_buffer,
+                nof_runtime_.initiator ? nof_runtime_.dma_allocator : nullptr);
+        }
     } catch (const std::bad_alloc &) {
         // The NoF DMA allocator yields nullptr when the SPDK env is
         // unavailable; report an error instead of a silent generic-allocation
@@ -4467,7 +4502,8 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     }
 
     // Allocate buffer
-    auto alloc_result = client_buffer_allocator->allocate(total_length);
+    auto alloc_result = AllocateReplicaBuffer(
+        *client_, *client_buffer_allocator, replica, total_length);
     if (!alloc_result) {
         LOG(ERROR) << "Failed to allocate buffer for get_buffer, key: " << key;
         return nullptr;
@@ -4854,7 +4890,8 @@ RealClient::batch_get_buffer_internal(
 
         auto &allocator = client_buffer_allocator ? client_buffer_allocator
                                                   : client_buffer_allocator_;
-        auto alloc_result = allocator->allocate(total_size);
+        auto alloc_result =
+            AllocateReplicaBuffer(*client_, *allocator, replica, total_size);
         if (!alloc_result) {
             LOG(ERROR) << "Failed to allocate buffer for key: " << key;
             continue;
@@ -5416,7 +5453,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             // scatter to the requested destination.
             const char *replica_type =
                 replica.is_dfs_replica() ? "DFS" : "DISK";
-            auto alloc_result = client_buffer_allocator_->allocate(total_size);
+            auto alloc_result = AllocateReplicaBuffer(
+                *client_, *client_buffer_allocator_, replica, total_size);
             if (!alloc_result) {
                 LOG(ERROR) << "Failed to allocate temp buffer for "
                            << replica_type << " full read, key: " << key
@@ -7401,8 +7439,8 @@ RealClient::batch_get_into_internal(
             const auto &replica = op.replica;
             const char *replica_type =
                 replica.is_dfs_replica() ? "DFS" : "DISK";
-            auto alloc_result =
-                client_buffer_allocator_->allocate(op.total_size);
+            auto alloc_result = AllocateReplicaBuffer(
+                *client_, *client_buffer_allocator_, replica, op.total_size);
             if (!alloc_result) {
                 LOG(ERROR) << "Failed to allocate temp buffer for "
                            << replica_type << " read, key: " << op.key
@@ -9562,8 +9600,9 @@ std::vector<tl::expected<int64_t, ErrorCode>> RealClient::GetMultiBuffersImpl(
                 const auto &replica = op.replica;
                 const char *replica_type =
                     replica.is_dfs_replica() ? "DFS" : "DISK";
-                auto alloc_result =
-                    client_buffer_allocator_->allocate(op.total_size);
+                auto alloc_result = AllocateReplicaBuffer(
+                    *client_, *client_buffer_allocator_, replica,
+                    op.total_size);
                 if (!alloc_result) {
                     LOG(ERROR)
                         << "Failed to allocate temp buffer for " << replica_type

@@ -19,6 +19,7 @@ OUTPUT_DIR=${OUTPUT_DIR:-${2:-"dist"}}
 # their normal CMake output paths before auditwheel, like the PG core library.
 BUILD_DIR="${BUILD_DIR:-build}"
 BUILD_DIR_ABS="$(pwd)/${BUILD_DIR}"
+WITH_MOONINDEX="${WITH_MOONINDEX:-OFF}"
 REPAIRED_DIR=""
 echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"
 
@@ -43,6 +44,26 @@ echo "Cleaning wheel-build directory"
 rm -rf mooncake-wheel/mooncake_transfer_engine*
 rm -rf mooncake-wheel/build/
 rm -f mooncake-wheel/mooncake/*.so mooncake-wheel/mooncake/*.co
+# The build and staging directories are reused across wheel variants.
+rm -f mooncake-wheel/mooncake/moonindex_server
+
+if [ "$WITH_MOONINDEX" = ON ]; then
+    for option in WITH_MOONINDEX WITH_STORE STORE_USE_ETCD; do
+        if ! grep -qx "${option}:BOOL=ON" "$BUILD_DIR/CMakeCache.txt"; then
+            echo "Error: MoonIndex wheel requires ${option}=ON" >&2
+            exit 1
+        fi
+    done
+    server="$BUILD_DIR/mooncake-store-moonindex/src/moonindex_server"
+    if [ ! -x "$server" ] || [ ! -s "$server" ] ||
+        [ ! -s "$BUILD_DIR/mooncake-common/etcd/libetcd_wrapper.so" ] ||
+        ! compgen -G "$BUILD_DIR/mooncake-integration/_store.*.so" >/dev/null
+    then
+        echo "Error: incomplete MoonIndex server, etcd or Store build" >&2
+        exit 1
+    fi
+    cp "$server" mooncake-wheel/mooncake/
+fi
 
 if [ -d "${BUILD_DIR_ABS}/ep_pg_staging/_pg_jit" ]; then
     rm -rf mooncake-wheel/mooncake/_pg_jit
@@ -325,6 +346,7 @@ WHEEL_DIR="$(pwd)"
 cleanup_wheel_metadata_state() {
     [[ -f "${WHEEL_DIR}/pyproject.toml.backup" ]] && mv "${WHEEL_DIR}/pyproject.toml.backup" "${WHEEL_DIR}/pyproject.toml"
     rm -f "${WHEEL_DIR}/README.md"
+    rm -f "${WHEEL_DIR}/mooncake/moonindex_server"
     cleanup_migrated_python_staging
     if [ -n "${REPAIRED_DIR}" ]; then
         rm -rf -- "${REPAIRED_DIR}"
@@ -465,6 +487,17 @@ else
     echo "Using standard package name: mooncake-transfer-engine"
 fi
 
+if [ "$WITH_MOONINDEX" = ON ]; then
+    # Register the command only in wheels shipping the executable.
+    if [ ! -f pyproject.toml.backup ]; then
+        cp pyproject.toml pyproject.toml.backup
+    fi
+    sed '/^\[project\.scripts\]$/a\
+moonindex_server = "mooncake._launcher:moonindex_server"
+' pyproject.toml > pyproject.toml.mi
+    mv pyproject.toml.mi pyproject.toml
+fi
+
 echo "Cleaning up previous build artifacts..."
 if [ "${BUNDLE_PRIVATE_EXT:-0}" != "1" ]; then
     rm -rf "${OUTPUT_DIR}/"
@@ -528,19 +561,26 @@ if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
         -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
 fi
 
-# Keep the client's Store dependency inside the wheel during auditwheel repair.
-if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ] &&
-    [ -f "${WHEEL_PACKAGE_DIR}/libmooncake_store.so" ]; then
-    client="${WHEEL_PACKAGE_DIR}/mooncake_client"
-    existing_rpath=$(patchelf --print-rpath "$client")
-    patchelf --set-rpath "\$ORIGIN${existing_rpath:+:$existing_rpath}" "$client"
+# Resolve the bundled Store, Asio and etcd libraries before external copies.
+prefer_wheel_libs() {
+    local binary="$WHEEL_PACKAGE_DIR/$1"
+    local rpath
+    rpath=$(patchelf --print-rpath "$binary")
+    patchelf --set-rpath "\$ORIGIN${rpath:+:$rpath}" "$binary"
+}
+if [ "$WITH_MOONINDEX" = ON ]; then
+    prefer_wheel_libs moonindex_server
+fi
+if { [ "${BUNDLE_PRIVATE_EXT:-0}" = 1 ] || [ "$WITH_MOONINDEX" = ON ]; } &&
+    [ -f "$WHEEL_PACKAGE_DIR/libmooncake_store.so" ]; then
+    prefer_wheel_libs mooncake_client
 fi
 
 # Keep repaired wheels from this invocation isolated, including on retries.
 REPAIRED_DIR=$(mktemp -d)
 RAW_WHEEL_DIR="${OUTPUT_DIR}"
-if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
-    # A private version is publishable only after the providers are embedded.
+if [ "${BUNDLE_PRIVATE_EXT:-0}" = 1 ] || [ "$WITH_MOONINDEX" = ON ]; then
+    # Keep incomplete bundles out of dist until all checks pass.
     RAW_WHEEL_DIR="${REPAIRED_DIR}/unrepaired"
     mkdir -p "${RAW_WHEEL_DIR}"
 fi
@@ -780,7 +820,7 @@ fi
 REPAIRED_WHEEL=$(ls "${REPAIRED_DIR}"/*.whl 2>/dev/null | head -1)
 if [ -n "$REPAIRED_WHEEL" ]; then
     echo "Fixing SONAME/RPATH after auditwheel..."
-    WHEEL_UNPACK_DIR=$(mktemp -d)
+    WHEEL_UNPACK_DIR=$(mktemp -d "$REPAIRED_DIR/unpack.XXXXXX")
     python${PYTHON_VERSION} -m wheel unpack "$REPAIRED_WHEEL" -d "$WHEEL_UNPACK_DIR"
     UNPACKED_PKG_DIR=$(find "$WHEEL_UNPACK_DIR" -mindepth 1 -maxdepth 1 -type d | head -1)
     VENDORED_LIBS_DIR=$(find "$UNPACKED_PKG_DIR" -mindepth 1 -maxdepth 1 -type d -name "*.libs" | head -1)
@@ -802,6 +842,19 @@ if [ -n "$REPAIRED_WHEEL" ]; then
             file "$f" | grep -q ELF || continue
             patchelf --force-rpath --set-rpath "$PKG_RPATH" "$f"
         done
+
+    if [ "$WITH_MOONINDEX" = ON ]; then
+        # Check the repaired binaries without starting services or using DFS.
+        entries=("$UNPACKED_PKG_DIR"/*.dist-info/entry_points.txt)
+        for name in moonindex_server mooncake_client; do
+            if [ ! -x "$UNPACKED_PKG_DIR/mooncake/$name" ] ||
+                ! grep -q "^$name *= *mooncake\\." "${entries[@]}"; then
+                echo "Error: missing wheel command: $name" >&2
+                exit 1
+            fi
+        done
+        "$UNPACKED_PKG_DIR/mooncake/moonindex_server" --check
+    fi
 
     rm "$REPAIRED_WHEEL"
     python${PYTHON_VERSION} -m wheel pack "$UNPACKED_PKG_DIR" -d "${REPAIRED_DIR}/"

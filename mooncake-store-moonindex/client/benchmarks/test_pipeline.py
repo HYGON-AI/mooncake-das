@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import benchmark_report
 import run_benchmark as runner
-from test_server_report import sample
+from test_server_report import sample, shared_queue
 from workload import Config, save
 
 EPOCH = "00000000-0000-4000-8000-000000000001"
@@ -39,7 +39,7 @@ class Pipeline(unittest.TestCase):
             start = meta["deadline_ns"] - meta["run_timeout_s"] * 10**9
             for stamp in (start, time.monotonic_ns()):
                 row = sample(stamp, 0)
-                row["epoch"] = EPOCH
+                row.update(epoch=EPOCH, queues=shared_queue(1))
                 print(json.dumps(row), file=stream)
 
     def launch(self, config):
@@ -67,6 +67,8 @@ class Pipeline(unittest.TestCase):
         config = Config(batches=20, workers=2, miss_pct=50)
         self.launch(config)
         result = benchmark_report.report(self.output)
+        self.assertEqual(result["environment"]["queue_model"], "shared")
+        self.assertEqual(result["server"]["write_queue"]["lane_count"], 1)
         phase = result["phases"]["measure"]
         self.assertEqual(phase["keys"]["accuracy"], 1)
         self.assertEqual(phase["batches"]["samples"], 20)

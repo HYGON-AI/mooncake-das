@@ -4,8 +4,10 @@ from collections import Counter
 import json
 from pathlib import Path
 
+from queue_metrics import parse_write_queue
 from server_report import READS, START
 
+C_LANE_PROFILES = {8: "default_8", 2: "control_2"}
 REPLIES = {"Success", "Miss", "ItemError", "BatchError"}
 ATTEMPTS = REPLIES | {"Timeout", "Disconnected", "InvalidResponse"}
 LIVE_TARGET = 10**10
@@ -145,6 +147,7 @@ def _servers(path, run, inventory, start, end):
     servers = run.get("servers", [])
     nodes = _mapping(inventory, "servers", [s["address"] for s in servers])
     hosts, lanes, peaks = set(), [], []
+    models = set()
     for i, server in enumerate(servers):
         info = nodes.get(server["address"])
         if info:
@@ -169,20 +172,26 @@ def _servers(path, run, inventory, start, end):
                     peak = max(peak or 0, entries)
             before |= stamp <= start
             after |= stamp >= end
-            lanes_row = row["queues"].get("write_lane_in_flight")
-            if lanes_row is None:
-                lanes_row = row["queues"].get("write_lane_queue_depths", [])
-            widths.add(len(lanes_row))
-        if before and after and len(widths) == 1:
+            # Missing or malformed samples cannot establish a stable width.
+            try:
+                queue = parse_write_queue(row.get("queues"))
+            except ValueError:
+                queue = None
+            widths.add(queue.lane_count if queue else None)
+            if queue:
+                models.add(queue.queue_model)
+        if before and after and len(widths) == 1 and None not in widths:
             lanes.append(widths.pop())
         if peak is not None:
             peaks.append(peak)
     # Peaks need not coincide, and index entries can include pending writes.
     # Use their sum only as a cross-check on external live-key evidence.
     total = sum(peaks) if servers and len(peaks) == len(servers) else None
+    uniform = len(lanes) == len(servers) and len(models) == 1
     return dict(
         server_hosts=len(hosts),
         write_lanes=lanes,
+        queue_model=models.pop() if uniform else None,
         index_entries_peak_sum=total,
     )
 
@@ -215,7 +224,7 @@ def analyze(directory, run, start_ns, end_ns):
         worker_slots=run["clients"] * run["workers"],
         servers=len(run.get("servers", [])) or topology.get("servers", 1),
         etcd_endpoints=len(endpoints) or topology.get("etcd", 1),
-        write_lanes=run["server_config"]["write_lanes"],
+        write_lanes=run["server_config"].get("write_lanes"),
     )
     observed = _clients(path, run, data, start_ns, end_ns)
     observed.update(_servers(path, run, data, start_ns, end_ns))
@@ -241,8 +250,12 @@ def analyze(directory, run, start_ns, end_ns):
     if not numbered or not 0 < int(before) <= int(after):
         base.append("READY checks")
     n = len(run.get("servers", []))
-    if not n or observed["write_lanes"] != [config["write_lanes"]] * n:
+    width = config["write_lanes"]
+    valid_width = type(width) is int and width > 0
+    if not n or not valid_width or observed["write_lanes"] != [width] * n:
         base.append("server Lane snapshots")
+    elif observed["queue_model"] is None:
+        base.append("mixed write queue models")
     capacity = base.copy()
     if (
         data.get("live_keys_kind") != "observed"
@@ -262,8 +275,9 @@ def analyze(directory, run, start_ns, end_ns):
     if not n == observed["server_hosts"] == observed["reply_servers"]:
         base.append("server identities and replies")
     c_group = base.copy()
-    if n != 3 or config["write_lanes"] != 2:
-        c_group.append("3 servers with 2 Lanes each")
+    profile = C_LANE_PROFILES.get(width) if valid_width else None
+    if n != 3 or profile is None:
+        c_group.append("3 servers with 8 or 2 Lanes each")
     if not config["clients"] == observed["verified_processes"] == 2:
         c_group.append("2 active client processes")
     if not 1 <= n <= 20:
@@ -280,7 +294,7 @@ def analyze(directory, run, start_ns, end_ns):
         observed=observed,
         source=data.get("source"),
         live_keys_source=data.get("live_keys_source"),
-        c_group=_verdict(c_group),
+        c_group=dict(_verdict(c_group), lane_profile=profile),
         target_scale=_verdict(base),
         capacity=_verdict(capacity),
     )

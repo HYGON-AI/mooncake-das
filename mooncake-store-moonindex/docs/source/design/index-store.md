@@ -23,8 +23,8 @@ flowchart LR
         R3["槽位 3: 32B 紧凑头 + 完整 K5 (有效)"]
     end
 
-    LANE["Allocation Lanes (默认 2 条 · 各独占 1 ACTIVE 桶)"] -->|"推进 64 位 tail · 追加槽位"| LB
-    POOL["共享 BucketPool (默认 4 个 PRECREATED 桶)"] -.->|"切桶弹出"| LANE
+    LANE["默认 8 条 Lane · 各独占 1 个活跃桶"] -->|"推进 64 位 tail · 追加槽位"| LB
+    POOL["共享 BucketPool (默认 16 个 PRECREATED 桶)"] -.->|"切桶弹出"| LANE
     LB -.->|"删盘失败入队"| CQ["本机 CLEANING 退避重试队列"]
 ```
 
@@ -33,7 +33,7 @@ flowchart LR
 | `ObjectIndex` | 分片并发哈希目录 | 每槽一个指针和一个字节标签，按完整 key 判等 |
 | `BucketArena` | 按桶顺序追加 | 32 B 紧凑头和变长完整 key，由正反向索引共享 |
 | `local_buckets` | 按本地 `bucket_id` 索引 | 桶状态、`append_tail`、`valid_bytes`、封存时间、低利用率标记、原子 `last_hit_sec`、准入控制与 `BucketArena` 引用；单机约 1.53 万桶，不足 **20 MB** |
-| `Allocation Lane` | 默认 2 条 | 各自独占一个活跃桶，共享预建池 |
+| `Allocation Lane` | 默认 8 条 | 每条绑定一个 Start 工作线程，独占一个活跃桶，共享预建池 |
 | `CLEANING` 退避队列（规划） | 本机待删列表 | 延迟删除失败后重试 |
 
 > 现有 [types.h](../../../include/moonindex/types.h) 保留旧逻辑结构。

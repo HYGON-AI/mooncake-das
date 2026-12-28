@@ -121,13 +121,15 @@ FileStorage::FileStorage(const FileStorageConfig& config,
       read_arena_wait_(config.dfs_read_arena_wait_ms),
       client_buffer_allocator_(AlignedClientBufferAllocator::create(
           config.local_buffer_size, client ? client->GetProtocol() : "")) {
-    if (!config_.Validate()) {
+    auto dedicated = client_ ? client_->GetDedicatedDfsBackend() : nullptr;
+    // Dedicated buckets use the bound DFS root, never the offload path.
+    if (!(dedicated ? config_.ValidateWithoutLocalPath()
+                    : config_.Validate())) {
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
 
     // Resolve the backend mode before allocating DFS staging: filesystem and
     // KVCS need the unified buffer, while other object stores use offloading.
-    auto dedicated = client_ ? client_->GetDedicatedDfsBackend() : nullptr;
     if (dedicated) {
         storage_backend_ = dedicated;
     } else {

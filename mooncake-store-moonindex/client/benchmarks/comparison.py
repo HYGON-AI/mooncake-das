@@ -56,6 +56,13 @@ def _assess(run):
     phase = run["phases"]["measure"]
     server = run["server"]
     issues, notes = [], []
+    env = run["environment"]
+    flags = env.get("server_config") or {}
+    if env.get("queue_model") not in ("per_lane", "shared"):
+        issues.append("unverified write queue model")
+    for key in ("write_lanes", "write_lane_queue_size"):
+        if type(flags.get(key)) is not int or flags[key] <= 0:
+            issues.append(f"unverified {key}")
     eligible = ()
     if kind == "normal" and scenario in ("read", "write", "mixed"):
         eligible = NORMAL_LIMITS

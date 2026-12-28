@@ -265,6 +265,9 @@ struct FileStorageConfig {
     // Validates the configuration for correctness and consistency
     bool Validate() const;
 
+    // An attached DFS backend has already validated its own root.
+    bool ValidateWithoutLocalPath() const;
+
     bool ValidatePath(std::string path, bool require_available = true) const;
 
     /**

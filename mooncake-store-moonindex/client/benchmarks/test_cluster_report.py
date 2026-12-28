@@ -1,16 +1,17 @@
 """Verify multi-node evidence from synthetic files, without any services."""
 
+from copy import deepcopy
 import json
 import unittest
 
-from benchmark_report import report
+from benchmark_report import _verify_run, report
 from cluster_config import MAX_SKEW_NS
 from comparison import summarize
 import run_benchmark as runner
 from server_report import FULL
 import test_report
 from test_report import GET, MS, rpc
-from test_server_report import sample
+from test_server_report import sample, shared_queue
 from workload import write_json_atomic, write_jsonl
 
 WALL = 1_800_000_000_000_000_000
@@ -78,12 +79,22 @@ class ClusterReportTest(unittest.TestCase):
             for j, t in enumerate((8300, 9700, 11200)):
                 tick = (i * 100000 + t) * MS
                 row = sample(tick, j * (i + 1), i * j, GET)
-                row.update(epoch=server["epoch"], wall_ns=WALL + t * MS)
+                row.update(
+                    epoch=server["epoch"],
+                    wall_ns=WALL + t * MS,
+                    queues=shared_queue(),
+                )
                 rows.append(row)
             write_jsonl(self.path / f"server-{i}.jsonl", rows)
 
     def test_target_totals_and_independent_server_windows(self):
         result = report(self.path)
+        coverage = result["coverage"]
+        self.assertEqual(result["environment"]["queue_model"], "shared")
+        self.assertEqual(coverage["observed"]["write_lanes"], [8, 8, 8])
+        self.assertEqual(coverage["observed"]["queue_model"], "shared")
+        self.assertEqual(coverage["c_group"]["lane_profile"], "default_8")
+        self.assertEqual(coverage["c_group"]["status"], "unverified")
         phase = result["phases"]["measure"]
         self.assertEqual(phase["rpc"]["samples"], 3)
         self.assertEqual(phase["methods"][GET]["keys"], 4)
@@ -103,6 +114,11 @@ class ClusterReportTest(unittest.TestCase):
         self.assertEqual(server["methods"][GET], {FULL: 6})
         for i, address in enumerate((a, b, idle)):
             node = server["nodes"][address]
+            queue = node["write_queue"]
+            self.assertEqual(queue["lane_count"], 8)
+            self.assertEqual(queue["lane_utilization"]["mean"], 1 / 8)
+            self.assertEqual(len(queue["samples"]), 1)
+            self.assertEqual(queue["samples"][0]["wall_ns"], WALL + 9700 * MS)
             self.assertEqual(node["epoch"], self.servers[i]["epoch"])
             self.assertEqual(node["clock_drift_ns"], 0)
             start = node["intervals"][0]["start_ns"]
@@ -113,6 +129,25 @@ class ClusterReportTest(unittest.TestCase):
         status = summarize([result])["methods"][GET]["status"]
         self.assertEqual(status, "unverified")
 
+    def test_server_queue_model_and_width_must_agree(self):
+        path = self.path / "server-1.jsonl"
+        rows = _read(path)
+        for queues, reason in (
+            (shared_queue(2), "Lane count"),
+            ({"write_lane_queue_depths": [0] * 8}, "mixed write queue"),
+        ):
+            write_jsonl(path, [dict(row, queues=queues) for row in rows])
+            with self.subTest(reason=reason), self.assertRaisesRegex(
+                ValueError, reason
+            ):
+                report(self.path)
+
+        rows[1]["queues"] = {"read_queue_depth": 2}
+        write_jsonl(path, rows)
+        result = report(self.path)
+        self.assertIsNone(result["environment"]["queue_model"])
+        self.assertIsNone(result["coverage"]["observed"]["queue_model"])
+
     def test_rpc_requires_both_address_and_epoch(self):
         path = self.path / "client-0.jsonl"
         rows = _read(path)
@@ -121,6 +156,65 @@ class ClusterReportTest(unittest.TestCase):
             rpc_row["address"] = address
             write_jsonl(path, rows)
             with self.assertRaises(ValueError):
+                report(self.path)
+
+    def historical_run(self, lanes=2, queue_size=1024):
+        # Generate the saved fields, then omit the old deployment default.
+        args = runner.parse([str(self.path), "--max-dfs-bytes", str(1 << 40)])
+        args.start_queue_size = queue_size
+        spec = dict(self.run["deployment"], write_lanes=lanes)
+        run = runner.preflight(args, self.run["manifest"], spec)
+        del run["deployment"]["write_lanes"]
+        return {**self.run, **run, "status": "completed"}
+
+    def test_old_implicit_lanes_replay_without_changing_inputs(self):
+        for i in range(len(self.servers)):
+            path = self.path / f"server-{i}.jsonl"
+            rows = _read(path)
+            for row in rows:
+                row["queues"] = {"write_lane_queue_depths": [0, 0]}
+            write_jsonl(path, rows)
+
+        for size in (1024, 17):
+            run = self.historical_run(queue_size=size)
+            # Tight enough to fail if the current eight-Lane default leaks.
+            run["max_dfs_bytes"] = run["peak_dfs_bytes"]
+            original = deepcopy(run)
+            _verify_run(run, run["manifest"])
+            self.assertEqual(run, original)
+            write_json_atomic(self.record, run)
+            raw = self.record.read_bytes()
+            result = report(self.path)
+            self.assertEqual(self.record.read_bytes(), raw)
+            self.assertEqual(result["environment"]["queue_model"], "per_lane")
+            flags = result["environment"]["server_config"]
+            self.assertEqual(flags["write_lanes"], 2)
+            self.assertEqual(flags["write_lane_queue_size"], size)
+            observed = result["coverage"]["observed"]
+            self.assertEqual(observed["write_lanes"], [2, 2, 2])
+            group = result["coverage"]["c_group"]
+            self.assertEqual(group["lane_profile"], "control_2")
+
+    def test_replay_recomputes_legacy_footprint_and_budget(self):
+        run = self.historical_run()
+        peak = run["peak_dfs_bytes"]
+        for field in ("peak_dfs_bytes", "max_dfs_bytes"):
+            write_json_atomic(self.record, dict(run, **{field: peak - 1}))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report(self.path)
+
+    def test_replay_rejects_conflict_and_unknown_defaults(self):
+        conflict = self.historical_run()
+        conflict["deployment"]["write_lanes"] = 8
+        for run in (conflict, self.historical_run(lanes=4)):
+            write_json_atomic(self.record, run)
+            with self.assertRaisesRegex(ValueError, "server_config"):
+                report(self.path)
+        for value in (True, 2.0, "2", 0):
+            run = self.historical_run()
+            run["server_config"]["write_lanes"] = value
+            write_json_atomic(self.record, run)
+            with self.subTest(value=value), self.assertRaises(ValueError):
                 report(self.path)
 
     def test_server_file_requires_matching_epoch_and_count(self):

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from cluster_config import MAX_SKEW_NS
+from queue_metrics import parse_write_queue
 
 START = "BatchPutStart"
 END = "BatchPutEndV2"
@@ -152,6 +153,25 @@ def server_resources(rows, clock):
     return result
 
 
+def _write_queue(layout, missing, samples):
+    """Keep instantaneous gauges separate from interval counter deltas."""
+    model, lanes = layout or (None, None)
+    result = {
+        "queue_model": model,
+        "lane_count": lanes,
+        "layout_complete": not missing,
+        "samples": samples,
+    }
+    for key in ("queue_depth", "in_flight", "lane_utilization"):
+        values = [row[key] for row in samples if row[key] is not None]
+        result[key] = {
+            "samples": len(values),
+            "peak": max(values, default=None),
+            "mean": sum(values) / len(values) if values else None,
+        }
+    return result
+
+
 def _snapshots(file, count, epoch, warmup, start_ns, end_ns, clock):
     """Include boundary samples only from the two idle barrier gaps."""
     with file.open() as stream:
@@ -167,12 +187,33 @@ def _snapshots(file, count, epoch, warmup, start_ns, end_ns, clock):
     offsets = []
     before = after = None
     rows = []
+    layout = None
+    missing = False
+    gauges = []
     for item in samples:
         stamp = item[clock]
         if item["epoch"] != epoch or item["bucket_upper_us"] != bounds:
             raise ValueError("server identity or histogram changed")
+        queue = parse_write_queue(item.get("queues"))
+        if queue is None:
+            missing = True
+        else:
+            current = queue.queue_model, queue.lane_count
+            if layout is not None and current != layout:
+                raise ValueError("write queue model or Lane count changed")
+            layout = current
         if type(stamp) is not int or stamp <= previous:
             raise ValueError("non-increasing server time")
+        if queue and start_ns <= stamp <= end_ns:
+            gauges.append(
+                {
+                    clock: stamp,
+                    "queue_depth": queue.queue_depth,
+                    "in_flight": queue.in_flight,
+                    "lane_in_flight": queue.lane_in_flight,
+                    "lane_utilization": queue.lane_utilization,
+                }
+            )
         if clock == "wall_ns":
             monotonic = item["time_ns"]
             if type(monotonic) is not int or monotonic <= tick:
@@ -223,6 +264,7 @@ def _snapshots(file, count, epoch, warmup, start_ns, end_ns, clock):
         "resources": server_resources(rows, clock),
         "coverage_ns": sum(d["end_ns"] - d["start_ns"] for d in timeline),
         "sampled_peaks": peaks,
+        "write_queue": _write_queue(layout, missing, gauges),
         "bucket_upper_us": bounds,
         "methods": methods,
     }
