@@ -1416,6 +1416,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     std::shared_ptr<BufferHandle> single_arena;
     bool prefetch_arena_used = false;
     bool prefetch_arena_alloc_fail = false;
+    size_t prefetch_batch_requests = Grouped ? 0 : 1;
     if constexpr (Grouped) {
         const auto unique_views = std::move(arena_views);
         arena_views = {};
@@ -1427,6 +1428,8 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             position[unique_views[i].entry->original_idx] = i;
         }
         for (size_t first = 0; first < request_ids->size();) {
+            // Count each nonempty request even when all its keys are shared.
+            if (trace_enabled) ++prefetch_batch_requests;
             const size_t group = (*request_ids)[first];
             size_t end = first;
             while (end < request_ids->size() && (*request_ids)[end] == group)
@@ -1848,7 +1851,10 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             << ", scatter_submit_us=" << scatter_submit_us
             << ", scatter_sync_us=" << scatter_sync_us
             << ", scatter_finalize_us=" << scatter_finalize_us
-            << ", scatter_GBps=" << scatter_gbps;
+            << ", scatter_GBps=" << scatter_gbps
+            << (prefetch_only ? ", prefetch_batch_requests=" +
+                                    std::to_string(prefetch_batch_requests)
+                              : "");
     }
 
     ErrorCode chunk_error = ErrorCode::OK;
