@@ -860,6 +860,7 @@ struct DfsMetric {
     // Failures are dimensioned by ErrorCode name so a scrape can tell
     // DFS_SERVICE_UNAVAILABLE apart from FILE_WRITE_FAIL without log digging.
     std::array<std::string, 1> error_label_names = {"error"};
+    std::array<std::string, 1> write_stage_names = {"stage"};
     // Positional I/O is dimensioned by adapter path: direct (aligned scatter
     // into the caller's buffers; usually O_DIRECT but it falls back to a plain
     // fd when the filesystem refuses it), staged (bounce buffer + copy) and
@@ -908,6 +909,9 @@ struct DfsMetric {
               "DFS writes skipped without being attempted because a non-DFS "
               "replica transfer failed first (key count)",
               labels),
+          moonindex_write_keys("mooncake_dfs_moonindex_write_keys_total",
+                               "MoonIndex keys by enqueue or completion stage",
+                               labels, write_stage_names),
           dfs_posix_read_latency_us(
               "mooncake_dfs_posix_read_latency_us",
               "Per-call DFS positional read latency (us), one sample per "
@@ -946,6 +950,7 @@ struct DfsMetric {
     ylt::metric::hybrid_counter_1t dfs_read_errors;
     ylt::metric::hybrid_counter_1t dfs_write_errors;
     ylt::metric::counter_t dfs_writes_skipped;
+    ylt::metric::hybrid_counter_1t moonindex_write_keys;
     ylt::metric::hybrid_histogram_2t dfs_posix_read_latency_us;
     ylt::metric::hybrid_histogram_2t dfs_posix_write_latency_us;
     ylt::metric::hybrid_counter_2t dfs_posix_read_ops;
@@ -1000,6 +1005,12 @@ struct DfsMetric {
 
     void RecordSkippedWrites(int64_t count) { dfs_writes_skipped.inc(count); }
 
+    void RecordMoonIndexWrites(const char* stage, size_t count) {
+        if (count) {
+            moonindex_write_keys.inc({stage}, static_cast<int64_t>(count));
+        }
+    }
+
     // One observation per adapter-level positional I/O call. `path` keeps the
     // three adapter paths apart: averaging across them mixes different copy
     // strategies and cache behaviour, which differ by an order of magnitude.
@@ -1051,6 +1062,7 @@ struct DfsMetric {
         dfs_read_errors.serialize(str);
         dfs_write_errors.serialize(str);
         dfs_writes_skipped.serialize(str);
+        moonindex_write_keys.serialize(str);
         dfs_posix_read_latency_us.serialize(str);
         dfs_posix_write_latency_us.serialize(str);
         dfs_posix_read_ops.serialize(str);

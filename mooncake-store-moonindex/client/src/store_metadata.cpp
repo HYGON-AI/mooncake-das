@@ -98,7 +98,8 @@ auto StoreMetadataClient::BatchExistKeyWithRouting(
     const Keys& keys, ReadSourcePolicy policy, const BatchRouteHints& routes)
     -> Results<bool> {
     if (routes.empty()) return BatchExistKey(keys, policy);
-    return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    auto error = tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    return Results<bool>(keys.size(), error);
 }
 
 auto StoreMetadataClient::BatchPutWithRouting(
@@ -119,10 +120,6 @@ auto StoreMetadataClient::BatchPutStartWithRouting(
 
 bool StoreMetadataClient::WriteReady() const {
     return client_.DfsWriteAllowed() && client_.unified_buffer_allocator_;
-}
-
-bool StoreMetadataClient::ForceDfs() const {
-    return client_.dfs_options_.force_dfs_one_replica;
 }
 
 bool StoreMetadataClient::ChecksumEnabled() const {

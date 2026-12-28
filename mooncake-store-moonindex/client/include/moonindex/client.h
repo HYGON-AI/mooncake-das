@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 
@@ -17,6 +18,7 @@ class QueryResult;
 class DistributedStorageBackend;
 struct DfsReadRequest;
 struct DfsWriteRequest;
+struct DfsMetric;
 struct EffectiveDfsConfig;
 
 struct MoonIndexSetup;
@@ -99,6 +101,7 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
         [[nodiscard]] ErrorCode Flush();
         void Finish(size_t& end_ok, size_t& revoke_ok, size_t& end_failed,
                     size_t& revoke_failed);
+        void Observe(DfsMetric* metric) const;
 
        private:
         ErrorCode SendGroups();
@@ -139,9 +142,12 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     Results<bool> ExistWithRouting(MasterClient& master, const Keys& keys,
                                    ReadSourcePolicy policy,
                                    const BatchRouteHints& hints);
-    Results<void> BatchPut(
-        ReplicateConfig config, size_t count, bool ready,
-        const std::function<Results<void>(const ReplicateConfig&)>& put);
+    using PutTier = std::function<Results<void>(const ReplicateConfig&)>;
+    Results<void> BatchPut(ReplicateConfig config, size_t count,
+                           bool can_write_dfs, const PutTier& put);
+    Results<void> BatchPut(ReplicateConfig config, size_t count,
+                           bool can_write_dfs, const PutTier& memory,
+                           const PutTier& dfs);
     bool AttachStorage(DistributedStorageBackend& backend,
                        EffectiveDfsConfig* effective = nullptr);
     static bool SameBucketCreator(const DistributedFSDescriptor& left,
@@ -176,7 +182,10 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
                                   const Snapshot& snapshot);
     struct BucketFiles;
     void Revoke(Keys keys, std::vector<DistributedFSDescriptor> locations,
-                ThreadPool& pool);
+                ThreadPool& pool, DfsMetric* metric);
+    struct Foreground;
+    std::once_flag foreground_once_;
+    std::shared_ptr<Foreground> foreground_;
     std::shared_ptr<moonindex::ServerRouter> router_;
     moonindex::ChannelContext context_;
     uint32_t timeout_ms_;

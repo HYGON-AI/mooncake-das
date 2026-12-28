@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include <glog/logging.h>
 
+#include "client_metric.h"
 #include "moonindex/route_plan.h"
 #include "rpc_batch_methods.h"
 #include "storage/distributed/bucket_entry_layout.h"
@@ -417,6 +418,34 @@ void MoonIndexClient::PutCompletion::BatchPutRevokeV2(
 ErrorCode MoonIndexClient::PutCompletion::Flush() {
     if (sealed_.exchange(true)) return ErrorCode::INVALID_PARAMS;
     return SendGroups();
+}
+
+void MoonIndexClient::PutCompletion::Observe(DfsMetric* metric) const {
+    if (!metric) return;
+    struct Counts {
+        size_t ok = 0;
+        size_t failed = 0;
+        size_t unknown = 0;
+    } end, revoke;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (!items_[i].action) continue;
+        auto& counts = *items_[i].action == mi::PutAction::END ? end : revoke;
+        const auto& outcome = outcomes_[i];
+        if (outcome.state == State::Unknown) {
+            ++counts.unknown;
+        } else if (outcome.error == ErrorCode::OK) {
+            ++counts.ok;
+        } else {
+            // Unsent actions and confirmed rejections are known failures.
+            ++counts.failed;
+        }
+    }
+    metric->RecordMoonIndexWrites("published", end.ok);
+    metric->RecordMoonIndexWrites("revoked", revoke.ok);
+    metric->RecordMoonIndexWrites("end_failed", end.failed);
+    metric->RecordMoonIndexWrites("revoke_failed", revoke.failed);
+    metric->RecordMoonIndexWrites("end_unknown", end.unknown);
+    metric->RecordMoonIndexWrites("revoke_unknown", revoke.unknown);
 }
 
 ErrorCode MoonIndexClient::PutCompletion::SendGroups() {

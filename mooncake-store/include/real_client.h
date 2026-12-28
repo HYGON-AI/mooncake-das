@@ -140,13 +140,17 @@ class RealClient : public PyClient {
     // Factory to create shared instances and auto-register to ResourceTracker
     static std::shared_ptr<RealClient> create();
 
+    int setup_real(const std::string &local_hostname,
+                   const std::string &metadata_server,
+                   size_t global_segment_size = 1024 * 1024 * 16,
+                   size_t local_buffer_size = 1024 * 1024 * 16,
+                   const std::string &protocol = "tcp",
+                   const std::string &rdma_devices = "");
     int setup_real(
         const std::string &local_hostname, const std::string &metadata_server,
-        size_t global_segment_size = 1024 * 1024 * 16,
-        size_t local_buffer_size = 1024 * 1024 * 16,
-        const std::string &protocol = "tcp",
-        const std::string &rdma_devices = "",
-        const std::string &master_server_addr = "127.0.0.1:50051",
+        size_t global_segment_size, size_t local_buffer_size,
+        const std::string &protocol, const std::string &rdma_devices,
+        const std::string &master_server_addr,
         const std::shared_ptr<TransferEngine> &transfer_engine = nullptr,
         const std::string &ipc_socket_path = "",
         bool enable_ssd_offload = false,
@@ -226,6 +230,10 @@ class RealClient : public PyClient {
     std::vector<int64_t> batch_get_into(const std::vector<std::string> &keys,
                                         const std::vector<void *> &buffers,
                                         const std::vector<size_t> &sizes);
+    std::vector<int64_t> batch_get_into_with_routing(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const BatchRouteHints &hints);
 
     /**
      * @brief Get object data directly into pre-allocated buffers for multiple
@@ -303,6 +311,10 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys,
         const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
         const ReplicateConfig &config = ReplicateConfig{});
+    std::vector<int> batch_put_from_with_routing(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config, const BatchRouteHints &hints);
 
     /**
      * @brief Put object data directly from multiple pre-allocated buffers for
@@ -854,8 +866,12 @@ class RealClient : public PyClient {
         size_t global_segment_size = 1024 * 1024 * 16,
         size_t local_buffer_size = 1024 * 1024 * 16,
         const std::string &protocol = "tcp",
-        const std::string &rdma_devices = "",
-        const std::string &master_server_addr = "127.0.0.1:50051",
+        const std::string &rdma_devices = "");
+    tl::expected<void, ErrorCode> setup_internal(
+        const std::string &local_hostname, const std::string &metadata_server,
+        size_t global_segment_size, size_t local_buffer_size,
+        const std::string &protocol, const std::string &rdma_devices,
+        const std::string &master_server_addr,
         const std::shared_ptr<TransferEngine> &transfer_engine = nullptr,
         const std::string &ipc_socket_path = "", int local_rpc_port = 50052,
         bool enable_ssd_offload = false, bool start_offload_rpc_server = false,
@@ -897,6 +913,28 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> setup_internal(const ConfigDict &config);
     tl::expected<void, ErrorCode> setup_internal(
         const ConfigDict &config, const std::optional<DfsOptions> &options,
+        const std::optional<ClientOptions> &client_options = std::nullopt);
+    tl::expected<void, ErrorCode> setup_internal(
+        const ConfigDict &config, const std::optional<DfsOptions> &options,
+        const std::optional<ClientOptions> &client_options,
+        const std::shared_ptr<TransferEngine> &transfer_engine);
+
+    // Keep absent addresses distinct from explicitly empty values until both
+    // setup forms have reached the same resolver.
+    tl::expected<void, ErrorCode> setup_with_config(
+        const ConfigDict &config, const std::string &local_hostname,
+        size_t global_segment_size, size_t local_buffer_size,
+        const std::string &protocol, const std::string &rdma_devices,
+        const std::shared_ptr<TransferEngine> &transfer_engine = nullptr,
+        const std::string &ipc_socket_path = "", int local_rpc_port = 50052,
+        bool enable_ssd_offload = false, bool start_offload_rpc_server = false,
+        const std::string &ssd_offload_path = "",
+        const std::string &tenant_id = "default",
+        bool enable_client_http_server = false,
+        int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
+        bool enable_dfs_prefetch = true, bool enable_embedded_master = false,
+        const std::string &metadata_cluster_id = {},
+        const std::optional<DfsOptions> &options = std::nullopt,
         const std::optional<ClientOptions> &client_options = std::nullopt);
 
     tl::expected<void, ErrorCode> initAll_internal(
@@ -1596,7 +1634,9 @@ class RealClient : public PyClient {
         size_t local_buffer_size);
 
    private:
-    // Take once per public read, before accessing client or session state.
+    std::pair<int, std::string> GetHealthStatus() const;
+
+    // Take once per public read or foreground Put, including both tiers.
     std::shared_lock<std::shared_mutex> AcquireReadLock() const;
     template <bool Grouped>
     std::vector<int> PrefetchSessionKeys(
@@ -1605,6 +1645,14 @@ class RealClient : public PyClient {
     std::vector<tl::expected<bool, ErrorCode>> batchIsExistWithPolicy_internal(
         const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
         const BatchRouteHints &hints = {});
+    std::vector<tl::expected<void, ErrorCode>> PutFromImpl(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config, const BatchRouteHints &hints);
+    std::vector<tl::expected<int64_t, ErrorCode>> GetIntoImpl(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const BatchRouteHints &hints);
     std::vector<tl::expected<int64_t, ErrorCode>> GetMultiBuffersImpl(
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
@@ -1672,19 +1720,18 @@ class RealClient : public PyClient {
         std::vector<int> &results);
 
     tl::expected<void, ErrorCode> setup_internal(
-        const EgmStorePoolConfig &egm_config, const std::string &local_hostname,
-        const std::string &metadata_server, size_t global_segment_size,
+        const EgmStorePoolConfig &egm_config, const ClientStartup &startup,
+        const std::string &local_hostname, size_t global_segment_size,
         size_t local_buffer_size, const std::string &protocol,
-        const std::string &rdma_devices, const std::string &master_server_addr,
+        const std::string &rdma_devices,
         const std::shared_ptr<TransferEngine> &transfer_engine,
         const std::string &ipc_socket_path, int local_rpc_port,
         bool enable_ssd_offload, bool start_offload_rpc_server,
         const std::string &ssd_offload_path, const std::string &tenant_id,
         bool enable_client_http_server, int client_http_port,
         bool enable_dfs_prefetch, bool enable_embedded_master,
-        const std::string &metadata_cluster_id = {},
-        const std::optional<DfsOptions> &options = std::nullopt,
-        const std::optional<ClientOptions> &client_options = std::nullopt);
+        const std::string &metadata_cluster_id,
+        const std::optional<DfsOptions> &options);
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;

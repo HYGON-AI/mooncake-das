@@ -179,6 +179,8 @@ class Client {
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
+    [[nodiscard]] bool IsL4Only() const { return l4_only_; }
+    [[nodiscard]] bool MoonIndexReady() const;
     int SetServiceEndpoint(const std::string& endpoint);
     void RecordServiceReadFailure(ReplicaType replica_type);
     const std::string& GetDfsRootIdentity() const {
@@ -1247,6 +1249,11 @@ class Client {
         const std::map<std::string, std::string>& labels,
         const std::string& tenant_id, const DfsOptions& options,
         const ClientOptions& client_options = ClientOptions::FromEnvironment());
+    Client(const std::string& local_hostname,
+           const std::string& metadata_connstring, const std::string& protocol,
+           const std::map<std::string, std::string>& labels,
+           const std::string& tenant_id, const DfsOptions& options,
+           const ClientOptions& client_options, bool l4_only);
 
     /**
      * @brief Prepare and use the storage backend for persisting data.
@@ -1295,6 +1302,7 @@ class Client {
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
+    bool InitializeMaster(const std::string& master_server_entry);
     ErrorCode ConnectToMaster(const std::string& master_server_entry);
     bool ApplyMasterDfsConfig(const DfsConfig& master_dfs_config);
     // The BatchPutStart counterpart: heals the OBJECT_ALREADY_EXISTS subset
@@ -1422,7 +1430,8 @@ class Client {
     void StageWriteBuffersForRemoteReplicas(std::vector<PutOperation>& ops,
                                             const WriteBufferStager& stager);
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
-    void WaitForTransfers(std::vector<PutOperation>& ops);
+    void WaitForTransfers(std::vector<PutOperation>& ops,
+                          bool drain_sources = false);
 
     /**
      * @brief Perform the DFS writes for a batch.
@@ -1616,6 +1625,7 @@ class Client {
     const std::string metadata_connstring_;
     const std::string protocol_;
     const bool object_checksum_enabled_;
+    const bool l4_only_;
     const uint64_t dfs_batch_put_timeout_ms_;
     std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_;
     const std::chrono::milliseconds dfs_write_arena_wait_;

@@ -4,7 +4,9 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 
+#include "ascii_string.h"
 #include "client_options.h"
 #include "etcd_helper.h"
 #include "moonindex/client.h"
@@ -13,32 +15,45 @@
 
 namespace mooncake {
 
-struct MoonIndexSetup {
-    DistributedStorageConfig storage;
-    std::string cluster;
-    std::string endpoints;
-    std::string routing_namespace;
-    uint32_t timeout_ms;
-};
-
 void ConfigureMoonIndex(ClientOptions& options,
                         const DistributedStorageConfig& storage,
                         const std::string& cluster,
                         const std::string& etcd_endpoints,
                         const std::string& routing_namespace,
                         uint32_t timeout_ms) {
-    if (!IsValidClusterIdComponent(cluster) || !timeout_ms ||
-        etcd_endpoints.find_first_not_of(" ,\t\r\n") == std::string::npos ||
-        etcd_endpoints.find('\0') != std::string::npos ||
-        routing_namespace.empty() || routing_namespace.size() > UINT32_MAX) {
-        throw std::invalid_argument("Invalid MoonIndex discovery options");
+    if (!IsValidClusterIdComponent(cluster)) {
+        throw std::invalid_argument("Invalid moonindex.cluster");
+    }
+    if (!timeout_ms) {
+        throw std::invalid_argument("Invalid moonindex.timeout_ms");
+    }
+    std::string_view endpoints = etcd_endpoints;
+    while (true) {
+        const auto comma = endpoints.find(',');
+        const auto entry = TrimAsciiWhitespace(endpoints.substr(0, comma));
+        if (entry.empty() || entry.find('\0') != entry.npos) {
+            throw std::invalid_argument("Invalid moonindex.etcd_endpoints");
+        }
+        if (comma == endpoints.npos) break;
+        endpoints.remove_prefix(comma + 1);
+    }
+    if (TrimAsciiWhitespace(routing_namespace).empty() ||
+        routing_namespace.size() > UINT32_MAX ||
+        routing_namespace.find('\0') != std::string::npos) {
+        throw std::invalid_argument("Invalid moonindex.namespace");
+    }
+    if (storage.fsdir.find('\0') != std::string::npos ||
+        !std::filesystem::path(storage.fsdir).is_absolute()) {
+        throw std::invalid_argument("Invalid moonindex.fsdir");
+    }
+    if (!moonindex::IsEncodableLayout(
+            {storage.bucket_capacity, storage.alignment})) {
+        throw std::invalid_argument(
+            "Invalid moonindex.bucket_capacity or moonindex.alignment");
     }
     if (storage.fs_adapter_type != "posix" ||
         storage.allocator_type != DfsAllocatorType::BUCKET ||
-        !storage.direct_write_enabled || !storage.Validate() ||
-        storage.fsdir.find('\0') != std::string::npos ||
-        !moonindex::IsEncodableLayout(
-            {storage.bucket_capacity, storage.alignment})) {
+        !storage.direct_write_enabled || !storage.Validate()) {
         throw std::invalid_argument("Invalid MoonIndex POSIX bucket layout");
     }
     auto config = std::make_shared<MoonIndexOptions>();

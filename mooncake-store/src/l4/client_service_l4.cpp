@@ -149,6 +149,7 @@ void Client::ObserveL4Restore(bool prefetched, uint64_t ranges,
 }
 
 int Client::SetServiceEndpoint(const std::string& endpoint) {
+    if (IsL4Only()) return toInt(ErrorCode::NOT_SUPPORTED);
     if (!IsValidServiceEndpoint(endpoint)) {
         return toInt(ErrorCode::INVALID_PARAMS);
     }

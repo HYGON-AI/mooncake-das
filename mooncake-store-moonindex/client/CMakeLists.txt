@@ -4,6 +4,10 @@ target_include_directories(mooncake_store_client_objects PRIVATE include)
 
 # The public hints and existing Store calls must work with either backend.
 if(BUILD_UNIT_TESTS)
+  add_executable(client_options_test tests/client_options_test.cpp)
+  target_link_libraries(client_options_test PRIVATE mooncake_store gtest_main)
+  add_test(NAME client_options_test COMMAND client_options_test)
+
   add_executable(batch_route_hints_test tests/batch_route_hints_test.cpp
                                         tests/batch_route_compat_test.cpp)
   target_link_libraries(batch_route_hints_test PRIVATE mooncake_store
@@ -65,6 +69,11 @@ if(BUILD_UNIT_TESTS)
   target_link_libraries(moonindex_route_plan_test
                         PRIVATE mooncake_store Mooncake::xxhash gtest_main)
   add_test(NAME moonindex_route_plan_test COMMAND moonindex_route_plan_test)
+  add_executable(moonindex_modes_test tests/client_modes_test.cpp)
+  target_include_directories(moonindex_modes_test PRIVATE src)
+  target_link_libraries(moonindex_modes_test PRIVATE mooncake_store gtest_main)
+  add_test(NAME moonindex_modes_test COMMAND moonindex_modes_test)
+  set_tests_properties(moonindex_modes_test PROPERTIES TIMEOUT 45)
   set_tests_properties(moonindex_route_plan_test PROPERTIES TIMEOUT 45)
 
   add_executable(moonindex_rpc_interop_test tests/rpc_interop_test.cpp)
