@@ -1,0 +1,428 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <ylt/coro_rpc/coro_rpc_client.hpp>
+
+#include "moonindex/bucket_arena.h"
+#include "moonindex/config.h"
+#include "moonindex/gc_coordinator.h"
+#include "moonindex/local_bucket_table.h"
+#include "moonindex/local_reclaim_executor.h"
+#include "moonindex/object_index.h"
+#include "moonindex/rpc_contract.h"
+#include "moonindex/rpc_server.h"
+#include "moonindex/types.h"
+
+namespace mooncake::moonindex {
+namespace {
+
+using namespace std::chrono_literals;
+using Clock = GcCoordinator::Clock;
+
+constexpr uint64_t kBucketCapacity = 64 * 1024;
+constexpr uint64_t kAlignment = 4096;
+
+ServerEpoch MakeEpoch(const char* text) {
+    auto parsed = ParseServerEpoch(text);
+    EXPECT_TRUE(parsed.has_value());
+    return parsed.value_or(ServerEpoch{});
+}
+
+const ServerEpoch kEpochA = MakeEpoch("11111111-1111-4111-8111-111111111111");
+const ServerEpoch kEpochB = MakeEpoch("22222222-2222-4222-8222-222222222222");
+const ServerEpoch kEpochC = MakeEpoch("33333333-3333-4333-8333-333333333333");
+
+ServerConfig MakeTestConfig(std::optional<uint64_t> high_watermark = 2) {
+    ServerConfig config;
+    config.bucket_capacity = kBucketCapacity;
+    config.alignment = kAlignment;
+    config.write_lanes_per_server = 1;
+    config.object_index_shards = 16;
+    config.rpc_io_threads = 1;
+    config.read_pool_threads = 2;
+    config.read_pool_queue_size = 32;
+    config.write_lane_queue_size = 32;
+    config.write_end_pool_threads = 2;
+    config.write_end_queue_size = 32;
+    config.invalidate_queue_size = 32;
+    config.worker_reclaim_concurrency = 1;
+    config.group_size = 16;
+    config.max_snapshot_age_ms = 15000;
+    config.high_watermark_buckets = high_watermark;
+    config.low_utilization_threshold_pct = 50;
+    return config;
+}
+
+class FakeClock {
+   public:
+    Clock::time_point Now() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return now_;
+    }
+
+    uint64_t NowUnix() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return unix_s_;
+    }
+
+    void Advance(std::chrono::milliseconds delta) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        now_ += delta;
+        unix_s_ += static_cast<uint64_t>(delta.count() / 1000);
+    }
+
+   private:
+    mutable std::mutex mutex_;
+    Clock::time_point now_{Clock::time_point(3000s)};
+    uint64_t unix_s_{10000};
+};
+
+// In-memory cluster lock + membership simulator for multi-node election tests.
+class FakeCluster {
+   public:
+    std::optional<GcLeaderInfo> GetLeader() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return leader_;
+    }
+
+    std::optional<uint64_t> TryAcquire(const std::string& server_id,
+                                       const ServerEpoch& epoch) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (leader_.has_value()) {
+            return std::nullopt;
+        }
+        ++term_seq_;
+        leader_ = GcLeaderInfo{term_seq_, server_id, epoch};
+        return term_seq_;
+    }
+
+    bool Renew(const ServerEpoch& epoch, uint64_t term) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (fail_renew_for_.has_value() && *fail_renew_for_ == epoch) {
+            leader_.reset();
+            return false;
+        }
+        return leader_.has_value() && leader_->server_epoch == epoch &&
+               leader_->leader_term == term;
+    }
+
+    void Release(const ServerEpoch& epoch) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (leader_.has_value() && leader_->server_epoch == epoch) {
+            leader_.reset();
+        }
+    }
+
+    void ForceLoseLeader(const ServerEpoch& epoch) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fail_renew_for_ = epoch;
+    }
+
+    void ClearRenewFault() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fail_renew_for_.reset();
+    }
+
+    void SetMembers(std::vector<GcOnlineMember> members) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        members_ = std::move(members);
+    }
+
+    bool ListMembers(std::vector<GcOnlineMember>& out) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        out = members_;
+        return true;
+    }
+
+   private:
+    mutable std::mutex mutex_;
+    uint64_t term_seq_ = 0;
+    std::optional<GcLeaderInfo> leader_;
+    std::optional<ServerEpoch> fail_renew_for_;
+    std::vector<GcOnlineMember> members_;
+};
+
+TEST(GcCoordinatorTest,
+     FixedPolicyRejectsStaleTermWrongEpochExpiredDuplicateAndSkipsHeated) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    FakeCluster cluster;
+    auto config = MakeTestConfig(/*high_watermark=*/1);
+
+    LocalReclaimExecutor reclaim(
+        config, kEpochA, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    // Register 4 sealed buckets past 33s:
+    // 1: low-util (valid=4096)
+    // 2: normal, cold (hit=100) -> will heat up before Apply -> must skip!
+    // 3: normal, cold (hit=105) -> will be retired -> must retire!
+    // 4: normal, already retired before Apply -> must skip without replacing!
+    for (uint32_t id = 1; id <= 4; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        b->AddValidBytes(id == 1 ? 4096 : 48000);
+        b->TouchHit(100 + (id - 1) * 5);
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now(), false));
+    }
+    clock.Advance(34000ms);
+
+    cluster.SetMembers({{"10.0.0.1:50051", kEpochA, true}});
+    GcCoordinator::Hooks hooks;
+    hooks.get_leader = [&] { return cluster.GetLeader(); };
+    hooks.try_acquire_leader = [&](const std::string& sid,
+                                   const ServerEpoch& ep) {
+        return cluster.TryAcquire(sid, ep);
+    };
+    hooks.renew_leader = [&](uint64_t term) {
+        return cluster.Renew(kEpochA, term);
+    };
+    hooks.release_leader = [&] { cluster.Release(kEpochA); };
+    hooks.list_online_members = [&](std::vector<GcOnlineMember>& out) {
+        return cluster.ListMembers(out);
+    };
+    hooks.now_unix_s = [&] { return clock.NowUnix(); };
+    hooks.now_mono = [&] { return clock.Now(); };
+
+    GcCoordinator coord(config, "10.0.0.1:50051", kEpochA, table, reclaim,
+                        std::move(hooks));
+    ASSERT_TRUE(coord.TickElectionOnce());
+    const uint64_t term = coord.LeaderTerm();
+    ASSERT_EQ(term, 1u);
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+
+    // Simulate heat-up on bucket 2 and concurrent self-eviction on bucket 4
+    // after snapshot seq=1 was frozen.
+    table.Find(2)->TouchHit(9999);
+    RetireRequest self_req;
+    self_req.allow_active = false;
+    self_req.check_submission_protection = true;
+    self_req.now_mono = clock.Now();
+    ASSERT_EQ(table.TryRetire(4, self_req), RetireResult::kRetired);
+
+    RpcCallContext ctx{clock.Now(), Clock::time_point::max(), 0};
+
+    // Wrong target epoch -> rejected.
+    ApplyEvictionPolicyRequest wrong_epoch{
+        term, 1, kEpochB, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+    EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, wrong_epoch).status,
+              ErrorCode::INVALID_PARAMS);
+
+    // Stale term -> rejected.
+    ApplyEvictionPolicyRequest stale_term{
+        term + 9, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+    EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, stale_term).status,
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    // Valid round 1 selecting low-util (1) + ordinary ALL (2, 3, 4):
+    // 1 and 3 retire; 2 skips (heated); 4 skips (already retiring).
+    ApplyEvictionPolicyRequest valid_req{
+        term, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+    auto resp = coord.HandleApplyEvictionPolicy(ctx, valid_req);
+    EXPECT_EQ(resp.status, ErrorCode::OK);
+    EXPECT_EQ(resp.selected_count, 4u);
+    EXPECT_EQ(resp.retired_count, 2u);
+    EXPECT_EQ(resp.skipped_count, 2u);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(2)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(3)->State(), LocalBucketState::RETIRING);
+
+    // Duplicate round 1 -> rejected without re-executing.
+    auto dup = coord.HandleApplyEvictionPolicy(ctx, valid_req);
+    EXPECT_EQ(dup.status, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    // Expired snapshot (> 15000 ms) -> rejected.
+    clock.Advance(16000ms);
+    ApplyEvictionPolicyRequest expired_req{
+        term, 2, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+    EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, expired_req).status,
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    reclaim.Stop();
+}
+
+TEST(GcCoordinatorTest, ThreeNodeElectionFailoverAndStatelessEndToEndRound) {
+    FakeClock clock;
+    FakeCluster cluster;
+    auto config = MakeTestConfig(/*high_watermark=*/2);
+
+    struct Node {
+        std::string server_id;
+        ServerEpoch epoch;
+        BucketSlabPool slabs;
+        LocalBucketTable table{slabs};
+        ObjectIndex index{table, 16};
+        std::unique_ptr<LocalReclaimExecutor> reclaim;
+        std::unique_ptr<GcCoordinator> gc;
+        std::unique_ptr<RpcServer> rpc;
+        std::atomic<int> acquired_events{0};
+        std::atomic<int> lost_events{0};
+    };
+
+    std::vector<std::unique_ptr<Node>> nodes;
+    const std::vector<ServerEpoch> epochs = {kEpochA, kEpochB, kEpochC};
+    std::map<std::string, Node*> by_addr;
+
+    for (size_t i = 0; i < 3; ++i) {
+        auto node = std::make_unique<Node>();
+        node->epoch = epochs[i];
+        node->reclaim = std::make_unique<LocalReclaimExecutor>(
+            config, node->epoch, node->table, node->index,
+            LocalReclaimExecutor::Hooks{
+                .unlink_bucket_file =
+                    [](const BucketKey&) {
+                        return BucketUnlinkResult::kUnlinked;
+                    },
+                .now_mono = [&] { return clock.Now(); }});
+        ASSERT_EQ(node->reclaim->Start(), ErrorCode::OK);
+
+        // Give each node 2 sealed normal buckets past 33s (total = 6 > H = 2).
+        for (uint32_t b = 1; b <= 2; ++b) {
+            auto lb = node->table.RegisterActive(b, kBucketCapacity, 100);
+            lb->AddValidBytes(48000);
+            lb->TouchHit(100 + static_cast<uint64_t>(i * 10 + b));
+            ASSERT_TRUE(node->table.Seal(b, 100, clock.Now(), false));
+        }
+
+        Node* raw = node.get();
+        RpcServiceHandlers handlers;
+        handlers.report_bucket_summary =
+            [raw](const RpcCallContext& ctx,
+                  const ReportBucketSummaryRequest& req) {
+                return raw->gc->HandleReportBucketSummary(ctx, req);
+            };
+        handlers.apply_eviction_policy =
+            [raw](const RpcCallContext& ctx,
+                  const ApplyEvictionPolicyRequest& req) {
+                return raw->gc->HandleApplyEvictionPolicy(ctx, req);
+            };
+        node->rpc = std::make_unique<RpcServer>(
+            config, node->epoch, RpcServerOptions{"127.0.0.1", 0},
+            std::move(handlers));
+        ASSERT_EQ(node->rpc->Start(/*mark_ready=*/true), ErrorCode::OK);
+        node->server_id = "127.0.0.1:" + std::to_string(node->rpc->port());
+        by_addr[node->server_id] = raw;
+
+        GcCoordinator::Hooks hooks;
+        hooks.get_leader = [&] { return cluster.GetLeader(); };
+        hooks.try_acquire_leader = [&](const std::string& sid,
+                                       const ServerEpoch& ep) {
+            return cluster.TryAcquire(sid, ep);
+        };
+        hooks.renew_leader = [&, ep = node->epoch](uint64_t term) {
+            return cluster.Renew(ep, term);
+        };
+        hooks.release_leader = [&, ep = node->epoch] { cluster.Release(ep); };
+        hooks.list_online_members = [&](std::vector<GcOnlineMember>& out) {
+            return cluster.ListMembers(out);
+        };
+        hooks.send_report =
+            [](const std::string& addr,
+               const ReportBucketSummaryRequest& req)
+                -> ReportBucketSummaryResponse {
+            const auto pos = addr.rfind(':');
+            coro_rpc::coro_rpc_client client;
+            auto ec = async_simple::coro::syncAwait(
+                client.connect("127.0.0.1", addr.substr(pos + 1)));
+            EXPECT_EQ(ec, coro_rpc::errc::ok);
+            auto reply = async_simple::coro::syncAwait(
+                client.call<&MoonIndexRpcContract::ReportBucketSummary>(req));
+            EXPECT_TRUE(reply.has_value());
+            return reply.value();
+        };
+        hooks.send_policy =
+            [](const std::string& addr,
+               const ApplyEvictionPolicyRequest& req)
+                -> ApplyEvictionPolicyResponse {
+            const auto pos = addr.rfind(':');
+            coro_rpc::coro_rpc_client client;
+            auto ec = async_simple::coro::syncAwait(
+                client.connect("127.0.0.1", addr.substr(pos + 1)));
+            EXPECT_EQ(ec, coro_rpc::errc::ok);
+            auto reply = async_simple::coro::syncAwait(
+                client.call<&MoonIndexRpcContract::ApplyEvictionPolicy>(req));
+            EXPECT_TRUE(reply.has_value());
+            return reply.value();
+        };
+        hooks.on_leader_acquired = [raw](uint64_t) {
+            ++raw->acquired_events;
+        };
+        hooks.on_leader_lost = [raw] { ++raw->lost_events; };
+        hooks.now_unix_s = [&] { return clock.NowUnix(); };
+        hooks.now_mono = [&] { return clock.Now(); };
+
+        node->gc = std::make_unique<GcCoordinator>(
+            config, node->server_id, node->epoch, node->table, *node->reclaim,
+            std::move(hooks));
+        nodes.push_back(std::move(node));
+    }
+
+    clock.Advance(34000ms);
+    cluster.SetMembers({{nodes[0]->server_id, kEpochA, true},
+                        {nodes[1]->server_id, kEpochB, true},
+                        {nodes[2]->server_id, kEpochC, true}});
+
+    // Node 0 wins term 1; nodes 1 and 2 stay followers.
+    EXPECT_TRUE(nodes[0]->gc->TickElectionOnce());
+    EXPECT_FALSE(nodes[1]->gc->TickElectionOnce());
+    EXPECT_FALSE(nodes[2]->gc->TickElectionOnce());
+    EXPECT_EQ(nodes[0]->gc->LeaderTerm(), 1u);
+    EXPECT_EQ(nodes[0]->acquired_events.load(), 1);
+
+    // Before all 3 report, decision waits for initial coverage.
+    EXPECT_FALSE(nodes[0]->gc->RunLeaderDecisionOnce());
+    for (auto& n : nodes) {
+        ASSERT_TRUE(n->gc->ReportSummaryOnce());
+    }
+
+    // All 3 reported -> leader computes cutoff (T=6, H=2 -> K=4) over real RPC.
+    ASSERT_TRUE(nodes[0]->gc->RunLeaderDecisionOnce());
+    uint64_t total_retired = 0;
+    for (auto& n : nodes) {
+        total_retired += n->gc->MetricsSnapshot().buckets_retired_total;
+    }
+    EXPECT_GE(total_retired, 2u);
+
+    // Simulate leadership loss on node 0 -> node 0 steps down, node 1 wins
+    // term 2 statelessly and collects fresh reports.
+    cluster.ForceLoseLeader(kEpochA);
+    EXPECT_FALSE(nodes[0]->gc->TickElectionOnce());
+    EXPECT_FALSE(nodes[0]->gc->IsLeader());
+    EXPECT_EQ(nodes[0]->lost_events.load(), 1);
+
+    cluster.ClearRenewFault();
+    EXPECT_TRUE(nodes[1]->gc->TickElectionOnce());
+    EXPECT_EQ(nodes[1]->gc->LeaderTerm(), 2u);
+    EXPECT_EQ(nodes[1]->acquired_events.load(), 1);
+
+    // Old leader cannot schedule after stepping down.
+    EXPECT_FALSE(nodes[0]->gc->RunLeaderDecisionOnce());
+
+    for (auto& n : nodes) {
+        ASSERT_TRUE(n->gc->ReportSummaryOnce());
+    }
+    EXPECT_TRUE(nodes[1]->gc->RunLeaderDecisionOnce());
+
+    for (auto& n : nodes) {
+        n->gc->Stop();
+        n->rpc->Stop();
+        n->reclaim->Stop();
+    }
+}
+
+}  // namespace
+}  // namespace mooncake::moonindex

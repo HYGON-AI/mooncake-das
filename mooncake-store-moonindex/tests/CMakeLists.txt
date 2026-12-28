@@ -71,6 +71,68 @@ if(NOT WIN32)
                                          moonindex_lifecycle gtest_main)
   add_test(NAME moonindex_data_handlers_test
            COMMAND moonindex_data_handlers_test)
+
+  add_executable(moonindex_missing_bucket_verifier_test
+                 moonindex_missing_bucket_verifier_test.cpp)
+  target_link_libraries(
+    moonindex_missing_bucket_verifier_test
+    PRIVATE moonindex_data_handlers moonindex_lifecycle gtest_main)
+  if(TARGET moonindex_mount)
+    target_link_libraries(moonindex_missing_bucket_verifier_test
+                          PRIVATE moonindex_mount)
+  endif()
+  add_test(NAME moonindex_missing_bucket_verifier_test
+           COMMAND moonindex_missing_bucket_verifier_test)
+
+  add_executable(moonindex_local_reclaim_executor_test
+                 moonindex_local_reclaim_executor_test.cpp)
+  target_link_libraries(
+    moonindex_local_reclaim_executor_test
+    PRIVATE moonindex_data_handlers moonindex_lifecycle gtest_main)
+  if(TARGET moonindex_mount)
+    target_link_libraries(moonindex_local_reclaim_executor_test
+                          PRIVATE moonindex_mount)
+  endif()
+  add_test(NAME moonindex_local_reclaim_executor_test
+           COMMAND moonindex_local_reclaim_executor_test)
+
+  add_executable(moonindex_local_memory_guard_test
+                 moonindex_local_memory_guard_test.cpp)
+  target_link_libraries(
+    moonindex_local_memory_guard_test PRIVATE moonindex_data_handlers
+                                              moonindex_lifecycle gtest_main)
+  add_test(NAME moonindex_local_memory_guard_test
+           COMMAND moonindex_local_memory_guard_test)
+
+  add_executable(moonindex_gc_coordinator_test
+                 moonindex_gc_coordinator_test.cpp)
+  target_link_libraries(
+    moonindex_gc_coordinator_test PRIVATE moonindex_data_handlers
+                                          moonindex_lifecycle gtest_main)
+  add_test(NAME moonindex_gc_coordinator_test
+           COMMAND moonindex_gc_coordinator_test)
+
+  add_executable(moonindex_directory_reconciler_test
+                 moonindex_directory_reconciler_test.cpp)
+  target_link_libraries(
+    moonindex_directory_reconciler_test PRIVATE moonindex_data_handlers
+                                                moonindex_lifecycle gtest_main)
+  if(TARGET moonindex_mount)
+    target_link_libraries(moonindex_directory_reconciler_test
+                          PRIVATE moonindex_mount)
+  endif()
+  add_test(NAME moonindex_directory_reconciler_test
+           COMMAND moonindex_directory_reconciler_test)
+
+  add_executable(moonindex_observability_test moonindex_observability_test.cpp)
+  target_link_libraries(
+    moonindex_observability_test PRIVATE moonindex_data_handlers
+                                         moonindex_lifecycle gtest_main)
+  if(TARGET moonindex_mount)
+    target_link_libraries(moonindex_observability_test PRIVATE moonindex_mount)
+  endif()
+  add_test(NAME moonindex_observability_test
+           COMMAND moonindex_observability_test)
 endif()
 
 if(TARGET moonindex_mount)

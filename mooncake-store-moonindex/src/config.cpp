@@ -48,7 +48,10 @@ bool ServerConfig::Validate() const {
     if (memory_budget_bytes == 0 || local_mem_low_watermark_pct == 0 ||
         local_mem_low_watermark_pct >= local_mem_evict_watermark_pct ||
         local_mem_evict_watermark_pct >= local_mem_hard_reject_watermark_pct ||
-        local_mem_hard_reject_watermark_pct > 100) {
+        local_mem_hard_reject_watermark_pct > 100 ||
+        local_mem_check_interval_ms == 0 ||
+        local_mem_self_evict_batch_size == 0 ||
+        low_utilization_threshold_pct > 100) {
         return false;
     }
     if (group_size == 0 || max_snapshot_age_ms == 0 ||

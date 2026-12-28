@@ -67,6 +67,10 @@ class AllocationLane {
     // and releases the lane's reference.
     bool SealActiveBucket();
 
+    // Drops the lane's reference if its active bucket matches bucket_id and
+    // has already transitioned out of ACTIVE (e.g., missing-bucket RETIRING).
+    bool DropRetiredActiveBucket(uint32_t bucket_id);
+
     uint32_t ActiveBucketId() const;
     bool UsesPool(const BucketPool& pool) const { return pool_ == &pool; }
     bool UsesIndex(const ObjectIndex& index) const {

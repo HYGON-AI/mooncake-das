@@ -155,6 +155,7 @@ class LocalBucket {
 
     bool Activate(uint64_t now_s);
     bool Seal(uint64_t now_s, Clock::time_point now_mono, bool low_utilization);
+    bool SetLowUtilization(bool low_utilization);
     RetireResult TryRetire(const RetireRequest& request,
                            Clock::time_point* retired_at_out = nullptr);
     bool MarkCleaning();
@@ -246,6 +247,7 @@ class LocalBucketTable {
     bool Activate(uint32_t bucket_id, uint64_t now_s);
     bool Seal(uint32_t bucket_id, uint64_t now_s, Clock::time_point now_mono,
               bool low_utilization);
+    bool SetLowUtilization(uint32_t bucket_id, bool low_utilization);
     RetireResult TryRetire(uint32_t bucket_id, const RetireRequest& request,
                            Clock::time_point* retired_at_out = nullptr);
     bool MarkCleaning(uint32_t bucket_id);

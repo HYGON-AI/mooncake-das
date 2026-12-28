@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -45,7 +46,7 @@ struct BucketKey {
     ServerEpoch server_epoch{};
     uint32_t bucket_id = 0;
 
-    bool operator==(const BucketKey&) const = default;
+    auto operator<=>(const BucketKey&) const = default;
 };
 
 // Compare this location only after matching the full object key.
