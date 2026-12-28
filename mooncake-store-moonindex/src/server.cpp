@@ -30,6 +30,7 @@
 #include "moonindex/local_memory_guard.h"
 #include "moonindex/local_reclaim_executor.h"
 #include "moonindex/missing_bucket_verifier.h"
+#include "moonindex/server_event_writer.h"
 #include "moonindex/server_lifecycle.h"
 #include "moonindex/server_mount.h"
 #include "rpc_metrics_writer.h"
@@ -52,6 +53,8 @@ DEFINE_uint32(rpc_io_threads, 4, "Number of coro_rpc IO threads");
 DEFINE_string(rpc_metrics_file, "",
               "New JSONL file for RPC snapshots (empty disables export)");
 DEFINE_uint32(rpc_metrics_interval_ms, 1000, "RPC snapshot interval (ms)");
+DEFINE_string(reclaim_events_file, "",
+              "JSONL file for reclaim and GC round events (empty disables)");
 DEFINE_uint32(read_pool_threads, 32, "Number of read worker pool threads");
 DEFINE_uint32(read_pool_queue_size, 2048, "Read worker pool queue capacity");
 DEFINE_uint32(write_lanes, 2, "Number of write allocation lanes per server");
@@ -175,6 +178,7 @@ int Serve(const ServerConfig& config, const std::string& address,
         owners.push_back(std::make_unique<AllocationLane>(pool, table, index));
         lanes.push_back(owners.back().get());
     }
+    std::atomic<ServerEventWriter*> event_writer_ptr{nullptr};
     LocalReclaimExecutor reclaim(
         config, epoch, table, index,
         {.lease_valid = [&] { return pool.LeaseValidForAllocation(); },
@@ -186,6 +190,13 @@ int Serve(const ServerConfig& config, const std::string& address,
              [&lanes](uint32_t bucket_id) {
                  for (auto* lane : lanes) {
                      lane->DropRetiredActiveBucket(bucket_id);
+                 }
+             },
+         .on_event =
+             [&event_writer_ptr](const ReclaimEvent& ev) {
+                 if (auto* w = event_writer_ptr.load(
+                         std::memory_order_acquire)) {
+                     w->RecordReclaimEvent(ev);
                  }
              }});
     if (reclaim.Start() != ErrorCode::OK) {
@@ -272,6 +283,8 @@ int Serve(const ServerConfig& config, const std::string& address,
                           ? address
                           : "[" + address + "]";
     const std::string server_id = host + ":" + std::to_string(rpc.port());
+    ServerEventWriter event_writer(server_id, epoch, FLAGS_reclaim_events_file);
+    event_writer_ptr.store(&event_writer, std::memory_order_release);
     std::atomic<DirectoryReconciler*> reconciler_ptr{nullptr};
     GcCoordinator::Hooks gc_hooks;
     gc_hooks.lease_valid = [&] { return pool.LeaseValidForAllocation(); };
@@ -288,6 +301,9 @@ int Serve(const ServerConfig& config, const std::string& address,
         if (auto* r = reconciler_ptr.load(std::memory_order_acquire)) {
             r->ResetOfflineTimers();
         }
+    };
+    gc_hooks.on_policy_round = [&event_writer](const GcPolicyRoundEvent& ev) {
+        event_writer.RecordPolicyRound(ev);
     };
     gc_backend.BindCoordinatorHooks(gc_hooks);
     GcCoordinator gc(config, server_id, epoch, table, reclaim,
@@ -382,6 +398,15 @@ int Serve(const ServerConfig& config, const std::string& address,
     reconciler_ptr.store(nullptr, std::memory_order_release);
     gc.Stop();
     gc_ptr.store(nullptr, std::memory_order_release);
+    event_writer.RecordStatusSnapshot(ServerStatusEventSnapshot{
+        .serving_state = rpc.GetServingState(),
+        .memory = memory_guard.Snapshot(),
+        .reclaim = reclaim.MetricsSnapshot(),
+        .gc = gc.MetricsSnapshot(),
+        .missing_verifier = verifier.MetricsSnapshot(),
+        .reconciler = reconciler.MetricsSnapshot(),
+    });
+    event_writer_ptr.store(nullptr, std::memory_order_release);
     const Ms grace(FLAGS_terminal_grace_ms);
     const auto stop_by = Clock::now() + grace + Ms(config.server_lease_ttl_ms);
     watch.SetDeadline(stop_by);
