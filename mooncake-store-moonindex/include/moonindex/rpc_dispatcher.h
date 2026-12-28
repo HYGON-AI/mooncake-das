@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -62,12 +63,13 @@ struct RpcServiceHandlers {
     std::function<BatchInvalidateDfsBucketsResponse(
         const RpcCallContext&, const BatchInvalidateDfsBucketsRequest&)>
         batch_invalidate_dfs_buckets;
+    // GC handlers check the current term and membership or snapshot binding.
     std::function<ReportBucketSummaryResponse(
         const RpcCallContext&, const ReportBucketSummaryRequest&)>
         report_bucket_summary;
-    std::function<EvictBucketsResponse(const RpcCallContext&,
-                                       const EvictBucketsRequest&)>
-        evict_buckets;
+    std::function<ApplyEvictionPolicyResponse(
+        const RpcCallContext&, const ApplyEvictionPolicyRequest&)>
+        apply_eviction_policy;
 };
 
 class BoundedWorkerPool {
@@ -141,8 +143,11 @@ class RpcDispatcher {
     void DispatchPing(PingRequest request, ReplyCallback<PingResponse> reply);
     void DispatchBatchPutStart(BatchPutStartRequest request,
                                ReplyCallback<BatchPutStartResponse> reply);
-    void DispatchBatchPutEnd(BatchPutEndRequest request,
-                             ReplyCallback<BatchPutEndResponse> reply);
+    // Only the RPC handler knows the wire method, including for empty calls.
+    // Direct callers can mix actions and contribute only to the total.
+    void DispatchBatchPutEnd(
+        BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply,
+        std::optional<PutAction> wire_action = std::nullopt);
     void DispatchBatchGetReplicaList(
         BatchGetReplicaListRequest request,
         ReplyCallback<BatchGetReplicaListResponse> reply);
@@ -154,8 +159,9 @@ class RpcDispatcher {
     void DispatchReportBucketSummary(
         ReportBucketSummaryRequest request,
         ReplyCallback<ReportBucketSummaryResponse> reply);
-    void DispatchEvictBuckets(EvictBucketsRequest request,
-                              ReplyCallback<EvictBucketsResponse> reply);
+    void DispatchApplyEvictionPolicy(
+        ApplyEvictionPolicyRequest request,
+        ReplyCallback<ApplyEvictionPolicyResponse> reply);
 
     RpcMetricsSnapshot MetricsSnapshot() const;
 

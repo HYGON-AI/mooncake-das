@@ -4,6 +4,26 @@ target_link_libraries(
                                gtest_main)
 add_test(NAME moonindex_types_test COMMAND moonindex_types_test)
 
+add_executable(
+  moonindex_gc_policy_test gc_policy_test.cpp gc_reports_test.cpp
+                           gc_selection_test.cpp gc_snapshot_test.cpp)
+target_link_libraries(moonindex_gc_policy_test
+                      PRIVATE moonindex_gc_policy moonindex_index gtest_main)
+add_test(NAME moonindex_gc_policy_test COMMAND moonindex_gc_policy_test)
+
+add_executable(moonindex_gc_rpc_test gc_rpc_test.cpp)
+target_link_libraries(
+  moonindex_gc_rpc_test PRIVATE moonindex_rpc moonindex_gc_policy
+                                moonindex_index gtest_main)
+add_test(NAME moonindex_gc_rpc_test COMMAND moonindex_gc_rpc_test)
+set_tests_properties(moonindex_gc_rpc_test PROPERTIES TIMEOUT 60)
+
+add_executable(moonindex_gc_accuracy_test gc_accuracy_test.cpp)
+target_link_libraries(
+  moonindex_gc_accuracy_test PRIVATE moonindex_gc_policy
+                                     yalantinglibs::yalantinglibs gtest_main)
+add_test(NAME moonindex_gc_accuracy_test COMMAND moonindex_gc_accuracy_test)
+
 add_executable(moonindex_bucket_pool_test moonindex_bucket_pool_test.cpp)
 target_link_libraries(moonindex_bucket_pool_test PRIVATE moonindex_bucket_pool
                                                          gtest_main)
@@ -61,6 +81,10 @@ if(TARGET moonindex_mount)
 endif()
 
 if(TARGET moonindex_registration)
+  add_test(NAME moonindex_bad_interval COMMAND moonindex_server --check
+                                               --rpc_metrics_interval_ms=0)
+  set_tests_properties(moonindex_bad_interval PROPERTIES WILL_FAIL TRUE)
+
   add_executable(moonindex_registration_test moonindex_registration_test.cpp)
   add_dependencies(moonindex_registration_test build_etcd_wrapper)
   set(etcd_dir "${CMAKE_BINARY_DIR}/mooncake-common/etcd")

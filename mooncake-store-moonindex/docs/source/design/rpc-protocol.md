@@ -21,7 +21,7 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 | BatchInvalidateDfsBucketsV2 | BatchInvalidateDfsBuckets | client_id、逐项原代际和桶号、reason |
 
 每个网络方法收一个[原生请求结构](../../../include/moonindex/rpc_types.h)。
-另有 Ping、ReportBucketSummary、EvictBuckets 三个控制方法。
+另有 Ping、ReportBucketSummary、ApplyEvictionPolicy 三个控制方法。
 服务端独立编译，无需 Store 的副本变体和分配器。
 普通 Master 继续调用 WrappedMasterService。
 
@@ -89,6 +89,13 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 和原始截止时间交给分配器。两个 V2 终态使用同一份本机索引。Get 和 Exist
 分别按完整 key 去重查表，在原位置展开结果。只有 Get 命中更新热度。
 查询失败保留批错误，不能解释成未命中。
+
+[GC 控制接口](eviction.md)使用独立控制队列。
+`ReportBucketSummary` 请求按组上报 4 字节秒偏移、桶计数和报告版本。
+`ApplyEvictionPolicy` 取代 `EvictBuckets`，只带策略边界及收件人快照身份。
+即使普通桶模式为 NONE，低利用率开关打开时也须进入处理器。
+旧版逐桶报文与新协议不互通，参与同一轮的 Server 必须同步升级。
+Client 读写和缺桶反馈的网络方法保持不变。
 
 [网络互测](../../../client/tests/rpc_interop_test.cpp) 验证 RpcChannel
 与 RpcServer 的报文兼容性。[处理器测试](../../../tests/moonindex_data_handlers_test.cpp)

@@ -128,6 +128,7 @@ class BucketServer : public mi::Channel {
     std::promise<std::vector<RevokeObjectMetaV2>> revoked;
     std::promise<Report> reported;
     std::atomic<int> ends{0}, revokes{0};
+    bool drop_end_reply = false;
     UUID writer_id;
     std::vector<std::string> looked_up;
     std::optional<uint32_t> crc;
@@ -166,6 +167,7 @@ class BucketServer : public mi::Channel {
                   client.client_id == writer_id,
               "end identity");
         completed.set_value(metas);
+        if (drop_end_reply) return tl::unexpected(mi::RpcFailure::Timeout);
         return mi::Batch<void>(metas.size());
     }
     mi::BatchReply<void> BatchPutRevokeV2(
@@ -424,6 +426,20 @@ void CheckRejectedLocations(Client& client, BadLocationServer& server,
           "positive control did not read");
 }
 
+void CheckL3(Client& reader, const std::string& key, std::string_view value) {
+    const auto query = reader.Query(key);
+    std::string output(value.size(), '?');
+    std::vector<Slice> slices{{output.data(), output.size()}};
+    Check(query && query->replicas.size() == 1 &&
+              query->replicas.front().is_memory_replica() &&
+              reader.Get(key, *query, slices) && output == value,
+          "independent L3 read lost the original value");
+    std::cout << "dual key=" << key << " l3_bytes=" << output.size() << '\n';
+}
+
+void CheckDualFailures(Client& reader, const ReplicateConfig& dual,
+                       const auto& connect, const std::vector<int>& ports);
+
 void CheckRouting() {
     Directory dir;
     EmbeddedMaster master;
@@ -434,13 +450,14 @@ void CheckRouting() {
     router->Update(
         {{"127.0.0.1:1", *mi::ParseServerEpoch(kEpoch), mi::Member::READY}});
 
-    const auto ports = getFreeTcpPorts(3);
-    Check(ports.size() == 3, "client ports");
-    auto connect = [&](int port, const ClientOptions& options) {
-        auto result = Client::Create(
-            "127.0.0.1:" + std::to_string(port), "P2PHANDSHAKE", "tcp",
-            std::nullopt, master.master_address(), nullptr, {}, "default",
-            nullptr, "", DfsOptions::FromEnvironment(), options);
+    const auto ports = getFreeTcpPorts(6);
+    Check(ports.size() == 6, "client ports");
+    auto connect = [&](int port, const ClientOptions& options,
+                       const DfsOptions& dfs = DfsOptions::FromEnvironment()) {
+        auto result =
+            Client::Create("127.0.0.1:" + std::to_string(port), "P2PHANDSHAKE",
+                           "tcp", std::nullopt, master.master_address(),
+                           nullptr, {}, "default", nullptr, "", dfs, options);
         Check(result && *result, "create client");
         return *result;
     };
@@ -550,6 +567,10 @@ void CheckRouting() {
     keep_memory("queue-full", ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     Check(server->ends == 1 && server->revokes == 1,
           "rejected Start produced a completion");
+    for (auto key : {"staging-full", "memory-limit", "queue-full"}) {
+        CheckL3(*provider, key, "abc");
+    }
+    CheckDualFailures(*provider, dual, connect, ports);
     Check(provider->UnmountSegment(segment.get(), size).has_value(),
           "unmount");
 }
@@ -1236,6 +1257,7 @@ void CheckIndependentWriteFailure() {
 class BlockedWriteFs final : public TestFs {
    public:
     std::promise<void> entered, resume;
+    bool fail_write = false;
 
     tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
                                                   int count,
@@ -1243,7 +1265,7 @@ class BlockedWriteFs final : public TestFs {
         if (attempts.fetch_add(1) == 0) {
             entered.set_value();
             const auto status = resume.get_future().wait_for(8s);
-            if (status != std::future_status::ready) {
+            if (status != std::future_status::ready || fail_write) {
                 return tl::unexpected(ErrorCode::FILE_WRITE_FAIL);
             }
         }
@@ -1251,6 +1273,80 @@ class BlockedWriteFs final : public TestFs {
     }
     std::atomic<int> attempts{0};
 };
+
+void CheckDualFailures(Client& reader, const ReplicateConfig& dual,
+                       const auto& connect, const std::vector<int>& ports) {
+    enum Fault { WriteFailed, LateWrite, EndTimeout };
+    auto run = [&](int port, const std::string& key, Fault fault) {
+        Directory dir;
+        auto server = std::make_shared<BucketServer>();
+        server->drop_end_reply = fault == EndTimeout;
+        auto router = std::make_shared<mi::ServerRouter>(
+            [server](const mi::Member&) { return server; });
+        Select(router, false);
+        auto fs = std::make_unique<BlockedWriteFs>();
+        auto* io = fs.get();
+        io->fail_write = fault == WriteFailed;
+        auto dfs = TestOptions();
+        if (fault == LateWrite) {
+            dfs.dfs_batch_put_timeout_ms = 250;
+            dfs.dfs_batch_timeout_fixed_ms = 0;
+        } else {
+            io->resume.set_value();
+        }
+        const auto options = Setup(dir, router, std::move(fs));
+        auto writer = connect(port, options, dfs);
+        constexpr size_t size = 8 << 20;
+        writer->SetUnifiedDfsBuffer(ClientBufferAllocator::create(size), size);
+        const auto original = "payload-" + key;
+        auto value = original;
+        std::vector<Slice> slices{{value.data(), value.size()}};
+        Check(writer->Put(key, slices, dual).has_value(), "dual Put failed");
+        std::fill(value.begin(), value.end(), '!');
+        if (fault == LateWrite) {
+            Await(io->entered);
+            const auto budget = DfsBatchPutTimeoutMs(
+                dfs.dfs_batch_put_timeout_ms, original.size(),
+                dfs.dfs_batch_timeout_fixed_ms);
+            CheckL3(reader, key, original);
+            std::this_thread::sleep_for(std::chrono::milliseconds(budget) +
+                                        20ms);
+            Check(!server->ends && !server->revokes,
+                  "completion raced in-flight L4 write");
+            io->resume.set_value();
+        }
+        auto check_action = [&](auto& event) {
+            const auto items = Await(event);
+            Check(items.size() == 1 && items.front().key == key &&
+                      items.front().dfs_generation == kBucketOne,
+                  "wrong dual-write completion");
+        };
+        if (fault == EndTimeout) {
+            check_action(server->completed);
+        } else {
+            check_action(server->revoked);
+        }
+        // The channel signals on receipt. Drain the writer before checking
+        // whether a lost End reply triggered a retry or a compensating revoke.
+        writer.reset();
+        Check(server->starts == 1 && server->ends == (fault == EndTimeout) &&
+                  server->revokes == (fault != EndTimeout) &&
+                  io->attempts == 1 && io->writes == (fault != WriteFailed),
+              "unexpected dual-write I/O, retry or completion");
+        if (fault != WriteFailed) {
+            std::string disk(original.size(), '?');
+            std::ifstream file(dir.File(kEpoch));
+            file.read(disk.data(), disk.size());
+            Check(file.good() && disk == original, "wrong staged L4 bytes");
+        }
+        CheckL3(reader, key, original);
+        std::cout << "dual key=" << key << " end_calls=" << server->ends
+                  << " revoke_calls=" << server->revokes << std::endl;
+    };
+    run(ports[3], "write-failed", WriteFailed);
+    run(ports[4], "write-deadline", LateWrite);
+    run(ports[5], "end-timeout", EndTimeout);
+}
 
 void CheckPublicationDeadline() {
     WritePeers peers;

@@ -8,6 +8,9 @@
 
 #include <glog/logging.h>
 
+#include "moonindex/gc_policy.h"
+#include "moonindex/gc_selection.h"
+
 namespace mooncake::moonindex {
 namespace {
 
@@ -473,30 +476,37 @@ void RpcDispatcher::DispatchBatchPutStart(
 }
 
 void RpcDispatcher::DispatchBatchPutEnd(
-    BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply) {
+    BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply,
+    std::optional<PutAction> wire_action) {
     const auto received_at = Clock::now();
+    auto method = RpcMethod::kBatchPutEnd;
+    if (wire_action == PutAction::END) {
+        method = RpcMethod::kBatchPutEndV2;
+    } else if (wire_action == PutAction::REVOKE) {
+        method = RpcMethod::kBatchPutRevokeV2;
+    }
     if (!AdmitState(/*allow_draining=*/true)) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+        metrics_.RecordRejectedUnavailable(method);
         reply(MakeErrorResponse<BatchPutEndResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
     for (const auto& item : request.items) {
         if (item.server_epoch == ServerEpoch{} || request.client_id.empty()) {
-            metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedInvalidParams(method);
             reply({ErrorCode::INVALID_PARAMS, {}});
             return;
         }
         if (item.server_epoch != local_epoch_) {
-            metrics_.RecordRejectedEpochMismatch(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedEpochMismatch(method);
             reply({ErrorCode::INVALID_WRITE, {}});
             return;
         }
     }
     if (request.items.empty()) {
-        metrics_.RecordAccepted(RpcMethod::kBatchPutEnd);
+        metrics_.RecordAccepted(method);
         const uint64_t exec_us = ElapsedUs(received_at, Clock::now());
-        metrics_.RecordCompleted(RpcMethod::kBatchPutEnd, 0, exec_us, exec_us);
+        metrics_.RecordCompleted(method, 0, exec_us, exec_us);
         reply(BatchPutEndResponse{ErrorCode::OK, {}});
         return;
     }
@@ -512,12 +522,12 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state, method]() {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
                 if (!AdmitState(/*allow_draining=*/true)) {
-                    metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+                    metrics_.RecordRejectedUnavailable(method);
                     state->reply(MakeErrorResponse<BatchPutEndResponse>(
                         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
                     return;
@@ -542,14 +552,13 @@ void RpcDispatcher::DispatchBatchPutEnd(
                 }
                 const auto finished_at = Clock::now();
                 metrics_.RecordCompleted(
-                    RpcMethod::kBatchPutEnd, queue_wait_us,
-                    ElapsedUs(dequeued_at, finished_at),
+                    method, queue_wait_us, ElapsedUs(dequeued_at, finished_at),
                     ElapsedUs(state->call_ctx.received_at, finished_at));
                 state->reply(std::move(response));
             },
         .cancel =
-            [this, state]() {
-                metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+            [this, state, method]() {
+                metrics_.RecordRejectedUnavailable(method);
                 state->reply(MakeErrorResponse<BatchPutEndResponse>(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
             },
@@ -557,15 +566,15 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
     if (!write_end_pool_ || !write_end_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
-            metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedUnavailable(method);
         } else {
-            metrics_.RecordRejectedQueueFull(RpcMethod::kBatchPutEnd);
+            metrics_.RecordRejectedQueueFull(method);
         }
         state->reply(MakeErrorResponse<BatchPutEndResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    metrics_.RecordAccepted(RpcMethod::kBatchPutEnd);
+    metrics_.RecordAccepted(method);
 }
 
 void RpcDispatcher::DispatchBatchGetReplicaList(
@@ -894,6 +903,12 @@ void RpcDispatcher::DispatchReportBucketSummary(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
+    if (request.target_epoch != local_epoch_) {
+        metrics_.RecordRejectedEpochMismatch(RpcMethod::kReportBucketSummary);
+        reply(MakeErrorResponse<ReportBucketSummaryResponse>(
+            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        return;
+    }
     if (request.server_id.empty() || !FormatServerEpoch(request.server_epoch)) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kReportBucketSummary);
         reply(MakeErrorResponse<ReportBucketSummaryResponse>(
@@ -926,7 +941,18 @@ void RpcDispatcher::DispatchReportBucketSummary(
                 }
                 ReportBucketSummaryResponse response;
                 try {
-                    if (handlers_.report_bucket_summary) {
+                    // Scan samples on the control worker. The leader cache
+                    // checks the claimed term and current online membership.
+                    const HeatReportContext context{state->request.leader_term,
+                                                    local_epoch_,
+                                                    config_.group_size};
+                    const auto status =
+                        ValidateHeatSummary(state->request, context);
+                    if (status != ErrorCode::OK) {
+                        metrics_.RecordRejectedInvalidParams(
+                            RpcMethod::kReportBucketSummary);
+                        response.status = status;
+                    } else if (handlers_.report_bucket_summary) {
                         response = handlers_.report_bucket_summary(
                             state->call_ctx, state->request);
                     } else {
@@ -973,33 +999,34 @@ void RpcDispatcher::DispatchReportBucketSummary(
     metrics_.RecordAccepted(RpcMethod::kReportBucketSummary);
 }
 
-void RpcDispatcher::DispatchEvictBuckets(
-    EvictBucketsRequest request, ReplyCallback<EvictBucketsResponse> reply) {
+void RpcDispatcher::DispatchApplyEvictionPolicy(
+    ApplyEvictionPolicyRequest request,
+    ReplyCallback<ApplyEvictionPolicyResponse> reply) {
+    using Response = ApplyEvictionPolicyResponse;
+    constexpr auto method = RpcMethod::kApplyEvictionPolicy;
+    constexpr auto unavailable = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     const auto received_at = Clock::now();
     if (!AdmitState(/*allow_draining=*/true)) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kEvictBuckets);
-        reply(MakeErrorResponse<EvictBucketsResponse>(
-            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        metrics_.RecordRejectedUnavailable(method);
+        reply(MakeErrorResponse<Response>(unavailable));
         return;
     }
     if (request.target_epoch != local_epoch_) {
-        metrics_.RecordRejectedEpochMismatch(RpcMethod::kEvictBuckets);
-        reply(MakeErrorResponse<EvictBucketsResponse>(
-            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        metrics_.RecordRejectedEpochMismatch(method);
+        reply(MakeErrorResponse<Response>(unavailable));
         return;
     }
-    if (request.bucket_ids.empty()) {
-        metrics_.RecordAccepted(RpcMethod::kEvictBuckets);
-        const uint64_t exec_us = ElapsedUs(received_at, Clock::now());
-        metrics_.RecordCompleted(RpcMethod::kEvictBuckets, 0, exec_us, exec_us);
-        reply(EvictBucketsResponse{ErrorCode::OK, 0, 0});
+    const auto status = ValidateEvictionPolicyRequest(request);
+    if (status != ErrorCode::OK) {
+        metrics_.RecordRejectedInvalidParams(method);
+        reply(MakeErrorResponse<Response>(status));
         return;
     }
 
     struct State {
         RpcCallContext call_ctx;
-        EvictBucketsRequest request;
-        ReplyCallback<EvictBucketsResponse> reply;
+        ApplyEvictionPolicyRequest request;
+        ReplyCallback<Response> reply;
     };
     auto state = std::make_shared<State>(
         State{RpcCallContext{received_at, Clock::time_point::max(), 0},
@@ -1012,56 +1039,52 @@ void RpcDispatcher::DispatchEvictBuckets(
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
                 if (!AdmitState(/*allow_draining=*/true)) {
-                    metrics_.RecordRejectedUnavailable(
-                        RpcMethod::kEvictBuckets);
-                    state->reply(MakeErrorResponse<EvictBucketsResponse>(
-                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+                    metrics_.RecordRejectedUnavailable(method);
+                    state->reply(MakeErrorResponse<Response>(unavailable));
                     return;
                 }
-                EvictBucketsResponse response;
+                Response response;
                 try {
-                    if (handlers_.evict_buckets) {
-                        response = handlers_.evict_buckets(state->call_ctx,
-                                                           state->request);
+                    if (handlers_.apply_eviction_policy) {
+                        response = handlers_.apply_eviction_policy(
+                            state->call_ctx, state->request);
                     } else {
-                        response.status =
-                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+                        response.status = unavailable;
                     }
                 } catch (const std::exception& e) {
-                    LOG(ERROR) << "EvictBuckets handler threw: " << e.what();
-                    response = MakeErrorResponse<EvictBucketsResponse>(
-                        ErrorCode::INTERNAL_ERROR);
+                    LOG(ERROR)
+                        << "ApplyEvictionPolicy handler threw: " << e.what();
+                    response =
+                        MakeErrorResponse<Response>(ErrorCode::INTERNAL_ERROR);
                 } catch (...) {
-                    LOG(ERROR) << "EvictBuckets handler threw unknown error";
-                    response = MakeErrorResponse<EvictBucketsResponse>(
-                        ErrorCode::INTERNAL_ERROR);
+                    LOG(ERROR)
+                        << "ApplyEvictionPolicy handler threw unknown error";
+                    response =
+                        MakeErrorResponse<Response>(ErrorCode::INTERNAL_ERROR);
                 }
                 const auto finished_at = Clock::now();
                 metrics_.RecordCompleted(
-                    RpcMethod::kEvictBuckets, queue_wait_us,
-                    ElapsedUs(dequeued_at, finished_at),
+                    method, queue_wait_us, ElapsedUs(dequeued_at, finished_at),
                     ElapsedUs(state->call_ctx.received_at, finished_at));
                 state->reply(std::move(response));
             },
         .cancel =
             [this, state]() {
-                metrics_.RecordRejectedUnavailable(RpcMethod::kEvictBuckets);
-                state->reply(MakeErrorResponse<EvictBucketsResponse>(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+                metrics_.RecordRejectedUnavailable(method);
+                state->reply(MakeErrorResponse<Response>(unavailable));
             },
     };
 
     if (!control_pool_ || !control_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
-            metrics_.RecordRejectedUnavailable(RpcMethod::kEvictBuckets);
+            metrics_.RecordRejectedUnavailable(method);
         } else {
-            metrics_.RecordRejectedQueueFull(RpcMethod::kEvictBuckets);
+            metrics_.RecordRejectedQueueFull(method);
         }
-        state->reply(MakeErrorResponse<EvictBucketsResponse>(
-            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        state->reply(MakeErrorResponse<Response>(unavailable));
         return;
     }
-    metrics_.RecordAccepted(RpcMethod::kEvictBuckets);
+    metrics_.RecordAccepted(method);
 }
 
 RpcMetricsSnapshot RpcDispatcher::MetricsSnapshot() const {

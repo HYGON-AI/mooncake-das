@@ -14,6 +14,7 @@
 
 #include "moonindex/discovery.h"
 #include "moonindex/dfs_generation.h"
+#include "moonindex/rpc_observer.h"
 #include "moonindex/rpc_service.h"
 #include "moonindex/rpc_types.h"
 #include "rpc_client_io_context.h"
@@ -78,7 +79,39 @@ class Channel {
     virtual BatchReply<Verify> BatchInvalidateDfsBucketsV2(
         Deadline, const ChannelContext& client, const Reports& reports,
         const std::string& tenant, const UUID& epoch) = 0;
+    virtual void Unsent(ClientRpcMethod, size_t, RpcOutcome) const noexcept {}
 };
+
+// Both interfaces have a distinct request signature per network method.
+template <class Interface, auto Method>
+constexpr ClientRpcMethod ClientMethod() {
+    using M = decltype(Method);
+    using Id = ClientRpcMethod;
+    if constexpr (std::is_same_v<M, decltype(&Interface::BatchPutStart)>) {
+        return Id::BatchPutStart;
+    } else if constexpr (std::is_same_v<M,
+                                        decltype(&Interface::BatchPutEndV2)>) {
+        return Id::BatchPutEndV2;
+    } else if constexpr (std::is_same_v<
+                             M, decltype(&Interface::BatchPutRevokeV2)>) {
+        return Id::BatchPutRevokeV2;
+    } else if constexpr (std::is_same_v<
+                             M, decltype(&Interface::BatchGetReplicaList)>) {
+        return Id::BatchGetReplicaList;
+    } else if constexpr (std::is_same_v<M,
+                                        decltype(&Interface::BatchExistKey)>) {
+        return Id::BatchExistKey;
+    } else {
+        if constexpr (std::is_same_v<Interface, Channel>) {
+            using Feedback = decltype(&Channel::BatchInvalidateDfsBucketsV2);
+            static_assert(std::is_same_v<M, Feedback>);
+        } else {
+            using Feedback = decltype(&Interface::BatchInvalidateDfsBuckets);
+            static_assert(std::is_same_v<M, Feedback>);
+        }
+        return Id::BatchInvalidateDfsBuckets;
+    }
+}
 
 class ServerRouter {
     struct Target;
@@ -114,6 +147,14 @@ class ServerRouter {
     bool BindOwner(const Handle& source, const UUID& epoch);
     Handle FindOwner(const UUID& epoch, bool report = false);
 
+    template <auto Method>
+    void Unsent(const Handle& target, size_t count, RpcOutcome why) const {
+        if (target && target->channel) {
+            target->channel->Unsent(ClientMethod<Channel, Method>(), count,
+                                    why);
+        }
+    }
+
     template <auto Method, class... Args>
     auto CallBatch(const Handle& target, size_t count, Deadline deadline,
                    const Args&... args) {
@@ -121,9 +162,11 @@ class ServerRouter {
                                             Deadline, const Args&...>;
         RpcDrainGuard::ScopedCall call(drain_);
         if (!call.ok() || !target || !target->channel) {
+            Unsent<Method>(target, count, RpcOutcome::NotSent);
             return Result(tl::unexpected(RpcFailure::NoServer));
         }
         if (std::chrono::steady_clock::now() >= deadline) {
+            Unsent<Method>(target, count, RpcOutcome::NotSent);
             return Result(tl::unexpected(RpcFailure::Deadline));
         }
         auto send = [&]() -> Result {
@@ -146,7 +189,10 @@ class ServerRouter {
         constexpr bool report = std::is_same_v<Result, BatchReply<Verify>>;
         auto& network = *target->network;
         auto ticket = network.Begin(now_, report);
-        if (!ticket) return Result(tl::unexpected(ticket.error()));
+        if (!ticket) {
+            Unsent<Method>(target, count, RpcOutcome::Throttled);
+            return Result(tl::unexpected(ticket.error()));
+        }
         // A slow feedback queue must never suppress data traffic.
         if constexpr (report) return send();
         auto reply = send();
@@ -198,5 +244,7 @@ class ServerRouter {
 };
 
 ServerRouter::Factory MakeRpcChannelFactory();
+ServerRouter::Factory MakeRpcChannelFactory(
+    std::shared_ptr<RpcObserver> observer);
 
 }  // namespace mooncake::moonindex

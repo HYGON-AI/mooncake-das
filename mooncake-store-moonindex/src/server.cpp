@@ -26,6 +26,7 @@
 #include "moonindex/etcd_registration.h"
 #include "moonindex/server_lifecycle.h"
 #include "moonindex/server_mount.h"
+#include "rpc_metrics_writer.h"
 #endif
 
 DEFINE_bool(check, false, "Check MoonIndex server initialization and exit");
@@ -42,6 +43,9 @@ DEFINE_uint64(bucket_capacity, 0,
               "Cluster-wide bucket capacity in bytes (required to start)");
 DEFINE_uint64(alignment, 4096, "Cluster-wide bucket alignment in bytes");
 DEFINE_uint32(rpc_io_threads, 4, "Number of coro_rpc IO threads");
+DEFINE_string(rpc_metrics_file, "",
+              "New JSONL file for RPC snapshots (empty disables export)");
+DEFINE_uint32(rpc_metrics_interval_ms, 1000, "RPC snapshot interval (ms)");
 DEFINE_uint32(read_pool_threads, 32, "Number of read worker pool threads");
 DEFINE_uint32(read_pool_queue_size, 2048, "Read worker pool queue capacity");
 DEFINE_uint32(write_lanes, 2, "Number of write allocation lanes per server");
@@ -55,6 +59,12 @@ DEFINE_uint32(invalidate_queue_size, 1024,
               "Missing-bucket verification queue capacity");
 DEFINE_uint32(max_read_batch_keys, 0,
               "Deprecated and ignored. Read batches have no key count cap.");
+DEFINE_uint32(group_size, mooncake::moonindex::kDefaultHeatGroupSize,
+              "Ordinary candidates represented by one GC sample");
+DEFINE_uint32(max_snapshot_age_ms, 15000, "Maximum GC snapshot age (ms)");
+DEFINE_uint64(high_watermark_buckets, 0, "Optional GC quota in buckets");
+DEFINE_uint32(summary_report_interval_ms, 5000, "GC report interval (ms)");
+DEFINE_uint32(eviction_check_interval_ms, 30000, "GC decision interval (ms)");
 
 namespace {
 
@@ -71,6 +81,14 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;
     config.invalidate_queue_size = FLAGS_invalidate_queue_size;
+    config.group_size = FLAGS_group_size;
+    config.max_snapshot_age_ms = FLAGS_max_snapshot_age_ms;
+    config.summary_report_interval_ms = FLAGS_summary_report_interval_ms;
+    config.eviction_check_interval_ms = FLAGS_eviction_check_interval_ms;
+    if (!gflags::GetCommandLineFlagInfoOrDie("high_watermark_buckets")
+             .is_default) {
+        config.high_watermark_buckets = FLAGS_high_watermark_buckets;
+    }
     if (FLAGS_max_read_batch_keys != 0) {
         LOG(WARNING) << "--max_read_batch_keys is deprecated and ignored";
     }
@@ -178,6 +196,9 @@ int Serve(const ServerConfig& config, const std::string& address,
         return EXIT_FAILURE;
     }
     watch.SetDeadline(Clock::time_point::max());
+    // Joins after service.Stop(), while the drained dispatcher is alive.
+    RpcMetricsWriter metrics(rpc, FLAGS_rpc_metrics_file,
+                             Ms(FLAGS_rpc_metrics_interval_ms));
     if (pool.LeaseValidForAllocation() && !stop_requested.load()) {
         const auto host = address.find(':') == std::string::npos
                               ? address
@@ -233,6 +254,11 @@ int main(int argc, char* argv[]) {
     if (FLAGS_listen_port < 0 ||
         FLAGS_listen_port > std::numeric_limits<uint16_t>::max()) {
         LOG(ERROR) << "Invalid --listen_port: " << FLAGS_listen_port;
+        return EXIT_FAILURE;
+    }
+
+    if (!FLAGS_rpc_metrics_interval_ms) {
+        LOG(ERROR) << "--rpc_metrics_interval_ms must be positive";
         return EXIT_FAILURE;
     }
 

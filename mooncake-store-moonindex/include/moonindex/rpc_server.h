@@ -75,8 +75,9 @@ class RpcServer {
     void HandleReportBucketSummary(
         coro_rpc::context<ReportBucketSummaryResponse> ctx,
         ReportBucketSummaryRequest request);
-    void HandleEvictBuckets(coro_rpc::context<EvictBucketsResponse> ctx,
-                            EvictBucketsRequest request);
+    void HandleApplyEvictionPolicy(
+        coro_rpc::context<ApplyEvictionPolicyResponse> ctx,
+        ApplyEvictionPolicyRequest request);
 
     const ServerConfig config_;
     const ServerEpoch local_epoch_;

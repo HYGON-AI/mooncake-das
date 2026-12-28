@@ -16,13 +16,18 @@ target_link_libraries(
   PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
   PRIVATE moonindex_bucket_pool glog::glog)
 
+add_library(moonindex_gc_policy STATIC gc_policy.cpp gc_reports.cpp
+                                       gc_selection.cpp)
+target_link_libraries(moonindex_gc_policy PUBLIC moonindex_types
+                                                 Threads::Threads)
+
 add_library(moonindex_rpc STATIC rpc_metrics.cpp rpc_dispatcher.cpp
                                  rpc_server.cpp)
 target_link_libraries(
   moonindex_rpc
   PUBLIC moonindex_types asio_shared yalantinglibs::yalantinglibs
          Threads::Threads
-  PRIVATE glog::glog)
+  PRIVATE moonindex_gc_policy glog::glog)
 
 add_library(moonindex_lifecycle STATIC server_lifecycle.cpp)
 target_link_libraries(
@@ -58,6 +63,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       PUBLIC moonindex_lifecycle
       PRIVATE "${etcd_dir}/libetcd_wrapper.so" glog::glog)
     target_compile_definitions(moonindex_server PRIVATE MOONINDEX_WITH_ETCD)
+    target_sources(moonindex_server PRIVATE rpc_metrics_writer.cpp)
+    target_link_libraries(moonindex_server PRIVATE JsonCpp::JsonCpp)
     target_link_libraries(
       moonindex_server PRIVATE moonindex_registration moonindex_mount
                                moonindex_data_handlers)

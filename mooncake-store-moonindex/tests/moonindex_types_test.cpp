@@ -2,9 +2,14 @@
 #include <ylt/struct_pack.hpp>
 #include <ylt/util/utils.hpp>
 
+#include <array>
 #include <cstdint>
+#include <iostream>
 #include <limits>
+#include <optional>
 #include <set>
+#include <string>
+#include <vector>
 
 #include "moonindex/config.h"
 #include "moonindex/dfs_generation.h"
@@ -218,6 +223,9 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     cfg = base;
     cfg.submission_protection_ms = 32999;
     EXPECT_FALSE(cfg.Validate());
+    cfg.pending_ttl_ms = 29000;
+    cfg.submission_protection_ms = 32000;
+    EXPECT_FALSE(cfg.Validate());
     cfg = base;
     cfg.gc_retire_grace_period_ms = 28000;
     EXPECT_TRUE(cfg.Validate());
@@ -245,6 +253,18 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     EXPECT_FALSE(cfg.Validate());
     cfg = base;
     cfg.local_mem_hard_reject_watermark_pct = 101;
+    EXPECT_FALSE(cfg.Validate());
+
+    EXPECT_EQ(base.group_size, 16u);
+    EXPECT_EQ(base.max_snapshot_age_ms, 15000u);
+    EXPECT_FALSE(base.high_watermark_buckets.has_value());
+    cfg = base;
+    cfg.high_watermark_buckets = 0;
+    EXPECT_TRUE(cfg.Validate());
+    cfg.group_size = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.max_snapshot_age_ms = 0;
     EXPECT_FALSE(cfg.Validate());
 
     // GC cleaning retry and reconcile bounds.
@@ -400,71 +420,161 @@ TEST(MoonIndexRpc, PingRoundTrip) {
     EXPECT_EQ(response->server_epoch, kEpoch);
 }
 
-TEST(MoonIndexRpc, ReportBucketSummaryAndCompactPacking) {
-    static_assert(sizeof(SealedBucketSummary) == 12);
-    const uint32_t normal_packed = PackSealedAgeAndFlags(45, false);
-    EXPECT_EQ(UnpackSealedAgeSeconds(normal_packed), 45u);
-    EXPECT_FALSE(IsSealedSummaryLowUtilization(normal_packed));
+// Independent peer layout from eviction.md section 4. No bucket IDs or
+// per-group ranks and weights are transmitted on either method.
+namespace peer {
 
-    const uint32_t low_util_packed = PackSealedAgeAndFlags(120, true);
-    EXPECT_EQ(UnpackSealedAgeSeconds(low_util_packed), 120u);
-    EXPECT_TRUE(IsSealedSummaryLowUtilization(low_util_packed));
+using Epoch = std::array<uint8_t, 16>;
 
-    const uint32_t saturated =
-        PackSealedAgeAndFlags(std::numeric_limits<uint32_t>::max(), true);
-    EXPECT_EQ(UnpackSealedAgeSeconds(saturated), kSealedSummaryMaxAgeSeconds);
-    EXPECT_TRUE(IsSealedSummaryLowUtilization(saturated));
+struct Report {
+    uint64_t term;
+    Epoch leader;
+    std::string address;
+    Epoch owner;
+    uint64_t sequence;
+    uint64_t base_time;
+    uint32_t width;
+    uint32_t active;
+    uint32_t sealed;
+    uint32_t precreated;
+    uint32_t retiring;
+    uint32_t cleaning;
+    uint32_t low;
+    uint32_t ordinary;
+    std::vector<uint32_t> offsets;
 
-    auto request = RoundTrip(ReportBucketSummaryRequest{
-        7,
-        "10.0.0.2:50051",
-        kEpoch,
-        42,
-        kTimestamp,
-        2,
-        4,
-        1,
-        {{10, 15, normal_packed}, {11, 300, low_util_packed}},
-    });
-    ASSERT_TRUE(request);
-    EXPECT_EQ(request->leader_term, 7u);
-    EXPECT_EQ(request->server_id, "10.0.0.2:50051");
-    EXPECT_EQ(request->server_epoch, kEpoch);
-    EXPECT_EQ(request->report_seq, 42u);
-    EXPECT_EQ(request->report_time_s, kTimestamp);
-    EXPECT_EQ(request->active_buckets, 2u);
-    EXPECT_EQ(request->precreated_buckets, 4u);
-    EXPECT_EQ(request->cleaning_backlog, 1u);
-    ASSERT_EQ(request->sealed_buckets.size(), 2u);
-    EXPECT_EQ(request->sealed_buckets[0].bucket_id, 10u);
-    EXPECT_EQ(request->sealed_buckets[0].last_hit_offset_s, 15u);
-    EXPECT_EQ(UnpackSealedAgeSeconds(
-                  request->sealed_buckets[0].sealed_age_and_flags),
-              45u);
-    EXPECT_FALSE(IsSealedSummaryLowUtilization(
-        request->sealed_buckets[0].sealed_age_and_flags));
-    EXPECT_EQ(request->sealed_buckets[1].bucket_id, 11u);
-    EXPECT_TRUE(IsSealedSummaryLowUtilization(
-        request->sealed_buckets[1].sealed_age_and_flags));
+    bool operator==(const Report&) const = default;
+};
 
-    auto response = RoundTrip(ReportBucketSummaryResponse{ErrorCode::OK, 7});
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, ErrorCode::OK);
-    EXPECT_EQ(response->leader_term, 7u);
+struct ReportReply {
+    int32_t status;
+    uint64_t term;
+
+    bool operator==(const ReportReply&) const = default;
+};
+
+struct Cutoff {
+    uint64_t hit;
+    Epoch owner;
+    uint32_t rank;
+
+    bool operator==(const Cutoff&) const = default;
+};
+
+struct Policy {
+    uint64_t term;
+    uint64_t round;
+    Epoch recipient;
+    uint64_t sequence;
+    uint32_t age_limit;
+    bool select_low;
+    uint8_t mode;
+    std::optional<Cutoff> boundary;
+
+    bool operator==(const Policy&) const = default;
+};
+
+struct PolicyReply {
+    int32_t status;
+    uint32_t selected;
+    uint32_t retired;
+    uint32_t skipped;
+
+    bool operator==(const PolicyReply&) const = default;
+};
+
+template <typename Local, typename Mirror>
+auto Exchange(const Mirror& message) {
+    const auto bytes = struct_pack::serialize(message);
+    auto local = struct_pack::deserialize<Local>(bytes);
+    if (local) {
+        const auto sent = struct_pack::serialize(*local);
+        EXPECT_EQ(sent.size(), bytes.size());
+        auto reply = struct_pack::deserialize<Mirror>(sent);
+        EXPECT_TRUE(reply);
+        if (reply) {
+            EXPECT_EQ(*reply, message);
+        }
+    }
+    return local;
 }
 
-TEST(MoonIndexRpc, EvictBucketsRoundTrip) {
-    auto request = RoundTrip(EvictBucketsRequest{9, kEpoch, {3, 7, 19}});
-    ASSERT_TRUE(request);
-    EXPECT_EQ(request->leader_term, 9u);
-    EXPECT_EQ(request->target_epoch, kEpoch);
-    EXPECT_EQ(request->bucket_ids, (std::vector<uint32_t>{3, 7, 19}));
+}  // namespace peer
 
-    auto response = RoundTrip(EvictBucketsResponse{ErrorCode::OK, 2, 1});
-    ASSERT_TRUE(response);
-    EXPECT_EQ(response->status, ErrorCode::OK);
-    EXPECT_EQ(response->accepted_count, 2u);
-    EXPECT_EQ(response->skipped_count, 1u);
+TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
+    auto owner = kEpoch;
+    ++owner[15];
+    peer::Report wire{7,     kEpoch, "10.0.0.2:50051",
+                      owner, 42,     kTimestamp,
+                      16,    1,      50,
+                      2,     3,      4,
+                      5,     36,     {UINT32_MAX, 300, 0}};
+    auto request = peer::Exchange<ReportBucketSummaryRequest>(wire);
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->leader_term, wire.term);
+    EXPECT_EQ(request->target_epoch, wire.leader);
+    EXPECT_EQ(request->server_id, wire.address);
+    EXPECT_EQ(request->server_epoch, wire.owner);
+    EXPECT_EQ(request->report_seq, wire.sequence);
+    EXPECT_EQ(request->report_time_s, wire.base_time);
+    EXPECT_EQ(request->group_size, wire.width);
+    EXPECT_EQ(request->active_count, wire.active);
+    EXPECT_EQ(request->sealed_count, wire.sealed);
+    EXPECT_EQ(request->precreated_count, wire.precreated);
+    EXPECT_EQ(request->retiring_count, wire.retiring);
+    EXPECT_EQ(request->cleaning_count, wire.cleaning);
+    EXPECT_EQ(request->low_utilization_count, wire.low);
+    EXPECT_EQ(request->eligible_count, wire.ordinary);
+    EXPECT_EQ(request->heat_samples, wire.offsets);
+
+    const auto size = struct_pack::serialize(*request).size();
+    wire.ordinary = 0;
+    wire.offsets.clear();
+    auto empty = peer::Exchange<ReportBucketSummaryRequest>(wire);
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->heat_samples.empty());
+    EXPECT_EQ(size, struct_pack::serialize(*empty).size() + 3 * 4);
+    auto reply = peer::Exchange<ReportBucketSummaryResponse>(
+        peer::ReportReply{0, wire.term});
+    ASSERT_TRUE(reply);
+    EXPECT_EQ(reply->status, ErrorCode::OK);
+    EXPECT_EQ(reply->leader_term, wire.term);
+}
+
+TEST(MoonIndexRpc, EvictionPolicyMatchesIndependentPeerLayout) {
+    auto other = kEpoch;
+    ++other[15];
+    peer::Policy wire{7,     91,   kEpoch, 42,
+                      15000, true, 1,      peer::Cutoff{kTimestamp, other, 8}};
+    auto request = peer::Exchange<ApplyEvictionPolicyRequest>(wire);
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->leader_term, wire.term);
+    EXPECT_EQ(request->round_id, wire.round);
+    EXPECT_EQ(request->target_epoch, wire.recipient);
+    EXPECT_EQ(request->report_seq, wire.sequence);
+    EXPECT_EQ(request->max_snapshot_age_ms, wire.age_limit);
+    EXPECT_TRUE(request->evict_low_utilization);
+    EXPECT_EQ(request->mode, OrdinaryMode::CUTOFF);
+    ASSERT_TRUE(request->cutoff);
+    EXPECT_EQ(request->cutoff->last_hit_sec, kTimestamp);
+    EXPECT_EQ(request->cutoff->boundary_epoch, other);
+    EXPECT_EQ(request->cutoff->local_rank, 8u);
+
+    wire.boundary.reset();
+    for (const auto mode : {OrdinaryMode::NONE, OrdinaryMode::ALL}) {
+        wire.mode = mode == OrdinaryMode::NONE ? 0 : 2;
+        auto policy = peer::Exchange<ApplyEvictionPolicyRequest>(wire);
+        ASSERT_TRUE(policy);
+        EXPECT_EQ(policy->mode, mode);
+        EXPECT_FALSE(policy->cutoff);
+    }
+    auto reply = peer::Exchange<ApplyEvictionPolicyResponse>(
+        peer::PolicyReply{-1010, 24, 16, 2});
+    ASSERT_TRUE(reply);
+    EXPECT_EQ(reply->status, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(reply->selected_count, 24u);
+    EXPECT_EQ(reply->retired_count, 16u);
+    EXPECT_EQ(reply->skipped_count, 2u);
 }
 
 TEST(MoonIndexRpc, OriginalReadersAndOptionalItemErrorsInteroperate) {
@@ -500,6 +610,12 @@ TEST(MoonIndexRpc, OriginalReadersAndOptionalItemErrorsInteroperate) {
 }
 
 TEST(MoonIndexRpc, ContractFuncIdsAreDistinct) {
+    constexpr auto report =
+        coro_rpc::func_id<&MoonIndexRpcContract::ReportBucketSummary>();
+    constexpr auto apply =
+        coro_rpc::func_id<&MoonIndexRpcContract::ApplyEvictionPolicy>();
+    std::cout << "ReportBucketSummary=" << report
+              << " ApplyEvictionPolicy=" << apply << '\n';
     constexpr std::array<uint32_t, 9> ids{
         coro_rpc::func_id<&MoonIndexRpcContract::Ping>(),
         coro_rpc::func_id<&MoonIndexRpcContract::BatchPutStart>(),
@@ -508,8 +624,8 @@ TEST(MoonIndexRpc, ContractFuncIdsAreDistinct) {
         coro_rpc::func_id<&MoonIndexRpcContract::BatchGetReplicaList>(),
         coro_rpc::func_id<&MoonIndexRpcContract::BatchExistKey>(),
         coro_rpc::func_id<&MoonIndexRpcContract::BatchInvalidateDfsBuckets>(),
-        coro_rpc::func_id<&MoonIndexRpcContract::ReportBucketSummary>(),
-        coro_rpc::func_id<&MoonIndexRpcContract::EvictBuckets>(),
+        report,
+        apply,
     };
     std::set<uint32_t> unique_ids(ids.begin(), ids.end());
     EXPECT_EQ(unique_ids.size(), ids.size());
