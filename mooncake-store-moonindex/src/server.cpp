@@ -24,6 +24,7 @@
 #include "moonindex/bucket_pool.h"
 #include "moonindex/data_handlers.h"
 #include "moonindex/etcd_registration.h"
+#include "moonindex/missing_bucket_verifier.h"
 #include "moonindex/server_lifecycle.h"
 #include "moonindex/server_mount.h"
 #include "rpc_metrics_writer.h"
@@ -169,9 +170,21 @@ int Serve(const ServerConfig& config, const std::string& address,
         owners.push_back(std::make_unique<AllocationLane>(pool, table, index));
         lanes.push_back(owners.back().get());
     }
+    MissingBucketVerifier verifier(
+        config, epoch, table,
+        {.lease_valid = [&] { return pool.LeaseValidForAllocation(); },
+         .probe_bucket_file =
+             [&](const BucketKey& key) {
+                 return mount.ProbeBucketFile(key);
+             }});
+    auto handlers = MakeDataHandlers(pool, index, lanes);
+    handlers.batch_invalidate_dfs_buckets =
+        [&verifier](const RpcCallContext& ctx,
+                    const BatchInvalidateDfsBucketsRequest& req) {
+            return verifier.HandleBatch(ctx, req);
+        };
     const auto port = static_cast<uint16_t>(FLAGS_listen_port);
-    RpcServer rpc(config, epoch, {address, port},
-                  MakeDataHandlers(pool, index, lanes),
+    RpcServer rpc(config, epoch, {address, port}, std::move(handlers),
                   {[&] { return pool.LeaseValidForAllocation(); }, {}});
     ServerLifecycle service(rpc, pool, lanes, registration.Hooks(rpc));
 

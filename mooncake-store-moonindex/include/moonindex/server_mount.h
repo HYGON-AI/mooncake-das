@@ -3,9 +3,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+
+#include "moonindex/bucket_file.h"
+#include "moonindex/types.h"
 
 namespace mooncake::moonindex {
 
@@ -20,9 +24,13 @@ class ServerMount {
     void Stop();
     // Hot path for the pool and RPC admission. Never calls into DFS.
     bool Healthy() const noexcept;
+    // Fresh synchronous mount, root-identity, and bucket-file stat probe.
+    // Re-verifies the mount and root identity after observing ENOENT.
+    BucketFileProbeStatus ProbeBucketFile(const BucketKey& key) const noexcept;
 
    private:
     friend class ServerMountTestPeer;
+    struct Binding;
     using Clock = std::chrono::steady_clock;
 
     const std::string root_;
@@ -30,8 +38,9 @@ class ServerMount {
     std::chrono::milliseconds period_{1000};
     std::chrono::milliseconds max_age_{3000};
     std::atomic<Clock::time_point> valid_until_{Clock::time_point::min()};
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable wake_;
+    std::shared_ptr<const Binding> original_;
     bool stopping_ = false;
     std::thread worker_;
 };

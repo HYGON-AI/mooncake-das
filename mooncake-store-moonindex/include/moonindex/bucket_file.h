@@ -15,6 +15,12 @@ std::optional<std::string> EpochDirName(const ServerEpoch& epoch);
 std::optional<std::string> BucketFileName(uint32_t bucket_id);
 std::optional<std::string> BucketRelativePath(const BucketKey& key);
 
+enum class BucketFileProbeStatus : uint8_t {
+    kExists = 0,
+    kMissing = 1,
+    kUnavailable = 2,
+};
+
 // Only the creator may remove a file, and only before handing it to a Lane.
 struct BucketFile {
     BucketKey key;

@@ -71,6 +71,18 @@ if(NOT WIN32)
                                          moonindex_lifecycle gtest_main)
   add_test(NAME moonindex_data_handlers_test
            COMMAND moonindex_data_handlers_test)
+
+  add_executable(moonindex_missing_bucket_verifier_test
+                 moonindex_missing_bucket_verifier_test.cpp)
+  target_link_libraries(
+    moonindex_missing_bucket_verifier_test
+    PRIVATE moonindex_data_handlers moonindex_lifecycle gtest_main)
+  if(TARGET moonindex_mount)
+    target_link_libraries(moonindex_missing_bucket_verifier_test
+                          PRIVATE moonindex_mount)
+  endif()
+  add_test(NAME moonindex_missing_bucket_verifier_test
+           COMMAND moonindex_missing_bucket_verifier_test)
 endif()
 
 if(TARGET moonindex_mount)

@@ -112,7 +112,9 @@ bool ReadMarker(int dir, std::string& marker) {
     return true;
 }
 
-struct Binding {
+}  // namespace
+
+struct ServerMount::Binding {
     Fd root{-1};
     struct stat directory{};
     DfsMountInfo mount;
@@ -152,8 +154,6 @@ struct Binding {
     }
 };
 
-}  // namespace
-
 ServerMount::ServerMount(std::string root, std::string cluster_id)
     : root_(std::move(root)), cluster_id_(std::move(cluster_id)) {}
 
@@ -164,17 +164,65 @@ bool ServerMount::Healthy() const noexcept {
     return Clock::now() < deadline;
 }
 
+BucketFileProbeStatus ServerMount::ProbeBucketFile(
+    const BucketKey& key) const noexcept {
+    try {
+        std::shared_ptr<const Binding> expected;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !original_) {
+                return BucketFileProbeStatus::kUnavailable;
+            }
+            expected = original_;
+        }
+
+        const auto epoch_dir = EpochDirName(key.server_epoch);
+        const auto file_name = BucketFileName(key.bucket_id);
+        if (!epoch_dir || !file_name) {
+            return BucketFileProbeStatus::kUnavailable;
+        }
+
+        Binding live;
+        if (!live.Probe(root_, cluster_id_, expected.get())) {
+            return BucketFileProbeStatus::kUnavailable;
+        }
+
+        auto confirm_missing = [&]() noexcept {
+            return Binding{}.Probe(root_, cluster_id_, expected.get())
+                       ? BucketFileProbeStatus::kMissing
+                       : BucketFileProbeStatus::kUnavailable;
+        };
+
+        Fd dir(::openat(live.root.value, epoch_dir->c_str(), kDirFlags));
+        if (dir.value < 0) {
+            return errno == ENOENT ? confirm_missing()
+                                   : BucketFileProbeStatus::kUnavailable;
+        }
+
+        struct stat st{};
+        if (::fstatat(dir.value, file_name->c_str(), &st,
+                      AT_SYMLINK_NOFOLLOW) == 0) {
+            return S_ISREG(st.st_mode) ? BucketFileProbeStatus::kExists
+                                       : BucketFileProbeStatus::kUnavailable;
+        }
+        return errno == ENOENT ? confirm_missing()
+                               : BucketFileProbeStatus::kUnavailable;
+    } catch (...) {
+        return BucketFileProbeStatus::kUnavailable;
+    }
+}
+
 bool ServerMount::Start() {
     if (stopping_ || worker_.joinable()) return false;
     // Keep the original root open to prevent inode reuse after replacement.
-    auto original = std::make_unique<Binding>();
+    auto original = std::make_shared<Binding>();
     const auto expires = Clock::now() + max_age_;
     if (!original->Probe(root_, cluster_id_) || Clock::now() >= expires) {
         return false;
     }
     std::lock_guard lock(mutex_);
     try {
-        worker_ = std::thread([this, original = std::move(original)] {
+        worker_ = std::thread([this, original] {
             std::unique_lock lock(mutex_);
             while (!wake_.wait_for(lock, period_, [&] { return stopping_; })) {
                 lock.unlock();
@@ -192,6 +240,7 @@ bool ServerMount::Start() {
     } catch (const std::system_error&) {
         return false;
     }
+    original_ = std::move(original);
     valid_until_.store(expires, std::memory_order_release);
     return true;
 }
@@ -200,6 +249,7 @@ void ServerMount::Stop() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
+        original_.reset();
         valid_until_.store(Clock::time_point::min());
     }
     wake_.notify_one();
