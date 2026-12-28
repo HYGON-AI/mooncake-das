@@ -67,7 +67,7 @@ def _configure(record, spec, usable):
         epoch = uuid.UUID(node["epoch"])
         _check(epoch.version == 4 and str(epoch) == node["epoch"], "epoch")
         _check(Path(node["metrics"]).is_absolute(), "metrics")
-    lanes = spec.get("write_lanes", 2)
+    lanes = spec.get("write_lanes", 8)
     threads = spec.get("dfs_write_threads", 1)
     gc = spec.get("gc_enabled", False)
     _check(type(gc) is bool, "gc_enabled")
@@ -181,7 +181,9 @@ def capture(output, run):
                     raise ValueError("unexpected snapshot epoch")
                 if row["wall_ns"] < run["started_ns"]:
                     continue
-                lanes = row["queues"]["write_lane_queue_depths"]
+                lanes = row["queues"].get("write_lane_in_flight")
+                if lanes is None:
+                    lanes = row["queues"]["write_lane_queue_depths"]
                 _check(
                     len(lanes) == run["server_config"]["write_lanes"],
                     "observed Lane count",

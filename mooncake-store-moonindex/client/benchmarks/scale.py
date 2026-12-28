@@ -169,7 +169,10 @@ def _servers(path, run, inventory, start, end):
                     peak = max(peak or 0, entries)
             before |= stamp <= start
             after |= stamp >= end
-            widths.add(len(row["queues"].get("write_lane_queue_depths", [])))
+            lanes_row = row["queues"].get("write_lane_in_flight")
+            if lanes_row is None:
+                lanes_row = row["queues"].get("write_lane_queue_depths", [])
+            widths.add(len(lanes_row))
         if before and after and len(widths) == 1:
             lanes.append(widths.pop())
         if peak is not None:

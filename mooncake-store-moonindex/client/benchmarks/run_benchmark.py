@@ -79,7 +79,7 @@ def server_config(args, scenario):
     if read is None:
         read = 1 if scenario == "read_full" else 2048
     if start is None:
-        start = 1 if scenario == "start_full" else 1024
+        start = 1 if scenario == "start_full" else 2048
     flags = {
         **FIXTURE_FLAGS,
         "write_end_pool_threads": 4,

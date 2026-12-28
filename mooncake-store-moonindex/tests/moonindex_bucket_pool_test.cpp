@@ -384,10 +384,11 @@ TEST_F(BucketPoolTest, LeaseLostImmediatelyBeforeUnlinkIsFatalOnce) {
 }
 
 TEST_F(BucketPoolTest, ConcurrentLanesRefillAndTransferOwnershipOnce) {
+    const uint64_t target = config.ReadyBucketTarget();
     auto pool = MakePool();
     ASSERT_EQ(pool.Start(), ErrorCode::OK);
     ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
-    EXPECT_EQ(creates, 4u);
+    EXPECT_EQ(creates, target);
     auto lane = [&pool] {
         std::vector<uint32_t> ids;
         for (int i = 0; i < 12; ++i) {
@@ -408,8 +409,8 @@ TEST_F(BucketPoolTest, ConcurrentLanesRefillAndTransferOwnershipOnce) {
     EXPECT_EQ(ids.size(), 24u);
     ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
     pool.Stop();
-    EXPECT_EQ(creates, 28u);
-    EXPECT_EQ(removed.size(), 4u);
+    EXPECT_EQ(creates, 24u + target);
+    EXPECT_EQ(removed.size(), target);
     for (auto id : ids) {
         EXPECT_FALSE(removed.contains(id));
     }

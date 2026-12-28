@@ -147,7 +147,13 @@ TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     EXPECT_FALSE(config.Validate());
     config.bucket_capacity = 4ULL << 30;
     EXPECT_TRUE(config.Validate());
-    EXPECT_EQ(config.ReadyBucketTarget(), 4u);
+    EXPECT_EQ(config.write_lanes_per_server, 8u);
+    EXPECT_EQ(config.ReadyBucketTarget(), 16u);
+    EXPECT_EQ(config.read_pool_queue_size, 2048u);
+    EXPECT_EQ(config.write_lane_queue_size, 2048u);
+    EXPECT_EQ(config.write_end_queue_size, 2048u);
+    EXPECT_EQ(config.invalidate_queue_size, 512u);
+    EXPECT_EQ(config.control_queue_size, 256u);
     config.write_lanes_per_server = 3;
     EXPECT_EQ(config.ReadyBucketTarget(), 6u);
     config.write_lanes_per_server = 0;
@@ -191,6 +197,9 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
     EXPECT_FALSE(bad.Validate());
     bad = config;
     bad.invalidate_queue_size = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.control_queue_size = 0;
     EXPECT_FALSE(bad.Validate());
 
     EXPECT_EQ(config.object_index_shards, kDefaultObjectIndexShards);

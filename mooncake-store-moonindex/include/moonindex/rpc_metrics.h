@@ -58,7 +58,8 @@ struct RpcMethodMetricsSnapshot {
 struct RpcQueueMetricsSnapshot {
     uint64_t read_queue_depth = 0;
     uint64_t read_in_flight = 0;
-    std::vector<uint64_t> write_lane_queue_depths;
+    uint64_t write_start_queue_depth = 0;
+    uint64_t write_start_in_flight = 0;
     std::vector<uint64_t> write_lane_in_flight;
     uint64_t write_end_queue_depth = 0;
     uint64_t write_end_in_flight = 0;

@@ -57,15 +57,17 @@ DEFINE_string(reclaim_events_file, "",
               "JSONL file for reclaim and GC round events (empty disables)");
 DEFINE_uint32(read_pool_threads, 32, "Number of read worker pool threads");
 DEFINE_uint32(read_pool_queue_size, 2048, "Read worker pool queue capacity");
-DEFINE_uint32(write_lanes, 2, "Number of write allocation lanes per server");
+DEFINE_uint32(write_lanes, 8, "Number of write allocation lanes per server");
 DEFINE_uint32(object_index_shards,
               mooncake::moonindex::kDefaultObjectIndexShards,
               "Number of ObjectIndex shards (power of two in [1, 131072])");
-DEFINE_uint32(write_lane_queue_size, 1024, "Per-lane write queue capacity");
+DEFINE_uint32(write_lane_queue_size, 2048,
+              "Shared BatchPutStart write queue capacity");
 DEFINE_uint32(write_end_pool_threads, 4, "Number of BatchPutEnd pool threads");
 DEFINE_uint32(write_end_queue_size, 2048, "BatchPutEnd pool queue capacity");
-DEFINE_uint32(invalidate_queue_size, 1024,
+DEFINE_uint32(invalidate_queue_size, 512,
               "Missing-bucket verification queue capacity");
+DEFINE_uint32(control_queue_size, 256, "GC control queue capacity");
 DEFINE_uint32(max_read_batch_keys, 0,
               "Deprecated and ignored. Read batches have no key count cap.");
 DEFINE_uint32(group_size, mooncake::moonindex::kDefaultHeatGroupSize,
@@ -90,6 +92,7 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;
     config.invalidate_queue_size = FLAGS_invalidate_queue_size;
+    config.control_queue_size = FLAGS_control_queue_size;
     config.group_size = FLAGS_group_size;
     config.max_snapshot_age_ms = FLAGS_max_snapshot_age_ms;
     config.summary_report_interval_ms = FLAGS_summary_report_interval_ms;

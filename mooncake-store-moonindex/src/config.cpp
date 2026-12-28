@@ -23,7 +23,7 @@ bool ServerConfig::Validate() const {
     if (rpc_io_threads == 0 || read_pool_threads == 0 ||
         read_pool_queue_size == 0 || write_lane_queue_size == 0 ||
         write_end_pool_threads == 0 || write_end_queue_size == 0 ||
-        invalidate_queue_size == 0) {
+        invalidate_queue_size == 0 || control_queue_size == 0) {
         return false;
     }
     if (server_lease_ttl_ms == 0 || keepalive_interval_ms == 0 ||

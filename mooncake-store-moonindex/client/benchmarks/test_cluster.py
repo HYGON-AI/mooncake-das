@@ -74,7 +74,7 @@ class ClusterTest(unittest.TestCase):
             run = self.run_plan()
             post.assert_not_called()
         self.assertEqual(run["profile"], "existing-cluster")
-        self.assertEqual(run["server_config"]["write_lanes"], 2)
+        self.assertEqual(run["server_config"]["write_lanes"], 8)
         self.assertEqual(run["clock"], "unix")
         self.assertFalse(self.output.exists())
         for field in ("servers", "clients"):

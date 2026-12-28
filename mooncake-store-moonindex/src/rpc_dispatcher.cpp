@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <exception>
-#include <limits>
 #include <system_error>
 #include <utility>
 
@@ -94,15 +93,24 @@ BatchPutEndResponse CompleteBatch(const RpcServiceHandlers& handlers,
 }
 
 struct InFlightGuard {
-    std::atomic<uint64_t>& counter;
-    ~InFlightGuard() { counter.fetch_sub(1, std::memory_order_relaxed); }
+    std::atomic<uint64_t>& total;
+    std::atomic<uint64_t>& worker;
+    ~InFlightGuard() {
+        worker.store(0, std::memory_order_relaxed);
+        total.fetch_sub(1, std::memory_order_relaxed);
+    }
 };
 
 }  // namespace
 
 BoundedWorkerPool::BoundedWorkerPool(uint32_t thread_count,
                                      uint32_t queue_capacity)
-    : thread_count_(thread_count), queue_capacity_(queue_capacity) {}
+    : thread_count_(thread_count),
+      queue_capacity_(queue_capacity),
+      worker_in_flight_(
+          thread_count > 0
+              ? std::make_unique<std::atomic<uint64_t>[]>(thread_count)
+              : nullptr) {}
 
 BoundedWorkerPool::~BoundedWorkerPool() { Stop(); }
 
@@ -116,7 +124,7 @@ bool BoundedWorkerPool::Start() {
     try {
         workers_.reserve(thread_count_);
         for (uint32_t i = 0; i < thread_count_; ++i) {
-            workers_.emplace_back(&BoundedWorkerPool::WorkerLoop, this);
+            workers_.emplace_back(&BoundedWorkerPool::WorkerLoop, this, i);
         }
     } catch (const std::system_error& e) {
         LOG(ERROR) << "Failed to spawn MoonIndex worker thread: " << e.what();
@@ -167,7 +175,15 @@ void BoundedWorkerPool::Stop(bool cancel_pending) {
     started_ = false;
 }
 
-void BoundedWorkerPool::WorkerLoop() {
+std::vector<uint64_t> BoundedWorkerPool::WorkerInFlightSnapshot() const {
+    std::vector<uint64_t> out(thread_count_, 0);
+    for (uint32_t i = 0; i < thread_count_; ++i) {
+        out[i] = worker_in_flight_[i].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
+void BoundedWorkerPool::WorkerLoop(uint32_t worker_index) {
     for (;;) {
         Task task;
         {
@@ -179,11 +195,12 @@ void BoundedWorkerPool::WorkerLoop() {
             task = std::move(queue_.front());
             queue_.pop_front();
             queue_depth_.store(queue_.size(), std::memory_order_relaxed);
+            worker_in_flight_[worker_index].store(1, std::memory_order_relaxed);
             in_flight_.fetch_add(1, std::memory_order_relaxed);
         }
-        InFlightGuard guard{in_flight_};
+        InFlightGuard guard{in_flight_, worker_in_flight_[worker_index]};
         if (task.run) {
-            task.run();
+            task.run(worker_index);
         }
     }
 }
@@ -209,44 +226,33 @@ ErrorCode RpcDispatcher::Start() {
 
     auto read_pool = std::make_unique<BoundedWorkerPool>(
         config_.read_pool_threads, config_.read_pool_queue_size);
-    std::vector<std::unique_ptr<BoundedWorkerPool>> write_lanes;
-    write_lanes.reserve(config_.write_lanes_per_server);
-    for (uint32_t i = 0; i < config_.write_lanes_per_server; ++i) {
-        write_lanes.push_back(std::make_unique<BoundedWorkerPool>(
-            1, config_.write_lane_queue_size));
-    }
+    auto write_start_pool = std::make_unique<BoundedWorkerPool>(
+        config_.write_lanes_per_server, config_.write_lane_queue_size);
     auto write_end_pool = std::make_unique<BoundedWorkerPool>(
         config_.write_end_pool_threads, config_.write_end_queue_size);
     auto invalidate_pool = std::make_unique<BoundedWorkerPool>(
         1, config_.invalidate_queue_size);
     auto control_pool = std::make_unique<BoundedWorkerPool>(
-        1, config_.invalidate_queue_size);
+        1, config_.control_queue_size);
 
     auto rollback = [&]() {
         control_pool->Stop();
         invalidate_pool->Stop();
         write_end_pool->Stop();
-        for (auto& lane : write_lanes) {
-            lane->Stop();
-        }
+        write_start_pool->Stop();
         read_pool->Stop();
     };
 
-    if (!read_pool->Start() || !write_end_pool->Start() ||
-        !invalidate_pool->Start() || !control_pool->Start()) {
+    if (!read_pool->Start() || !write_start_pool->Start() ||
+        !write_end_pool->Start() || !invalidate_pool->Start() ||
+        !control_pool->Start()) {
         rollback();
         return ErrorCode::INTERNAL_ERROR;
-    }
-    for (auto& lane : write_lanes) {
-        if (!lane->Start()) {
-            rollback();
-            return ErrorCode::INTERNAL_ERROR;
-        }
     }
 
     std::lock_guard<std::mutex> publish(queues_mutex_);
     read_pool_ = std::move(read_pool);
-    write_lanes_ = std::move(write_lanes);
+    write_start_pool_ = std::move(write_start_pool);
     write_end_pool_ = std::move(write_end_pool);
     invalidate_pool_ = std::move(invalidate_pool);
     control_pool_ = std::move(control_pool);
@@ -264,7 +270,7 @@ bool RpcDispatcher::BeginDraining() {
     }
     // Wait for the last accepted Start to finish issuing locations before
     // starting the client DFS grace period. End/Revoke remain available.
-    for (auto& lane : write_lanes_) lane->Stop(/*cancel_pending=*/false);
+    write_start_pool_->Stop(/*cancel_pending=*/false);
     return AdmitState(/*allow_draining=*/true);
 }
 
@@ -289,9 +295,7 @@ void RpcDispatcher::Stop() {
     if (control_pool_) control_pool_->Stop();
     if (invalidate_pool_) invalidate_pool_->Stop();
     if (write_end_pool_) write_end_pool_->Stop();
-    for (auto& lane : write_lanes_) {
-        if (lane) lane->Stop();
-    }
+    if (write_start_pool_) write_start_pool_->Stop();
     if (read_pool_) read_pool_->Stop();
     started_ = false;
 }
@@ -374,7 +378,8 @@ void RpcDispatcher::DispatchBatchPutStart(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t lane_index) {
+                state->call_ctx.lane_index = lane_index;
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -435,44 +440,17 @@ void RpcDispatcher::DispatchBatchPutStart(
             },
     };
 
-    const size_t lane_count = write_lanes_.size();
-    if (lane_count == 0) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
+    if (!write_start_pool_ || !write_start_pool_->TryEnqueue(std::move(task))) {
+        if (GetServingState() == ServingState::STOPPED) {
+            metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
+        } else {
+            metrics_.RecordRejectedQueueFull(RpcMethod::kBatchPutStart);
+        }
         state->reply(MakeErrorResponse<BatchPutStartResponse>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-
-    // Least-queued scheduling with round-robin tie breaking.
-    const size_t rr_start = static_cast<size_t>(
-        lane_rr_cursor_.fetch_add(1, std::memory_order_relaxed) % lane_count);
-    size_t best_lane = rr_start;
-    uint64_t best_load = std::numeric_limits<uint64_t>::max();
-    for (size_t offset = 0; offset < lane_count; ++offset) {
-        const size_t idx = (rr_start + offset) % lane_count;
-        const uint64_t load = write_lanes_[idx]->PendingLoad();
-        if (load < best_load) {
-            best_load = load;
-            best_lane = idx;
-        }
-    }
-
-    for (size_t offset = 0; offset < lane_count; ++offset) {
-        const size_t idx = (best_lane + offset) % lane_count;
-        state->call_ctx.lane_index = static_cast<uint32_t>(idx);
-        if (write_lanes_[idx]->TryEnqueue(std::move(task))) {
-            metrics_.RecordAccepted(RpcMethod::kBatchPutStart);
-            return;
-        }
-    }
-
-    if (GetServingState() == ServingState::STOPPED) {
-        metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
-    } else {
-        metrics_.RecordRejectedQueueFull(RpcMethod::kBatchPutStart);
-    }
-    state->reply(MakeErrorResponse<BatchPutStartResponse>(
-        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+    metrics_.RecordAccepted(RpcMethod::kBatchPutStart);
 }
 
 void RpcDispatcher::DispatchBatchPutEnd(
@@ -522,7 +500,7 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state, method]() {
+            [this, state, method](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -607,7 +585,7 @@ void RpcDispatcher::DispatchBatchGetReplicaList(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -711,7 +689,7 @@ void RpcDispatcher::DispatchBatchExistKey(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -826,7 +804,7 @@ void RpcDispatcher::DispatchBatchInvalidateDfsBuckets(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -927,7 +905,7 @@ void RpcDispatcher::DispatchReportBucketSummary(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -1034,7 +1012,7 @@ void RpcDispatcher::DispatchApplyEvictionPolicy(
 
     BoundedWorkerPool::Task task{
         .run =
-            [this, state]() {
+            [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
                     ElapsedUs(state->call_ctx.received_at, dequeued_at);
@@ -1095,12 +1073,11 @@ RpcMetricsSnapshot RpcDispatcher::MetricsSnapshot() const {
             queues.read_queue_depth = read_pool_->QueueDepth();
             queues.read_in_flight = read_pool_->InFlight();
         }
-        queues.write_lane_queue_depths.reserve(write_lanes_.size());
-        queues.write_lane_in_flight.reserve(write_lanes_.size());
-        for (const auto& lane : write_lanes_) {
-            queues.write_lane_queue_depths.push_back(lane ? lane->QueueDepth()
-                                                          : 0);
-            queues.write_lane_in_flight.push_back(lane ? lane->InFlight() : 0);
+        if (write_start_pool_) {
+            queues.write_start_queue_depth = write_start_pool_->QueueDepth();
+            queues.write_start_in_flight = write_start_pool_->InFlight();
+            queues.write_lane_in_flight =
+                write_start_pool_->WorkerInFlightSnapshot();
         }
         if (write_end_pool_) {
             queues.write_end_queue_depth = write_end_pool_->QueueDepth();

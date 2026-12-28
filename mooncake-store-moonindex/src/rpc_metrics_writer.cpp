@@ -75,7 +75,8 @@ Json::Value Queues(const RpcQueueMetricsSnapshot& q) {
     Json::Value row;
     row["read_queue_depth"] = q.read_queue_depth;
     row["read_in_flight"] = q.read_in_flight;
-    row["write_lane_queue_depths"] = Array(q.write_lane_queue_depths);
+    row["write_start_queue_depth"] = q.write_start_queue_depth;
+    row["write_start_in_flight"] = q.write_start_in_flight;
     row["write_lane_in_flight"] = Array(q.write_lane_in_flight);
     row["write_end_queue_depth"] = q.write_end_queue_depth;
     row["write_end_in_flight"] = q.write_end_in_flight;
