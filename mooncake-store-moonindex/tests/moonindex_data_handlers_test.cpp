@@ -6,6 +6,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -264,6 +265,109 @@ TEST_F(DataHandlersTest, BinaryKeysAndLargeBatchesPreserveAllPositions) {
         const bool hit = keys[i] == binary;
         EXPECT_EQ(read->items[i].status, hit ? kOk : kMiss);
         EXPECT_EQ(exists->exists[i], hit);
+    }
+}
+
+TEST(DataHandlerExpansion, PreservesOrderAcrossInlineBoundary) {
+    for (size_t n : {size_t{511}, size_t{512}, size_t{513}}) {
+        Keys keys;
+        keys.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            keys.push_back(std::string("k\0", 2) + std::to_string(i % 257));
+        }
+        std::vector<size_t> out;
+        size_t calls = 0;
+        auto lookup = [&](const ObjectKey&, size_t& value) {
+            value = calls++;
+            return kOk;
+        };
+        ASSERT_EQ(detail::ReadDistinct(keys, out, lookup), kOk);
+        ASSERT_EQ(out.size(), n);
+        EXPECT_EQ(calls, 257u);
+        for (size_t i = 0; i < n; ++i) EXPECT_EQ(out[i], i % 257);
+    }
+}
+
+TEST(DataHandlerExpansion, HandlesHashCollisionsWrapAroundAndBinaryKeys) {
+    constexpr size_t kMask = 1023;
+    std::vector<ObjectKey> tail_slot_keys;
+    std::vector<ObjectKey> head_slot_keys;
+    for (size_t n = 0;
+         tail_slot_keys.size() < 4 || head_slot_keys.size() < 3; ++n) {
+        ObjectKey candidate = "c-" + std::to_string(n);
+        const size_t slot = std::hash<std::string_view>{}(candidate) & kMask;
+        if (slot == kMask && tail_slot_keys.size() < 4) {
+            tail_slot_keys.push_back(std::move(candidate));
+        } else if (slot == 0 && head_slot_keys.size() < 3) {
+            head_slot_keys.push_back(std::move(candidate));
+        }
+    }
+
+    Keys keys;
+    // Interleave slot 1023 (wrap-around to 0..2), slot 0, and NUL-embedded keys
+    // with duplicates and repeated misses.
+    keys.insert(keys.end(), tail_slot_keys.begin(), tail_slot_keys.end());
+    keys.insert(keys.end(), head_slot_keys.begin(), head_slot_keys.end());
+    keys.emplace_back("bin", 3);
+    keys.emplace_back("bin\0", 4);
+    keys.emplace_back("bin\0a", 5);
+    keys.emplace_back("bin\0b", 5);
+    keys.push_back("miss");
+    const size_t unique_count = keys.size();
+
+    // Repeat every key in reverse order to exercise hit/miss replication across
+    // wrapped probe chains.
+    for (size_t i = unique_count; i > 0; --i) {
+        keys.push_back(keys[i - 1]);
+    }
+
+    Keys lookups;
+    std::vector<int> out;
+    auto lookup = [&](const ObjectKey& key, int& value) {
+        lookups.push_back(key);
+        value = (key == "miss") ? -1 : static_cast<int>(lookups.size());
+        return kOk;
+    };
+    ASSERT_EQ(detail::ReadDistinct(keys, out, lookup), kOk);
+    ASSERT_EQ(lookups.size(), unique_count);
+    ASSERT_EQ(out.size(), unique_count * 2);
+    for (size_t i = 0; i < unique_count; ++i) {
+        EXPECT_EQ(out[unique_count + (unique_count - 1 - i)], out[i]);
+    }
+    EXPECT_EQ(out[unique_count - 1], -1);
+    EXPECT_EQ(out[unique_count], -1);
+}
+
+TEST(DataHandlerExpansion, PreservesNonEmptyOutputPrefixAcrossPaths) {
+    for (size_t n : {size_t{512}, size_t{513}}) {
+        Keys keys;
+        keys.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            keys.push_back((i % 3 == 0) ? ObjectKey("miss")
+                                        : ("k-" + std::to_string(i % 17)));
+        }
+        std::vector<int> out{900, 901};
+        size_t calls = 0;
+        auto lookup = [&](const ObjectKey& key, int& value) {
+            ++calls;
+            value = (key == "miss") ? -1 : static_cast<int>(calls);
+            return kOk;
+        };
+        ASSERT_EQ(detail::ReadDistinct(keys, out, lookup), kOk);
+        ASSERT_EQ(out.size(), 2 + n);
+        EXPECT_EQ(out[0], 900);
+        EXPECT_EQ(out[1], 901);
+        EXPECT_EQ(calls, 18u);
+        for (size_t i = 0; i < n; ++i) {
+            if (keys[i] == "miss") {
+                EXPECT_EQ(out[2 + i], -1);
+            } else {
+                EXPECT_GT(out[2 + i], 0);
+            }
+        }
+        // Verify repeated keys map to the exact same output value.
+        EXPECT_EQ(out[2 + 1], out[2 + 1 + 51]);
+        EXPECT_EQ(out[2 + 0], out[2 + 3]);
     }
 }
 
