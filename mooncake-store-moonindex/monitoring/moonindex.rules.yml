@@ -82,6 +82,58 @@ groups:
           severity: critical
         annotations:
           summary: '集群没有 GC Leader'
+      - alert: MoonIndexGcNegativeHeatAge
+        expr: >-
+          increase(
+            moonindex_gc_summary_negative_age_total{job="moonindex"}[5m]
+          ) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 命中时间晚于报告时间'
+      - alert: MoonIndexGcHeatAgeOverflow
+        expr: >-
+          increase(
+            moonindex_gc_summary_age_overflow_total{job="moonindex"}[5m]
+          ) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 热度时间差超出 uint32 范围'
+      - alert: MoonIndexGcReportFailures
+        expr: >-
+          moonindex_gc_report_failure_streak{job="moonindex"} >= 3
+          and moonindex_server_ready{job="moonindex"} == 1
+          and moonindex_gc_running{job="moonindex"} == 1
+          and on (job) (max by (job) (
+            moonindex_gc_is_leader{job="moonindex"}
+          ) == 1)
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 连续上报失败 {{ $value }} 次'
+      - alert: MoonIndexGcReportsReused
+        expr: >-
+          moonindex_gc_reused_reports{job="moonindex"} > 0
+          and moonindex_gc_is_leader{job="moonindex"} == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 复用 {{ $value }} 份 GC 摘要'
+      - alert: MoonIndexGcDecisionStalled
+        expr: >-
+          moonindex_gc_decision_age_seconds{job="moonindex"}
+          > clamp_min(
+              3 * moonindex_gc_decision_interval_seconds{job="moonindex"}, 30
+            )
+          and moonindex_gc_is_leader{job="moonindex"} == 1
+          and moonindex_gc_quota_configured{job="moonindex"} == 1
+          and moonindex_server_ready{job="moonindex"} == 1
+          and moonindex_gc_running{job="moonindex"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.instance }} GC 决策停滞 {{ $value }} 秒'
       - alert: MoonIndexReportsMissing
         expr: >-
           moonindex_gc_summary_missing_servers{job="moonindex"} > 0

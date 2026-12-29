@@ -6,7 +6,7 @@
 
 本文说明 MoonIndex 的异步 BatchPut。Client 按[路由规则](routing.md)拆批，
 由目标 Server 分配位置，再由 Store 暂存和直写 DFS，最后定向提交或撤销。
-文中的内存水位与自动淘汰是后续目标。
+内存水位与自动淘汰见[淘汰与 GC](eviction.md)，配置方法见[Server 参数管理](server-config.md)。
 
 ## 1. 设计范围与两个可见性时点
 
@@ -110,7 +110,7 @@ stateDiagram-v2
    同目标合批并保存原下标。候选为空返回 `DFS_SERVICE_UNAVAILABLE`。
    Python 辅助函数以 128 项划窗，窗口信息只在 Client 使用。
    MoonIndex 在 Start 前检查[慢节点状态](routing.md)并按目标
-   [预留收尾容量](optimization-backlog.md)。已暂停的目标返回
+   [预留收尾容量](#461-写入容量预留)。已暂停的目标返回
    `DFS_SERVICE_UNAVAILABLE`。未获得额度时返回 `NO_AVAILABLE_HANDLE`。
    两种情况均不发送该子批、不占暂存区，也不改投其他目标。
 3. **并发发送与独立透传**：向各目标 Server 并发直发 `BatchPutStart`（绝不重试），并记住每个成功分配项所属的原分配进程 `(server_id, server_epoch)`。若某目标子批失败或前缀截断，仅按原下标标记该子批对应项失败，**不回滚或撤回其他已成功目标子批的分配结果**。
@@ -217,6 +217,52 @@ stateDiagram-v2
    封存保护期为 33 秒，计划下线给终态的默认宽限期为 30 秒。
    两者都可能短于 Client 写入预算。慢写如遇覆盖、退役或原进程退出，可能无法发布。
 
+### 4.6 异步收尾与慢节点隔离
+
+同一 Client 默认有 8 个 DFS 写线程。原来的同步流程中，如果这些线程都在等
+Server A 的 End 或 Revoke 回包，发往 B、C 的写入也会排队。
+暂存失败时发起的撤销和缺桶反馈也会占用这个线程池。
+
+[MoonIndex 适配器](../../../client/src/adapter.cpp)将收尾所需的元数据和回调交给
+[异步通道](../../../client/src/rpc_channel.cpp)。各原分配进程的 End、Revoke 独立发送，
+[缺桶反馈](read-path.md#42-缺失桶定向反馈与属主复核)也按原进程逐组异步发送。
+等待回包时挂起协程，写线程可以继续处理其他目标。后台请求复用 Store RPC I/O 线程池。
+
+Start、Get、Exist 仍同步返回。旧 Master 管理的 DFS、Upsert、直接调用的三个 V2
+同步入口和只提供同步接口的自定义通道保留原行为。线上报文和引擎接口保持不变。
+同一进程中的 Master 和 MoonIndex 仍共享网络线程、CPU 和带宽。
+下列限额只约束未完成的子批数和元数据占用。
+
+#### 4.6.1 写入容量预留
+
+[WriteBatch](../../../client/src/write_gate.cpp)在每个目标的 Start 前预留收尾容量。
+按地址计费，按进程代际判断健康。未分配到位置时释放预留。已分配项的发布和撤销
+共用原预留，无需排队等新额度。额度不足时，只拒绝该次无法预留的子批，
+返回 `NO_AVAILABLE_HANDLE`，不将目标标记为慢节点。
+
+| 写入预留范围 | 未完成的目标子批数 | 估算的元数据上限 |
+| --- | ---: | ---: |
+| 单个 Client 对一个地址 | 128 | 32 MiB |
+| 单个 Client 合计 | 1,024 | 128 MiB |
+| 同进程对一个地址 | 512 | 128 MiB |
+| 同进程合计 | 4,096 | 512 MiB |
+
+这些值来自 [Client 默认值](../../../client/include/moonindex/write_gate.h)
+和进程内预留逻辑。每个子批按 1,024 字节加每项 `512 + 4 × key 字节数` 估算，
+不含 KV 数据。计数单位为子批，同一子批可同时有发布项和撤销项。
+恢复 Ping 单独计数，进程内每地址最多 4 个、合计 64 个在途，不占写入预留。
+
+#### 4.6.2 暂停写入与关停
+
+- A 被[暂停写入](routing.md#31-候选列表连接隔离与网络故障恢复)后，发往 A 的新写在申请位置前失败。
+  已分配但尚未交给 DFS 的项跳过写盘，按原代际尝试一次撤销。
+  后台失败不改变已返回的前台接收结果。
+- 关闭单个 Client 时先停新反馈，等前台和 DFS 写线程交出已接收的终态任务。
+  再停止新探测，等待终态与在途反馈回调，最多 30 秒，另按 RPC 预算排空 Ping。
+  超时后由在途任务持有所需状态。其他 Client 可继续使用共享 Router。
+
+隔离用例与现场验证范围见[第 7.4 节](#74-异步收尾与慢节点隔离验证)。
+
 ## 5. 并发隔离、共享 `BucketPool` 与耗尽降级
 
 ```mermaid
@@ -249,7 +295,7 @@ flowchart LR
    `{root}/epoch_{local_epoch}/` 目录后启动 `BucketPool`。后台建桶线程默认有 2 个，
    原子递增本机 `bucket_id`（上限 `INT32_MAX`），以
    `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` 打开 `bucket_{bucket_id:06d}.data`，
-   再调用 `ftruncate(bucket_capacity)`。共享预建池目标为 Lane 数的两倍。
+   再调用 `ftruncate(bucket_capacity)`。共享预建池目标为 Lane 数乘以 `ready_buckets_per_lane`，默认每条 2 个。
    每条 Lane 激活首桶并补满预建池后才写入 `servers/{ip:port} = READY`。
    默认每台有 8 个活跃桶、16 个预建桶。按每桶 4 GiB 计算，三台启动时共需预留
    288 GiB 的逻辑容量，写入切桶需要另留空间。
@@ -263,7 +309,7 @@ flowchart LR
      所有工作线程都阻塞在 DFS 时，外部租约监控可调用 [BucketPool::NotifyLeaseLost](../../../include/moonindex/bucket_pool.h)。
      失租触发一次 `FatalError::LeaseLost`，唤醒等待者并永久停用该代。正在执行的系统调用可返回，结果不得入池。
      进程退出仍由 Server 负责，致命回调只通知，不能在建桶线程内等待自身退出。
-   - 其他 I/O 错误（如 `ENOSPC`）按 1、2、4、8、16、30 秒退避，30 秒封顶。退避结束后只允许一个试建，较早发起的建桶迟到成功不能取消新退避。
+   - 其他 I/O 错误（如 `ENOSPC`）默认按 1、2、4、8、16、30 秒退避。上下限由 `bucket_create_retry_min_ms` 与 `bucket_create_retry_max_ms` 控制，修改后下次安排重试时生效。退避结束后只允许一个试建，较早发起的建桶迟到成功不能取消新退避。
      对于半成品和未交付的空桶，先核对租约与挂载，使用 `fstatat` 核对普通文件及 `st_dev`、`st_ino`，在 `unlinkat` 前再核对租约与挂载。
 3. **切桶耗尽有界等待与前缀截断**：Lane 切桶调用 `BucketPool::Acquire` 时，若共享池为空且无在途建桶（处于失败退避期或桶号耗尽），立即快速失败返回 `NO_AVAILABLE_HANDLE`；否则最多等待 `min(bucket_rollover_wait_ms, 剩余 RPC 预算)`（默认 200 ms），超时仍无可用桶则保留旧桶已分配前缀，触发切桶的对象及同子批后续项全部截断。
 4. **启动与下线**由 [ServerLifecycle](../../../src/server_lifecycle.cpp)
@@ -313,7 +359,7 @@ flowchart LR
 | 桶与通道 | `--write_lanes` | 8 | 对应 `write_lanes_per_server`，每条 Lane 独占一个活跃桶 |
 | Start 队列 | `--write_lane_queue_size` | 2048 | 整台 Server 等待的子批上限，执行中的子批另计 |
 | 终态队列 | `--write_end_queue_size` | 2048 | EndV2 与 RevokeV2 共用，独立于 Start |
-| 预建池 | `ReadyBucketTarget()` | 16 | 根据 Lane 数计算 |
+| 预建池 | `ready_buckets_per_lane` | 2 | 乘以 Lane 数得到共享池目标，默认 16 个 |
 | 预建池 | `bucket_create_concurrency` | 2 | 排他建桶线程数 |
 | 预建池 | `bucket_rollover_wait_ms` | `200 ms` | 切桶等待上限（受 RPC 剩余预算截断） |
 | 内存防线 | 本地淘汰 / 硬拒绝 | 85% / 95% | RSS 和逻辑内存取较大值 |
@@ -370,3 +416,18 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
    注入同批成功与失败，验证未超期时按动作分组，超期时全部撤销。
 10. **动态预算与迟到提交**。覆盖 1 GiB、4 GiB 两侧和关闭计时。
     分别验证超过 30 秒但占位仍匹配、已被覆盖和下线窗口已关闭三个场景。
+
+### 7.4 异步收尾与慢节点隔离验证
+
+以下隔离用例和 TCP 回环均已通过。
+
+- [DFS 读写测试](../../../client/tests/io_test.cpp)按同一组输入对比同步与异步通道。
+  只设一个写线程，暂停 A 的发布、写后撤销或暂存失败撤销，B、C 在 A 放行前仍能写盘并发布。
+  另测 A 挂起 8 个 End，以及关停等待最后一个回包。
+- [准入测试](../../../client/tests/write_gate_test.cpp)覆盖超龄、配额、并发恢复和同址换代。
+  [反馈测试](../../../client/tests/route_plan_test.cpp)覆盖去重、过载和停止后跳过后续属主。
+- [TCP 回环](../../../client/tests/rpc_channel_test.cpp)在单 RPC I/O 线程下验证
+  跨进程独立完成、晚回不重发和关停排空。
+
+现场故障压测和限额调优仍待完成。需观察在途量、内存占用、B、C 与旧 Master
+的尾延迟，以及故障恢复时间。

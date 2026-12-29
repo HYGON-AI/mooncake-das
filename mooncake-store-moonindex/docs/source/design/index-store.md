@@ -164,7 +164,7 @@ stateDiagram-v2
     [*] --> PRECREATED : 排他创建 epoch_UUID/bucket_ID.data
     PRECREATED --> ACTIVE : Lane 弹出激活 (初始化 last_hit_sec)
     ACTIVE --> SEALED : 下一项放不下时切桶，或计划下线封存
-    SEALED --> RETIRING : 阈值策略或本机自保且封存满 33 秒，或确认文件缺失
+    SEALED --> RETIRING : 全局或本机回收且封存满 33 秒，或确认文件缺失
     ACTIVE --> RETIRING : 缺失桶复核确认 ENOENT
     RETIRING --> CLEANING : 路径 B 等满 30s unlink 失败转入本机退避队列
     RETIRING --> [*] : 路径 A 清表释 Arena 且路径 B 删盘成功
@@ -175,12 +175,12 @@ stateDiagram-v2
 | --- | --- | --- | --- | --- |
 | `PRECREATED` | 否 | 否 | 否 | 只报预建数 |
 | `ACTIVE` | 所属 Lane | 是 | 是 | 计入水位，不参与分组 |
-| `SEALED` | 否 | 是 | 是 | 全部计入水位，合格后分为低利用率与普通候选 |
-| `RETIRING` | 否 | 否 | 否 | 只报退役积压数 |
-| `CLEANING` | 否 | 否 | 否 | 只报删盘重试数，不与退役积压重复 |
+| `SEALED` | 否 | 是 | 是 | 全部计入水位，合格后统一参与分组 |
+| `RETIRING` | 否 | 否 | 否 | 未删盘时计入水位，排除已转入 CLEANING 的桶 |
+| `CLEANING` | 否 | 否 | 否 | 未删盘时计入水位，不与退役积压重复 |
 
 **属主保留排名与桶号的映射。** 按本代报告序号冻结合格候选的值拷贝。
-低利用率桶单列，普通桶按 `(last_hit_sec, sealed_at_s, bucket_id)` 升序，
+低利用率回收由本机独立执行。全局候选按 `(last_hit_sec, sealed_at_s, bucket_id)` 升序，
 本机排名从 1 开始。每 16 桶上报一个代表的时间偏移，桶 ID 和列表只留在本地。
 收到策略后按指定快照找回桶号，再检查当前桶表。快照不能延长桶或 Arena 的寿命，
 不允许用新排名解释旧边界。各 Server 独立对照本代目录、预建池和本机桶表，保护创建及交接中的桶。
@@ -189,6 +189,7 @@ stateDiagram-v2
 
 `ObjectIndex` 按完整 key 哈希分片，启动参数 `--object_index_shards`
 默认 16,384，必须为 1 到 131,072 之间的 2 的幂。启动后分片数固定，
+启动时可用 `--object_index_initial_slots_per_shard` 预留每片槽位，默认 0 表示按需分配。
 每片使用独立读写锁，片内目录按需扩缩。桶使用原子状态和在途计数控制准入。
 
 1. **条带锁内值拷贝，`BucketArena` 指针绝不逃逸。**
@@ -234,7 +235,7 @@ effective_mem = max(
 [当前索引](../../../include/moonindex/object_index.h)分开保存槽位指针和标签。
 64 位进程每个目录槽位使用 8 B 指针和 1 B 标签，32 位 `hash_tag` 保存在记录头内。
 [分片扩容](../../../src/object_index.cpp)从 16 个槽位开始，插入后若将超过
-75% 负载则先将该分片容量翻倍。删除后负载低于 1/8 时尝试缩容。
+75% 负载则先将该分片容量翻倍。删除后负载低于 1/8 时尝试缩容，保留启动时预分配的槽位下限。
 
 以[设计基线](baseline.md)中最忙节点的 6 亿活跃映射为例，
 每个分片平均约 36,621 项，超过 32,768 个槽位的负载上限，

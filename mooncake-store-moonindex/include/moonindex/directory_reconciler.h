@@ -1,11 +1,11 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -55,9 +55,6 @@ struct DirectoryReconcilerMetrics {
 class DirectoryReconciler {
    public:
     using Clock = std::chrono::steady_clock;
-
-    static constexpr size_t kOfflineConcurrency = 8;
-    static constexpr uint32_t kOfflineDeletesPerSecond = 2048;
 
     // The filesystem calls this immediately before unlinkat.
     using DeleteGuard = std::function<bool()>;
@@ -144,7 +141,13 @@ class DirectoryReconciler {
     Clock::time_point NowMono() const;
     void BackgroundLoop(bool online);
     void StopWorkers();
-    bool ReserveDeleteSlot(const DeleteGuard& allowed);
+    struct DeleteBatch {
+        size_t total;
+        size_t cursor = 0;
+        uint32_t concurrency = 0;
+    };
+    bool ReserveDeleteSlot(const DeleteGuard& allowed, DeleteBatch& batch,
+                           size_t& index);
     void ChargeDeleteSlot();
     enum class DeleteStatus { Complete, Retry, Abort };
     DeleteStatus DeleteOfflineFiles(const ServerEpoch& ep, uint64_t term,
@@ -171,8 +174,7 @@ class DirectoryReconciler {
 
     // All offline directories and sweeps share the same admission history.
     std::mutex sweep_mutex_;
-    std::array<Clock::time_point, kOfflineConcurrency> slots_{};
-    size_t next_slot_ = 0;
+    std::deque<Clock::time_point> attempts_;
     size_t reserved_ = 0;
 
     std::atomic<uint64_t> offline_epoch_check_failures_total_{0};

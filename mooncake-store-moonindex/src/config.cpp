@@ -1,5 +1,6 @@
 #include "moonindex/config.h"
 
+#include <atomic>
 #include <bit>
 #include <limits>
 
@@ -7,9 +8,50 @@
 
 namespace mooncake::moonindex {
 
+RuntimeConfig::RuntimeConfig(const ServerConfig& initial) {
+    auto copy = std::make_shared<ServerConfig>(initial);
+    copy->runtime.reset();
+    current_ = std::move(copy);
+}
+
+void RuntimeConfig::Publish(std::shared_ptr<const ServerConfig> cfg) noexcept {
+    std::atomic_store(&current_, std::move(cfg));
+}
+
+ServerConfig ServerConfig::Current() const {
+    return runtime ? *std::atomic_load(&runtime->current_) : *this;
+}
+
+uint64_t ServerConfig::MemoryWatermarkBytes(uint8_t pct) const {
+    const auto budget = memory_budget_bytes;
+    return (budget / 100) * pct + ((budget % 100) * pct) / 100;
+}
+
+bool ServerConfig::FixedMemoryFits(uint8_t pct) const {
+    const auto limit = MemoryWatermarkBytes(pct);
+    if (local_mem_base_overhead_bytes >= limit) return false;
+    // Equality triggers the guard. Compare in slots to avoid overflow.
+    const auto available = limit - local_mem_base_overhead_bytes - 1;
+    const uint64_t slots =
+        uint64_t{object_index_shards} * object_index_initial_slots_per_shard;
+    return slots <= available / kObjectIndexSlotBytes;
+}
+
 bool ServerConfig::Validate() const {
+    if (!offline_delete_concurrency || offline_delete_concurrency > 256 ||
+        !offline_deletes_per_second || offline_deletes_per_second > 1000000 ||
+        !max_snapshot_versions || !discovery_retry_ms ||
+        !registration_timeout_ms || registration_timeout_ms > INT32_MAX ||
+        !mount_check_interval_ms ||
+        mount_max_age_ms <= mount_check_interval_ms ||
+        !std::has_single_bit(bucket_table_shards) ||
+        bucket_table_shards > kMaxObjectIndexShards || !metrics_threads) {
+        return false;
+    }
     if (!IsEncodableLayout({bucket_capacity, alignment})) return false;
     if (write_lanes_per_server == 0 || bucket_create_concurrency == 0 ||
+        !ready_buckets_per_lane || !bucket_create_retry_min_ms ||
+        bucket_create_retry_max_ms < bucket_create_retry_min_ms ||
         bucket_rollover_wait_ms == 0 ||
         ReadyBucketTarget() + write_lanes_per_server >
             static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
@@ -28,12 +70,6 @@ bool ServerConfig::Validate() const {
             !std::has_single_bit(object_index_initial_slots_per_shard)) {
             return false;
         }
-        const uint64_t total_slots =
-            uint64_t{object_index_shards} *
-            uint64_t{object_index_initial_slots_per_shard};
-        if (total_slots > memory_budget_bytes / kObjectIndexSlotBytes) {
-            return false;
-        }
     }
     if (rpc_io_threads == 0 || read_pool_threads == 0 ||
         read_pool_queue_size == 0 || write_lane_queue_size == 0 ||
@@ -41,11 +77,14 @@ bool ServerConfig::Validate() const {
         invalidate_queue_size == 0 || control_queue_size == 0) {
         return false;
     }
+    // Renewal and the ownership check are two sequential, bounded RPCs.
+    const uint64_t renewal_window =
+        keepalive_interval_ms + 2ULL * gc_lease_renew_timeout_ms;
     if (server_lease_ttl_ms == 0 || keepalive_interval_ms == 0 ||
+        !gc_lease_renew_timeout_ms || gc_lease_renew_timeout_ms > INT32_MAX ||
         lease_safety_margin_ms == 0 || lease_watchdog_interval_ms == 0 ||
         server_exit_timeout_ms == 0 ||
-        server_lease_ttl_ms <= lease_safety_margin_ms ||
-        keepalive_interval_ms >= server_lease_ttl_ms - lease_safety_margin_ms) {
+        renewal_window + lease_safety_margin_ms >= server_lease_ttl_ms) {
         return false;
     }
     if (pending_ttl_ms == 0 || read_protection_window_ms == 0) {
@@ -64,20 +103,24 @@ bool ServerConfig::Validate() const {
         local_mem_low_watermark_pct >= local_mem_evict_watermark_pct ||
         local_mem_evict_watermark_pct >= local_mem_hard_reject_watermark_pct ||
         local_mem_hard_reject_watermark_pct > 100 ||
+        !FixedMemoryFits(local_mem_hard_reject_watermark_pct) ||
         local_mem_check_interval_ms < kMinLocalMemCheckIntervalMs ||
-        local_mem_self_evict_batch_size == 0 ||
-        low_utilization_threshold_pct > 100 ||
+        local_mem_self_evict_batch_size == 0) {
+        return false;
+    }
+    const auto scan_ms = low_utilization_check_interval_ms;
+    if (low_utilization_threshold_pct > 100 ||
         low_utilization_evict_batch_size == 0 ||
-        low_utilization_check_interval_ms <
-            kMinLowUtilizationCheckIntervalMs) {
+        scan_ms < kMinLowUtilizationCheckIntervalMs) {
         return false;
     }
     if (group_size == 0 || max_snapshot_age_ms == 0 ||
         gc_high_watermark_pct == 0 || gc_high_watermark_pct > 100 ||
         gc_eviction_ratio_pct == 0 || gc_eviction_ratio_pct > 100 ||
         summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
+        summary_report_interval_ms >= max_snapshot_age_ms ||
         gc_push_threads == 0 || gc_push_queue_size == 0 ||
-        gc_peer_timeout_ms == 0 || worker_reclaim_concurrency == 0 ||
+        gc_peer_timeout_ms < 2 || worker_reclaim_concurrency == 0 ||
         cleaning_retry_min_ms == 0 ||
         cleaning_retry_max_ms < cleaning_retry_min_ms ||
         online_reconcile_interval_ms == 0 ||

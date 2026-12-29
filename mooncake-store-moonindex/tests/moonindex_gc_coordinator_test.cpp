@@ -255,7 +255,104 @@ class GcPushTest : public testing::Test {
     }
 };
 
+TEST_F(GcPushTest, BadHeatAgesNeverPublishAndFailureStreakRecovers) {
+    auto bucket = table.RegisterActive(1, kBucketCapacity, 100);
+    ASSERT_TRUE(bucket);
+    bucket->AddValidBytes(kBucketCapacity);
+    ASSERT_TRUE(table.Seal(1, 100, clock.Now(), false));
+    clock.Advance(34s);
+    members = {{"a", kEpochA, true}};
+    uint64_t wall = 99;
+    hooks.now_unix_s = [&] { return wall; };
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    EXPECT_FALSE(gc->ReportSummaryOnce());
+    wall = uint64_t{UINT32_MAX} + 101;
+    EXPECT_FALSE(gc->ReportSummaryOnce());
+    EXPECT_FALSE(gc->ReportSummaryOnce());
+    auto m = gc->MetricsSnapshot();
+    EXPECT_EQ(m.summary_negative_age_total, 1u);
+    EXPECT_EQ(m.summary_age_overflow_total, 2u);
+    EXPECT_EQ(m.reports_failed_total, 3u);
+    EXPECT_EQ(m.report_failure_streak, 3u);
+    EXPECT_EQ(m.reports_sent_total, 0u);
+
+    --wall;  // Exactly UINT32_MAX is representable.
+    ASSERT_TRUE(gc->ReportSummaryOnce());
+    m = gc->MetricsSnapshot();
+    EXPECT_EQ(m.report_failure_streak, 0u);
+    EXPECT_EQ(m.reports_failed_total, 3u);
+    EXPECT_EQ(m.reports_accepted_total, 1u);
+}
+
+TEST_F(GcPushTest, DiscoveryAndRemoteFailureCountOnlyWhileServing) {
+    bool ready = false;
+    bool found = false;
+    bool accept = false;
+    hooks.serving_ready = [&] { return ready; };
+    hooks.get_leader = [&]() -> std::optional<GcLeaderInfo> {
+        if (!found) return std::nullopt;
+        return GcLeaderInfo{7, "b", kEpochB};
+    };
+    hooks.send_report = [&](const auto&, const auto&) {
+        return ReportBucketSummaryResponse{
+            accept ? ErrorCode::OK : ErrorCode::DFS_NETWORK_TIMEOUT, 7};
+    };
+    Create();
+    EXPECT_FALSE(gc->ReportSummaryOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().reports_failed_total, 0u);
+    ready = true;
+    EXPECT_FALSE(gc->ReportSummaryOnce());
+    found = true;
+    EXPECT_FALSE(gc->ReportSummaryOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().report_failure_streak, 2u);
+    accept = true;
+    ASSERT_TRUE(gc->ReportSummaryOnce());
+    const auto m = gc->MetricsSnapshot();
+    EXPECT_EQ(m.report_failure_streak, 0u);
+    EXPECT_EQ(m.reports_failed_total, 2u);
+    EXPECT_EQ(m.summary_age_overflow_total, 0u);
+    EXPECT_EQ(m.summary_negative_age_total, 0u);
+}
+
+TEST_F(GcPushTest, DecisionAgeUsesCurrentTermAndNonemptyInput) {
+    config.summary_report_interval_ms = 50;
+    config.max_snapshot_age_ms = 100;
+    config.eviction_check_interval_ms = 2000;
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    clock.Advance(3s);
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().decision_age_ms, 3000u);
+
+    HeatSummary report{.leader_term = gc->LeaderTerm(),
+                       .target_epoch = kEpochA,
+                       .server_id = "b",
+                       .server_epoch = kEpochB,
+                       .report_seq = 1,
+                       .group_size = config.group_size};
+    ASSERT_EQ(gc->HandleReportBucketSummary({}, report).status, ErrorCode::OK);
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());  // No push required.
+    EXPECT_EQ(gc->MetricsSnapshot().decision_age_ms, 0u);
+    clock.Advance(4s);
+    ASSERT_TRUE(gc->TickElectionOnce());       // Renewal is not a new term.
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());  // All reports expired.
+    auto m = gc->MetricsSnapshot();
+    EXPECT_EQ(m.decision_age_ms, 4000u);
+    EXPECT_EQ(m.decision_interval_ms, 2000u);
+    EXPECT_EQ(m.coverage.expired, 1u);
+    members.clear();
+    clock.Advance(1s);
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().decision_age_ms, 5000u);
+    renew = false;
+    EXPECT_FALSE(gc->TickElectionOnce());
+    ASSERT_TRUE(gc->TickElectionOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().decision_age_ms, 0u);
+}
+
 TEST_F(GcPushTest, CoverageDistinguishesNeverReportedAndExpired) {
+    config.summary_report_interval_ms = 50;
     config.max_snapshot_age_ms = 100;
     members.push_back({"c", kEpochC, true});
     Create();
@@ -345,6 +442,7 @@ TEST_F(GcPushTest, SlowOwnerDoesNotHoldDecisionOrHealthyPeer) {
 }
 
 TEST_F(GcPushTest, FullQueueAndExpiredReportNeverReachPeer) {
+    config.summary_report_interval_ms = 50;
     config.max_snapshot_age_ms = 100;
     ASSERT_TRUE(BeginBlockedPush());
     clock.Advance(80ms);
@@ -448,6 +546,105 @@ TEST_F(GcPushTest, AllThreeSchedulersAdvanceDuringBlockedPush) {
     }));
     pause.release.set_value();
     gc->Stop();
+}
+
+TEST_F(GcPushTest, LiveQuotaAgesThroughDiscoveryFailures) {
+    config.max_cluster_buckets.reset();
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    hooks.list_online_members = [](auto&) { return false; };
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    clock.Advance(5s);
+    auto next = config.Current();
+    next.max_cluster_buckets = 123;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    ASSERT_TRUE(gc->TickElectionOnce());
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+    clock.Advance(5s);
+    ASSERT_TRUE(gc->TickElectionOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().decision_age_ms, 5000u);
+}
+
+TEST_F(GcPushTest, LiveQuotaStartsPushWithoutReelection) {
+    config.max_cluster_buckets.reset();
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    hooks.send_policy = [&](const auto&, const auto&, const auto&) {
+        ++calls;
+        return ApplyEvictionPolicyResponse{ErrorCode::OK};
+    };
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    const auto term = gc->LeaderTerm();
+    ASSERT_TRUE(Report(members.front()));
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    EXPECT_FALSE(gc->MetricsSnapshot().high_watermark);
+    EXPECT_EQ(calls, 0);
+
+    auto next = config.Current();
+    next.max_cluster_buckets = 0;
+    next.eviction_check_interval_ms = 4321;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    ASSERT_TRUE(WaitFor([&] { return calls == 1; }));
+    EXPECT_EQ(gc->LeaderTerm(), term);
+    EXPECT_EQ(gc->MetricsSnapshot().decision_interval_ms, 4321u);
+    EXPECT_EQ(gc->MetricsSnapshot().high_watermark, 0u);
+
+    next.max_cluster_buckets.reset();
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_FALSE(gc->MetricsSnapshot().decision);
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    gc->Stop();
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(GcPushTest, LiveQuotaUpdatesBothLimitsAndCountsOfflineBuckets) {
+    config.max_cluster_buckets = 100;
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    hooks.offline_uncleaned_buckets = [] { return 49u; };
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    HeatSummary report{.leader_term = gc->LeaderTerm(),
+                       .target_epoch = kEpochA,
+                       .server_id = "b",
+                       .server_epoch = kEpochB,
+                       .report_seq = 1,
+                       .group_size = config.group_size,
+                       .active_count = 1};
+    ASSERT_EQ(gc->HandleReportBucketSummary({}, report).status, ErrorCode::OK);
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    auto metrics = gc->MetricsSnapshot();
+    ASSERT_TRUE(metrics.decision);
+    EXPECT_EQ(metrics.max_cluster_buckets, 100u);
+    EXPECT_EQ(metrics.round_eviction_buckets, 50u);
+    EXPECT_EQ(metrics.high_watermark, 50u);
+    EXPECT_EQ(metrics.decision->policy.total_count, 50u);
+    EXPECT_EQ(metrics.decision->policy.reclaiming_count, 49u);
+    EXPECT_TRUE(metrics.decision->policy.reclaim_throttled);
+    EXPECT_EQ(metrics.decision->policy.deficit, 1u);
+
+    auto next = config.Current();
+    next.gc_eviction_ratio_pct = 10;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_FALSE(gc->MetricsSnapshot().decision);
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    metrics = gc->MetricsSnapshot();
+    ASSERT_TRUE(metrics.decision);
+    EXPECT_EQ(metrics.round_eviction_buckets, 10u);
+    EXPECT_TRUE(metrics.decision->policy.reclaim_throttled);
+    EXPECT_EQ(metrics.decision->policy.deficit, 0u);
+    EXPECT_EQ(metrics.decision->policy.shortfall, 0u);
+
+    next.gc_high_watermark_pct = 51;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_FALSE(gc->MetricsSnapshot().decision);
+    ASSERT_TRUE(gc->TickElectionOnce());
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    metrics = gc->MetricsSnapshot();
+    ASSERT_TRUE(metrics.decision);
+    EXPECT_EQ(metrics.high_watermark, 51u);
+    EXPECT_FALSE(metrics.decision->policy.reclaim_throttled);
+    EXPECT_EQ(metrics.decision->policy.deficit, 0u);
 }
 
 TEST_F(GcPushTest, UnconfiguredQuotaNeverSends) {

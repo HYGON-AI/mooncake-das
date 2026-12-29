@@ -261,8 +261,13 @@ bool ServerMount::MatchesOnlineEpoch(const ServerEpoch& epoch, int fd) const {
            SameFile(current, bound->identity);
 }
 
-ServerMount::ServerMount(std::string root, std::string cluster_id)
-    : root_(std::move(root)), cluster_id_(std::move(cluster_id)) {}
+ServerMount::ServerMount(std::string root, std::string cluster_id,
+                         std::chrono::milliseconds period,
+                         std::chrono::milliseconds max_age)
+    : root_(std::move(root)),
+      cluster_id_(std::move(cluster_id)),
+      period_(period),
+      max_age_(max_age) {}
 
 ServerMount::~ServerMount() { Stop(); }
 

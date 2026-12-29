@@ -518,9 +518,12 @@ TEST_F(DataHandlersTest, InvalidKeysAndLostLeaseNeverBecomeMisses) {
 }
 
 TEST_F(DataHandlersTest, BatchReadHandlesDecisionSlotCollisionsAndOver128Keys) {
-    // Register buckets 1, 9, 17 (all collide on bucket_id & 7 == 1) and 2.
-    auto b1 = table.RegisterActive(1, config.bucket_capacity, 1);
-    auto b2 = table.RegisterActive(2, config.bucket_capacity, 1);
+    // The two lanes already own 1 and 2. Keep the same decision slots:
+    // 25, 9 and 17 collide in slot 1, while 26 uses slot 2.
+    constexpr uint32_t kFirst = 25;
+    constexpr uint32_t kSecond = 26;
+    auto b1 = table.RegisterActive(kFirst, config.bucket_capacity, 1);
+    auto b2 = table.RegisterActive(kSecond, config.bucket_capacity, 1);
     auto b9 = table.RegisterActive(9, config.bucket_capacity, 1);
     auto b17 = table.RegisterActive(17, config.bucket_capacity, 1);
     ASSERT_TRUE(b1 && b2 && b9 && b17);
@@ -579,7 +582,7 @@ TEST_F(DataHandlersTest, BatchReadHandlesDecisionSlotCollisionsAndOver128Keys) {
         EXPECT_EQ(exist_resp->exists[base + 4], 0u);
 
         EXPECT_EQ(get_resp->items[base + 0].status, kOk);
-        EXPECT_EQ(get_resp->items[base + 0].shard_idx, 1);
+        EXPECT_EQ(get_resp->items[base + 0].shard_idx, kFirst);
         EXPECT_EQ(get_resp->items[base + 0].object_checksum,
                   std::optional<uint32_t>{0});
         EXPECT_EQ(get_resp->items[base + 1].status, kMiss);
@@ -588,7 +591,7 @@ TEST_F(DataHandlersTest, BatchReadHandlesDecisionSlotCollisionsAndOver128Keys) {
         EXPECT_EQ(get_resp->items[base + 2].object_checksum,
                   std::optional<uint32_t>{17});
         EXPECT_EQ(get_resp->items[base + 3].status, kOk);
-        EXPECT_EQ(get_resp->items[base + 3].shard_idx, 2);
+        EXPECT_EQ(get_resp->items[base + 3].shard_idx, kSecond);
         EXPECT_FALSE(get_resp->items[base + 3].object_checksum.has_value());
         EXPECT_EQ(get_resp->items[base + 4].status, kMiss);
     }

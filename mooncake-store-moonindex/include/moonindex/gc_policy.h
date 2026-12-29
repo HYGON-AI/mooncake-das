@@ -55,6 +55,9 @@ struct HeatGroup {
 uint32_t HeatGroupCount(uint32_t n, uint32_t group_size);
 HeatGroup HeatGroupAt(uint32_t n, uint32_t group_size, uint32_t index);
 
+// Only timestamp encoding failures populate this diagnostic.
+enum class HeatAgeError { kNone, kNegative, kOverflow };
+
 // Supply one value per bucket from the same epoch, after releasing admission.
 // The caller supplies the identity, clocks and low-utilization decisions.
 // On error both outputs stay unchanged. The caller must alert and skip
@@ -62,7 +65,7 @@ HeatGroup HeatGroupAt(uint32_t n, uint32_t group_size, uint32_t index);
 [[nodiscard]] ErrorCode BuildHeatSummary(
     const std::vector<BucketMetaSnapshot>& buckets,
     const HeatSummaryOptions& options, HeatSummary& report,
-    LocalHeatSnapshot& snapshot);
+    LocalHeatSnapshot& snapshot, HeatAgeError* age_error = nullptr);
 
 struct HeatReportContext {
     uint64_t leader_term = 0;
@@ -86,6 +89,7 @@ struct EvictionPolicy {
         0;  // In-flight pending disk unlink (RETIRING + CLEANING + offline).
     uint64_t cleaning_count =
         0;  // Failed disk unlink retries awaiting cleanup.
+    uint64_t retiring_count = 0;
     uint64_t eligible_count = 0;
     uint64_t deficit = 0;  // Ordinary eviction target before clamping.
     uint64_t ordinary_target = 0;

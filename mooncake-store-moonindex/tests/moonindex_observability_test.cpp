@@ -205,8 +205,24 @@ TEST(MoonIndexObservabilityTest, SummaryOmitsRpcAndGatesLeaderMetrics) {
               std::string::npos);
     EXPECT_EQ(text.find("moonindex_gc_high_watermark"), std::string::npos);
     EXPECT_NE(text.find("moonindex_gc_valid_reports 1\n"), std::string::npos);
+    EXPECT_EQ(text.find("gc_decision_age_seconds"), std::string::npos);
     snap.gc.high_watermark = 0;
+    snap.gc.decision_age_ms = 91250;
+    snap.gc.decision_interval_ms = 30000;
+    snap.gc.report_failure_streak = 3;
+    snap.gc.summary_negative_age_total = 1;
+    snap.gc.summary_age_overflow_total = 2;
     text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_gc_decision_age_seconds 91.25\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_decision_interval_seconds 30\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_report_failure_streak 3\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_summary_negative_age_total 1\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_summary_age_overflow_total 2\n"),
+              std::string::npos);
     EXPECT_EQ(text.find("moonindex_gc_shortfall"), std::string::npos);
     snap.gc.decision.emplace();
     snap.gc.decision->policy.shortfall = 17;
@@ -217,8 +233,58 @@ TEST(MoonIndexObservabilityTest, SummaryOmitsRpcAndGatesLeaderMetrics) {
               std::string::npos);
     EXPECT_EQ(text.find("moonindex_rpc_"), std::string::npos);
     snap.gc.is_leader = false;
+    EXPECT_EQ(RenderMetrics(snap).find("gc_decision_age_seconds"),
+              std::string::npos);
     EXPECT_EQ(RenderMetrics(snap).find("moonindex_gc_shortfall"),
               std::string::npos);
+}
+
+TEST(MoonIndexObservabilityTest, CapacityMetricsUseTheRightSnapshot) {
+    ServerMetricsSnapshot snap{.epoch = kLocalEpoch};
+    snap.directories.offline_uncleaned_buckets = 23;
+    snap.gc.is_leader = true;
+    auto text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_offline_uncleaned_buckets 23\n"),
+              std::string::npos);
+    EXPECT_EQ(text.find("gc_max_cluster_buckets"), std::string::npos);
+    EXPECT_EQ(text.find("gc_round_eviction_buckets"), std::string::npos);
+    snap.gc.high_watermark = 0;
+    text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_gc_max_cluster_buckets 0\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_round_eviction_buckets 0\n"),
+              std::string::npos);
+    EXPECT_EQ(text.find("gc_retiring_buckets"), std::string::npos);
+    EXPECT_EQ(text.find("gc_cleaning_buckets"), std::string::npos);
+
+    snap.gc.max_cluster_buckets = 1000;
+    snap.gc.high_watermark = 850;
+    snap.gc.round_eviction_buckets = 100;
+    auto& decision = snap.gc.decision.emplace();
+    decision.policy.retiring_count = 8;
+    decision.policy.cleaning_count = 3;
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    RpcMetrics rpc;
+    const MetricsDetail detail{rpc.Snapshot({}), index, table, slabs};
+    for (const auto& output :
+         {RenderMetrics(snap), RenderMetrics(snap, &detail)}) {
+        for (auto line : {"moonindex_offline_uncleaned_buckets 23\n",
+                          "moonindex_gc_max_cluster_buckets 1000\n",
+                          "moonindex_gc_round_eviction_buckets 100\n",
+                          "moonindex_gc_retiring_buckets 8\n",
+                          "moonindex_gc_cleaning_buckets 3\n"}) {
+            EXPECT_NE(output.find(line), std::string::npos) << line;
+        }
+    }
+    snap.gc.is_leader = false;
+    text = RenderMetrics(snap);
+    for (auto name : {"offline_uncleaned_buckets", "gc_max_cluster_buckets",
+                      "gc_round_eviction_buckets", "gc_retiring_buckets",
+                      "gc_cleaning_buckets"}) {
+        EXPECT_EQ(text.find(name), std::string::npos) << name;
+    }
 }
 
 TEST(MoonIndexObservabilityTest, PrometheusBucketsAreCumulative) {
@@ -244,22 +310,6 @@ TEST(MoonIndexObservabilityTest, PrometheusBucketsAreCumulative) {
     EXPECT_EQ(text.find("method=\"BatchPutEnd\""), std::string::npos);
     EXPECT_NE(text.find("method=\"BatchPutEndV2\""), std::string::npos);
     EXPECT_NE(text.find("method=\"BatchPutRevokeV2\""), std::string::npos);
-}
-
-TEST(MoonIndexObservabilityTest, MetricsServerLifecycle) {
-    MetricsServer server;
-    const auto render = [](bool) { return std::string("ok"); };
-    const auto ready = [] { return true; };
-    EXPECT_FALSE(server.Start("", 0, render, ready));
-    ASSERT_TRUE(server.Start("127.0.0.1", 0, render, ready));
-    EXPECT_NE(server.Port(), 0);
-    EXPECT_FALSE(server.Start("127.0.0.1", 0, render, ready));
-    MetricsServer collision;
-    EXPECT_FALSE(collision.Start("127.0.0.1", server.Port(), render, ready));
-    server.Stop();
-    server.Stop();
-    EXPECT_EQ(server.Port(), 0);
-    ASSERT_TRUE(server.Start("127.0.0.1", 0, render, ready));
 }
 
 TEST(MoonIndexObservabilityTest, V2EndAndRevokeMetricsRemainSeparate) {

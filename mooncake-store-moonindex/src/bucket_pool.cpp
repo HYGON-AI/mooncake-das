@@ -10,7 +10,7 @@
 
 namespace mooncake::moonindex {
 
-using namespace std::chrono_literals;
+using Ms = std::chrono::milliseconds;
 
 BucketPool::BucketPool(const ServerConfig& config, const ServerEpoch& epoch,
                        BucketFiles& files, Hooks hooks)
@@ -152,7 +152,7 @@ ErrorCode BucketPool::WaitUntilReady(Clock::time_point deadline) {
 
 ErrorCode BucketPool::Acquire(Clock::time_point rpc_deadline, BucketKey& out) {
     const auto budget =
-        std::chrono::milliseconds(config_.bucket_rollover_wait_ms);
+        std::chrono::milliseconds(config_.Current().bucket_rollover_wait_ms);
     const auto deadline = std::min(rpc_deadline, Clock::now() + budget);
     Lock lock(mutex_);
     const auto status = WaitLocked(lock, 1, deadline);
@@ -172,7 +172,7 @@ void BucketPool::Worker() {
         if (state_ != State::Running) return;
         if (!healthy || !IsValidBucketId(next_id_) ||
             ready_.size() + in_flight_ >= config_.ReadyBucketTarget() ||
-            (retry_delay_ > 1s && in_flight_ != 0)) {
+            (retry_delay_ != Ms::zero() && in_flight_ != 0)) {
             cv_.wait_until(lock, NextCheck());
             continue;
         }
@@ -222,15 +222,19 @@ void BucketPool::Worker() {
             // An older concurrent success cannot cancel a newer backoff.
             if (sequence == failure_sequence_) {
                 retry_after_ = {};
-                retry_delay_ = 1s;
+                retry_delay_ = Ms::zero();
             }
             cv_.notify_all();
             continue;
         }
         if (state_ == State::Running) {
             ++failure_sequence_;
-            retry_after_ = Clock::now() + retry_delay_;
-            retry_delay_ = std::min(2 * retry_delay_, 30s);
+            const auto tuning = config_.Current();
+            const auto min = Ms(tuning.bucket_create_retry_min_ms);
+            const auto max = Ms(tuning.bucket_create_retry_max_ms);
+            const auto delay = std::clamp(retry_delay_, min, max);
+            retry_after_ = Clock::now() + delay;
+            retry_delay_ = std::min(2 * delay, max);
         }
         // Stop can cancel a refill between two filesystem operations.
         // Still clean any owned file, but do not report an I/O failure.

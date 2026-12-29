@@ -263,7 +263,7 @@ bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
             delay_heap_.push(DiskTask{
                 .due_at = due_at,
                 .bucket_id = bucket_id,
-                .retry_delay_ms = config_.cleaning_retry_min_ms,
+                .retry_delay_ms = config_.Current().cleaning_retry_min_ms,
                 .trigger = trigger,
                 .round = round,
                 .in_cleaning = false,
@@ -416,10 +416,13 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
             cleaning_backlog_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        const uint32_t delay_ms = task.retry_delay_ms;
+        const auto tuning = config_.Current();
+        const auto delay_ms =
+            std::clamp(task.retry_delay_ms, tuning.cleaning_retry_min_ms,
+                       tuning.cleaning_retry_max_ms);
         const uint64_t doubled = uint64_t{delay_ms} * 2;
         task.retry_delay_ms = static_cast<uint32_t>(
-            std::min<uint64_t>(doubled, config_.cleaning_retry_max_ms));
+            std::min<uint64_t>(doubled, tuning.cleaning_retry_max_ms));
         task.due_at = NowMono() + std::chrono::milliseconds(delay_ms);
 
         {

@@ -91,11 +91,10 @@ class LocalMemoryGuard {
     LocalMemorySnapshot Snapshot() const;
 
    private:
-    static uint64_t ThresholdBytes(uint64_t budget_bytes, uint8_t pct);
     bool LeaseValid() const;
     Clock::time_point NowMono() const;
     uint64_t MeasureRssBytes() const;
-    uint64_t MeasureLogicalBytes() const;
+    uint64_t MeasureLogicalBytes(uint64_t overhead) const;
     void MonitorLoop();
 
     const ServerConfig config_;

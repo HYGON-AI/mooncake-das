@@ -19,7 +19,9 @@ namespace mooncake::moonindex {
 // another root, even if an outage temporarily hides the original one.
 class ServerMount {
    public:
-    ServerMount(std::string root, std::string cluster_id);
+    ServerMount(std::string root, std::string cluster_id,
+                std::chrono::milliseconds period = std::chrono::seconds(1),
+                std::chrono::milliseconds max_age = std::chrono::seconds(3));
     ~ServerMount();
 
     bool Start();
@@ -72,8 +74,8 @@ class ServerMount {
 
     const std::string root_;
     const std::string cluster_id_;
-    std::chrono::milliseconds period_{1000};
-    std::chrono::milliseconds max_age_{3000};
+    std::chrono::milliseconds period_;
+    std::chrono::milliseconds max_age_;
     std::atomic<Clock::time_point> valid_until_{Clock::time_point::min()};
     mutable std::mutex mutex_;
     std::condition_variable wake_;

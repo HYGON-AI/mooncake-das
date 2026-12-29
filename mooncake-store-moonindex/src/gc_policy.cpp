@@ -80,7 +80,8 @@ bool CollectBuckets(const std::vector<BucketMetaSnapshot>& buckets,
     return true;
 }
 
-bool SampleOrdinary(std::vector<FrozenBucket>& ordinary, HeatSummary& report) {
+HeatAgeError SampleOrdinary(std::vector<FrozenBucket>& ordinary,
+                            HeatSummary& report) {
     std::sort(ordinary.begin(), ordinary.end(),
               [](const FrozenBucket& a, const FrozenBucket& b) {
                   return std::tie(a.last_hit_sec, a.sealed_at_s, a.bucket_id) <
@@ -88,10 +89,12 @@ bool SampleOrdinary(std::vector<FrozenBucket>& ordinary, HeatSummary& report) {
               });
     const auto n = report.eligible_count;
     // A non-representative may also have a future hit after clock rollback.
+    if (n && ordinary.back().last_hit_sec > report.report_time_s) {
+        return HeatAgeError::kNegative;
+    }
     if (n &&
-        (ordinary.back().last_hit_sec > report.report_time_s ||
-         report.report_time_s - ordinary.front().last_hit_sec > UINT32_MAX)) {
-        return false;
+        report.report_time_s - ordinary.front().last_hit_sec > UINT32_MAX) {
+        return HeatAgeError::kOverflow;
     }
     for (uint32_t i = 0; i < n; ++i) ordinary[i].local_rank = i + 1;
 
@@ -103,7 +106,7 @@ bool SampleOrdinary(std::vector<FrozenBucket>& ordinary, HeatSummary& report) {
         const auto age = report.report_time_s - hit;
         report.heat_samples.push_back(static_cast<uint32_t>(age));
     }
-    return true;
+    return HeatAgeError::kNone;
 }
 
 bool ValidContext(const HeatReportContext& context) {
@@ -167,7 +170,9 @@ std::optional<EvictionCutoff> FindCutoff(
 
 ErrorCode BuildHeatSummary(const std::vector<BucketMetaSnapshot>& buckets,
                            const HeatSummaryOptions& options,
-                           HeatSummary& report, LocalHeatSnapshot& snapshot) {
+                           HeatSummary& report, LocalHeatSnapshot& snapshot,
+                           HeatAgeError* age_error) {
+    if (age_error) *age_error = HeatAgeError::kNone;
     if (buckets.size() > UINT32_MAX || options.server_id.empty() ||
         !options.report_seq || !FormatServerEpoch(options.server_epoch) ||
         !ValidContext(
@@ -187,10 +192,12 @@ ErrorCode BuildHeatSummary(const std::vector<BucketMetaSnapshot>& buckets,
                                     .server_epoch = options.server_epoch,
                                     .report_seq = options.report_seq,
                                     .frozen_at_mono = options.frozen_at_mono};
-    if (!CollectBuckets(buckets, options, next_report, next_snapshot) ||
-        !SampleOrdinary(next_snapshot.ordinary, next_report)) {
+    if (!CollectBuckets(buckets, options, next_report, next_snapshot)) {
         return ErrorCode::INVALID_PARAMS;
     }
+    const auto error = SampleOrdinary(next_snapshot.ordinary, next_report);
+    if (age_error) *age_error = error;
+    if (error != HeatAgeError::kNone) return ErrorCode::INVALID_PARAMS;
     report = std::move(next_report);
     snapshot = std::move(next_snapshot);
     return ErrorCode::OK;
@@ -227,6 +234,7 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
         next.total_count += occupied;
         next.reclaiming_count +=
             uint64_t{report->retiring_count} + report->cleaning_count;
+        next.retiring_count += report->retiring_count;
         next.cleaning_count += report->cleaning_count;
         next.eligible_count += report->eligible_count;
     }

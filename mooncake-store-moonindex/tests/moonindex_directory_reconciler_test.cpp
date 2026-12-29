@@ -350,6 +350,43 @@ struct OfflineSweep {
     }
 };
 
+TEST(DirectoryReconcilerTest, LiveThrottleKeepsHistoryWhenResizingWorkers) {
+    OfflineSweep env;
+    env.files = 5;
+    auto config = MakeTestConfig();
+    config.offline_delete_concurrency = 1;
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    auto hooks = env.Hooks();
+    std::mutex mutex;
+    std::set<uint32_t> seen;
+    std::vector<Clock::time_point> times;
+    hooks.wait_until = [&](auto deadline) {
+        std::lock_guard lock(mutex);
+        env.clock.AdvanceTo(deadline);
+    };
+    hooks.unlink_bucket_file = [&](const auto& key, const auto& guard) {
+        std::lock_guard lock(mutex);
+        EXPECT_TRUE(guard());
+        EXPECT_TRUE(seen.insert(key.bucket_id).second);
+        times.push_back(env.clock.Now());
+        auto next = config.Current();
+        next.offline_deletes_per_second = times.size() == 1 ? 2 : 1;
+        next.offline_delete_concurrency = times.size() == 1 ? 3 : 1;
+        config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+        return BucketUnlinkResult::kUnlinked;
+    };
+    DirectoryReconciler rec(config, kLeaderEpoch, std::move(hooks));
+    ASSERT_TRUE(rec.RunOfflineSweepOnce());
+    env.clock.Advance(30s);
+    ASSERT_TRUE(rec.RunOfflineSweepOnce());
+    ASSERT_EQ(times.size(), env.files);
+    EXPECT_EQ(times[1], times[0]);
+    for (size_t i = 2; i < times.size(); ++i) {
+        EXPECT_GE(times[i] - times[i - 1], 1s);
+    }
+    EXPECT_EQ(env.removed, 1u);
+}
+
 TEST(DirectoryReconcilerTest, EightDeletesInFlightAndJoinBeforeRmdir) {
     OfflineSweep env;
     auto hooks = env.Hooks();

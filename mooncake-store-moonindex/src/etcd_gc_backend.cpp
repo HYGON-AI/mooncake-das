@@ -21,7 +21,7 @@
 namespace mooncake::moonindex {
 namespace {
 
-constexpr int kEtcdRpcTimeoutMs = 2000;
+constexpr int kGrantRevokeTimeoutMs = 2000;
 
 std::string PrefixRangeEnd(std::string prefix) {
     for (size_t i = prefix.size(); i > 0; --i) {
@@ -123,7 +123,7 @@ Resp InvokePeerRpc(const std::string& target, const Req& request,
 
 EtcdGcBackend::EtcdGcBackend(const ServerConfig& config, std::string cluster_id)
     : ttl_s_((config.server_lease_ttl_ms + 999LL) / 1000),
-      peer_timeout_(config.gc_peer_timeout_ms),
+      config_(config),
       leader_key_("/moonindex/" + cluster_id + "/gc_leader"),
       servers_prefix_("/moonindex/" + cluster_id + "/servers/"),
       epochs_prefix_("/moonindex/" + cluster_id + "/epochs/") {
@@ -182,8 +182,8 @@ std::optional<GcLeaderLease> EtcdGcBackend::TryAcquireLeader(
 
     int64_t lease = 0;
     int64_t ttl = ttl_s_;
-    if (EtcdStoreLeaseStep(MC_LEASE_GRANT, &lease, &ttl, kEtcdRpcTimeoutMs) !=
-            0 ||
+    if (EtcdStoreLeaseStep(MC_LEASE_GRANT, &lease, &ttl,
+                           kGrantRevokeTimeoutMs) != 0 ||
         lease == 0) {
         return std::nullopt;
     }
@@ -205,7 +205,7 @@ std::optional<GcLeaderLease> EtcdGcBackend::TryAcquireLeader(
     if (rc != 0 || create_rev <= 0) {
         int64_t dummy_ttl = 0;
         (void)EtcdStoreLeaseStep(MC_LEASE_REVOKE, &lease, &dummy_ttl,
-                                 kEtcdRpcTimeoutMs);
+                                 kGrantRevokeTimeoutMs);
         return std::nullopt;
     }
 
@@ -221,9 +221,9 @@ std::optional<GcLeaderLease> EtcdGcBackend::RenewLeader(uint64_t term) {
         return std::nullopt;
     }
     int64_t ttl = 0;
-    if (EtcdStoreLeaseStep(MC_LEASE_RENEW, &lease_id_, &ttl,
-                           kEtcdRpcTimeoutMs) != 0 ||
-        EtcdStoreOwnerTxn(MC_OWNER_CHECK, lease_id_, kEtcdRpcTimeoutMs,
+    const int timeout = config_.gc_lease_renew_timeout_ms;
+    if (EtcdStoreLeaseStep(MC_LEASE_RENEW, &lease_id_, &ttl, timeout) != 0 ||
+        EtcdStoreOwnerTxn(MC_OWNER_CHECK, lease_id_, timeout,
                           const_cast<char*>(leader_key_.data()),
                           active_value_.data(), nullptr, nullptr,
                           nullptr) != 0) {
@@ -238,7 +238,7 @@ void EtcdGcBackend::ReleaseLeader() {
     // This lease owns only gc_leader. MC_OWNER_DELETE requires two keys.
     int64_t dummy_ttl = 0;
     (void)EtcdStoreLeaseStep(MC_LEASE_REVOKE, &lease_id_, &dummy_ttl,
-                             kEtcdRpcTimeoutMs);
+                             kGrantRevokeTimeoutMs);
     lease_id_ = 0;
     active_term_ = 0;
     active_value_.clear();
@@ -368,8 +368,9 @@ ReportBucketSummaryResponse EtcdGcBackend::SendReportRpc(
     const std::string& target, const ReportBucketSummaryRequest& request) {
     return InvokePeerRpc<&MoonIndexRpcContract::ReportBucketSummary,
                          ReportBucketSummaryRequest,
-                         ReportBucketSummaryResponse>(target, request,
-                                                      peer_timeout_);
+                         ReportBucketSummaryResponse>(
+        target, request,
+        std::chrono::milliseconds(config_.Current().gc_peer_timeout_ms));
 }
 
 ApplyEvictionPolicyResponse EtcdGcBackend::SendPolicyRpc(
@@ -377,8 +378,10 @@ ApplyEvictionPolicyResponse EtcdGcBackend::SendPolicyRpc(
     const std::function<bool()>& can_send) {
     return InvokePeerRpc<&MoonIndexRpcContract::ApplyEvictionPolicy,
                          ApplyEvictionPolicyRequest,
-                         ApplyEvictionPolicyResponse>(target, request,
-                                                      peer_timeout_, can_send);
+                         ApplyEvictionPolicyResponse>(
+        target, request,
+        std::chrono::milliseconds(config_.Current().gc_peer_timeout_ms),
+        can_send);
 }
 
 void EtcdGcBackend::BindCoordinatorHooks(GcCoordinator::Hooks& hooks) {
