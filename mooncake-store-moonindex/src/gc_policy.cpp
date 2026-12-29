@@ -66,18 +66,17 @@ bool CollectBuckets(const std::vector<BucketMetaSnapshot>& buckets,
             options.cooling_bucket_ids.contains(id)) {
             continue;
         }
-        auto& candidates = bucket.low_utilization ? snapshot.low_utilization
-                                                  : snapshot.ordinary;
-        candidates.push_back({.bucket_id = id,
-                              .last_hit_sec = bucket.last_hit_sec,
-                              .sealed_at_s = bucket.sealed_at_s});
+        // Low-utilization buckets are proactively reclaimed locally by each
+        // server; global GC no longer splits or reports them separately.
+        snapshot.ordinary.push_back({.bucket_id = id,
+                                     .last_hit_sec = bucket.last_hit_sec,
+                                     .sealed_at_s = bucket.sealed_at_s});
     }
 
     const auto extra = options.unregistered_precreated_count;
     if (extra > UINT32_MAX - report.precreated_count) return false;
     report.precreated_count += static_cast<uint32_t>(extra);
-    report.low_utilization_count =
-        static_cast<uint32_t>(snapshot.low_utilization.size());
+    report.low_utilization_count = 0;
     report.eligible_count = static_cast<uint32_t>(snapshot.ordinary.size());
     return true;
 }
@@ -229,8 +228,6 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
             return ErrorCode::INVALID_PARAMS;
         }
         next.total_count += occupied;
-        // Both candidate counts are bounded by the validated sealed count.
-        next.low_utilization_count += report->low_utilization_count;
         next.eligible_count += report->eligible_count;
     }
 
@@ -239,14 +236,16 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
     }
     next.total_count += budget.offline_uncleaned_buckets;
 
-    next.evict_low_utilization = next.low_utilization_count > 0;
-    const auto after_low = next.total_count - next.low_utilization_count;
+    // Low-utilization buckets are reclaimed locally by each server; global GC
+    // only evaluates total occupied capacity against the high watermark.
+    next.evict_low_utilization = false;
     if (budget.round_eviction_buckets > 0) {
-        if (after_low > 0 && after_low >= budget.high_watermark_buckets) {
+        if (next.total_count > 0 &&
+            next.total_count >= budget.high_watermark_buckets) {
             next.deficit = budget.round_eviction_buckets;
         }
-    } else if (after_low > budget.high_watermark_buckets) {
-        next.deficit = after_low - budget.high_watermark_buckets;
+    } else if (next.total_count > budget.high_watermark_buckets) {
+        next.deficit = next.total_count - budget.high_watermark_buckets;
     }
     next.ordinary_target = std::min(next.deficit, next.eligible_count);
     next.shortfall = next.deficit - next.ordinary_target;

@@ -66,8 +66,10 @@ struct ServerConfig {
     uint32_t local_mem_check_interval_ms = 1000;
     uint32_t local_mem_self_evict_batch_size = 8;
     // Sealed buckets past 33s protection with valid_bytes < pct% of capacity
-    // are prioritized as low-utilization candidates (0 disables marking).
-    uint8_t low_utilization_threshold_pct = 50;
+    // are proactively retired locally by each server independent of global GC
+    // (aligned with master's 5% default; 0 disables local low-util eviction).
+    uint8_t low_utilization_threshold_pct = 5;
+    uint32_t low_utilization_evict_batch_size = 4;
 
     // GC reporting, local reclaim, and two-tier reconciliation.
     uint32_t summary_report_interval_ms = 5000;

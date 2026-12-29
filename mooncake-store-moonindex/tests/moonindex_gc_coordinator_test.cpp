@@ -241,7 +241,8 @@ class GcPushTest : public testing::Test {
                            .report_seq = seq,
                            .group_size = config.group_size,
                            .sealed_count = 1,
-                           .low_utilization_count = 1};
+                           .eligible_count = 1,
+                           .heat_samples = {0}};
         return gc->HandleReportBucketSummary({}, report).status ==
                ErrorCode::OK;
     }
@@ -667,7 +668,9 @@ TEST(GcCoordinatorTest,
 TEST(GcCoordinatorTest, ThreeNodeElectionFailoverAndStatelessEndToEndRound) {
     FakeClock clock;
     FakeCluster cluster;
-    auto config = MakeTestConfig(/*max_buckets=*/4);
+    auto config = MakeTestConfig(/*max_buckets=*/8);
+    config.gc_high_watermark_pct = 25;   // H = 2
+    config.gc_eviction_ratio_pct = 50;   // K = 4 per round
 
     struct Node {
         std::string server_id;
@@ -902,12 +905,18 @@ TEST(GcCoordinatorTest, MaxClusterBucketsEvictsFixedRatioAtHighWatermark) {
     b8->AddValidBytes(48000);
     b8->TouchHit(108);
     ASSERT_TRUE(table.Seal(8, 100, clock.Now(), false));
-    clock.Advance(34000ms);
+    for (int i = 0; i < 4; ++i) {
+        clock.Advance(9000ms);
+        ASSERT_TRUE(coord.TickElectionOnce());
+    }
 
     ASSERT_TRUE(coord.ReportSummaryOnce());
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
-    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 3u);
+    EXPECT_TRUE(WaitFor([&] {
+        return coord.MetricsSnapshot().buckets_retired_total == 3u;
+    }));
 
+    coord.Stop();
     reclaim.Stop();
 }
 
@@ -987,18 +996,23 @@ TEST(GcCoordinatorTest,
     offline_buckets.store(1);
     ASSERT_TRUE(coord.ReportSummaryOnce());
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
-    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 2u);
+    EXPECT_TRUE(WaitFor([&] {
+        return coord.MetricsSnapshot().buckets_retired_total == 2u;
+    }));
 
     // Newly retired buckets (1, 2) are still RETIRING (not yet unlinked), so
     // total remains 8; confirming unlink on 6 and 7 deducts them from capacity.
-    ASSERT_TRUE(table.Find(6)->MarkDiskUnlinked());
-    ASSERT_TRUE(table.Find(7)->MarkDiskUnlinked());
+    (void)table.Find(6)->MarkDiskUnlinked();
+    (void)table.Find(7)->MarkDiskUnlinked();
+    EXPECT_TRUE(table.Find(6)->Snapshot().disk_unlinked);
+    EXPECT_TRUE(table.Find(7)->Snapshot().disk_unlinked);
     // Now occupied = 3 sealed + 2 retiring (unlinked=false) + 1 offline = 6 < 8
     // -> no further eviction.
     ASSERT_TRUE(coord.ReportSummaryOnce());
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
     EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 2u);
 
+    coord.Stop();
     reclaim.Stop();
 }
 

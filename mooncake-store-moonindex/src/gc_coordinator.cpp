@@ -230,9 +230,11 @@ ApplyEvictionPolicyResponse GcCoordinator::HandleApplyEvictionPolicy(
             retire_req.submission_protection = protection;
             retire_req.now_mono = NowMono();
             retire_req.max_last_hit_sec = bucket.last_hit_sec;
-            retire_req.expected_low = low_utilization;
-            retire_req.low_threshold_pct =
-                config_.low_utilization_threshold_pct;
+            if (low_utilization) {
+                retire_req.expected_low = true;
+                retire_req.low_threshold_pct =
+                    config_.low_utilization_threshold_pct;
+            }
             retire_req.skip_cooldown =
                 std::chrono::milliseconds(config_.summary_report_interval_ms);
             const auto trigger = low_utilization
@@ -408,13 +410,8 @@ bool GcCoordinator::ReportSummaryOnce() {
     }
 
     const auto now_mono = NowMono();
-    const auto protection =
-        std::chrono::milliseconds(config_.submission_protection_ms);
 
     auto buckets = bucket_table_.SnapshotAll();
-    RefreshLowUtilizationSnapshots(bucket_table_, buckets,
-                                   config_.low_utilization_threshold_pct,
-                                   now_mono, protection);
 
     const uint64_t seq =
         next_report_seq_.fetch_add(1, std::memory_order_relaxed);
