@@ -92,7 +92,11 @@ bool ObjectIndex::FlatSlotTable::InitSize(size_t initial_capacity,
         !std::has_single_bit(initial_capacity)) {
         return false;
     }
-    return Rehash(initial_capacity, delta_bytes_out);
+    if (!Rehash(initial_capacity, delta_bytes_out)) {
+        return false;
+    }
+    min_capacity_ = initial_capacity;
+    return true;
 }
 
 BucketRecordHeader* ObjectIndex::FlatSlotTable::Find(
@@ -155,11 +159,11 @@ bool ObjectIndex::FlatSlotTable::Rehash(size_t new_capacity,
 }
 
 void ObjectIndex::FlatSlotTable::MaybeShrink(int64_t* delta_bytes_out) {
-    if (capacity_ <= kMinCapacity || size_ * 8 >= capacity_) {
+    if (capacity_ <= min_capacity_ || size_ * 8 >= capacity_) {
         return;
     }
-    const size_t desired =
-        std::max(kMinCapacity, std::bit_ceil(std::max<size_t>(1, size_ * 2)));
+    const size_t desired = std::max(
+        min_capacity_, std::bit_ceil(std::max<size_t>(1, size_ * 2)));
     if (desired < capacity_) {
         (void)Rehash(desired, delta_bytes_out);
     }

@@ -380,7 +380,7 @@ TEST_F(HeatSummaryTest, ExcludesDiskUnlinkedReclaimingBuckets) {
 }
 
 TEST(EvictionPolicyTest,
-     CountsRetiringCleaningAndOfflineButExcludesPrecreated) {
+     CountsRetiringCleaningAndOfflineAndDeductsInFlightReclaim) {
     auto a = OwnerReport(1, 5);
     a.active_count = 2;
     a.precreated_count = 100;  // Must not count toward occupied capacity.
@@ -389,8 +389,8 @@ TEST(EvictionPolicyTest,
     const HeatSummary* reports[]{&a};
 
     // Occupied = 2 (active) + 5 (sealed) + 3 (retiring) + 4 (cleaning)
-    //          + 6 (offline uncleaned) = 20.
-    // Precreated (100) is excluded.
+    //          + 6 (offline uncleaned) = 20 >= 18.
+    // Reclaiming = 3 + 4 + 6 = 13 >= round_eviction (3) -> pause new eviction.
     const EvictionBudget budget{
         .high_watermark_buckets = 18,
         .round_eviction_buckets = 3,
@@ -400,9 +400,86 @@ TEST(EvictionPolicyTest,
     ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
               ErrorCode::OK);
     EXPECT_EQ(policy.total_count, 20u);
+    EXPECT_EQ(policy.reclaiming_count, 13u);
+    EXPECT_EQ(policy.cleaning_count, 4u);
+    EXPECT_TRUE(policy.reclaim_throttled);
+    EXPECT_EQ(policy.deficit, 0u);
+    EXPECT_EQ(policy.ordinary_target, 0u);
+    EXPECT_EQ(policy.mode, OrdinaryMode::NONE);
+    EXPECT_FALSE(policy.ShouldSend());
+
+    // Partial backlog: 2 active + 14 sealed + 1 retiring + 1 cleaning = 18 >=
+    // 18; round_eviction=5 minus 2 reclaiming -> evicts only 3 more buckets.
+    auto b = OwnerReport(1, 14);
+    b.active_count = 2;
+    b.retiring_count = 1;
+    b.cleaning_count = 1;
+    const HeatSummary* partial_reports[]{&b};
+    const EvictionBudget partial_budget{
+        .high_watermark_buckets = 18,
+        .round_eviction_buckets = 5,
+        .offline_uncleaned_buckets = 0,
+    };
+    ASSERT_EQ(
+        ComputeEvictionPolicy(partial_reports, kLeader, partial_budget, policy),
+        ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 18u);
+    EXPECT_EQ(policy.reclaiming_count, 2u);
+    EXPECT_EQ(policy.cleaning_count, 1u);
+    EXPECT_TRUE(policy.reclaim_throttled);
     EXPECT_EQ(policy.deficit, 3u);
     EXPECT_EQ(policy.ordinary_target, 3u);
     EXPECT_EQ(policy.mode, OrdinaryMode::CUTOFF);
+
+    // Multi-round steady-state & DFS unlink failure protection:
+    // max=1000, high=850, round=100.
+    const EvictionBudget cluster_budget{
+        .high_watermark_buckets = 850,
+        .round_eviction_buckets = 100,
+    };
+    auto r0 = OwnerReport(1, 800);
+    r0.active_count = 50;
+    const HeatSummary* round0[]{&r0};
+    ASSERT_EQ(ComputeEvictionPolicy(round0, kLeader, cluster_budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 850u);
+    EXPECT_EQ(policy.reclaiming_count, 0u);
+    EXPECT_FALSE(policy.reclaim_throttled);
+    EXPECT_EQ(policy.ordinary_target, 100u);
+
+    // At t=30s (still in RETIRING grace) and t=60s (DFS unlink failing in
+    // CLEANING): 750 live + 100 reclaiming = 850, new eviction stays paused.
+    auto r1 = OwnerReport(1, 700);
+    r1.active_count = 50;
+    r1.retiring_count = 100;
+    const HeatSummary* round1[]{&r1};
+    ASSERT_EQ(ComputeEvictionPolicy(round1, kLeader, cluster_budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 850u);
+    EXPECT_EQ(policy.reclaiming_count, 100u);
+    EXPECT_TRUE(policy.reclaim_throttled);
+    EXPECT_EQ(policy.ordinary_target, 0u);
+    EXPECT_FALSE(policy.ShouldSend());
+
+    r1.retiring_count = 0;
+    r1.cleaning_count = 100;
+    ASSERT_EQ(ComputeEvictionPolicy(round1, kLeader, cluster_budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 850u);
+    EXPECT_EQ(policy.reclaiming_count, 100u);
+    EXPECT_EQ(policy.cleaning_count, 100u);
+    EXPECT_TRUE(policy.reclaim_throttled);
+    EXPECT_EQ(policy.ordinary_target, 0u);
+    EXPECT_FALSE(policy.ShouldSend());
+
+    // Legacy excess-above-watermark mode also deducts in-flight reclaiming.
+    ASSERT_EQ(ComputeEvictionPolicy(round1, kLeader, 800, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 850u);
+    EXPECT_EQ(policy.reclaiming_count, 100u);
+    EXPECT_TRUE(policy.reclaim_throttled);
+    EXPECT_EQ(policy.deficit, 0u);
+    EXPECT_FALSE(policy.ShouldSend());
 
     // Once retiring, cleaning, and offline files are unlinked (all 0),
     // occupied drops to 2 + 5 = 7 < 18 even with 100 precreated buckets.
@@ -416,6 +493,8 @@ TEST(EvictionPolicyTest,
     ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, cleared_budget, policy),
               ErrorCode::OK);
     EXPECT_EQ(policy.total_count, 7u);
+    EXPECT_EQ(policy.reclaiming_count, 0u);
+    EXPECT_FALSE(policy.reclaim_throttled);
     EXPECT_EQ(policy.deficit, 0u);
     EXPECT_EQ(policy.ordinary_target, 0u);
     EXPECT_FALSE(policy.ShouldSend());

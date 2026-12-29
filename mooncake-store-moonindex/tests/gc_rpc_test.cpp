@@ -202,11 +202,14 @@ TEST_F(GcRpcTest, CrossOwnerCutoffUsesFrozenVersionsAndRechecksLiveBuckets) {
     EXPECT_EQ(a.table.Find(1)->State(), LocalBucketState::SEALED);
     EXPECT_EQ(b.table.Find(9)->State(), LocalBucketState::SEALED);
 
-    // 22 retired via policy and one independently. Recount live buckets.
+    // 22 retired via policy and one independently. Physical count still
+    // includes the 23 unlinked RETIRING buckets, while net target deducts them.
     Publish(a, 43);
     Publish(b, 59);
     Compute(12);
-    EXPECT_EQ(round.policy.total_count, 13u);
+    EXPECT_EQ(round.policy.total_count, 36u);
+    EXPECT_EQ(round.policy.reclaiming_count, 23u);
+    EXPECT_TRUE(round.policy.reclaim_throttled);
     EXPECT_EQ(round.policy.ordinary_target, 1u);
 }
 
@@ -230,7 +233,8 @@ TEST_F(GcRpcTest, PolicySurvivesDiscardedReplyAndDuplicateDelivery) {
     EXPECT_EQ(a.attempts.load(), 0u);
 
     // Mark B's retired bucket as unlinked so capacity drops to 1.
-    ASSERT_TRUE(b.table.Find(1)->MarkDiskUnlinked());
+    (void)b.table.Find(1)->MarkDiskUnlinked();
+    ASSERT_TRUE(b.table.Find(1)->Snapshot().disk_unlinked);
     Publish(a, 2);
     Publish(b, 2);
     Compute(1);

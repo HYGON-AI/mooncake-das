@@ -15,6 +15,8 @@ constexpr uint32_t kMaxObjectIndexInitialSlotsPerShard = uint32_t{1} << 30;
 constexpr size_t kObjectIndexSlotBytes = sizeof(void*) + sizeof(uint8_t);
 constexpr uint32_t kDefaultRpcIoThreads = 8;
 constexpr uint32_t kMinSubmissionProtectionMs = 33000;
+constexpr uint32_t kMinLocalMemCheckIntervalMs = 100;
+constexpr uint32_t kMinLowUtilizationCheckIntervalMs = 1000;
 
 struct ServerConfig {
     // Cluster-wide bucket layout and write lanes.

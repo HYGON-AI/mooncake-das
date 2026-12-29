@@ -505,11 +505,15 @@ bool GcCoordinator::RunLeaderDecisionOnce() {
     }
 
     if (!round.missing.empty() || !round.reused.empty() ||
-        round.policy.shortfall > 0) {
+        round.policy.shortfall > 0 || round.policy.reclaim_throttled) {
         LOG(WARNING) << "GC round=" << round_id << " term=" << term
                      << " missing_owners=" << round.missing.size()
                      << " reused_owners=" << round.reused.size()
-                     << " shortfall=" << round.policy.shortfall;
+                     << " shortfall=" << round.policy.shortfall
+                     << " reclaiming=" << round.policy.reclaiming_count
+                     << " cleaning=" << round.policy.cleaning_count
+                     << " reclaim_throttled="
+                     << (round.policy.reclaim_throttled ? "true" : "false");
     }
     if (!round_id) return true;
 

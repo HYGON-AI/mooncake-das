@@ -82,10 +82,16 @@ struct EvictionBudget {
 struct EvictionPolicy {
     uint64_t total_count =
         0;  // ACTIVE + SEALED + RETIRING + CLEANING + offline uncleaned.
+    uint64_t reclaiming_count =
+        0;  // In-flight pending disk unlink (RETIRING + CLEANING + offline).
+    uint64_t cleaning_count =
+        0;  // Failed disk unlink retries awaiting cleanup.
     uint64_t eligible_count = 0;
     uint64_t deficit = 0;  // Ordinary eviction target before clamping.
     uint64_t ordinary_target = 0;
     uint64_t shortfall = 0;  // Caller must alert even if ShouldSend is false.
+    bool reclaim_throttled =
+        false;  // True when pending reclaim reduced or paused new eviction.
     OrdinaryMode mode = OrdinaryMode::NONE;
     std::optional<EvictionCutoff> cutoff;
 

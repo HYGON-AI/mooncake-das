@@ -992,25 +992,50 @@ TEST(GcCoordinatorTest,
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
     EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
 
-    // Add 1 offline uncleaned bucket -> total = 8 >= 8 -> evicts 2 buckets.
+    // Add 1 offline uncleaned bucket -> total = 8 >= 8, but reclaiming = 3
+    // (1 retiring + 1 cleaning + 1 offline) >= round_eviction (2) -> paused.
     offline_buckets.store(1);
     ASSERT_TRUE(coord.ReportSummaryOnce());
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
-    EXPECT_TRUE(WaitFor([&] {
-        return coord.MetricsSnapshot().buckets_retired_total == 2u;
-    }));
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
+    ASSERT_TRUE(coord.MetricsSnapshot().decision.has_value());
+    EXPECT_EQ(coord.MetricsSnapshot().decision->policy.total_count, 8u);
+    EXPECT_EQ(coord.MetricsSnapshot().decision->policy.reclaiming_count, 3u);
+    EXPECT_TRUE(coord.MetricsSnapshot().decision->policy.reclaim_throttled);
 
-    // Newly retired buckets (1, 2) are still RETIRING (not yet unlinked), so
-    // total remains 8; confirming unlink on 6 and 7 deducts them from capacity.
+    // Confirming unlink on 6 and 7 drops occupied to 6 < 8 (5 sealed + 1
+    // offline).
     (void)table.Find(6)->MarkDiskUnlinked();
     (void)table.Find(7)->MarkDiskUnlinked();
     EXPECT_TRUE(table.Find(6)->Snapshot().disk_unlinked);
     EXPECT_TRUE(table.Find(7)->Snapshot().disk_unlinked);
-    // Now occupied = 3 sealed + 2 retiring (unlinked=false) + 1 offline = 6 < 8
-    // -> no further eviction.
     ASSERT_TRUE(coord.ReportSummaryOnce());
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
-    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 2u);
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
+
+    // Add 2 more sealed buckets past 33s protection -> 7 sealed + 1 offline =
+    // 8 >= 8; round_eviction (2) minus 1 offline reclaiming -> evicts only 1.
+    for (uint32_t id = 8; id <= 9; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        b->AddValidBytes(48000);
+        b->TouchHit(100 + id);
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now() - 34000ms, false));
+    }
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_TRUE(WaitFor([&] {
+        return coord.MetricsSnapshot().buckets_retired_total == 1u;
+    }));
+
+    // Next round while the newly retired bucket is still unlinked (DFS unlink
+    // failing): 6 sealed + 1 retiring + 1 offline = 8, reclaiming = 2 >= 2 ->
+    // no runaway second-round eviction.
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 1u);
+    ASSERT_TRUE(coord.MetricsSnapshot().decision.has_value());
+    EXPECT_TRUE(coord.MetricsSnapshot().decision->policy.reclaim_throttled);
 
     coord.Stop();
     reclaim.Stop();

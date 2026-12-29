@@ -148,6 +148,18 @@ TEST(ObjectIndexTest, InitialSlotsPerShardReservationValidationAndGrowth) {
 
     auto b1 = table.RegisterActive(1, kBucketCap, 100);
     ASSERT_NE(b1, nullptr);
+
+    // Early revoke at low occupancy must NOT shrink below the pre-reserved
+    // initial_slots_per_shard floor.
+    const auto r_early =
+        single.ReservePending("early-revoke", 512, kAlign, 101, kPendingTtlMs, b1);
+    ASSERT_EQ(r_early.status, ReserveStatus::kOk);
+    ASSERT_EQ(single.CompletePending(
+                  MakeRevokeItem("early-revoke", 1, r_early.offset)),
+              ErrorCode::OK);
+    EXPECT_EQ(single.EntryCount(), 0u);
+    EXPECT_EQ(single.DirectoryBytes(), reserved_bytes);
+
     for (int i = 0; i < 48; ++i) {
         const auto res = single.ReservePending("pre-" + std::to_string(i), 512,
                                                kAlign, 101, kPendingTtlMs, b1);
@@ -173,6 +185,8 @@ TEST(ObjectIndexTest, InitialSlotsPerShardReservationValidationAndGrowth) {
         EXPECT_TRUE(single.Exists("pre-" + std::to_string(i))) << i;
     }
 
+    // Cleanup shrinks grown capacity (128) back down to the pre-reserved floor
+    // (64), never below it.
     RetireRequest retire_req;
     retire_req.allow_active = true;
     retire_req.check_submission_protection = false;
@@ -181,8 +195,7 @@ TEST(ObjectIndexTest, InitialSlotsPerShardReservationValidationAndGrowth) {
     EXPECT_TRUE(stats.valid_state);
     EXPECT_EQ(stats.removed, 49u);
     EXPECT_EQ(single.EntryCount(), 0u);
-    EXPECT_EQ(single.DirectoryBytes(),
-              base_bytes + 16u * kObjectIndexSlotBytes);
+    EXPECT_EQ(single.DirectoryBytes(), reserved_bytes);
 }
 
 TEST(ObjectIndexTest, LifecyclePendingCommitLookupExistAndHeat) {

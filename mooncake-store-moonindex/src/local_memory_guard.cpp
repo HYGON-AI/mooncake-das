@@ -199,7 +199,6 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
         std::chrono::milliseconds(config_.submission_protection_ms);
 
     uint32_t retired = 0;
-    std::vector<BucketMetaSnapshot> snapshots;
     const auto low_util_interval =
         std::chrono::milliseconds(config_.low_utilization_check_interval_ms);
     const bool low_util_due =
@@ -209,45 +208,81 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
     const bool check_low_util =
         config_.low_utilization_threshold_pct > 0 &&
         (low_util_due || evict_now);
-    if (check_low_util || evict_now) {
-        snapshots = bucket_table_.SnapshotAll();
-        RefreshLowUtilizationSnapshots(bucket_table_, snapshots,
-                                       config_.low_utilization_threshold_pct,
-                                       now, protection);
-        if (check_low_util) {
-            last_low_util_check_ = now;
+    if (!check_low_util && !evict_now) {
+        return 0;
+    }
+
+    // Compact candidate record reused across low-utilization eviction and
+    // memory self-eviction in a single O(N) min-heap pass.
+    struct EvictCandidate {
+        uint32_t bucket_id = 0;
+        uint64_t last_hit_sec = 0;
+        uint64_t sealed_at_s = 0;
+        bool low_utilization = false;
+    };
+    auto worse_evict_priority = [](const EvictCandidate& a,
+                                   const EvictCandidate& b) {
+        const int a_cls = a.low_utilization ? 0 : 1;
+        const int b_cls = b.low_utilization ? 0 : 1;
+        return std::tie(a_cls, a.last_hit_sec, a.sealed_at_s, a.bucket_id) >
+               std::tie(b_cls, b.last_hit_sec, b.sealed_at_s, b.bucket_id);
+    };
+
+    auto snapshots = bucket_table_.SnapshotAll();
+    if (check_low_util) {
+        last_low_util_check_ = now;
+    }
+    std::vector<EvictCandidate> candidates;
+    if (evict_now) {
+        candidates.reserve(snapshots.size());
+    }
+    for (auto& snap : snapshots) {
+        if (snap.state != LocalBucketState::SEALED) {
+            continue;
+        }
+        if (now < snap.sealed_at_mono ||
+            now - snap.sealed_at_mono < protection) {
+            continue;
+        }
+        const bool low = IsLowUtilizationBucket(
+            snap.valid_bytes, snap.capacity,
+            config_.low_utilization_threshold_pct);
+        if (snap.low_utilization != low) {
+            snap.low_utilization = low;
+            bucket_table_.SetLowUtilization(snap.bucket_id, low);
+        }
+        if (evict_now || (check_low_util && low)) {
+            candidates.push_back(EvictCandidate{
+                .bucket_id = snap.bucket_id,
+                .last_hit_sec = snap.last_hit_sec,
+                .sealed_at_s = snap.sealed_at_s,
+                .low_utilization = low,
+            });
         }
     }
+    snapshots.clear();
+
+    // Build a single O(N) min-heap: low-utilization buckets sit ahead of
+    // ordinary buckets, ordered coldest-first within each tier. Popping avoids
+    // full O(N log N) sorting and prevents self-eviction from re-attempting
+    // buckets already retired by proactive low-utilization eviction.
+    std::make_heap(candidates.begin(), candidates.end(), worse_evict_priority);
+    auto pop_next = [&]() -> EvictCandidate {
+        std::pop_heap(candidates.begin(), candidates.end(),
+                      worse_evict_priority);
+        EvictCandidate cand = candidates.back();
+        candidates.pop_back();
+        return cand;
+    };
 
     // Proactively retire local low-utilization SEALED buckets past submission
     // protection, independent of memory/global watermarks and GC Leader.
     if (check_low_util) {
-        std::vector<BucketMetaSnapshot> low_candidates;
-        for (const auto& snap : snapshots) {
-            if (snap.state != LocalBucketState::SEALED ||
-                !snap.low_utilization) {
-                continue;
-            }
-            if (now < snap.sealed_at_mono ||
-                now - snap.sealed_at_mono < protection) {
-                continue;
-            }
-            low_candidates.push_back(snap);
-        }
-        std::sort(low_candidates.begin(), low_candidates.end(),
-                  [](const BucketMetaSnapshot& a, const BucketMetaSnapshot& b) {
-                      return std::tie(a.last_hit_sec, a.sealed_at_s,
-                                      a.bucket_id) <
-                             std::tie(b.last_hit_sec, b.sealed_at_s,
-                                      b.bucket_id);
-                  });
-
         uint32_t low_retired = 0;
         const uint32_t low_limit = config_.low_utilization_evict_batch_size;
-        for (const auto& cand : low_candidates) {
-            if (low_retired >= low_limit || !LeaseValid()) {
-                break;
-            }
+        while (!candidates.empty() && candidates.front().low_utilization &&
+               low_retired < low_limit && LeaseValid()) {
+            const EvictCandidate cand = pop_next();
             RetireRequest req;
             req.allow_active = false;
             req.check_submission_protection = true;
@@ -272,35 +307,10 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
     self_evict_rounds_total_.fetch_add(1, std::memory_order_relaxed);
     slab_pool_.TrimCache(0);
 
-    std::vector<BucketMetaSnapshot> eligible;
-    eligible.reserve(snapshots.size());
-    for (const auto& snap : snapshots) {
-        if (snap.state != LocalBucketState::SEALED) {
-            continue;
-        }
-        if (now < snap.sealed_at_mono ||
-            now - snap.sealed_at_mono < protection) {
-            continue;
-        }
-        eligible.push_back(snap);
-    }
-
-    std::sort(eligible.begin(), eligible.end(),
-              [](const BucketMetaSnapshot& a, const BucketMetaSnapshot& b) {
-                  const int a_cls = a.low_utilization ? 0 : 1;
-                  const int b_cls = b.low_utilization ? 0 : 1;
-                  return std::tie(a_cls, a.last_hit_sec, a.sealed_at_s,
-                                  a.bucket_id) <
-                         std::tie(b_cls, b.last_hit_sec, b.sealed_at_s,
-                                  b.bucket_id);
-              });
-
     uint32_t self_retired = 0;
     const uint32_t limit = config_.local_mem_self_evict_batch_size;
-    for (const auto& cand : eligible) {
-        if (self_retired >= limit || !LeaseValid()) {
-            break;
-        }
+    while (!candidates.empty() && self_retired < limit && LeaseValid()) {
+        const EvictCandidate cand = pop_next();
         RetireRequest req;
         req.allow_active = false;
         req.check_submission_protection = true;

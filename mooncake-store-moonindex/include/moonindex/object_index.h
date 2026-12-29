@@ -318,6 +318,7 @@ class ObjectIndex {
 
         std::unique_ptr<BucketRecordHeader*[]> slots_;
         std::unique_ptr<uint8_t[]> tags_;
+        size_t min_capacity_ = kMinCapacity;
         size_t capacity_ = 0;
         size_t size_ = 0;
     };
