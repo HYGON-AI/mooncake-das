@@ -187,11 +187,26 @@ bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
         state != LocalBucketState::CLEANING) {
         return false;
     }
+    auto rollback_submitted = [&] {
+        std::lock_guard<std::mutex> lock(submit_mutex_);
+        submitted_buckets_.erase(bucket_id);
+    };
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
         if (!submitted_buckets_.insert(bucket_id).second) {
             return false;
         }
+    }
+
+    // Reject late submissions once Stop() has closed the cleanup queue.
+    bool is_stopping = false;
+    {
+        std::lock_guard<std::mutex> lock(arena_mutex_);
+        is_stopping = stopping_;
+    }
+    if (is_stopping) {
+        rollback_submitted();
+        return false;
     }
 
     RecordTrigger(trigger);
@@ -205,11 +220,21 @@ bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
         hooks_.on_bucket_retired(bucket_id);
     }
 
-    // Path A: enqueue asynchronous Arena cleanup (never holds bucket lock).
+    // Path A: enqueue shared_ptr<LocalBucket> so the background worker cleans
+    // ObjectIndex, releases slabs, and marks arena_cleaned off the caller loop.
+    bool enqueued = false;
     {
         std::lock_guard<std::mutex> lock(arena_mutex_);
-        arena_queue_.push(ArenaTask{bucket_id, trigger, round});
-        arena_backlog_.store(arena_queue_.size(), std::memory_order_relaxed);
+        if (!stopping_) {
+            arena_queue_.push_back(ArenaTask{bucket, trigger, round});
+            arena_backlog_.store(arena_queue_.size(),
+                                 std::memory_order_relaxed);
+            enqueued = true;
+        }
+    }
+    if (!enqueued) {
+        rollback_submitted();
+        return false;
     }
     arena_cv_.notify_one();
 
@@ -229,20 +254,22 @@ bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
         return true;
     }
 
-    const auto due_at =
-        retired_at +
-        std::chrono::milliseconds(config_.gc_retire_grace_period_ms);
     {
+        const auto due_at =
+            retired_at +
+            std::chrono::milliseconds(config_.gc_retire_grace_period_ms);
         std::lock_guard<std::mutex> lock(disk_mutex_);
-        delay_heap_.push(DiskTask{
-            .due_at = due_at,
-            .bucket_id = bucket_id,
-            .retry_delay_ms = config_.cleaning_retry_min_ms,
-            .trigger = trigger,
-            .round = round,
-            .in_cleaning = false,
-        });
-        ++disk_pending_backlog_;
+        if (!stopping_) {
+            delay_heap_.push(DiskTask{
+                .due_at = due_at,
+                .bucket_id = bucket_id,
+                .retry_delay_ms = config_.cleaning_retry_min_ms,
+                .trigger = trigger,
+                .round = round,
+                .in_cleaning = false,
+            });
+            ++disk_pending_backlog_;
+        }
     }
     disk_cv_.notify_all();
     return true;
@@ -265,25 +292,29 @@ void LocalReclaimExecutor::ArenaWorkerLoop() {
             if (stopping_ && arena_queue_.empty()) {
                 return;
             }
-            task = arena_queue_.front();
-            arena_queue_.pop();
+            task = std::move(arena_queue_.front());
+            arena_queue_.pop_front();
             arena_backlog_.store(arena_queue_.size(),
                                  std::memory_order_relaxed);
         }
 
-        auto bucket = bucket_table_.Find(task.bucket_id);
-        if (!bucket) {
-            std::lock_guard<std::mutex> lock(submit_mutex_);
-            submitted_buckets_.erase(task.bucket_id);
+        if (!task.bucket) {
             continue;
         }
-
+        const uint32_t bucket_id = task.bucket->BucketId();
         const BucketCleanupStats stats =
-            object_index_.CleanupRetiredBucket(*bucket);
+            object_index_.CleanupRetiredBucket(*task.bucket);
         if (!stats.valid_state) {
             continue;
         }
-        const uint64_t freed_bytes = bucket->Arena().ReleaseAll();
+        if (stats.scanned != stats.removed + stats.skipped_superseded) {
+            LOG(ERROR) << "CleanupRetiredBucket accounting mismatch, "
+                          "bucket_id="
+                       << bucket_id << " scanned=" << stats.scanned
+                       << " removed=" << stats.removed
+                       << " skipped=" << stats.skipped_superseded;
+        }
+        const uint64_t freed_bytes = task.bucket->Arena().ReleaseAll();
         arena_cleaned_total_.fetch_add(1, std::memory_order_relaxed);
         entries_removed_total_.fetch_add(stats.removed,
                                          std::memory_order_relaxed);
@@ -292,7 +323,7 @@ void LocalReclaimExecutor::ArenaWorkerLoop() {
         slab_reclaimed_bytes_total_.fetch_add(freed_bytes,
                                               std::memory_order_relaxed);
         EmitEvent(ReclaimEvent{
-            .bucket_id = task.bucket_id,
+            .bucket_id = bucket_id,
             .trigger = task.trigger,
             .round = task.round,
             .stage = ReclaimEventStage::kArenaCleaned,
@@ -300,8 +331,8 @@ void LocalReclaimExecutor::ArenaWorkerLoop() {
             .skipped_superseded = stats.skipped_superseded,
             .slab_reclaimed_bytes = freed_bytes,
         });
-        if (bucket->MarkArenaCleaned()) {
-            FinishBucketRemoval(task.bucket_id, task.trigger, task.round);
+        if (task.bucket->MarkArenaCleaned()) {
+            FinishBucketRemoval(bucket_id, task.trigger, task.round);
         }
     }
 }
