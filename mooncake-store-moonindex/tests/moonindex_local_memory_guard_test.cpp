@@ -272,7 +272,14 @@ TEST(LocalMemoryGuardTest,
     EXPECT_EQ(table.Find(2)->State(), LocalBucketState::SEALED);
     EXPECT_EQ(table.Find(1)->State(), LocalBucketState::ACTIVE);
 
-    // Tick 2: retires remaining low-util bucket (6), leaves ACTIVE/protected/6.25%.
+    // Within throttle interval (30s): skips low-util scan when memory is low.
+    clock.Advance(29000ms);
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    EXPECT_EQ(table.Find(6)->State(), LocalBucketState::SEALED);
+
+    // Tick 2 (at +30s): retires remaining low-util bucket (6), leaves
+    // ACTIVE/protected/6.25%.
+    clock.Advance(1000ms);
     EXPECT_EQ(guard.EvaluateOnce(), 1u);
     EXPECT_EQ(table.Find(6)->State(), LocalBucketState::RETIRING);
     EXPECT_EQ(table.Find(3)->State(), LocalBucketState::SEALED);

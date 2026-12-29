@@ -90,6 +90,8 @@ DEFINE_uint32(low_utilization_threshold_pct, 5,
               "buckets past protection (0 disables, 1-100)");
 DEFINE_uint32(low_utilization_evict_batch_size, 4,
               "Max local low-utilization buckets retired per guard tick");
+DEFINE_uint32(low_utilization_check_interval_ms, 30000,
+              "Interval between local low-utilization bucket scans (ms)");
 DEFINE_uint32(summary_report_interval_ms, 5000, "GC report interval (ms)");
 DEFINE_uint32(eviction_check_interval_ms, 30000, "GC decision interval (ms)");
 
@@ -136,6 +138,8 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
             : 101;
     config.low_utilization_evict_batch_size =
         FLAGS_low_utilization_evict_batch_size;
+    config.low_utilization_check_interval_ms =
+        FLAGS_low_utilization_check_interval_ms;
     if (FLAGS_max_read_batch_keys != 0) {
         LOG(WARNING) << "--max_read_batch_keys is deprecated and ignored";
     }

@@ -200,12 +200,23 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
 
     uint32_t retired = 0;
     std::vector<BucketMetaSnapshot> snapshots;
-    const bool check_low_util = config_.low_utilization_threshold_pct > 0;
+    const auto low_util_interval =
+        std::chrono::milliseconds(config_.low_utilization_check_interval_ms);
+    const bool low_util_due =
+        last_low_util_check_ == Clock::time_point{} ||
+        now < last_low_util_check_ ||
+        now - last_low_util_check_ >= low_util_interval;
+    const bool check_low_util =
+        config_.low_utilization_threshold_pct > 0 &&
+        (low_util_due || evict_now);
     if (check_low_util || evict_now) {
         snapshots = bucket_table_.SnapshotAll();
         RefreshLowUtilizationSnapshots(bucket_table_, snapshots,
                                        config_.low_utilization_threshold_pct,
                                        now, protection);
+        if (check_low_util) {
+            last_low_util_check_ = now;
+        }
     }
 
     // Proactively retire local low-utilization SEALED buckets past submission

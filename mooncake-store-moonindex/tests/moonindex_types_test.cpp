@@ -290,12 +290,16 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     EXPECT_EQ(base.max_snapshot_age_ms, 15000u);
     EXPECT_EQ(base.low_utilization_threshold_pct, 5u);
     EXPECT_EQ(base.low_utilization_evict_batch_size, 4u);
+    EXPECT_EQ(base.low_utilization_check_interval_ms, 30000u);
     EXPECT_FALSE(base.max_cluster_buckets.has_value());
     EXPECT_EQ(base.gc_high_watermark_pct, 85u);
     EXPECT_EQ(base.gc_eviction_ratio_pct, 10u);
     EXPECT_FALSE(base.HasGcCapacityConfig());
     cfg = base;
     cfg.low_utilization_evict_batch_size = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.low_utilization_check_interval_ms = 0;
     EXPECT_FALSE(cfg.Validate());
     cfg = base;
     cfg.max_cluster_buckets = 1000;

@@ -107,6 +107,7 @@ class LocalMemoryGuard {
     Hooks hooks_;
 
     std::mutex eval_mutex_;
+    Clock::time_point last_low_util_check_{};
     std::mutex lifecycle_mutex_;
     std::condition_variable wake_cv_;
     bool started_ = false;
