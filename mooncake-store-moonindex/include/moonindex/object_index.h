@@ -265,6 +265,26 @@ class ObjectIndex {
         return ErrorCode::OK;
     }
 
+    static constexpr size_t kDefaultCleanupMaxOpsPerShardLock = 64;
+
+    struct CleanupOptions {
+        size_t max_workspace_bytes = 0;  // 0 uses allocator limit.
+        size_t max_ops_per_lock = kDefaultCleanupMaxOpsPerShardLock;
+    };
+
+    struct CleanupCounters {
+        bool used_fallback = false;
+        size_t shards_visited = 0;
+        size_t shard_lock_acquisitions = 0;
+    };
+
+    BucketCleanupStats CleanupRetiredBucketImpl(
+        const LocalBucket& bucket, const CleanupOptions& options,
+        CleanupCounters* counters = nullptr);
+    void CleanupRetiredBucketPerRecord(const LocalBucket& bucket,
+                                       BucketCleanupStats& stats,
+                                       CleanupCounters* counters);
+
     // Compact open-addressing hash table storing only 8 B pointers plus 1 B
     // non-zero pre-filter tags (9 B/slot) with backward-shift deletion.
     class FlatSlotTable {

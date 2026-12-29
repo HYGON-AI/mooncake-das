@@ -12,6 +12,78 @@
 #include "moonindex/bucket_entry_layout.h"
 
 namespace mooncake::moonindex {
+namespace {
+
+struct CleanupLink {
+    const BucketRecordHeader* record = nullptr;
+    uint32_t next = 0;
+};
+
+struct CleanupScratch {
+    static constexpr uint32_t kNoLink = std::numeric_limits<uint32_t>::max();
+
+    std::vector<uint32_t> head;
+    std::vector<uint32_t> touched_shards;
+    std::vector<CleanupLink> links;
+
+    void ResetTouched() noexcept {
+        for (uint32_t shard_id : touched_shards) {
+            head[shard_id] = kNoLink;
+        }
+        touched_shards.clear();
+        links.clear();
+    }
+};
+
+struct CleanupScratchGuard {
+    CleanupScratch& scratch;
+    ~CleanupScratchGuard() { scratch.ResetTouched(); }
+};
+
+bool PrepareCleanupScratch(CleanupScratch& scratch, size_t shard_count,
+                           uint64_t expected_records,
+                           size_t max_workspace_bytes) {
+    if (shard_count == 0 || shard_count > CleanupScratch::kNoLink ||
+        expected_records >= CleanupScratch::kNoLink) {
+        return false;
+    }
+    const size_t records = static_cast<size_t>(expected_records);
+    const size_t max_touched = std::min(shard_count, records);
+    const size_t max_size = std::numeric_limits<size_t>::max();
+    if (shard_count > max_size / sizeof(uint32_t) ||
+        records > max_size / sizeof(CleanupLink)) {
+        return false;
+    }
+    const size_t head_bytes = shard_count * sizeof(uint32_t);
+    const size_t touched_bytes = max_touched * sizeof(uint32_t);
+    const size_t links_bytes = records * sizeof(CleanupLink);
+    if (head_bytes > max_size - touched_bytes ||
+        head_bytes + touched_bytes > max_size - links_bytes) {
+        return false;
+    }
+    const size_t needed_bytes = head_bytes + touched_bytes + links_bytes;
+    if (max_workspace_bytes > 0 && needed_bytes > max_workspace_bytes) {
+        return false;
+    }
+    try {
+        if (scratch.head.size() < shard_count) {
+            scratch.head.resize(shard_count, CleanupScratch::kNoLink);
+        }
+        scratch.touched_shards.clear();
+        if (scratch.touched_shards.capacity() < max_touched) {
+            scratch.touched_shards.reserve(max_touched);
+        }
+        scratch.links.clear();
+        if (scratch.links.capacity() < records) {
+            scratch.links.reserve(records);
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
 
 bool ObjectIndex::FlatSlotTable::InitSize(size_t initial_capacity,
                                           int64_t* delta_bytes_out) {
@@ -495,19 +567,9 @@ bool ObjectIndex::Exists(std::string_view key) const {
     return static_cast<bool>(guard);
 }
 
-BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
-    const LocalBucket& bucket) {
-    BucketCleanupStats stats;
-    const LocalBucketState state = bucket.State();
-    if ((state != LocalBucketState::RETIRING &&
-         state != LocalBucketState::CLEANING) ||
-        bucket.InFlightCount() != 0) {
-        return stats;
-    }
-    stats.valid_state = true;
-    using namespace std::chrono;
-    using Clock = std::chrono::steady_clock;
-    const auto start = metrics_ ? Clock::now() : Clock::time_point{};
+void ObjectIndex::CleanupRetiredBucketPerRecord(const LocalBucket& bucket,
+                                                BucketCleanupStats& stats,
+                                                CleanupCounters* counters) {
     bucket.Arena().ForEachRecord([&](const BucketRecordHeader* record) {
         ++stats.scanned;
         const uint64_t h64 = HashKey64(record->KeyView());
@@ -519,6 +581,10 @@ BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
             erased =
                 shard.table.EraseExact(record->hash_tag, record, &delta_bytes);
         }
+        if (counters != nullptr) {
+            ++counters->shards_visited;
+            ++counters->shard_lock_acquisitions;
+        }
         if (erased) {
             ++stats.removed;
             entry_count_.fetch_sub(1, std::memory_order_relaxed);
@@ -527,6 +593,121 @@ BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
             ++stats.skipped_superseded;
         }
     });
+}
+
+BucketCleanupStats ObjectIndex::CleanupRetiredBucketImpl(
+    const LocalBucket& bucket, const CleanupOptions& options,
+    CleanupCounters* counters) {
+    BucketCleanupStats stats;
+    const LocalBucketState state = bucket.State();
+    if ((state != LocalBucketState::RETIRING &&
+         state != LocalBucketState::CLEANING) ||
+        bucket.InFlightCount() != 0) {
+        return stats;
+    }
+    stats.valid_state = true;
+    using namespace std::chrono;
+    using Clock = std::chrono::steady_clock;
+    const auto start = metrics_ ? Clock::now() : Clock::time_point{};
+
+    const uint64_t expected_records = bucket.Arena().RecordCount();
+    const size_t max_ops_per_lock =
+        std::max<size_t>(1, options.max_ops_per_lock);
+
+    if (expected_records > 0) {
+        thread_local CleanupScratch scratch;
+        bool grouped_ready = PrepareCleanupScratch(
+            scratch, shard_count_, expected_records,
+            options.max_workspace_bytes);
+        if (grouped_ready) {
+            CleanupScratchGuard guard{scratch};
+            try {
+                bucket.Arena().ForEachRecord(
+                    [&](const BucketRecordHeader* record) {
+                        if (scratch.links.size() >= CleanupScratch::kNoLink) {
+                            throw std::bad_alloc();
+                        }
+                        const uint32_t shard_id = static_cast<uint32_t>(
+                            ShardIndex(HashKey64(record->KeyView())));
+                        if (scratch.head[shard_id] == CleanupScratch::kNoLink) {
+                            scratch.touched_shards.push_back(shard_id);
+                        }
+                        const uint32_t idx =
+                            static_cast<uint32_t>(scratch.links.size());
+                        scratch.links.push_back(
+                            CleanupLink{record, scratch.head[shard_id]});
+                        scratch.head[shard_id] = idx;
+                    });
+            } catch (const std::bad_alloc&) {
+                grouped_ready = false;
+            }
+
+            if (grouped_ready) {
+                stats.scanned = scratch.links.size();
+                auto clean_shard = [&](uint32_t shard_id) {
+                    uint32_t p = scratch.head[shard_id];
+                    if (p == CleanupScratch::kNoLink) {
+                        return;
+                    }
+                    if (counters != nullptr) {
+                        ++counters->shards_visited;
+                    }
+                    Shard& shard = shards_[shard_id];
+                    while (p != CleanupScratch::kNoLink) {
+                        int64_t delta_bytes = 0;
+                        size_t erased = 0;
+                        {
+                            std::unique_lock<std::shared_mutex> lock(
+                                shard.mutex);
+                            if (counters != nullptr) {
+                                ++counters->shard_lock_acquisitions;
+                            }
+                            for (size_t ops = 0;
+                                 ops < max_ops_per_lock &&
+                                 p != CleanupScratch::kNoLink;
+                                 ++ops, p = scratch.links[p].next) {
+                                const BucketRecordHeader* r =
+                                    scratch.links[p].record;
+                                if (shard.table.EraseExact(r->hash_tag, r,
+                                                           &delta_bytes)) {
+                                    ++erased;
+                                }
+                            }
+                        }
+                        if (erased != 0) {
+                            stats.removed += erased;
+                            entry_count_.fetch_sub(erased,
+                                                   std::memory_order_relaxed);
+                            AdjustDirectoryBytes(delta_bytes);
+                        }
+                    }
+                };
+
+                // Traverse only touched shards when sparse; scan sequentially
+                // when dense for hardware-prefetch friendly shard access.
+                if (scratch.touched_shards.size() * 4 < shard_count_) {
+                    for (uint32_t shard_id : scratch.touched_shards) {
+                        clean_shard(shard_id);
+                    }
+                } else {
+                    for (size_t shard_id = 0; shard_id < shard_count_;
+                         ++shard_id) {
+                        if (scratch.head[shard_id] != CleanupScratch::kNoLink) {
+                            clean_shard(static_cast<uint32_t>(shard_id));
+                        }
+                    }
+                }
+                stats.skipped_superseded = stats.scanned - stats.removed;
+            }
+        }
+        if (!grouped_ready) {
+            if (counters != nullptr) {
+                counters->used_fallback = true;
+            }
+            CleanupRetiredBucketPerRecord(bucket, stats, counters);
+        }
+    }
+
     if (metrics_) {
         const auto ns = duration_cast<nanoseconds>(Clock::now() - start);
         constexpr auto order = std::memory_order_relaxed;
@@ -536,6 +717,11 @@ BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
         metrics_->cleanup_batches.fetch_add(1, order);
     }
     return stats;
+}
+
+BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
+    const LocalBucket& bucket) {
+    return CleanupRetiredBucketImpl(bucket, CleanupOptions{}, nullptr);
 }
 
 }  // namespace mooncake::moonindex

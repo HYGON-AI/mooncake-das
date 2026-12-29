@@ -18,6 +18,9 @@ namespace mooncake::moonindex {
 
 class ObjectIndexTestPeer {
    public:
+    using CleanupOptions = ObjectIndex::CleanupOptions;
+    using CleanupCounters = ObjectIndex::CleanupCounters;
+
     template <typename Item, typename Consume, typename AfterStage>
     static ErrorCode ReadBatchWithHook(const ObjectIndex& index,
                                        const std::vector<ObjectKey>& keys,
@@ -28,6 +31,13 @@ class ObjectIndexTestPeer {
         return index.ReadBatchImpl(keys, now_s, out,
                                    std::forward<Consume>(consume),
                                    std::forward<AfterStage>(after_stage));
+    }
+
+    static BucketCleanupStats CleanupWithOptions(ObjectIndex& index,
+                                                 const LocalBucket& bucket,
+                                                 const CleanupOptions& options,
+                                                 CleanupCounters* counters) {
+        return index.CleanupRetiredBucketImpl(bucket, options, counters);
     }
 };
 
@@ -1101,6 +1111,214 @@ TEST(ObjectIndexTest,
     EXPECT_EQ(out[0]->object_size, 2048u);
     EXPECT_EQ(out[0]->checksum, std::optional<uint32_t>{22});
     EXPECT_EQ(b2->LastHitSec(), 600u);
+}
+
+TEST(ObjectIndexTest,
+     CleanupRetiredBucketGroupsByShardHandlesSparseFallbackAndSkewedLockCaps) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 8);
+
+    auto retire_active = [&](uint32_t id) {
+        RetireRequest req;
+        req.allow_active = true;
+        req.check_submission_protection = false;
+        ASSERT_EQ(table.TryRetire(id, req), RetireResult::kRetired);
+    };
+
+    // 1. Grouped dense cleanup: 16 shards, 320 records (160 superseded in b2).
+    // Lock acquisitions should be far fewer than scanned records.
+    {
+        ObjectIndex index(table, 16);
+        auto b1 = table.RegisterActive(1, kBucketCap, 100);
+        auto b2 = table.RegisterActive(2, kBucketCap, 100);
+        ASSERT_TRUE(b1 && b2);
+        for (int i = 0; i < 320; ++i) {
+            const std::string key = "dense-" + std::to_string(i);
+            const auto r = index.ReservePending(key, 512, kAlign, 101,
+                                                kPendingTtlMs, b1);
+            ASSERT_EQ(r.status, ReserveStatus::kOk) << i;
+            ASSERT_EQ(index.CompletePending(MakeEndItem(key, 1, r.offset)),
+                      ErrorCode::OK);
+        }
+        retire_active(1);
+        for (int i = 0; i < 160; ++i) {
+            const std::string key = "dense-" + std::to_string(i);
+            const auto r = index.ReservePending(key, 1024, kAlign, 102,
+                                                kPendingTtlMs, b2);
+            ASSERT_EQ(r.status, ReserveStatus::kOk) << i;
+            ASSERT_EQ(
+                index.CompletePending(MakeEndItem(key, 2, r.offset, 77ULL)),
+                ErrorCode::OK);
+        }
+
+        ObjectIndexTestPeer::CleanupCounters counters;
+        const auto stats = ObjectIndexTestPeer::CleanupWithOptions(
+            index, *b1, ObjectIndexTestPeer::CleanupOptions{}, &counters);
+        EXPECT_TRUE(stats.valid_state);
+        EXPECT_FALSE(counters.used_fallback);
+        EXPECT_EQ(stats.scanned, 320u);
+        EXPECT_EQ(stats.removed, 160u);
+        EXPECT_EQ(stats.skipped_superseded, 160u);
+        EXPECT_EQ(stats.scanned, stats.removed + stats.skipped_superseded);
+        EXPECT_LE(counters.shard_lock_acquisitions, 16u);
+        EXPECT_EQ(index.EntryCount(), 160u);
+        for (int i = 0; i < 160; ++i) {
+            const auto hit = index.Lookup("dense-" + std::to_string(i), 200);
+            ASSERT_TRUE(hit.has_value()) << i;
+            EXPECT_EQ(hit->bucket_id, 2u);
+            EXPECT_EQ(hit->checksum, std::optional<uint32_t>{77});
+        }
+        for (int i = 160; i < 320; ++i) {
+            EXPECT_FALSE(index.Exists("dense-" + std::to_string(i))) << i;
+        }
+        b1->Arena().ReleaseAll();
+        ASSERT_TRUE(table.Remove(1));
+        retire_active(2);
+        ASSERT_TRUE(index.CleanupRetiredBucket(*b2).valid_state);
+        b2->Arena().ReleaseAll();
+        ASSERT_TRUE(table.Remove(2));
+    }
+
+    // 2. Sparse bucket: 4096 shards, only 6 records -> visits only touched
+    // shards and reuses thread-local scratch cleanly across shard counts.
+    {
+        ObjectIndex index(table, 4096);
+        auto b3 = table.RegisterActive(3, kBucketCap, 100);
+        ASSERT_NE(b3, nullptr);
+        for (int i = 0; i < 6; ++i) {
+            const std::string key = "sparse-" + std::to_string(i);
+            const auto r = index.ReservePending(key, 512, kAlign, 101,
+                                                kPendingTtlMs, b3);
+            ASSERT_EQ(r.status, ReserveStatus::kOk);
+            ASSERT_EQ(index.CompletePending(MakeEndItem(key, 3, r.offset)),
+                      ErrorCode::OK);
+        }
+        retire_active(3);
+
+        ObjectIndexTestPeer::CleanupCounters counters;
+        const auto stats = ObjectIndexTestPeer::CleanupWithOptions(
+            index, *b3, ObjectIndexTestPeer::CleanupOptions{}, &counters);
+        EXPECT_TRUE(stats.valid_state);
+        EXPECT_FALSE(counters.used_fallback);
+        EXPECT_EQ(stats.scanned, 6u);
+        EXPECT_EQ(stats.removed, 6u);
+        EXPECT_EQ(stats.skipped_superseded, 0u);
+        EXPECT_LE(counters.shards_visited, 6u);
+        EXPECT_EQ(counters.shard_lock_acquisitions, counters.shards_visited);
+        EXPECT_EQ(index.EntryCount(), 0u);
+        b3->Arena().ReleaseAll();
+        ASSERT_TRUE(table.Remove(3));
+    }
+
+    // 3. Workspace budget exhaustion falls back to per-record cleanup without
+    // losing accuracy or deleting superseded entries.
+    {
+        ObjectIndex index(table, 16);
+        auto b4 = table.RegisterActive(4, kBucketCap, 100);
+        auto b5 = table.RegisterActive(5, kBucketCap, 100);
+        ASSERT_TRUE(b4 && b5);
+        for (int i = 0; i < 20; ++i) {
+            const std::string key = "fb-" + std::to_string(i);
+            const auto r = index.ReservePending(key, 512, kAlign, 101,
+                                                kPendingTtlMs, b4);
+            ASSERT_EQ(r.status, ReserveStatus::kOk);
+            ASSERT_EQ(index.CompletePending(MakeEndItem(key, 4, r.offset)),
+                      ErrorCode::OK);
+        }
+        retire_active(4);
+        for (int i = 0; i < 7; ++i) {
+            const std::string key = "fb-" + std::to_string(i);
+            const auto r = index.ReservePending(key, 1024, kAlign, 102,
+                                                kPendingTtlMs, b5);
+            ASSERT_EQ(r.status, ReserveStatus::kOk);
+            ASSERT_EQ(index.CompletePending(MakeEndItem(key, 5, r.offset)),
+                      ErrorCode::OK);
+        }
+
+        ObjectIndexTestPeer::CleanupOptions opts;
+        opts.max_workspace_bytes = 1;  // Force fallback path.
+        ObjectIndexTestPeer::CleanupCounters counters;
+        const auto stats = ObjectIndexTestPeer::CleanupWithOptions(
+            index, *b4, opts, &counters);
+        EXPECT_TRUE(stats.valid_state);
+        EXPECT_TRUE(counters.used_fallback);
+        EXPECT_EQ(stats.scanned, 20u);
+        EXPECT_EQ(stats.removed, 13u);
+        EXPECT_EQ(stats.skipped_superseded, 7u);
+        EXPECT_EQ(counters.shard_lock_acquisitions, 20u);
+        EXPECT_EQ(index.EntryCount(), 7u);
+        for (int i = 0; i < 7; ++i) {
+            EXPECT_TRUE(index.Exists("fb-" + std::to_string(i)));
+        }
+        b4->Arena().ReleaseAll();
+        ASSERT_TRUE(table.Remove(4));
+        retire_active(5);
+        ASSERT_TRUE(index.CleanupRetiredBucket(*b5).valid_state);
+        b5->Arena().ReleaseAll();
+        ASSERT_TRUE(table.Remove(5));
+    }
+
+    // 4. Extreme single-shard skew segments lock holds by max_ops_per_lock
+    // while still checking exact record pointers in every segment.
+    {
+        ObjectIndex index(table, /*shard_count=*/1);
+        auto b6 = table.RegisterActive(6, kBucketCap, 100);
+        auto b7 = table.RegisterActive(7, kBucketCap, 100);
+        ASSERT_TRUE(b6 && b7);
+        constexpr int kSkewCount = 200;
+        for (int i = 0; i < kSkewCount; ++i) {
+            const std::string key = "skew-" + std::to_string(i);
+            const auto r = index.ReservePending(key, 512, kAlign, 101,
+                                                kPendingTtlMs, b6);
+            ASSERT_EQ(r.status, ReserveStatus::kOk);
+            ASSERT_EQ(index.CompletePending(MakeEndItem(key, 6, r.offset)),
+                      ErrorCode::OK);
+        }
+        retire_active(6);
+        for (int i = 0; i < kSkewCount; i += 2) {
+            const std::string key = "skew-" + std::to_string(i);
+            const auto r = index.ReservePending(key, 1024, kAlign, 102,
+                                                kPendingTtlMs, b7);
+            ASSERT_EQ(r.status, ReserveStatus::kOk);
+            ASSERT_EQ(
+                index.CompletePending(MakeEndItem(key, 7, r.offset, 88ULL)),
+                ErrorCode::OK);
+        }
+
+        ObjectIndexTestPeer::CleanupOptions opts;
+        opts.max_ops_per_lock = 64;
+        ObjectIndexTestPeer::CleanupCounters counters;
+        const auto stats = ObjectIndexTestPeer::CleanupWithOptions(
+            index, *b6, opts, &counters);
+        EXPECT_TRUE(stats.valid_state);
+        EXPECT_FALSE(counters.used_fallback);
+        EXPECT_EQ(stats.scanned, static_cast<uint64_t>(kSkewCount));
+        EXPECT_EQ(stats.removed, static_cast<uint64_t>(kSkewCount / 2));
+        EXPECT_EQ(stats.skipped_superseded,
+                  static_cast<uint64_t>(kSkewCount / 2));
+        EXPECT_EQ(counters.shards_visited, 1u);
+        // ceil(200 / 64) == 4 segments.
+        EXPECT_EQ(counters.shard_lock_acquisitions, 4u);
+        EXPECT_EQ(index.EntryCount(), static_cast<uint64_t>(kSkewCount / 2));
+        for (int i = 0; i < kSkewCount; ++i) {
+            const std::string key = "skew-" + std::to_string(i);
+            if (i % 2 == 0) {
+                const auto hit = index.Lookup(key, 300);
+                ASSERT_TRUE(hit.has_value()) << i;
+                EXPECT_EQ(hit->bucket_id, 7u);
+                EXPECT_EQ(hit->checksum, std::optional<uint32_t>{88});
+            } else {
+                EXPECT_FALSE(index.Exists(key)) << i;
+            }
+        }
+        b6->Arena().ReleaseAll();
+        ASSERT_TRUE(table.Remove(6));
+        retire_active(7);
+        ASSERT_TRUE(index.CleanupRetiredBucket(*b7).valid_state);
+        b7->Arena().ReleaseAll();
+        ASSERT_TRUE(table.Remove(7));
+    }
 }
 
 }  // namespace
