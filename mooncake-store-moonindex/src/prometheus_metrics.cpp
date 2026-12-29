@@ -74,7 +74,6 @@ void Decisions(Text& out, const GcCoordinatorMetrics& gc) {
     out.Gauge("gc_participating_servers", gc.decision->participants);
     out.Gauge("gc_reused_reports", gc.decision->reused);
     out.Gauge("gc_total_buckets", policy.total_count);
-    out.Gauge("gc_low_utilization_buckets", policy.low_utilization_count);
     out.Gauge("gc_eligible_buckets", policy.eligible_count);
     out.Gauge("gc_deficit_buckets", policy.deficit);
     out.Gauge("gc_ordinary_target_buckets", policy.ordinary_target);

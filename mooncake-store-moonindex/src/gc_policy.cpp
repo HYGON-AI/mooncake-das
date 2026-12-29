@@ -76,7 +76,6 @@ bool CollectBuckets(const std::vector<BucketMetaSnapshot>& buckets,
     const auto extra = options.unregistered_precreated_count;
     if (extra > UINT32_MAX - report.precreated_count) return false;
     report.precreated_count += static_cast<uint32_t>(extra);
-    report.low_utilization_count = 0;
     report.eligible_count = static_cast<uint32_t>(snapshot.ordinary.size());
     return true;
 }
@@ -120,11 +119,9 @@ bool ValidReport(const HeatSummary& report, const HeatReportContext& context) {
         return false;
     }
 
-    const uint64_t candidates =
-        uint64_t{report.low_utilization_count} + report.eligible_count;
     const auto& ages = report.heat_samples;
     // The coldest representative has the largest age.
-    return candidates <= report.sealed_count &&
+    return report.eligible_count <= report.sealed_count &&
            ages.size() ==
                HeatGroupCount(report.eligible_count, report.group_size) &&
            (ages.empty() || ages.front() <= report.report_time_s) &&
@@ -228,6 +225,9 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
             return ErrorCode::INVALID_PARAMS;
         }
         next.total_count += occupied;
+        next.reclaiming_count +=
+            uint64_t{report->retiring_count} + report->cleaning_count;
+        next.cleaning_count += report->cleaning_count;
         next.eligible_count += report->eligible_count;
     }
 
@@ -235,17 +235,28 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
         return ErrorCode::INVALID_PARAMS;
     }
     next.total_count += budget.offline_uncleaned_buckets;
+    next.reclaiming_count += budget.offline_uncleaned_buckets;
 
     // Low-utilization buckets are reclaimed locally by each server; global GC
-    // only evaluates total occupied capacity against the high watermark.
-    next.evict_low_utilization = false;
+    // evaluates total physical occupancy against the high watermark, then
+    // deducts in-flight reclaiming buckets so grace-period overlap or DFS
+    // unlink failures cannot trigger runaway multi-round over-eviction.
+    uint64_t raw_deficit = 0;
     if (budget.round_eviction_buckets > 0) {
         if (next.total_count > 0 &&
             next.total_count >= budget.high_watermark_buckets) {
-            next.deficit = budget.round_eviction_buckets;
+            raw_deficit = budget.round_eviction_buckets;
         }
     } else if (next.total_count > budget.high_watermark_buckets) {
-        next.deficit = next.total_count - budget.high_watermark_buckets;
+        raw_deficit = next.total_count - budget.high_watermark_buckets;
+    }
+    if (raw_deficit > 0 && next.reclaiming_count > 0) {
+        next.reclaim_throttled = true;
+        next.deficit = raw_deficit > next.reclaiming_count
+                           ? raw_deficit - next.reclaiming_count
+                           : 0;
+    } else {
+        next.deficit = raw_deficit;
     }
     next.ordinary_target = std::min(next.deficit, next.eligible_count);
     next.shortfall = next.deficit - next.ordinary_target;

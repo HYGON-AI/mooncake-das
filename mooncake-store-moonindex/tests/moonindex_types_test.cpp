@@ -290,13 +290,25 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     EXPECT_EQ(base.max_snapshot_age_ms, 15000u);
     EXPECT_EQ(base.low_utilization_threshold_pct, 5u);
     EXPECT_EQ(base.low_utilization_evict_batch_size, 4u);
+    EXPECT_EQ(base.low_utilization_check_interval_ms, 30000u);
     EXPECT_FALSE(base.max_cluster_buckets.has_value());
     EXPECT_EQ(base.gc_high_watermark_pct, 85u);
     EXPECT_EQ(base.gc_eviction_ratio_pct, 10u);
     EXPECT_FALSE(base.HasGcCapacityConfig());
     cfg = base;
+    cfg.local_mem_check_interval_ms = kMinLocalMemCheckIntervalMs - 1;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.local_mem_check_interval_ms = kMinLocalMemCheckIntervalMs;
+    EXPECT_TRUE(cfg.Validate());
+    cfg = base;
     cfg.low_utilization_evict_batch_size = 0;
     EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.low_utilization_check_interval_ms =
+        kMinLowUtilizationCheckIntervalMs - 1;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.low_utilization_check_interval_ms = kMinLowUtilizationCheckIntervalMs;
+    EXPECT_TRUE(cfg.Validate());
     cfg = base;
     cfg.max_cluster_buckets = 1000;
     EXPECT_TRUE(cfg.Validate());
@@ -515,7 +527,6 @@ struct Report {
     uint32_t precreated;
     uint32_t retiring;
     uint32_t cleaning;
-    uint32_t low;
     uint32_t ordinary;
     std::vector<uint32_t> offsets;
 
@@ -543,7 +554,6 @@ struct Policy {
     Epoch recipient;
     uint64_t sequence;
     uint32_t age_limit;
-    bool select_low;
     uint8_t mode;
     std::optional<Cutoff> boundary;
 
@@ -584,7 +594,7 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
                       owner, 42,     kTimestamp,
                       16,    1,      50,
                       2,     3,      4,
-                      5,     36,     {UINT32_MAX, 300, 0}};
+                      36,    {UINT32_MAX, 300, 0}};
     auto request = peer::Exchange<ReportBucketSummaryRequest>(wire);
     ASSERT_TRUE(request);
     EXPECT_EQ(request->leader_term, wire.term);
@@ -599,7 +609,6 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
     EXPECT_EQ(request->precreated_count, wire.precreated);
     EXPECT_EQ(request->retiring_count, wire.retiring);
     EXPECT_EQ(request->cleaning_count, wire.cleaning);
-    EXPECT_EQ(request->low_utilization_count, wire.low);
     EXPECT_EQ(request->eligible_count, wire.ordinary);
     EXPECT_EQ(request->heat_samples, wire.offsets);
 
@@ -620,8 +629,9 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
 TEST(MoonIndexRpc, EvictionPolicyMatchesIndependentPeerLayout) {
     auto other = kEpoch;
     ++other[15];
-    peer::Policy wire{7,     91,   kEpoch, 42,
-                      15000, true, 1,      peer::Cutoff{kTimestamp, other, 8}};
+    peer::Policy wire{7,     91, kEpoch,
+                      42,    15000, 1,
+                      peer::Cutoff{kTimestamp, other, 8}};
     auto request = peer::Exchange<ApplyEvictionPolicyRequest>(wire);
     ASSERT_TRUE(request);
     EXPECT_EQ(request->leader_term, wire.term);
@@ -629,7 +639,6 @@ TEST(MoonIndexRpc, EvictionPolicyMatchesIndependentPeerLayout) {
     EXPECT_EQ(request->target_epoch, wire.recipient);
     EXPECT_EQ(request->report_seq, wire.sequence);
     EXPECT_EQ(request->max_snapshot_age_ms, wire.age_limit);
-    EXPECT_TRUE(request->evict_low_utilization);
     EXPECT_EQ(request->mode, OrdinaryMode::CUTOFF);
     ASSERT_TRUE(request->cutoff);
     EXPECT_EQ(request->cutoff->last_hit_sec, kTimestamp);

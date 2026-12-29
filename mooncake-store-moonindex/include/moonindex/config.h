@@ -15,6 +15,8 @@ constexpr uint32_t kMaxObjectIndexInitialSlotsPerShard = uint32_t{1} << 30;
 constexpr size_t kObjectIndexSlotBytes = sizeof(void*) + sizeof(uint8_t);
 constexpr uint32_t kDefaultRpcIoThreads = 8;
 constexpr uint32_t kMinSubmissionProtectionMs = 33000;
+constexpr uint32_t kMinLocalMemCheckIntervalMs = 100;
+constexpr uint32_t kMinLowUtilizationCheckIntervalMs = 1000;
 
 struct ServerConfig {
     // Cluster-wide bucket layout and write lanes.
@@ -70,6 +72,7 @@ struct ServerConfig {
     // (aligned with master's 5% default; 0 disables local low-util eviction).
     uint8_t low_utilization_threshold_pct = 5;
     uint32_t low_utilization_evict_batch_size = 4;
+    uint32_t low_utilization_check_interval_ms = 30000;
 
     // GC reporting, local reclaim, and two-tier reconciliation.
     uint32_t summary_report_interval_ms = 5000;

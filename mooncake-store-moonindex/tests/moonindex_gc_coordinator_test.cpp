@@ -495,7 +495,7 @@ TEST_F(GcPushTest, NoRetirementAfterStepDownBeforeNextReport) {
     renew = false;
     EXPECT_FALSE(gc->TickElectionOnce());
     const ApplyEvictionPolicyRequest old{
-        1, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        1, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(gc->HandleApplyEvictionPolicy({}, old).status,
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(table.Find(1)->State(), LocalBucketState::SEALED);
@@ -517,7 +517,7 @@ TEST_F(GcPushTest, RecheckRemoteLeaderEvenWithFreshFrozenSnapshot) {
     Create();
     ASSERT_TRUE(gc->ReportSummaryOnce());
     const ApplyEvictionPolicyRequest old{
-        7, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        7, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     leader = std::nullopt;
     EXPECT_NE(gc->HandleApplyEvictionPolicy({}, old).status, ErrorCode::OK);
     leader = GcLeaderInfo{8, "c", kEpochC};
@@ -628,20 +628,20 @@ TEST(GcCoordinatorTest,
 
     // Wrong target epoch -> rejected.
     ApplyEvictionPolicyRequest wrong_epoch{
-        term, 1, kEpochB, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term, 1, kEpochB, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, wrong_epoch).status,
               ErrorCode::INVALID_PARAMS);
 
     // Stale term -> rejected.
     ApplyEvictionPolicyRequest stale_term{
-        term + 9, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term + 9, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, stale_term).status,
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
-    // Valid round 1 selecting low-util (1) + ordinary ALL (2, 3, 4):
+    // Valid round 1 selecting ordinary ALL (1, 2, 3, 4):
     // 1 and 3 retire; 2 skips (heated); 4 skips (already retiring).
     ApplyEvictionPolicyRequest valid_req{
-        term, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     auto resp = coord.HandleApplyEvictionPolicy(ctx, valid_req);
     EXPECT_EQ(resp.status, ErrorCode::OK);
     EXPECT_EQ(resp.selected_count, 4u);
@@ -658,7 +658,7 @@ TEST(GcCoordinatorTest,
     // Expired snapshot (> 15000 ms) -> rejected.
     clock.Advance(16000ms);
     ApplyEvictionPolicyRequest expired_req{
-        term, 2, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term, 2, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, expired_req).status,
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
@@ -992,25 +992,50 @@ TEST(GcCoordinatorTest,
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
     EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
 
-    // Add 1 offline uncleaned bucket -> total = 8 >= 8 -> evicts 2 buckets.
+    // Add 1 offline uncleaned bucket -> total = 8 >= 8, but reclaiming = 3
+    // (1 retiring + 1 cleaning + 1 offline) >= round_eviction (2) -> paused.
     offline_buckets.store(1);
     ASSERT_TRUE(coord.ReportSummaryOnce());
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
-    EXPECT_TRUE(WaitFor([&] {
-        return coord.MetricsSnapshot().buckets_retired_total == 2u;
-    }));
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
+    ASSERT_TRUE(coord.MetricsSnapshot().decision.has_value());
+    EXPECT_EQ(coord.MetricsSnapshot().decision->policy.total_count, 8u);
+    EXPECT_EQ(coord.MetricsSnapshot().decision->policy.reclaiming_count, 3u);
+    EXPECT_TRUE(coord.MetricsSnapshot().decision->policy.reclaim_throttled);
 
-    // Newly retired buckets (1, 2) are still RETIRING (not yet unlinked), so
-    // total remains 8; confirming unlink on 6 and 7 deducts them from capacity.
+    // Confirming unlink on 6 and 7 drops occupied to 6 < 8 (5 sealed + 1
+    // offline).
     (void)table.Find(6)->MarkDiskUnlinked();
     (void)table.Find(7)->MarkDiskUnlinked();
     EXPECT_TRUE(table.Find(6)->Snapshot().disk_unlinked);
     EXPECT_TRUE(table.Find(7)->Snapshot().disk_unlinked);
-    // Now occupied = 3 sealed + 2 retiring (unlinked=false) + 1 offline = 6 < 8
-    // -> no further eviction.
     ASSERT_TRUE(coord.ReportSummaryOnce());
     ASSERT_TRUE(coord.RunLeaderDecisionOnce());
-    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 2u);
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
+
+    // Add 2 more sealed buckets past 33s protection -> 7 sealed + 1 offline =
+    // 8 >= 8; round_eviction (2) minus 1 offline reclaiming -> evicts only 1.
+    for (uint32_t id = 8; id <= 9; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        b->AddValidBytes(48000);
+        b->TouchHit(100 + id);
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now() - 34000ms, false));
+    }
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_TRUE(WaitFor([&] {
+        return coord.MetricsSnapshot().buckets_retired_total == 1u;
+    }));
+
+    // Next round while the newly retired bucket is still unlinked (DFS unlink
+    // failing): 6 sealed + 1 retiring + 1 offline = 8, reclaiming = 2 >= 2 ->
+    // no runaway second-round eviction.
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 1u);
+    ASSERT_TRUE(coord.MetricsSnapshot().decision.has_value());
+    EXPECT_TRUE(coord.MetricsSnapshot().decision->policy.reclaim_throttled);
 
     coord.Stop();
     reclaim.Stop();

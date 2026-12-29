@@ -27,7 +27,6 @@ struct HeatSummary {
     uint32_t precreated_count = 0;
     uint32_t retiring_count = 0;
     uint32_t cleaning_count = 0;
-    uint32_t low_utilization_count = 0;
     uint32_t eligible_count = 0;  // Ordinary candidates only.
     // Seconds since each representative's last hit, coldest group first.
     std::vector<uint32_t> heat_samples{};
@@ -50,7 +49,6 @@ struct ApplyEvictionPolicyRequest {
     ServerEpoch target_epoch{};  // Receiving owner.
     uint64_t report_seq = 0;
     uint32_t max_snapshot_age_ms = 0;
-    bool evict_low_utilization = false;
     OrdinaryMode mode = OrdinaryMode::NONE;
     std::optional<EvictionCutoff> cutoff{};  // Present only in CUTOFF mode.
 };

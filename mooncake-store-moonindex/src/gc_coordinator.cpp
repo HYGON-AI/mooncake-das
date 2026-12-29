@@ -218,7 +218,7 @@ ApplyEvictionPolicyResponse GcCoordinator::HandleApplyEvictionPolicy(
         .authorized = [this, term] { return Authorized(term); },
         .try_retire =
             [this, protection](
-                const FrozenBucket& bucket, bool low_utilization,
+                const FrozenBucket& bucket,
                 const EvictionCheck& check) -> std::optional<RetireResult> {
             if (!Authorized(check.request.leader_term) ||
                 !check.Fresh(NowMono())) {
@@ -230,16 +230,8 @@ ApplyEvictionPolicyResponse GcCoordinator::HandleApplyEvictionPolicy(
             retire_req.submission_protection = protection;
             retire_req.now_mono = NowMono();
             retire_req.max_last_hit_sec = bucket.last_hit_sec;
-            if (low_utilization) {
-                retire_req.expected_low = true;
-                retire_req.low_threshold_pct =
-                    config_.low_utilization_threshold_pct;
-            }
             retire_req.skip_cooldown =
                 std::chrono::milliseconds(config_.summary_report_interval_ms);
-            const auto trigger = low_utilization
-                                     ? ReclaimTrigger::kLowUtilization
-                                     : ReclaimTrigger::kGlobalPolicy;
             retire_req.lock_authorization = [this, &check] {
                 std::unique_lock lock(leader_mutex_);
                 if (!Authorized(check.request.leader_term) ||
@@ -250,7 +242,7 @@ ApplyEvictionPolicyResponse GcCoordinator::HandleApplyEvictionPolicy(
             };
             const auto& req = check.request;
             const auto result = reclaim_executor_.RetireAndReclaim(
-                bucket.bucket_id, retire_req, trigger,
+                bucket.bucket_id, retire_req, ReclaimTrigger::kGlobalPolicy,
                 {req.leader_term, req.round_id, req.report_seq});
             if (result == RetireResult::kUnauthorized) return std::nullopt;
             return result;
@@ -513,11 +505,15 @@ bool GcCoordinator::RunLeaderDecisionOnce() {
     }
 
     if (!round.missing.empty() || !round.reused.empty() ||
-        round.policy.shortfall > 0) {
+        round.policy.shortfall > 0 || round.policy.reclaim_throttled) {
         LOG(WARNING) << "GC round=" << round_id << " term=" << term
                      << " missing_owners=" << round.missing.size()
                      << " reused_owners=" << round.reused.size()
-                     << " shortfall=" << round.policy.shortfall;
+                     << " shortfall=" << round.policy.shortfall
+                     << " reclaiming=" << round.policy.reclaiming_count
+                     << " cleaning=" << round.policy.cleaning_count
+                     << " reclaim_throttled="
+                     << (round.policy.reclaim_throttled ? "true" : "false");
     }
     if (!round_id) return true;
 

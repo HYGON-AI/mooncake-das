@@ -46,7 +46,7 @@ struct Owner {
         LocalEvictionHooks hooks;
         hooks.now = [] { return Clock::now(); };
         hooks.authorized = [] { return true; };
-        hooks.try_retire = [this](const FrozenBucket& bucket, bool,
+        hooks.try_retire = [this](const FrozenBucket& bucket,
                                   const EvictionCheck&) {
             ++attempts;
             RetireRequest retire;
@@ -202,23 +202,25 @@ TEST_F(GcRpcTest, CrossOwnerCutoffUsesFrozenVersionsAndRechecksLiveBuckets) {
     EXPECT_EQ(a.table.Find(1)->State(), LocalBucketState::SEALED);
     EXPECT_EQ(b.table.Find(9)->State(), LocalBucketState::SEALED);
 
-    // 22 retired via policy and one independently. Recount live buckets.
+    // 22 retired via policy and one independently. Physical count still
+    // includes the 23 unlinked RETIRING buckets, while net target deducts them.
     Publish(a, 43);
     Publish(b, 59);
     Compute(12);
-    EXPECT_EQ(round.policy.total_count, 13u);
+    EXPECT_EQ(round.policy.total_count, 36u);
+    EXPECT_EQ(round.policy.reclaiming_count, 23u);
+    EXPECT_TRUE(round.policy.reclaim_throttled);
     EXPECT_EQ(round.policy.ordinary_target, 1u);
 }
 
-TEST_F(GcRpcTest, LowOnlyPolicySurvivesDiscardedReplyAndDuplicateDelivery) {
-    a.Add(1, 100);
-    b.Add(1, 110, true);
+TEST_F(GcRpcTest, PolicySurvivesDiscardedReplyAndDuplicateDelivery) {
+    a.Add(1, 110);
+    b.Add(1, 100);
     Publish(a, 1);
     Publish(b, 1);
-    Compute(10);
-    ASSERT_EQ(round.policy.mode, OrdinaryMode::NONE);
-    ASSERT_TRUE(round.policy.evict_low_utilization);
-    ASSERT_FALSE(round.policy.cutoff);
+    Compute(1);
+    ASSERT_EQ(round.policy.mode, OrdinaryMode::CUTOFF);
+    ASSERT_TRUE(round.policy.cutoff);
     Bind(1);
     Dispatch(a, 0, 0, 0);
 
@@ -230,11 +232,13 @@ TEST_F(GcRpcTest, LowOnlyPolicySurvivesDiscardedReplyAndDuplicateDelivery) {
     EXPECT_EQ(b.attempts.load(), 1u);
     EXPECT_EQ(a.attempts.load(), 0u);
 
+    // Mark B's retired bucket as unlinked so capacity drops to 1.
+    (void)b.table.Find(1)->MarkDiskUnlinked();
+    ASSERT_TRUE(b.table.Find(1)->Snapshot().disk_unlinked);
     Publish(a, 2);
     Publish(b, 2);
-    Compute(10);
+    Compute(1);
     EXPECT_EQ(round.policy.total_count, 1u);
-    EXPECT_EQ(round.policy.low_utilization_count, 0u);
     EXPECT_FALSE(round.policy.ShouldSend());
 }
 

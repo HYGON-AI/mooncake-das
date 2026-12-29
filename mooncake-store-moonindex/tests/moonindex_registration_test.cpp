@@ -125,7 +125,7 @@ TEST_F(RegistrationTest, PeerTimeoutDoesNotRetrySlowPolicy) {
     EtcdGcBackend backend(config, cluster);
     const auto target = "127.0.0.1:" + std::to_string(peer.port());
     const ApplyEvictionPolicyRequest policy{
-        1, 1, epoch, 1, 15000, true, OrdinaryMode::NONE, std::nullopt};
+        1, 1, epoch, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(
         backend.SendPolicyRpc(target, policy, [] { return false; }).status,
         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
