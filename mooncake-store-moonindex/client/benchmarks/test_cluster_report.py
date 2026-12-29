@@ -33,7 +33,7 @@ class ClusterReportTest(unittest.TestCase):
             {
                 "address": f"192.0.2.{i}:50051",
                 "epoch": f"00000000-0000-4000-8000-{i:012}",
-                "metrics": f"http://127.0.0.1:{9004 + i}/metrics",
+                "metrics": f"http://127.0.0.1:{9104 + i}/metrics",
             }
             for i in range(1, 4)
         ]

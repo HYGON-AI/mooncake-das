@@ -29,12 +29,6 @@ using Tick = Clock::duration::rep;
 constexpr Tick kInactive = 0;
 constexpr Tick kLost = -1;
 
-// Keep network operations bounded even when the caller has a long budget.
-int Timeout(Time end) {
-    auto left = std::chrono::duration_cast<Ms>(end - Clock::now());
-    return static_cast<int>(std::clamp(left, Ms{0}, Ms{1500}).count());
-}
-
 Result Outcome(int code) {
     if (code == 0) return Result::Confirmed;
     if (code == -2) return Result::Rejected;
@@ -80,7 +74,8 @@ struct EtcdRegistration::Impl {
         : epoch(epoch),
           ttl_s((config.server_lease_ttl_ms + 999LL) / 1000),
           interval(config.keepalive_interval_ms),
-          margin(config.lease_safety_margin_ms) {
+          margin(config.lease_safety_margin_ms),
+          timeout(config.registration_timeout_ms) {
         const auto uuid = FormatServerEpoch(epoch);
         if (!uuid || !config.Validate() || cluster.empty() ||
             cluster.size() > 128 ||
@@ -105,6 +100,12 @@ struct EtcdRegistration::Impl {
     const int64_t ttl_s;
     const Ms interval;
     const Ms margin;
+    const Ms timeout;
+
+    int Timeout(Time end) const {
+        auto left = std::chrono::duration_cast<Ms>(end - Clock::now());
+        return static_cast<int>(std::clamp(left, Ms{0}, timeout).count());
+    }
     std::string epoch_key, server_key, address, ready, draining;
     std::atomic<Tick> cutoff{kInactive};
     std::timed_mutex mutex;

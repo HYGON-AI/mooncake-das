@@ -169,7 +169,8 @@ ErrorCode MissingBucketVerifier::VerifySingleBucket(
                 cooldown_map_[bucket_id] = CooldownEntry{
                     .expires_at =
                         now + std::chrono::milliseconds(
-                                  config_.server_missing_bucket_cooldown_ms),
+                                  config_.Current()
+                                      .server_missing_bucket_cooldown_ms),
                     .status = cached_status,
                 };
             }

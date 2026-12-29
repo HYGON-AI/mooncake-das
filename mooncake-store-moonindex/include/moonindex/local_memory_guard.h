@@ -95,7 +95,7 @@ class LocalMemoryGuard {
     bool LeaseValid() const;
     Clock::time_point NowMono() const;
     uint64_t MeasureRssBytes() const;
-    uint64_t MeasureLogicalBytes() const;
+    uint64_t MeasureLogicalBytes(uint64_t overhead) const;
     void MonitorLoop();
 
     const ServerConfig config_;

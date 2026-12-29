@@ -72,6 +72,11 @@ struct GcCoordinatorMetrics {
     uint64_t leader_losses_total = 0;
     uint64_t reports_sent_total = 0;
     uint64_t reports_failed_total = 0;
+    uint64_t report_failure_streak = 0;
+    uint64_t summary_negative_age_total = 0;
+    uint64_t summary_age_overflow_total = 0;
+    uint64_t decision_age_ms = 0;
+    uint32_t decision_interval_ms = 0;
     uint64_t reports_accepted_total = 0;
     uint64_t reports_rejected_total = 0;
     uint64_t rounds_computed_total = 0;
@@ -95,8 +100,6 @@ struct GcCoordinatorMetrics {
 class GcCoordinator {
    public:
     using Clock = std::chrono::steady_clock;
-
-    static constexpr size_t kDefaultMaxSnapshotVersions = 8;
 
     struct Hooks {
         std::function<bool()> lease_valid = {};
@@ -173,9 +176,17 @@ class GcCoordinator {
     bool ServingReady() const;
     uint64_t NowUnixSec() const;
     Clock::time_point NowMono() const;
+    bool TryReportSummary();
     void StepDown();
-    void BackgroundLoop(bool (GcCoordinator::*tick)(), uint32_t period_ms,
-                        bool immediate);
+    bool EnsureSenders();
+    struct DecisionQuota {
+        uint64_t high_watermark;
+        uint64_t round_eviction;
+        bool operator==(const DecisionQuota&) const = default;
+    };
+    static std::optional<DecisionQuota> Quota(const ServerConfig& config);
+    void BackgroundLoop(bool (GcCoordinator::*tick)(),
+                        uint32_t ServerConfig::* period, bool immediate);
     bool RefreshMembers(uint64_t term, const HeatSummary* report = nullptr);
     bool Authorized(uint64_t term) const;
     void DispatchPolicy(const std::string& target,
@@ -208,9 +219,12 @@ class GcCoordinator {
     uint64_t round_id_ = 0;
     HeatReportCache report_cache_;
     std::optional<GcDecisionMetrics> last_decision_;
+    std::optional<DecisionQuota> decision_quota_;
+    // Current term start until a decision has at least one valid report.
+    Clock::time_point decision_progress_{};
 
-    // Only the election driver starts the pool. Standalone step drivers
-    // use exactly the same dispatch path as the background threads.
+    // A leader elected without a quota can enable it on a later round.
+    std::mutex sender_mutex_;
     BoundedWorkerPool senders_;
     bool senders_started_ = false;
     std::mutex lifecycle_mutex_;
@@ -223,6 +237,9 @@ class GcCoordinator {
     std::atomic<uint64_t> leader_losses_total_{0};
     std::atomic<uint64_t> reports_sent_total_{0};
     std::atomic<uint64_t> reports_failed_total_{0};
+    std::atomic<uint64_t> report_failure_streak_{0};
+    std::atomic<uint64_t> summary_negative_age_total_{0};
+    std::atomic<uint64_t> summary_age_overflow_total_{0};
     std::atomic<uint64_t> reports_accepted_total_{0};
     std::atomic<uint64_t> reports_rejected_total_{0};
     std::atomic<uint64_t> rounds_computed_total_{0};

@@ -17,8 +17,8 @@ class MetricsScrapeTest(unittest.TestCase):
     def test_controller_captures_both_boundaries(self):
         run = {"server_config": {"rpc_metrics_interval_ms": 60000}}
         run["servers"] = [
-            {"metrics": "http://host-a:9004/metrics", "epoch": "a"},
-            {"metrics": "http://host-b:9004/metrics", "epoch": "b"},
+            {"metrics": "http://host-a:9104/metrics", "epoch": "a"},
+            {"metrics": "http://host-b:9104/metrics", "epoch": "b"},
         ]
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
@@ -36,7 +36,7 @@ class MetricsScrapeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics_http.endpoint("/shared/node.jsonl")
         with self.assertRaises(ValueError):
-            metrics_http.endpoint("http://node:9004/health")
+            metrics_http.endpoint("http://node:9104/health")
         info = 'moonindex_server_info{epoch="a"} 1\n'
         with self.assertRaisesRegex(ValueError, "epoch"):
             metrics_http.decode(info, "b")

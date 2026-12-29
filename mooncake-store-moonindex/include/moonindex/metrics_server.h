@@ -1,8 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <memory>
 #include <string>
 
 #include "moonindex/directory_reconciler.h"
@@ -40,27 +38,5 @@ struct MetricsDetail {
 // Omit detail for the summary endpoint. No keys, bucket IDs or round labels.
 std::string RenderMetrics(const ServerMetricsSnapshot& snapshot,
                           const MetricsDetail* detail = nullptr);
-
-class MetricsServer {
-   public:
-    using Scrape = std::function<std::string(bool summary)>;
-    using Healthy = std::function<bool()>;
-
-    MetricsServer();
-    ~MetricsServer();
-    MetricsServer(const MetricsServer&) = delete;
-    MetricsServer& operator=(const MetricsServer&) = delete;
-
-    // The owner serializes Start/Stop. Stop joins handlers before the
-    // captured sources can be destroyed. Port zero requests an unused port.
-    bool Start(const std::string& host, uint16_t port, Scrape scrape,
-               Healthy healthy);
-    void Stop();
-    uint16_t Port() const;
-
-   private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
 
 }  // namespace mooncake::moonindex

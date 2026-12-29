@@ -1,5 +1,6 @@
 #include "moonindex/config.h"
 
+#include <atomic>
 #include <bit>
 #include <limits>
 
@@ -7,9 +8,36 @@
 
 namespace mooncake::moonindex {
 
+RuntimeConfig::RuntimeConfig(const ServerConfig& initial) {
+    auto copy = std::make_shared<ServerConfig>(initial);
+    copy->runtime.reset();
+    current_ = std::move(copy);
+}
+
+void RuntimeConfig::Publish(std::shared_ptr<const ServerConfig> cfg) noexcept {
+    std::atomic_store(&current_, std::move(cfg));
+}
+
+ServerConfig ServerConfig::Current() const {
+    return runtime ? *std::atomic_load(&runtime->current_) : *this;
+}
+
 bool ServerConfig::Validate() const {
+    if (!offline_delete_concurrency || offline_delete_concurrency > 256 ||
+        !offline_deletes_per_second || offline_deletes_per_second > 1000000 ||
+        !max_snapshot_versions || !discovery_retry_ms ||
+        !registration_timeout_ms || registration_timeout_ms > INT32_MAX ||
+        !gc_etcd_timeout_ms || gc_etcd_timeout_ms > INT32_MAX ||
+        !mount_check_interval_ms ||
+        mount_max_age_ms <= mount_check_interval_ms ||
+        !std::has_single_bit(bucket_table_shards) ||
+        bucket_table_shards > kMaxObjectIndexShards || !metrics_threads) {
+        return false;
+    }
     if (!IsEncodableLayout({bucket_capacity, alignment})) return false;
     if (write_lanes_per_server == 0 || bucket_create_concurrency == 0 ||
+        !ready_buckets_per_lane || !bucket_create_retry_min_ms ||
+        bucket_create_retry_max_ms < bucket_create_retry_min_ms ||
         bucket_rollover_wait_ms == 0 ||
         ReadyBucketTarget() + write_lanes_per_server >
             static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {

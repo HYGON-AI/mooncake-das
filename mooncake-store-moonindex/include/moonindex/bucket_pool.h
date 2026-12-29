@@ -108,7 +108,7 @@ class BucketPool {
     uint32_t in_flight_ = 0;
     uint64_t failure_sequence_ = 0;
     Clock::time_point retry_after_{};
-    std::chrono::seconds retry_delay_{1};
+    std::chrono::milliseconds retry_delay_{0};
 };
 
 }  // namespace mooncake::moonindex

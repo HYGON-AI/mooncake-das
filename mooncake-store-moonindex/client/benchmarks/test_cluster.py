@@ -43,7 +43,7 @@ class ClusterTest(unittest.TestCase):
                 dict(
                     address="127.0.0.1:50051",
                     epoch=EPOCH,
-                    metrics="http://127.0.0.1:9004/metrics",
+                    metrics="http://127.0.0.1:9104/metrics",
                 )
             ],
             "clients": [

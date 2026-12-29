@@ -9,6 +9,11 @@
 
 namespace mooncake::moonindex {
 namespace {
+uint32_t DeleteWorkers(const ServerConfig& config) {
+    return std::min(config.offline_delete_concurrency,
+                    config.offline_deletes_per_second);
+}
+
 uint64_t UnixSeconds() {
     using namespace std::chrono;
     return duration_cast<seconds>(system_clock::now().time_since_epoch())
@@ -97,22 +102,43 @@ void DirectoryReconciler::Stop() {
     StopWorkers();
 }
 
-bool DirectoryReconciler::ReserveDeleteSlot(const DeleteGuard& allowed) {
-    // At most eight workers. Reserve unused capacity before doing DFS
-    // checks, without committing a timestamp until the final guard.
+bool DirectoryReconciler::ReserveDeleteSlot(const DeleteGuard& allowed,
+                                            DeleteBatch& batch, size_t& id) {
+    using namespace std::chrono;
     std::unique_lock lock(wait_mutex_);
-    while (allowed()) {
-        const auto due = slots_[(next_slot_ + reserved_) % slots_.size()];
+    while (batch.cursor < batch.total && allowed()) {
+        const auto tuning = config_.Current();
+        if (batch.concurrency != DeleteWorkers(tuning)) {
+            // Drain the old workers before changing the fan-out. A file
+            // is only claimed when its reservation actually succeeds.
+            return false;
+        }
+        const auto rate = tuning.offline_deletes_per_second;
+        const auto width = batch.concurrency;
         const auto now = hooks_.wait_until ? NowMono() : Clock::now();
+        while (!attempts_.empty() && now - attempts_.front() >= seconds(1)) {
+            attempts_.pop_front();
+        }
+        // Keep a rolling second across rate changes, plus the same smooth
+        // spacing as the original eight slots at the default settings.
+        const auto used = attempts_.size() + reserved_;
+        auto due = now;
+        if (used >= rate) {
+            due = std::max(due, attempts_[used - rate] + seconds(1));
+        }
+        if (used >= width) {
+            const auto spacing =
+                nanoseconds((1000000000ULL * width + rate - 1) / rate);
+            due = std::max(due, attempts_[used - width] + spacing);
+        }
         if (now >= due) {
+            id = batch.cursor++;
             ++reserved_;
             return true;
         }
         if (!hooks_.wait_until) {
             wake_cv_.wait_until(lock, due);
         } else if (reserved_) {
-            // Let operations at this instant finish before advancing a
-            // simulated clock to the next event.
             wake_cv_.wait(lock);
         } else {
             lock.unlock();
@@ -124,14 +150,9 @@ bool DirectoryReconciler::ReserveDeleteSlot(const DeleteGuard& allowed) {
 }
 
 void DirectoryReconciler::ChargeDeleteSlot() {
-    constexpr auto interval = std::chrono::nanoseconds(
-        1000000000ULL * kOfflineConcurrency / kOfflineDeletesPerSecond);
-    // Reservations are interchangeable. Consume the oldest in dispatch
-    // order, even when a slower worker reserved its capacity first.
+    // Reservations are interchangeable. Charge just before unlinkat.
     std::lock_guard lock(wait_mutex_);
-    const auto now = hooks_.wait_until ? NowMono() : Clock::now();
-    slots_[next_slot_] = now + interval;
-    next_slot_ = (next_slot_ + 1) % slots_.size();
+    attempts_.push_back(hooks_.wait_until ? NowMono() : Clock::now());
     --reserved_;
     if (hooks_.wait_until) wake_cv_.notify_all();
 }
@@ -141,7 +162,7 @@ DirectoryReconciler::DeleteStatus DirectoryReconciler::DeleteOfflineFiles(
     uint64_t* remaining_out) {
     if (remaining_out) *remaining_out = 0;
     if (ids.empty()) return DeleteStatus::Complete;
-    std::atomic<size_t> cursor{0};
+    DeleteBatch batch{ids.size()};
     std::atomic<uint64_t> removed{0};
     std::atomic<bool> failed{false};
     std::atomic<bool> aborted{false};
@@ -149,10 +170,8 @@ DirectoryReconciler::DeleteStatus DirectoryReconciler::DeleteOfflineFiles(
         return !aborted.load() && IsStillLeader(term);
     };
     const auto remove = [&] {
-        while (allowed()) {
-            const size_t i = cursor.fetch_add(1, std::memory_order_relaxed);
-            if (i >= ids.size() || !ReserveDeleteSlot(allowed)) return;
-
+        size_t i;
+        while (ReserveDeleteSlot(allowed, batch, i)) {
             bool charged = false;
             const auto admit = [&] {
                 if (!charged) {
@@ -187,10 +206,12 @@ DirectoryReconciler::DeleteStatus DirectoryReconciler::DeleteOfflineFiles(
 
     // The sweep thread participates. Helpers share the scanned IDs and
     // finish before rmdir, so no task queue can outlive this epoch.
-    {
+    while (batch.cursor < batch.total && allowed()) {
+        batch.concurrency = DeleteWorkers(config_.Current());
         std::vector<std::jthread> helpers;
         try {
-            const auto count = std::min(ids.size(), kOfflineConcurrency);
+            const auto left = batch.total - batch.cursor;
+            const auto count = std::min<size_t>(left, batch.concurrency);
             for (size_t i = 1; i < count; ++i) helpers.emplace_back(remove);
         } catch (const std::system_error& e) {
             LOG(WARNING) << "Fewer offline workers: " << e.what();
@@ -440,8 +461,8 @@ bool DirectoryReconciler::RunOnlineReconcileOnce() {
     online_diff_missing_total_ += missing.size();
 
     const auto now = NowMono();
-    const auto cooldown =
-        std::chrono::milliseconds(config_.online_reconcile_orphan_cooldown_ms);
+    const auto cooldown = std::chrono::milliseconds(
+        config_.Current().online_reconcile_orphan_cooldown_ms);
     std::vector<uint32_t> mature;
     {
         std::lock_guard lock(state_mutex_);
@@ -492,12 +513,12 @@ bool DirectoryReconciler::RunOnlineReconcileOnce() {
 }
 
 void DirectoryReconciler::BackgroundLoop(bool online) {
-    const auto period =
-        std::chrono::milliseconds(online ? config_.online_reconcile_interval_ms
-                                         : config_.eviction_check_interval_ms);
+    const auto period = online ? &ServerConfig::online_reconcile_interval_ms
+                               : &ServerConfig::eviction_check_interval_ms;
     std::unique_lock lock(wait_mutex_);
     const auto stopped = [this] { return stopping_.load(); };
-    while (!wake_cv_.wait_for(lock, period, stopped)) {
+    while (WaitForInterval(config_, period, Clock::now(), wake_cv_, lock,
+                           stopped)) {
         lock.unlock();
         if (online) {
             RunOnlineReconcileOnce();

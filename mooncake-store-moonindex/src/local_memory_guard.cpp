@@ -99,12 +99,13 @@ uint64_t LocalMemoryGuard::MeasureRssBytes() const {
                                  : ReadProcessRssBytes();
 }
 
-uint64_t LocalMemoryGuard::MeasureLogicalBytes() const {
+uint64_t LocalMemoryGuard::MeasureLogicalBytes(uint64_t overhead) const {
     if (hooks_.read_logical_bytes) {
         return hooks_.read_logical_bytes();
     }
-    return slab_pool_.TotalSlabBytes() + object_index_.DirectoryBytes() +
-           config_.local_mem_base_overhead_bytes;
+    const auto bytes =
+        slab_pool_.TotalSlabBytes() + object_index_.DirectoryBytes();
+    return bytes + std::min(overhead, UINT64_MAX - bytes);
 }
 
 ErrorCode LocalMemoryGuard::Start() {
@@ -149,20 +150,21 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
         return 0;
     }
 
+    const auto cfg = config_.Current();
     const uint64_t rss = MeasureRssBytes();
-    const uint64_t logical = MeasureLogicalBytes();
+    const uint64_t logical =
+        MeasureLogicalBytes(cfg.local_mem_base_overhead_bytes);
     const uint64_t effective = std::max(rss, logical);
     last_rss_bytes_.store(rss, std::memory_order_relaxed);
     last_logical_bytes_.store(logical, std::memory_order_relaxed);
     last_effective_bytes_.store(effective, std::memory_order_relaxed);
 
-    const uint64_t low_bytes = ThresholdBytes(
-        config_.memory_budget_bytes, config_.local_mem_low_watermark_pct);
+    const uint64_t low_bytes = ThresholdBytes(cfg.memory_budget_bytes,
+                                              cfg.local_mem_low_watermark_pct);
     const uint64_t evict_bytes = ThresholdBytes(
-        config_.memory_budget_bytes, config_.local_mem_evict_watermark_pct);
-    const uint64_t hard_bytes =
-        ThresholdBytes(config_.memory_budget_bytes,
-                       config_.local_mem_hard_reject_watermark_pct);
+        cfg.memory_budget_bytes, cfg.local_mem_evict_watermark_pct);
+    const uint64_t hard_bytes = ThresholdBytes(
+        cfg.memory_budget_bytes, cfg.local_mem_hard_reject_watermark_pct);
 
     const bool hard_now = effective >= hard_bytes;
     const bool hard_prev =
@@ -196,18 +198,17 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
 
     const auto now = NowMono();
     const auto protection =
-        std::chrono::milliseconds(config_.submission_protection_ms);
+        std::chrono::milliseconds(cfg.submission_protection_ms);
 
     uint32_t retired = 0;
+    const auto low_pct = cfg.low_utilization_threshold_pct;
     const auto low_util_interval =
-        std::chrono::milliseconds(config_.low_utilization_check_interval_ms);
+        std::chrono::milliseconds(cfg.low_utilization_check_interval_ms);
     const bool low_util_due =
         last_low_util_check_ == Clock::time_point{} ||
         now < last_low_util_check_ ||
         now - last_low_util_check_ >= low_util_interval;
-    const bool check_low_util =
-        config_.low_utilization_threshold_pct > 0 &&
-        (low_util_due || evict_now);
+    const bool check_low_util = low_pct > 0 && (low_util_due || evict_now);
     if (!check_low_util && !evict_now) {
         return 0;
     }
@@ -244,9 +245,8 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
             now - snap.sealed_at_mono < protection) {
             continue;
         }
-        const bool low = IsLowUtilizationBucket(
-            snap.valid_bytes, snap.capacity,
-            config_.low_utilization_threshold_pct);
+        const bool low =
+            IsLowUtilizationBucket(snap.valid_bytes, snap.capacity, low_pct);
         if (snap.low_utilization != low) {
             snap.low_utilization = low;
             bucket_table_.SetLowUtilization(snap.bucket_id, low);
@@ -279,7 +279,7 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
     // protection, independent of memory/global watermarks and GC Leader.
     if (check_low_util) {
         uint32_t low_retired = 0;
-        const uint32_t low_limit = config_.low_utilization_evict_batch_size;
+        const uint32_t low_limit = cfg.low_utilization_evict_batch_size;
         while (!candidates.empty() && candidates.front().low_utilization &&
                low_retired < low_limit && LeaseValid()) {
             const EvictCandidate cand = pop_next();
@@ -289,7 +289,7 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
             req.submission_protection = protection;
             req.now_mono = NowMono();
             req.expected_low = true;
-            req.low_threshold_pct = config_.low_utilization_threshold_pct;
+            req.low_threshold_pct = low_pct;
             const RetireResult rr = reclaim_executor_.RetireAndReclaim(
                 cand.bucket_id, req, ReclaimTrigger::kLowUtilization);
             if (rr == RetireResult::kRetired) {
@@ -308,7 +308,7 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
     slab_pool_.TrimCache(0);
 
     uint32_t self_retired = 0;
-    const uint32_t limit = config_.local_mem_self_evict_batch_size;
+    const uint32_t limit = cfg.local_mem_self_evict_batch_size;
     while (!candidates.empty() && self_retired < limit && LeaseValid()) {
         const EvictCandidate cand = pop_next();
         RetireRequest req;
@@ -318,7 +318,7 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
         req.now_mono = NowMono();
         req.max_last_hit_sec = cand.last_hit_sec;
         req.expected_low = cand.low_utilization;
-        req.low_threshold_pct = config_.low_utilization_threshold_pct;
+        req.low_threshold_pct = low_pct;
         const RetireResult rr = reclaim_executor_.RetireAndReclaim(
             cand.bucket_id, req, ReclaimTrigger::kLocalSelfEvict);
         if (rr == RetireResult::kRetired) {
@@ -331,17 +331,14 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
 }
 
 void LocalMemoryGuard::MonitorLoop() {
-    const auto interval =
-        std::chrono::milliseconds(config_.local_mem_check_interval_ms);
     std::unique_lock<std::mutex> lock(lifecycle_mutex_);
     while (!stopping_) {
         lock.unlock();
         EvaluateOnce();
         lock.lock();
-        if (stopping_) {
-            break;
-        }
-        wake_cv_.wait_for(lock, interval, [&] { return stopping_; });
+        WaitForInterval(config_, &ServerConfig::local_mem_check_interval_ms,
+                        Clock::now(), wake_cv_, lock,
+                        [this] { return stopping_; });
     }
 }
 
@@ -351,11 +348,9 @@ LocalMemorySnapshot LocalMemoryGuard::Snapshot() const {
         .logical_bytes = last_logical_bytes_.load(std::memory_order_relaxed),
         .effective_bytes =
             last_effective_bytes_.load(std::memory_order_relaxed),
-        .budget_bytes = config_.memory_budget_bytes,
-        .self_evict_active =
-            self_evict_active_.load(std::memory_order_acquire),
-        .hard_reject_active =
-            hard_reject_active_.load(std::memory_order_acquire),
+        .budget_bytes = config_.Current().memory_budget_bytes,
+        .self_evict_active = SelfEvictActive(),
+        .hard_reject_active = HardMemoryRejected(),
         .self_evict_rounds_total =
             self_evict_rounds_total_.load(std::memory_order_relaxed),
         .self_evict_retired_total =

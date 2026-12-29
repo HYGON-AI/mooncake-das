@@ -1,0 +1,164 @@
+# Run from mooncake-store-moonindex/tests with promtool test rules.
+rule_files:
+  - ../monitoring/moonindex.rules.yml
+evaluation_interval: 5s
+tests:
+  # Reject both kinds of invalid ages without confusing the two causes.
+  - interval: 5s
+    input_series:
+      - series: >-
+          moonindex_gc_summary_negative_age_total{job="moonindex",instance="a"}
+        values: '0 1 1'
+      - series: >-
+          moonindex_gc_summary_age_overflow_total{job="moonindex",instance="a"}
+        values: '0 0 1'
+    alert_rule_test:
+      - eval_time: 5s
+        alertname: MoonIndexGcNegativeHeatAge
+        exp_alerts:
+          - exp_labels: {job: moonindex, instance: a, severity: warning}
+            exp_annotations:
+              summary: 'a 命中时间晚于报告时间'
+      - eval_time: 5s
+        alertname: MoonIndexGcHeatAgeOverflow
+        exp_alerts: []
+      - eval_time: 10s
+        alertname: MoonIndexGcHeatAgeOverflow
+        exp_alerts:
+          - exp_labels: {job: moonindex, instance: a, severity: warning}
+            exp_annotations:
+              summary: 'a 热度时间差超出 uint32 范围'
+  # A follower reports to another instance. Suppress during leader loss.
+  - interval: 5s
+    input_series:
+      - series: >-
+          moonindex_gc_report_failure_streak{job="moonindex",instance="a"}
+        values: '0 2 3 0 3'
+      - series: 'moonindex_server_ready{job="moonindex",instance="a"}'
+        values: '1x4'
+      - series: 'moonindex_gc_running{job="moonindex",instance="a"}'
+        values: '1x4'
+      - series: 'moonindex_gc_is_leader{job="moonindex",instance="b"}'
+        values: '1 1 1 1 0'
+    alert_rule_test:
+      - eval_time: 5s
+        alertname: MoonIndexGcReportFailures
+        exp_alerts: []
+      - eval_time: 10s
+        alertname: MoonIndexGcReportFailures
+        exp_alerts:
+          - exp_labels: {job: moonindex, instance: a, severity: warning}
+            exp_annotations:
+              summary: 'a 连续上报失败 3 次'
+      - eval_time: 15s
+        alertname: MoonIndexGcReportFailures
+        exp_alerts: []
+      - eval_time: 20s
+        alertname: MoonIndexGcReportFailures
+        exp_alerts: []
+  # Exactly three periods is allowed. No quota, no leader or a fresh
+  # decision must clear the alert. Short periods have a 30s grace floor.
+  - interval: 5s
+    input_series:
+      - series: >-
+          moonindex_gc_decision_age_seconds{job="moonindex",instance="a"}
+        values: '90 95 100 105 0 30 35'
+      - series: >-
+          moonindex_gc_decision_interval_seconds{job="moonindex",instance="a"}
+        values: '30 30 30 30 30 1 1'
+      - series: 'moonindex_gc_quota_configured{job="moonindex",instance="a"}'
+        values: '1 1 0 1 1 1 1'
+      - series: 'moonindex_gc_is_leader{job="moonindex",instance="a"}'
+        values: '1 1 1 0 1 1 1'
+      - series: 'moonindex_server_ready{job="moonindex",instance="a"}'
+        values: '1x6'
+      - series: 'moonindex_gc_running{job="moonindex",instance="a"}'
+        values: '1x6'
+      - series: 'moonindex_gc_reused_reports{job="moonindex",instance="a"}'
+        values: '0 2 0 2 0 0 0'
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: MoonIndexGcDecisionStalled
+        exp_alerts: []
+      - eval_time: 5s
+        alertname: MoonIndexGcDecisionStalled
+        exp_alerts:
+          - exp_labels: {job: moonindex, instance: a, severity: critical}
+            exp_annotations:
+              summary: 'a GC 决策停滞 95 秒'
+      - eval_time: 10s
+        alertname: MoonIndexGcDecisionStalled
+        exp_alerts: []
+      - eval_time: 15s
+        alertname: MoonIndexGcDecisionStalled
+        exp_alerts: []
+      - eval_time: 20s
+        alertname: MoonIndexGcDecisionStalled
+        exp_alerts: []
+      - eval_time: 25s
+        alertname: MoonIndexGcDecisionStalled
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: MoonIndexGcDecisionStalled
+        exp_alerts:
+          - exp_labels: {job: moonindex, instance: a, severity: critical}
+            exp_annotations:
+              summary: 'a GC 决策停滞 35 秒'
+      - eval_time: 5s
+        alertname: MoonIndexGcReportsReused
+        exp_alerts:
+          - exp_labels: {job: moonindex, instance: a, severity: warning}
+            exp_annotations:
+              summary: 'a 复用 2 份 GC 摘要'
+      - eval_time: 10s
+        alertname: MoonIndexGcReportsReused
+        exp_alerts: []
+      - eval_time: 15s
+        alertname: MoonIndexGcReportsReused
+        exp_alerts: []
+  # Protect the existing coverage and capacity thresholds as well.
+  - interval: 5s
+    input_series:
+      - series: 'moonindex_gc_summary_missing_servers{job="moonindex"}'
+        values: '1x6 0'
+      - series: 'moonindex_gc_summary_expired_servers{job="moonindex"}'
+        values: '2x3 0'
+      - series: 'moonindex_gc_shortfall_buckets{job="moonindex"}'
+        values: '17x12 0'
+    alert_rule_test:
+      - eval_time: 25s
+        alertname: MoonIndexReportsMissing
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: MoonIndexReportsMissing
+        exp_alerts:
+          - exp_labels: {job: moonindex, severity: warning}
+            exp_annotations:
+              summary: '仍有 1 台 Server 未上报'
+      - eval_time: 35s
+        alertname: MoonIndexReportsMissing
+        exp_alerts: []
+      - eval_time: 10s
+        alertname: MoonIndexReportsExpired
+        exp_alerts: []
+      - eval_time: 15s
+        alertname: MoonIndexReportsExpired
+        exp_alerts:
+          - exp_labels: {job: moonindex, severity: warning}
+            exp_annotations:
+              summary: '有 2 台 Server 的报告已超龄'
+      - eval_time: 20s
+        alertname: MoonIndexReportsExpired
+        exp_alerts: []
+      - eval_time: 55s
+        alertname: MoonIndexCapacityShortfall
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: MoonIndexCapacityShortfall
+        exp_alerts:
+          - exp_labels: {job: moonindex, severity: warning}
+            exp_annotations:
+              summary: '可淘汰候选不足，尚缺 17 个桶'
+      - eval_time: 65s
+        alertname: MoonIndexCapacityShortfall
+        exp_alerts: []

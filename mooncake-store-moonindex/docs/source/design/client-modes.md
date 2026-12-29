@@ -37,20 +37,8 @@ Python 扩展的部署入口需要 `WITH_MOONINDEX=ON` 和
 `setup({"moonindex": mi, ...})` 使用同一套[启动解析][config]。
 字段按**显式配置、环境变量、默认值**的顺序取值。
 
-| `moonindex` 字段 | 环境变量 | 缺省值 |
-| --- | --- | --- |
-| `cluster` | `MOONCAKE_MOONINDEX_CLUSTER` | 必填 |
-| `etcd_endpoints` | `MOONCAKE_MOONINDEX_ETCD_ENDPOINTS` | 必填 |
-| `fsdir` | `MOONCAKE_MOONINDEX_ROOT_DIR` | 必填 |
-| `bucket_capacity` | `MOONCAKE_MOONINDEX_BUCKET_CAPACITY` | 4 GiB |
-| `alignment` | `MOONCAKE_MOONINDEX_ALIGNMENT` | 4096 字节 |
-| `namespace` | `MOONCAKE_MOONINDEX_NAMESPACE` | `default` |
-| `fd_read_capacity` | `MOONCAKE_MOONINDEX_FD_READ_CAPACITY` | 65536 个读句柄 |
-| `fd_write_capacity` | `MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY` | 1024 个写句柄 |
-| `fd_idle_timeout_ms` | `MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS` | 60000 毫秒 |
-| `fd_sweep_interval_ms` | `MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS` | 5000 毫秒 |
-| `etcd_poll_interval_ms` | `MOONCAKE_MOONINDEX_ETCD_POLL_INTERVAL_MS` | 30000 毫秒 |
-| `retry_interval_ms` | `MOONCAKE_MOONINDEX_RETRY_INTERVAL_MS` | 1000 毫秒 |
+完整字段、默认值和单位见[Client 参数](client-parameters.md)。
+部署时使用的变量、缺省行为和继承规则见[Client 环境变量](client-environment.md)。
 
 显式提供配置块（含空字典）、字典中的 `moonindex.*` 字段或任一个
 必填环境变量，都会触发完整校验。缺项时启动失败。仅设置可选环境变量
@@ -275,7 +263,7 @@ L4 前台成功表示已分配、复制到统一 Buffer 并入队，返回后可
 
 若目标已暂停写入，L4 对该目标的新写直接失败。L3 仍独立完成，
 两侧前台均结束后按 key 合并。单独使用 MoonIndex 时，前台拒绝直接返回给调用者。
-后台终态和缺桶反馈复用已有 RPC I/O 线程，参见 [OPT-001](optimization-backlog.md)。
+后台终态和缺桶反馈复用已有 RPC I/O 线程，参见[异步收尾与慢节点隔离](write-path.md#46-异步收尾与慢节点隔离)。
 
 写前如需去重，分别用读策略 1 和 2 查存在，只有两层都命中才可跳过。
 默认 Exist 命中只能说明至少一层存在。查询错误应单独处理。

@@ -183,7 +183,7 @@ sequenceDiagram
 
 每个 Client 最多一个在途反馈批次。生产异步路径每批最多保留 4,096 个去重桶，
 进程内最多 64 个批次，每地址最多 4 个在途请求。超额提示可跳过，不重试，
-不占[写入预留](optimization-backlog.md)。这些限制只约束后台反馈，
+不占[写入预留](write-path.md#461-写入容量预留)。这些限制只约束后台反馈，
 不限制 Get 或 Exist 的 key 数。
 
 [分发器](../../../src/rpc_dispatcher.cpp)校验代际。跨代返回

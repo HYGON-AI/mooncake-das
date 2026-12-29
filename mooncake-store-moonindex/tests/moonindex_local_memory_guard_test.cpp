@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -86,6 +87,101 @@ auto CallRpc(uint16_t port, const Req& req) {
         client.connect("127.0.0.1", std::to_string(port)));
     EXPECT_EQ(ec, coro_rpc::errc::ok);
     return async_simple::coro::syncAwait(client.call<Method>(req));
+}
+
+TEST(LocalMemoryGuardTest, LiveIntervalShortensOutstandingWait) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    auto config = MakeTestConfig();
+    config.local_mem_check_interval_ms = 1800000;
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    LocalReclaimExecutor reclaim(config, kLocalEpoch, table, index, {});
+    std::promise<void> first, second;
+    int round = 0;
+    LocalMemoryGuard guard(config, slabs, table, index, reclaim,
+                           {.read_rss_bytes =
+                                [&] {
+                                    if (++round == 1) first.set_value();
+                                    if (round == 2) second.set_value();
+                                    return 0;
+                                },
+                            .read_logical_bytes = [] { return 0; }});
+    ASSERT_EQ(guard.Start(), ErrorCode::OK);
+    ASSERT_EQ(first.get_future().wait_for(3s), std::future_status::ready);
+    auto next = config.Current();
+    next.local_mem_check_interval_ms = 5;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_EQ(second.get_future().wait_for(3s), std::future_status::ready);
+    guard.Stop();
+}
+
+TEST(LocalMemoryGuardTest, LiveWatermarksStayConsistentDuringEvaluation) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    auto config = MakeTestConfig();
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    LocalReclaimExecutor reclaim(config, kLocalEpoch, table, index, {});
+    auto next = config.Current();
+    next.memory_budget_bytes = 900;
+    next.local_mem_hard_reject_watermark_pct = 90;
+    LocalMemoryGuard guard(
+        config, slabs, table, index, reclaim,
+        {.read_rss_bytes =
+             [&] {
+                 config.runtime->Publish(
+                     std::make_shared<const ServerConfig>(next));
+                 return 820;
+             },
+         .read_logical_bytes = [] { return 0; }});
+    guard.EvaluateOnce();
+    EXPECT_FALSE(guard.HardMemoryRejected());
+    guard.EvaluateOnce();
+    EXPECT_TRUE(guard.HardMemoryRejected());
+    EXPECT_EQ(guard.Snapshot().budget_bytes, 900u);
+}
+
+TEST(LocalMemoryGuardTest, LiveLowUtilizationIntervalAndBatch) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    auto config = MakeTestConfig();
+    config.low_utilization_threshold_pct = 0;
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    LocalReclaimExecutor reclaim(
+        config, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+    for (uint32_t id = 1; id <= 3; ++id) {
+        ASSERT_TRUE(table.RegisterActive(id, kBucketCapacity, 100));
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now(), false));
+    }
+    clock.Advance(33s);
+    LocalMemoryGuard guard(config, slabs, table, index, reclaim,
+                           {.read_rss_bytes = [] { return 100u; },
+                            .read_logical_bytes = [] { return 100u; },
+                            .now_mono = [&] { return clock.Now(); }});
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    auto next = config.Current();
+    next.low_utilization_threshold_pct = 5;
+    next.low_utilization_evict_batch_size = 1;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_EQ(guard.EvaluateOnce(), 1u);
+    clock.Advance(999ms);
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    next.low_utilization_evict_batch_size = 2;
+    next.low_utilization_check_interval_ms = 1000;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    clock.Advance(1ms);
+    EXPECT_EQ(guard.EvaluateOnce(), 2u);
+    EXPECT_EQ(guard.Snapshot().low_util_retired_total, 3u);
+    EXPECT_FALSE(guard.SelfEvictActive());
+    reclaim.Stop();
 }
 
 TEST(LocalMemoryGuardTest, LowUtilizationClassificationAndRefresh) {

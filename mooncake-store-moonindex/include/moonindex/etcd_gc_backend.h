@@ -51,7 +51,7 @@ class EtcdGcBackend {
 
    private:
     const int64_t ttl_s_;
-    const std::chrono::milliseconds peer_timeout_;
+    const ServerConfig config_;
     const std::string leader_key_;
     const std::string servers_prefix_;
     const std::string epochs_prefix_;

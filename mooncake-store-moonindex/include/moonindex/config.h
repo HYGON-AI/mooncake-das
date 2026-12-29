@@ -1,7 +1,10 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 #include "moonindex/gc_types.h"
@@ -17,6 +20,8 @@ constexpr uint32_t kDefaultRpcIoThreads = 8;
 constexpr uint32_t kMinSubmissionProtectionMs = 33000;
 constexpr uint32_t kMinLocalMemCheckIntervalMs = 100;
 constexpr uint32_t kMinLowUtilizationCheckIntervalMs = 1000;
+
+class RuntimeConfig;
 
 struct ServerConfig {
     // Cluster-wide bucket layout and write lanes.
@@ -95,7 +100,29 @@ struct ServerConfig {
     uint32_t online_reconcile_orphan_cooldown_ms = 1800000;
     uint32_t server_missing_bucket_cooldown_ms = 10000;
 
-    uint64_t ReadyBucketTarget() const { return 2ULL * write_lanes_per_server; }
+    uint32_t offline_delete_concurrency = 8;
+    uint32_t offline_deletes_per_second = 2048;
+    uint32_t max_snapshot_versions = 8;
+    uint32_t discovery_retry_ms = 1000;
+    uint32_t registration_timeout_ms = 1500;
+    uint32_t gc_etcd_timeout_ms = 2000;
+    uint32_t mount_check_interval_ms = 1000;
+    uint32_t mount_max_age_ms = 3000;
+    uint32_t bucket_table_shards = 64;
+    uint32_t metrics_threads = 2;
+
+    uint32_t ready_buckets_per_lane = 2;
+    uint32_t bucket_create_retry_min_ms = 1000;
+    uint32_t bucket_create_retry_max_ms = 30000;
+
+    // Copies made by workers share a single publication point. Each work
+    // unit reads one immutable value, never a mixture of two revisions.
+    std::shared_ptr<RuntimeConfig> runtime{};
+    ServerConfig Current() const;
+
+    uint64_t ReadyBucketTarget() const {
+        return uint64_t{ready_buckets_per_lane} * write_lanes_per_server;
+    }
     bool HasGcCapacityConfig() const {
         return max_cluster_buckets.has_value();
     }
@@ -103,5 +130,33 @@ struct ServerConfig {
     uint64_t GcRoundEvictionBuckets() const;
     bool Validate() const;
 };
+
+class RuntimeConfig {
+   public:
+    explicit RuntimeConfig(const ServerConfig& initial);
+    void Publish(std::shared_ptr<const ServerConfig> next) noexcept;
+
+   private:
+    friend struct ServerConfig;
+    std::shared_ptr<const ServerConfig> current_;
+};
+
+// Re-evaluate long sleeps after edits, retaining the original time base.
+// No callbacks from the management thread into a shutting-down worker.
+template <typename Stopped>
+bool WaitForInterval(const ServerConfig& config, uint32_t ServerConfig::* ms,
+                     std::chrono::steady_clock::time_point base,
+                     std::condition_variable& cv,
+                     std::unique_lock<std::mutex>& lock, Stopped stopped) {
+    using namespace std::chrono;
+    while (!stopped()) {
+        auto due = base + milliseconds(config.Current().*ms);
+        const auto now = steady_clock::now();
+        if (now >= due) return true;
+        if (config.runtime && due > now + seconds(1)) due = now + seconds(1);
+        cv.wait_until(lock, due, stopped);
+    }
+    return false;
+}
 
 }  // namespace mooncake::moonindex

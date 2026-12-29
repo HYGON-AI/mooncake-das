@@ -68,6 +68,10 @@ void Decisions(Text& out, const GcCoordinatorMetrics& gc) {
     out.Gauge("gc_valid_reports", c.online - c.missing - c.expired);
     if (!gc.high_watermark) return;
     out.Gauge("gc_high_watermark_buckets", *gc.high_watermark);
+    out.Help("gc_decision_age_seconds",
+             "Seconds since election or last decision with valid input.");
+    out.Ratio("gc_decision_age_seconds", gc.decision_age_ms, 1000);
+    out.Ratio("gc_decision_interval_seconds", gc.decision_interval_ms, 1000);
     out.Gauge("gc_decision_available", gc.decision.has_value());
     if (!gc.decision) return;
     const auto& policy = gc.decision->policy;
@@ -114,6 +118,9 @@ void Core(Text& out, const ServerMetricsSnapshot& s) {
     out.Count("gc_leader_losses_total", gc.leader_losses_total);
     out.Count("gc_reports_sent_total", gc.reports_sent_total);
     out.Count("gc_reports_failed_total", gc.reports_failed_total);
+    out.Gauge("gc_report_failure_streak", gc.report_failure_streak);
+    out.Count("gc_summary_negative_age_total", gc.summary_negative_age_total);
+    out.Count("gc_summary_age_overflow_total", gc.summary_age_overflow_total);
     out.Count("gc_reports_accepted_total", gc.reports_accepted_total);
     out.Count("gc_reports_rejected_total", gc.reports_rejected_total);
     out.Count("gc_rounds_computed_total", gc.rounds_computed_total);
