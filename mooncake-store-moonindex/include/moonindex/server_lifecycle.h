@@ -48,6 +48,10 @@ class ServerLifecycle {
     ServerLifecycle& operator=(const ServerLifecycle&) = delete;
 
     ErrorCode Start(Clock::time_point deadline);
+    // Separate the epoch claim from publication for resources that need
+    // the bound endpoint. Stop cancels a prepared but unpublished epoch.
+    ErrorCode Prepare(Clock::time_point deadline);
+    ErrorCode Publish(Clock::time_point deadline);
     // Keep V2 open for terminal_grace after the last admitted Start.
     // The deadline bounds registration and waiting for clients. Worker
     // joins still require running handlers and system calls to return.
@@ -68,6 +72,7 @@ class ServerLifecycle {
     const std::vector<AllocationLane*> lanes_;
     const Hooks hooks_;
     bool attempted_ = false;
+    bool prepared_ = false;
     bool serving_ = false;
     ErrorCode stop_result_ = ErrorCode::OK;
 };

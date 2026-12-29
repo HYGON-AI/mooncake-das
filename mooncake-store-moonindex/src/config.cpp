@@ -56,10 +56,11 @@ bool ServerConfig::Validate() const {
     }
     if (group_size == 0 || max_snapshot_age_ms == 0 ||
         summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
-        worker_reclaim_concurrency == 0 || cleaning_retry_min_ms == 0 ||
+        gc_push_threads == 0 || gc_push_queue_size == 0 ||
+        gc_peer_timeout_ms == 0 || worker_reclaim_concurrency == 0 ||
+        cleaning_retry_min_ms == 0 ||
         cleaning_retry_max_ms < cleaning_retry_min_ms ||
         online_reconcile_interval_ms == 0 ||
-        online_reconcile_max_actions_per_round == 0 ||
         online_reconcile_orphan_cooldown_ms == 0 ||
         server_missing_bucket_cooldown_ms == 0) {
         return false;

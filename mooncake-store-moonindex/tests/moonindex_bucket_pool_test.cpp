@@ -170,6 +170,35 @@ TEST_F(BucketPoolTest, StartupRequiresHealthyMountAndLease) {
     EXPECT_EQ(creates, 0u);
 }
 
+TEST_F(BucketPoolTest, ProtectsBucketFromCreationThroughHandoff) {
+    config.bucket_create_concurrency = 1;
+    auto pool = MakePool();
+    create_error = [&](uint32_t id) {
+        const auto snapshot = pool.SnapshotForReconcile();
+        EXPECT_TRUE(snapshot.protected_ids.contains(id));
+        EXPECT_FALSE(snapshot.CanCheck(id));
+        EXPECT_FALSE(pool.CanRemoveOrphan(id));
+        return 0;
+    };
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    const auto before = pool.SnapshotForReconcile();
+    EXPECT_EQ(before.protected_ids.size(), config.ReadyBucketTarget());
+    EXPECT_FALSE(before.CanCheck(before.next_id));
+    EXPECT_FALSE(pool.CanRemoveOrphan(before.next_id));
+    BucketKey key;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, key), ErrorCode::OK);
+    const auto during = pool.SnapshotForReconcile();
+    EXPECT_FALSE(during.CanCheck(key.bucket_id));
+    EXPECT_FALSE(pool.CanRemoveOrphan(key.bucket_id));
+    pool.FinishHandoff(key.bucket_id);
+    EXPECT_FALSE(during.CanCheck(key.bucket_id));
+    EXPECT_TRUE(pool.SnapshotForReconcile().CanCheck(key.bucket_id));
+    EXPECT_TRUE(pool.CanRemoveOrphan(key.bucket_id));
+    pool.Stop();
+    EXPECT_FALSE(pool.CanRemoveOrphan(key.bucket_id));
+}
+
 TEST_F(BucketPoolTest, BadMountBlocksReadyAndHandoffUntilRecovery) {
     auto pool = MakePool();
     ASSERT_EQ(pool.Start(), ErrorCode::OK);
@@ -208,6 +237,7 @@ TEST_F(BucketPoolTest, MountLostDuringCreateDiscardsUncertainFile) {
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(BucketPoolTestPeer::Ready(pool), 0u);
     EXPECT_EQ(creates, 1u);
+    EXPECT_TRUE(pool.SnapshotForReconcile().CanCheck(1));
     mounted = true;
     ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
     BucketKey key;

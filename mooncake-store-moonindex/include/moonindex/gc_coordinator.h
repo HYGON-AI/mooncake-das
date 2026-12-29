@@ -35,6 +35,11 @@ struct GcLeaderInfo {
     }
 };
 
+struct GcLeaderLease {
+    uint64_t term;
+    std::chrono::milliseconds ttl;
+};
+
 struct GcOnlineMember {
     std::string server_id;
     ServerEpoch server_epoch{};
@@ -43,6 +48,7 @@ struct GcOnlineMember {
 
 struct GcPolicyRoundEvent {
     uint64_t leader_term = 0;
+    uint64_t report_seq = 0;
     uint64_t round_id = 0;
     uint32_t selected_count = 0;
     uint32_t retired_count = 0;
@@ -50,7 +56,16 @@ struct GcPolicyRoundEvent {
     ErrorCode status = ErrorCode::OK;
 };
 
+struct GcDecisionMetrics {
+    EvictionPolicy policy;
+    uint64_t reused = 0;
+    uint64_t participants = 0;
+};
+
 struct GcCoordinatorMetrics {
+    ReportCoverage coverage{};
+    std::optional<uint64_t> high_watermark;
+    std::optional<GcDecisionMetrics> decision;
     bool is_leader = false;
     uint64_t current_term = 0;
     uint64_t leader_elections_won_total = 0;
@@ -63,6 +78,10 @@ struct GcCoordinatorMetrics {
     uint64_t rounds_skipped_not_ready_total = 0;
     uint64_t policies_sent_total = 0;
     uint64_t policies_failed_total = 0;
+    uint64_t policies_dropped_total = 0;
+    uint64_t policies_expired_total = 0;
+    uint64_t policies_timed_out_total = 0;
+    uint64_t policies_completed_total = 0;
     uint64_t policies_applied_total = 0;
     uint64_t policies_rejected_total = 0;
     uint64_t buckets_selected_total = 0;
@@ -86,10 +105,11 @@ class GcCoordinator {
 
         // Cluster coordination hooks (implemented by EtcdGcBackend in prod).
         std::function<std::optional<GcLeaderInfo>()> get_leader = {};
-        std::function<std::optional<uint64_t>(const std::string& server_id,
-                                              const ServerEpoch& epoch)>
+        std::function<std::optional<GcLeaderLease>(const std::string&,
+                                                   const ServerEpoch&)>
             try_acquire_leader = {};
-        std::function<bool(uint64_t term)> renew_leader = {};
+        std::function<std::optional<GcLeaderLease>(uint64_t term)>
+            renew_leader = {};
         std::function<void()> release_leader = {};
         std::function<bool(std::vector<GcOnlineMember>& out)>
             list_online_members = {};
@@ -101,7 +121,8 @@ class GcCoordinator {
             send_report = {};
         std::function<ApplyEvictionPolicyResponse(
             const std::string& target_server_id,
-            const ApplyEvictionPolicyRequest& request)>
+            const ApplyEvictionPolicyRequest& request,
+            const std::function<bool()>& can_send)>
             send_policy = {};
 
         // Leadership lifecycle notifications (e.g., W5 offline timer reset).
@@ -125,6 +146,7 @@ class GcCoordinator {
     GcCoordinator& operator=(const GcCoordinator&) = delete;
 
     ErrorCode Start();
+    void RequestStop();
     void Stop();
 
     // RPC handlers wired into RpcServiceHandlers.
@@ -133,17 +155,16 @@ class GcCoordinator {
     ApplyEvictionPolicyResponse HandleApplyEvictionPolicy(
         const RpcCallContext& ctx, const ApplyEvictionPolicyRequest& request);
 
-    // Deterministic single-step drivers (also called by background thread).
+    // One driver per task. Decisions return once queued, not once delivered.
+    // Use manual drivers only while the background scheduler is stopped.
     bool TickElectionOnce();
     bool ReportSummaryOnce();
     bool RunLeaderDecisionOnce();
 
-    bool IsLeader() const noexcept {
-        return is_leader_.load(std::memory_order_acquire);
-    }
-    uint64_t LeaderTerm() const noexcept {
-        return leader_term_.load(std::memory_order_acquire);
-    }
+    bool IsLeader() const { return LeaderTerm() != 0; }
+    uint64_t LeaderTerm() const;
+    bool IsLeaderTermValid(uint64_t term) const;
+    std::unique_lock<std::mutex> LockLeadership(uint64_t term) const;
     GcCoordinatorMetrics MetricsSnapshot() const;
 
    private:
@@ -151,8 +172,17 @@ class GcCoordinator {
     bool ServingReady() const;
     uint64_t NowUnixSec() const;
     Clock::time_point NowMono() const;
-    void StepDownLocked(bool release_remote, bool* notify_lost_out);
-    void BackgroundLoop();
+    void StepDown();
+    void BackgroundLoop(bool (GcCoordinator::*tick)(), uint32_t period_ms,
+                        bool immediate);
+    bool RefreshMembers(uint64_t term, const HeatSummary* report = nullptr);
+    bool Authorized(uint64_t term) const;
+    void DispatchPolicy(const std::string& target,
+                        const ApplyEvictionPolicyRequest& request,
+                        Clock::time_point received);
+    void SubmitPolicy(const std::string& target,
+                      const ApplyEvictionPolicyRequest& request,
+                      Clock::time_point received);
 
     const ServerConfig config_;
     const std::string server_id_;
@@ -168,16 +198,25 @@ class GcCoordinator {
     std::atomic<uint64_t> next_report_seq_{1};
 
     mutable std::mutex leader_mutex_;
-    std::atomic<bool> is_leader_{false};
+    std::atomic<Clock::time_point> leader_until_{Clock::time_point::min()};
+    uint64_t retired_term_ = 0;
+    bool members_ready_ = false;
+    uint64_t membership_version_ = 0;
+    Clock::time_point next_discovery_ = Clock::time_point::min();
     std::atomic<uint64_t> leader_term_{0};
     uint64_t round_id_ = 0;
     HeatReportCache report_cache_;
+    std::optional<GcDecisionMetrics> last_decision_;
 
+    // Only the election driver starts the pool. Standalone step drivers
+    // use exactly the same dispatch path as the background threads.
+    BoundedWorkerPool senders_;
+    bool senders_started_ = false;
     std::mutex lifecycle_mutex_;
+    std::mutex wait_mutex_;
     std::condition_variable wake_cv_;
-    bool started_ = false;
-    bool stopping_ = false;
-    std::thread worker_;
+    std::atomic<bool> stopping_{false};
+    std::thread election_, reporter_, decision_;
 
     std::atomic<uint64_t> leader_elections_won_total_{0};
     std::atomic<uint64_t> leader_losses_total_{0};
@@ -189,6 +228,10 @@ class GcCoordinator {
     std::atomic<uint64_t> rounds_skipped_not_ready_total_{0};
     std::atomic<uint64_t> policies_sent_total_{0};
     std::atomic<uint64_t> policies_failed_total_{0};
+    std::atomic<uint64_t> policies_dropped_total_{0};
+    std::atomic<uint64_t> policies_expired_total_{0};
+    std::atomic<uint64_t> policies_timed_out_total_{0};
+    std::atomic<uint64_t> policies_completed_total_{0};
     std::atomic<uint64_t> policies_applied_total_{0};
     std::atomic<uint64_t> policies_rejected_total_{0};
     std::atomic<uint64_t> buckets_selected_total_{0};

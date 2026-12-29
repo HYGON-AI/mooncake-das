@@ -25,10 +25,20 @@ enum class BucketFileProbeStatus : uint8_t {
     kUnavailable = 2,
 };
 
+// A retained nonempty directory is an expected result, not an I/O error.
+struct EpochRemoval {
+    bool removed;
+    bool nonempty;
+    EpochRemoval(bool ok, bool retained = false)
+        : removed(ok), nonempty(retained) {}
+    explicit operator bool() const { return removed; }
+};
+
 enum class BucketUnlinkResult : uint8_t {
     kUnlinked = 0,
     kMountUnhealthy = 1,
     kIoError = 2,
+    kAlreadyMissing = 3,
 };
 
 // Only the creator may remove a file, and only before handing it to a Lane.

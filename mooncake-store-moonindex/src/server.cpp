@@ -30,10 +30,9 @@
 #include "moonindex/local_memory_guard.h"
 #include "moonindex/local_reclaim_executor.h"
 #include "moonindex/missing_bucket_verifier.h"
-#include "moonindex/server_event_writer.h"
+#include "moonindex/metrics_server.h"
 #include "moonindex/server_lifecycle.h"
 #include "moonindex/server_mount.h"
-#include "rpc_metrics_writer.h"
 #endif
 
 DEFINE_bool(check, false, "Check MoonIndex server initialization and exit");
@@ -50,11 +49,9 @@ DEFINE_uint64(bucket_capacity, 0,
               "Cluster-wide bucket capacity in bytes (required to start)");
 DEFINE_uint64(alignment, 4096, "Cluster-wide bucket alignment in bytes");
 DEFINE_uint32(rpc_io_threads, 4, "Number of coro_rpc IO threads");
-DEFINE_string(rpc_metrics_file, "",
-              "New JSONL file for RPC snapshots (empty disables export)");
-DEFINE_uint32(rpc_metrics_interval_ms, 1000, "RPC snapshot interval (ms)");
-DEFINE_string(reclaim_events_file, "",
-              "JSONL file for reclaim and GC round events (empty disables)");
+DEFINE_bool(enable_metrics, true, "Expose HTTP metrics and health checks");
+DEFINE_string(metrics_host, "0.0.0.0", "HTTP metrics listen address");
+DEFINE_int32(metrics_port, 9004, "HTTP metrics port (0 for ephemeral port)");
 DEFINE_uint32(read_pool_threads, 32, "Number of read worker pool threads");
 DEFINE_uint32(read_pool_queue_size, 2048, "Read worker pool queue capacity");
 DEFINE_uint32(write_lanes, 8, "Number of write allocation lanes per server");
@@ -70,6 +67,9 @@ DEFINE_uint32(invalidate_queue_size, 512,
 DEFINE_uint32(control_queue_size, 256, "GC control queue capacity");
 DEFINE_uint32(max_read_batch_keys, 0,
               "Deprecated and ignored. Read batches have no key count cap.");
+DEFINE_uint32(gc_push_threads, 4, "GC policy sender threads");
+DEFINE_uint32(gc_push_queue_size, 32, "Pending GC policies");
+DEFINE_uint32(gc_peer_timeout_ms, 2000, "GC peer connect + call budget (ms)");
 DEFINE_uint32(group_size, mooncake::moonindex::kDefaultHeatGroupSize,
               "Ordinary candidates represented by one GC sample");
 DEFINE_uint32(max_snapshot_age_ms, 15000, "Maximum GC snapshot age (ms)");
@@ -93,6 +93,9 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.write_end_queue_size = FLAGS_write_end_queue_size;
     config.invalidate_queue_size = FLAGS_invalidate_queue_size;
     config.control_queue_size = FLAGS_control_queue_size;
+    config.gc_push_threads = FLAGS_gc_push_threads;
+    config.gc_push_queue_size = FLAGS_gc_push_queue_size;
+    config.gc_peer_timeout_ms = FLAGS_gc_peer_timeout_ms;
     config.group_size = FLAGS_group_size;
     config.max_snapshot_age_ms = FLAGS_max_snapshot_age_ms;
     config.summary_report_interval_ms = FLAGS_summary_report_interval_ms;
@@ -176,32 +179,26 @@ int Serve(const ServerConfig& config, const std::string& address,
     LocalBucketTable table(slabs);
     IndexMetrics activity;
     ObjectIndex index(table, config.object_index_shards,
-                      FLAGS_rpc_metrics_file.empty() ? nullptr : &activity);
+                      FLAGS_enable_metrics ? &activity : nullptr);
     std::vector<std::unique_ptr<AllocationLane>> owners;
     std::vector<AllocationLane*> lanes;
     for (uint32_t i = 0; i < config.write_lanes_per_server; ++i) {
         owners.push_back(std::make_unique<AllocationLane>(pool, table, index));
         lanes.push_back(owners.back().get());
     }
-    std::atomic<ServerEventWriter*> event_writer_ptr{nullptr};
     LocalReclaimExecutor reclaim(
         config, epoch, table, index,
         {.lease_valid = [&] { return pool.LeaseValidForAllocation(); },
          .unlink_bucket_file =
              [&](const BucketKey& key) {
-                 return mount.UnlinkBucketFile(key);
+                 return mount.UnlinkBucketFile(
+                     key, [&] { return pool.LeaseValidForAllocation(); },
+                     /*online_reconcile=*/true);
              },
          .on_bucket_retired =
              [&lanes](uint32_t bucket_id) {
                  for (auto* lane : lanes) {
                      lane->DropRetiredActiveBucket(bucket_id);
-                 }
-             },
-         .on_event =
-             [&event_writer_ptr](const ReclaimEvent& ev) {
-                 if (auto* w = event_writer_ptr.load(
-                         std::memory_order_acquire)) {
-                     w->RecordReclaimEvent(ev);
                  }
              }});
     if (reclaim.Start() != ErrorCode::OK) {
@@ -215,19 +212,20 @@ int Serve(const ServerConfig& config, const std::string& address,
         LOG(ERROR) << "Failed to start LocalMemoryGuard";
         return EXIT_FAILURE;
     }
+    const auto probe = [&mount](const BucketKey& key) {
+        return mount.ProbeBucketFile(key, /*online_reconcile=*/true);
+    };
     MissingBucketVerifier verifier(
         config, epoch, table,
-        {.lease_valid = [&] { return pool.LeaseValidForAllocation(); },
-         .probe_bucket_file =
-             [&](const BucketKey& key) {
-                 return mount.ProbeBucketFile(key);
-             },
+        {.lease_valid =
+             [&] { return !stop_requested && pool.LeaseValidForAllocation(); },
+         .probe_bucket_file = probe,
          .on_bucket_retired =
              [&reclaim](uint32_t bucket_id,
                         LocalReclaimExecutor::Clock::time_point retired_at) {
-                 reclaim.SubmitAlreadyRetired(
-                     bucket_id, retired_at, ReclaimTrigger::kMissingBucket,
-                     /*round_id=*/0, /*skip_disk_unlink=*/true);
+                 reclaim.SubmitAlreadyRetired(bucket_id, retired_at,
+                                              ReclaimTrigger::kMissingBucket,
+                                              {}, /*skip_disk_unlink=*/true);
              }});
     auto handlers = MakeDataHandlers(pool, index, lanes);
     handlers.batch_invalidate_dfs_buckets =
@@ -260,7 +258,8 @@ int Serve(const ServerConfig& config, const std::string& address,
     const auto port = static_cast<uint16_t>(FLAGS_listen_port);
     RpcServer rpc(config, epoch, {address, port}, std::move(handlers),
                   {[&] { return pool.LeaseValidForAllocation(); },
-                   [&] { return memory_guard.HardMemoryRejected(); }});
+                   [&] { return memory_guard.HardMemoryRejected(); },
+                   [] { return stop_requested.load(); }});
     ServerLifecycle service(rpc, pool, lanes, registration.Hooks(rpc));
 
     // This monitor also runs while Start or Stop is blocked. The pool's
@@ -277,24 +276,32 @@ int Serve(const ServerConfig& config, const std::string& address,
         }
     });
 
-    const auto start = service.Start(deadline);
+    const auto start = service.Prepare(deadline);
     if (start != ErrorCode::OK) {
         LOG(ERROR) << "MoonIndex startup failed, status="
                    << static_cast<int>(start) << " epoch=" << *uuid;
         return EXIT_FAILURE;
     }
-    watch.SetDeadline(Clock::time_point::max());
+    // Pin the epoch before any bucket is created or handed to a Lane.
+    if (!registration.LeaseValid() || !mount.VerifyNow() ||
+        files.EnsureEpochDir(epoch) != 0) {
+        service.Stop(deadline, Ms::zero());
+        return EXIT_FAILURE;
+    }
+    const bool shared_epoch = mount.BindOnlineEpoch(epoch);
+    if (!shared_epoch) {
+        LOG(WARNING) << "Cannot verify shared directory, epoch=" << *uuid;
+    }
     const auto host = address.find(':') == std::string::npos
                           ? address
                           : "[" + address + "]";
     const std::string server_id = host + ":" + std::to_string(rpc.port());
-    ServerEventWriter event_writer(server_id, epoch, FLAGS_reclaim_events_file);
-    event_writer_ptr.store(&event_writer, std::memory_order_release);
     std::atomic<DirectoryReconciler*> reconciler_ptr{nullptr};
     GcCoordinator::Hooks gc_hooks;
     gc_hooks.lease_valid = [&] { return pool.LeaseValidForAllocation(); };
     gc_hooks.serving_ready = [&] {
-        return rpc.GetServingState() == ServingState::READY;
+        return !stop_requested.load() &&
+               rpc.GetServingState() == ServingState::READY;
     };
     gc_hooks.unregistered_precreated_count = [&] { return pool.ReadyCount(); };
     gc_hooks.on_leader_acquired = [&reconciler_ptr](uint64_t) {
@@ -307,31 +314,41 @@ int Serve(const ServerConfig& config, const std::string& address,
             r->ResetOfflineTimers();
         }
     };
-    gc_hooks.on_policy_round = [&event_writer](const GcPolicyRoundEvent& ev) {
-        event_writer.RecordPolicyRound(ev);
-    };
     gc_backend.BindCoordinatorHooks(gc_hooks);
     GcCoordinator gc(config, server_id, epoch, table, reclaim,
                      std::move(gc_hooks));
+    // The sweep processes one epoch at a time and joins all workers
+    // before replacing this inventory. The online thread never uses it.
+    ServerMount::OfflineScan offline;
+    bool scan_changed = false;
     DirectoryReconciler::Hooks rec_hooks;
-    rec_hooks.is_leader = [&gc] { return gc.IsLeader(); };
+    rec_hooks.is_leader_term_valid = [&gc](uint64_t term) {
+        return gc.IsLeaderTermValid(term);
+    };
     rec_hooks.leader_term = [&gc] { return gc.LeaderTerm(); };
     rec_hooks.verify_mount_and_root = [&mount] { return mount.VerifyNow(); };
-    rec_hooks.scan_top_level_epochs = [&mount](std::vector<ServerEpoch>& out) {
+    rec_hooks.scan_top_level_epochs = [&](std::vector<ServerEpoch>& out) {
+        offline.reset();
         return mount.ScanTopLevelEpochs(out);
     };
-    rec_hooks.scan_epoch_bucket_files = [&mount](const ServerEpoch& ep,
-                                                 std::vector<uint32_t>& out) {
-        return mount.ScanEpochBucketFiles(ep, out);
+    rec_hooks.scan_epoch_bucket_files = [&](const ServerEpoch& ep,
+                                            std::vector<uint32_t>& out) {
+        if (ep == epoch) {
+            return mount.ScanEpochBucketFiles(ep, out, true, nullptr,
+                                              &scan_changed);
+        }
+        return mount.ScanEpochBucketFiles(ep, out, false, &offline);
     };
-    rec_hooks.probe_bucket_file = [&mount](const BucketKey& key) {
-        return mount.ProbeBucketFile(key);
+    rec_hooks.scan_changed = [&] { return scan_changed; };
+    rec_hooks.unlink_bucket_file = [&](const BucketKey& key,
+                                       const auto& allowed) {
+        return mount.UnlinkOfflineBucket(offline, key, allowed);
     };
-    rec_hooks.unlink_bucket_file = [&mount](const BucketKey& key) {
-        return mount.UnlinkBucketFile(key);
-    };
-    rec_hooks.remove_offline_epoch_dir = [&mount](const ServerEpoch& ep) {
-        return mount.RemoveOfflineEpochDir(ep);
+    rec_hooks.remove_offline_epoch_dir = [&](const ServerEpoch& ep,
+                                             const auto& allowed) {
+        const auto result = mount.RemoveOfflineEpochDir(ep, allowed, &offline);
+        offline.reset();
+        return result;
     };
     rec_hooks.list_online_epochs = [&gc_backend](std::set<ServerEpoch>& out) {
         return gc_backend.ListOnlineEpochs(out);
@@ -340,82 +357,131 @@ int Serve(const ServerConfig& config, const std::string& address,
                                                  bool& exists) {
         return gc_backend.CheckEpochExists(ep, exists);
     };
-    rec_hooks.fetch_online_inventories =
-        [epoch, &table, &pool](std::vector<OnlineOwnerBucketInventory>& out) {
-            out.clear();
-            OnlineOwnerBucketInventory self_inv;
-            self_inv.server_epoch = epoch;
-            for (uint32_t id : pool.PrecreatedBucketIds()) {
-                self_inv.precreated.insert(id);
-            }
-            for (const auto& b : table.SnapshotAll()) {
-                switch (b.state) {
-                    case LocalBucketState::ACTIVE:
-                    case LocalBucketState::SEALED:
-                        self_inv.active_or_sealed.insert(b.bucket_id);
-                        break;
-                    case LocalBucketState::PRECREATED:
-                        self_inv.precreated.insert(b.bucket_id);
-                        break;
-                    case LocalBucketState::RETIRING:
-                    case LocalBucketState::CLEANING:
-                        self_inv.reclaiming.insert(b.bucket_id);
-                        break;
-                }
-            }
-            out.push_back(std::move(self_inv));
-            return true;
-        };
-    rec_hooks.retire_missing_bucket = [epoch, &reclaim](const ServerEpoch& ep,
-                                                        uint32_t bucket_id) {
-        if (ep != epoch) {
-            return false;
+    rec_hooks.check_self_registration = [&] {
+        const auto verify = registration.Hooks(rpc).verify_registration;
+        const auto end = Clock::now() + Ms(config.keepalive_interval_ms);
+        const auto rc = verify(ServerLifecycle::Stage::Ready, end);
+        if (rc == ServerLifecycle::Result::Rejected && !stop_requested) {
+            rpc.SetServingState(ServingState::STOPPED);
+            pool.NotifyLeaseLost();
         }
-        RetireRequest req;
-        req.allow_active = true;
-        req.check_submission_protection = false;
-        return reclaim.RetireAndReclaim(bucket_id, req,
-                                        ReclaimTrigger::kOnlineReconcile, 0,
-                                        /*skip_disk_unlink=*/true) ==
-               RetireResult::kRetired;
+    };
+    const auto online_ready = [&] {
+        if (!shared_epoch || watch.Failed() || pool.Failed()) return false;
+        return !stop_requested.load() && registration.LeaseValid() &&
+               rpc.GetServingState() == ServingState::READY;
+    };
+    rec_hooks.online_ready = online_ready;
+    rec_hooks.snapshot_pool = [&pool] { return pool.SnapshotForReconcile(); };
+    rec_hooks.snapshot_table = [&table] { return table.SnapshotAll(); };
+    rec_hooks.unlink_local_orphan = [&](uint32_t id) {
+        const auto unclaimed = [&] {
+            return pool.CanRemoveOrphan(id) && !table.Find(id) &&
+                   online_ready();
+        };
+        return mount.UnlinkBucketFile({epoch, id}, unclaimed,
+                                      /*online_reconcile=*/true);
+    };
+    const MissingBucketVerifier::Hooks local_checks{
+        .lease_valid = online_ready,
+        .probe_bucket_file = probe,
+        .on_bucket_retired = [&reclaim](uint32_t id,
+                                        Clock::time_point retired_at) {
+            reclaim.SubmitAlreadyRetired(id, retired_at,
+                                         ReclaimTrigger::kOnlineReconcile, {},
+                                         /*skip_disk_unlink=*/true);
+        }};
+    rec_hooks.verify_local_missing = [&](uint32_t id) {
+        bool failed = false;
+        const bool retired =
+            verifier.VerifyLocalMissing(id, local_checks, &failed);
+        return DirectoryReconciler::Verification{retired, failed};
     };
     DirectoryReconciler reconciler(config, epoch, std::move(rec_hooks));
+    std::atomic<bool> gc_running{false};
+    std::atomic<bool> reconcile_running{false};
+    const auto started_at = Clock::now();
+    const auto ready = [&] {
+        return !stop_requested && !watch.Failed() && !pool.Failed() &&
+               rpc.GetServingState() == ServingState::READY;
+    };
+    const auto healthy = [&] {
+        return ready() && registration.LeaseValid() && mount.Healthy();
+    };
+    const auto scrape = [&](bool summary) {
+        const auto age = Clock::now() - started_at;
+        const auto seconds =
+            std::chrono::duration_cast<std::chrono::seconds>(age);
+        const ServerMetricsSnapshot snapshot{
+            .epoch = epoch,
+            .ready = ready(),
+            .lease_valid = registration.LeaseValid(),
+            .mount_healthy = mount.Healthy(),
+            .online_reconcile_enabled = shared_epoch && reconcile_running,
+            .gc_running = gc_running,
+            .reconcile_running = reconcile_running,
+            .uptime_seconds = static_cast<uint64_t>(seconds.count()),
+            .precreated = pool.ReadyCount(),
+            .memory = memory_guard.Snapshot(),
+            .reclaim = reclaim.MetricsSnapshot(),
+            .gc = gc.MetricsSnapshot(),
+            .missing = verifier.MetricsSnapshot(),
+            .directories = reconciler.MetricsSnapshot(),
+        };
+        if (summary) return RenderMetrics(snapshot);
+        const MetricsDetail detail{rpc.MetricsSnapshot(), index, table, slabs};
+        return RenderMetrics(snapshot, &detail);
+    };
+    MetricsServer metrics;
+    if (FLAGS_enable_metrics &&
+        !metrics.Start(FLAGS_metrics_host, FLAGS_metrics_port, scrape,
+                       healthy)) {
+        service.Stop(deadline, Ms::zero());
+        return EXIT_FAILURE;
+    }
+    if (stop_requested) {
+        service.Stop(deadline, Ms::zero());
+        return EXIT_FAILURE;
+    }
+    const auto published = service.Publish(deadline);
+    if (published != ErrorCode::OK) {
+        LOG(ERROR) << "MoonIndex failed to publish READY, status="
+                   << static_cast<int>(published) << " epoch=" << *uuid;
+        return EXIT_FAILURE;
+    }
+    watch.SetDeadline(Clock::time_point::max());
     reconciler_ptr.store(&reconciler, std::memory_order_release);
     gc_ptr.store(&gc, std::memory_order_release);
-    if (gc.Start() != ErrorCode::OK) {
+    gc_running = gc.Start() == ErrorCode::OK;
+    if (!gc_running) {
         LOG(WARNING) << "Failed to start GcCoordinator, epoch=" << *uuid;
     }
-    if (reconciler.Start() != ErrorCode::OK) {
+    reconcile_running = reconciler.Start() == ErrorCode::OK;
+    if (!reconcile_running) {
         LOG(WARNING) << "Failed to start DirectoryReconciler, epoch=" << *uuid;
     }
-    // Joins after service.Stop(), while the drained dispatcher is alive.
-    const RpcMetricsWriter::Sources sources{index, table, slabs};
-    RpcMetricsWriter metrics(rpc, sources, FLAGS_rpc_metrics_file,
-                             Ms(FLAGS_rpc_metrics_interval_ms));
     if (pool.LeaseValidForAllocation() && !stop_requested.load()) {
         std::cout << "MoonIndex READY address=" << server_id
-                  << " epoch=" << *uuid << std::endl;
+                  << " epoch=" << *uuid << " metrics_port=" << metrics.Port()
+                  << std::endl;
     }
     while (!stop_requested.load() && !watch.Failed()) {
         std::this_thread::sleep_for(Ms(20));
     }
+    const Ms grace(FLAGS_terminal_grace_ms);
+    const auto stop_by = Clock::now() + grace + Ms(config.server_lease_ttl_ms);
+    watch.SetDeadline(stop_by);
+    // Fence both schedulers without joining a blocked DFS or peer call.
+    reconciler.RequestStop();
+    gc.RequestStop();
+    reconcile_running = false;
+    gc_running = false;
+    const auto stop = service.Stop(stop_by, grace);
     reconciler.Stop();
     reconciler_ptr.store(nullptr, std::memory_order_release);
     gc.Stop();
     gc_ptr.store(nullptr, std::memory_order_release);
-    event_writer.RecordStatusSnapshot(ServerStatusEventSnapshot{
-        .serving_state = rpc.GetServingState(),
-        .memory = memory_guard.Snapshot(),
-        .reclaim = reclaim.MetricsSnapshot(),
-        .gc = gc.MetricsSnapshot(),
-        .missing_verifier = verifier.MetricsSnapshot(),
-        .reconciler = reconciler.MetricsSnapshot(),
-    });
-    event_writer_ptr.store(nullptr, std::memory_order_release);
-    const Ms grace(FLAGS_terminal_grace_ms);
-    const auto stop_by = Clock::now() + grace + Ms(config.server_lease_ttl_ms);
-    watch.SetDeadline(stop_by);
-    const auto stop = service.Stop(stop_by, grace);
+    metrics.Stop();
     if (stop != ErrorCode::OK || watch.Failed()) {
         LOG(ERROR) << "MoonIndex stopped without clean deregistration, status="
                    << static_cast<int>(stop) << " epoch=" << *uuid;
@@ -460,15 +526,20 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    if (!FLAGS_rpc_metrics_interval_ms) {
-        LOG(ERROR) << "--rpc_metrics_interval_ms must be positive";
+    if (FLAGS_metrics_port < 0 ||
+        FLAGS_metrics_port > std::numeric_limits<uint16_t>::max() ||
+        (FLAGS_enable_metrics && FLAGS_metrics_host.empty())) {
+        LOG(ERROR) << "Invalid --metrics_host or --metrics_port";
         return EXIT_FAILURE;
     }
 
     auto config = BuildConfigFromFlags();
 
     if (FLAGS_check) {
-        if (config.bucket_capacity != 0 && !config.Validate()) {
+        // The lightweight check also accepts an unspecified bucket size.
+        if (!config.gc_push_threads || !config.gc_push_queue_size ||
+            !config.gc_peer_timeout_ms ||
+            (config.bucket_capacity != 0 && !config.Validate())) {
             LOG(ERROR) << "Invalid MoonIndex ServerConfig flags";
             return EXIT_FAILURE;
         }

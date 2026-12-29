@@ -99,6 +99,81 @@ auto CallRpc(uint16_t port, const Req& req) {
     return async_simple::coro::syncAwait(client.call<Method>(req));
 }
 
+TEST(MissingBucketVerifierTest, LocalRepairRequiresTwoTrustedMissingProbes) {
+    using Probe = BucketFileProbeStatus;
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    FakeClock clock;
+    for (uint32_t id = 1; id <= 5; ++id) {
+        ASSERT_NE(table.RegisterActive(id, kBucketCapacity, 100), nullptr);
+    }
+    ASSERT_TRUE(table.Seal(5, 101, clock.Now(), false));
+    unsigned client_probes = 0;
+    MissingBucketVerifier verifier(MakeTestConfig(), kLocalEpoch, table,
+                                   {.probe_bucket_file =
+                                        [&](const BucketKey&) {
+                                            ++client_probes;
+                                            return Probe::kMissing;
+                                        },
+                                    .now_mono = [&] { return clock.Now(); }});
+
+    bool serving = true;
+    std::vector<uint32_t> retired;
+    std::vector<unsigned> calls(6);
+    MissingBucketVerifier::Hooks local;
+    local.lease_valid = [&] { return serving; };
+    local.probe_bucket_file = [&](const BucketKey& key) {
+        EXPECT_EQ(key.server_epoch, kLocalEpoch);
+        const auto id = key.bucket_id;
+        const auto n = ++calls.at(id);
+        if (id == 1 && n == 2) return Probe::kExists;
+        if (id == 2 && n == 2) return Probe::kUnavailable;
+        if (id == 3) return Probe::kUnavailable;
+        if (id == 4 && n == 2) serving = false;
+        return Probe::kMissing;
+    };
+    local.on_bucket_retired = [&](uint32_t id, Clock::time_point) {
+        EXPECT_TRUE(serving);
+        retired.push_back(id);
+    };
+    for (uint32_t id = 1; id <= 4; ++id) {
+        EXPECT_FALSE(verifier.VerifyLocalMissing(id, local));
+        EXPECT_EQ(table.Find(id)->State(), LocalBucketState::ACTIVE);
+    }
+    EXPECT_TRUE(retired.empty());
+    EXPECT_FALSE(verifier.VerifyLocalMissing(5, local));
+    EXPECT_EQ(calls, (std::vector<unsigned>{0, 2, 2, 1, 2, 0}));
+    serving = true;
+    EXPECT_TRUE(verifier.VerifyLocalMissing(5, local));
+    EXPECT_EQ(calls[5], 2u);
+    EXPECT_EQ(table.Find(5)->State(), LocalBucketState::RETIRING);
+    EXPECT_FALSE(verifier.VerifyLocalMissing(5, local));
+    EXPECT_EQ(calls[5], 2u);
+
+    // A client report shares the cooldown after a local probe error.
+    auto reply = verifier.HandleBatch(RpcCallContext{},
+                                      {"c", {{kLocalEpoch, 2}}, "missing"});
+    ASSERT_EQ(reply.status, ErrorCode::OK);
+    ASSERT_EQ(reply.results.size(), 1u);
+    EXPECT_EQ(reply.results[0], Verify::VERIFY_UNAVAILABLE);
+    EXPECT_EQ(client_probes, 0u);
+    clock.Advance(10s);
+    EXPECT_TRUE(verifier.VerifyLocalMissing(2, local));
+    EXPECT_EQ(calls[2], 4u);
+    EXPECT_EQ(retired, (std::vector<uint32_t>{5, 2}));
+}
+
+TEST(MissingBucketVerifierTest, LocalGuardFencesRetirementUnderBucketLock) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ASSERT_NE(table.RegisterActive(1, kBucketCapacity, 100), nullptr);
+    RetireRequest request;
+    request.allow_active = true;
+    request.can_retire = [] { return false; };
+    EXPECT_EQ(table.TryRetire(1, request), RetireResult::kUnauthorized);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::ACTIVE);
+}
+
 TEST(MissingBucketVerifierTest, FourReplyStatusesAndBucketStates) {
     BucketSlabPool slabs;
     LocalBucketTable table(slabs);
@@ -181,7 +256,7 @@ TEST(MissingBucketVerifierTest, FourReplyStatusesAndBucketStates) {
                                    Verify::VERIFY_UNAVAILABLE,
                                    Verify::VERIFY_UNAVAILABLE}));
 
-    EXPECT_EQ(probed_ids, (std::vector<uint32_t>{1, 2, 3, 4}));
+    EXPECT_EQ(probed_ids, (std::vector<uint32_t>{1, 1, 2, 2, 3, 4}));
     EXPECT_EQ(retired_callbacks, (std::vector<uint32_t>{1, 2}));
     EXPECT_EQ(table.Find(1)->State(), LocalBucketState::RETIRING);
     EXPECT_EQ(table.Find(2)->State(), LocalBucketState::RETIRING);
@@ -197,14 +272,14 @@ TEST(MissingBucketVerifierTest, FourReplyStatusesAndBucketStates) {
     EXPECT_EQ(again.results,
               (std::vector<Verify>{Verify::ALREADY_CLEANING_OR_DELETED,
                                    Verify::ALREADY_CLEANING_OR_DELETED}));
-    EXPECT_EQ(probed_ids.size(), 4u);
+    EXPECT_EQ(probed_ids.size(), 6u);
 
     const auto metrics = verifier.MetricsSnapshot();
     EXPECT_EQ(metrics.marked_cleaning_total, 2u);
     EXPECT_EQ(metrics.already_cleaning_or_deleted_total, 5u);
     EXPECT_EQ(metrics.still_exists_total, 1u);
     EXPECT_EQ(metrics.verify_unavailable_total, 4u);
-    EXPECT_EQ(metrics.disk_probes_total, 4u);
+    EXPECT_EQ(metrics.disk_probes_total, 6u);
 }
 
 TEST(MissingBucketVerifierTest, CrossEpochRejectedWithoutDiskProbe) {
@@ -309,7 +384,7 @@ TEST(MissingBucketVerifierTest, InBatchDedupAndTenSecondCooldown) {
         ctx, {"c4", {{kLocalEpoch, 10}}, "dfs_read_missing"});
     ASSERT_EQ(r4.status, ErrorCode::OK);
     EXPECT_EQ(r4.results, (std::vector<Verify>{Verify::MARKED_CLEANING}));
-    EXPECT_EQ(probes_10.load(), 2);
+    EXPECT_EQ(probes_10.load(), 3);
     EXPECT_EQ(table.Find(10)->State(), LocalBucketState::RETIRING);
 }
 
@@ -382,7 +457,7 @@ TEST(MissingBucketVerifierTest, ConcurrentSingleFlightDeduplicatesDiskProbes) {
     EXPECT_EQ(probes_1.load(), 1);
     EXPECT_EQ(table.Find(1)->State(), LocalBucketState::ACTIVE);
 
-    // Case 2: concurrent reports for a missing bucket trigger 1 disk probe;
+    // Case 2: concurrent reports for a missing bucket share two probes.
     // exactly 1 caller observes MARKED_CLEANING, others ALREADY_CLEANING...
     {
         std::lock_guard<std::mutex> lock(gate_mutex);
@@ -421,7 +496,7 @@ TEST(MissingBucketVerifierTest, ConcurrentSingleFlightDeduplicatesDiskProbes) {
                           << static_cast<int>(resp.results[0]);
         }
     }
-    EXPECT_EQ(probes_2.load(), 1);
+    EXPECT_EQ(probes_2.load(), 2);
     EXPECT_EQ(marked, 1);
     EXPECT_EQ(already, kThreads - 1);
     EXPECT_EQ(retired_2.load(), 1);
@@ -511,8 +586,8 @@ TEST_F(PosixMissingBucketTest, ServerMountProbeHandlesMountAndNonEnoentErrors) {
     const auto epoch_dir = root / EpochDirName(kLocalEpoch).value();
     const auto bucket_path = epoch_dir / BucketFileName(1).value();
 
-    // Missing epoch dir on healthy root -> kMissing.
-    EXPECT_EQ(mount.ProbeBucketFile(key), BucketFileProbeStatus::kMissing);
+    // Missing parent cannot establish absence of a particular file.
+    EXPECT_EQ(mount.ProbeBucketFile(key), BucketFileProbeStatus::kUnavailable);
 
     // Create epoch dir and bucket file -> kExists.
     ASSERT_TRUE(fs::create_directory(epoch_dir));
@@ -551,6 +626,7 @@ TEST_F(PosixMissingBucketTest, ServerMountProbeHandlesMountAndNonEnoentErrors) {
     EXPECT_EQ(mount.ProbeBucketFile(key), BucketFileProbeStatus::kUnavailable);
     ASSERT_TRUE(fs::remove(epoch_dir));
 
+    ASSERT_TRUE(fs::create_directory(epoch_dir));
     // Tampered root identity marker -> kUnavailable even when file is absent.
     std::ofstream(marker) << "mooncake-dfs-root-identity-v1\ntest-w1\n11-99\n";
     EXPECT_EQ(mount.ProbeBucketFile(key), BucketFileProbeStatus::kUnavailable);

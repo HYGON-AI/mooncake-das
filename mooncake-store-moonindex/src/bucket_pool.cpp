@@ -75,14 +75,20 @@ bool BucketPool::LeaseValidForAllocation() {
     return state_.load(std::memory_order_acquire) == State::Running;
 }
 
-std::vector<uint32_t> BucketPool::PrecreatedBucketIds() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<uint32_t> ids;
-    ids.reserve(ready_.size());
-    for (const auto& file : ready_) {
-        ids.push_back(file.key.bucket_id);
-    }
-    return ids;
+BucketPool::ReconcileSnapshot BucketPool::SnapshotForReconcile() const {
+    std::lock_guard lock(mutex_);
+    return {next_id_.load(), protected_ids_};
+}
+
+bool BucketPool::CanRemoveOrphan(uint32_t id) const {
+    std::lock_guard lock(mutex_);
+    return state_ == State::Running && IsValidBucketId(id) && id < next_id_ &&
+           !protected_ids_.contains(id);
+}
+
+void BucketPool::FinishHandoff(uint32_t id) {
+    std::lock_guard lock(mutex_);
+    protected_ids_.erase(id);
 }
 
 bool BucketPool::CheckLeaseLocked(Lock& lock) {
@@ -177,6 +183,7 @@ void BucketPool::Worker() {
 
         // Reserve a slot before dropping the lock. Failed IDs stay consumed.
         const BucketKey key{epoch_, next_id_++};
+        protected_ids_.insert(key.bucket_id);
         ++in_flight_;
         const auto sequence = failure_sequence_;
         lock.unlock();
@@ -195,6 +202,7 @@ void BucketPool::Worker() {
 
         if (result.error == EEXIST) {
             --in_flight_;
+            protected_ids_.erase(key.bucket_id);
             FailLocked(lock, FatalError::NameCollision);
             return;
         }
@@ -202,6 +210,7 @@ void BucketPool::Worker() {
         const bool safe = !unsafe && CheckHealthLocked(lock);
         --in_flight_;
         if (!safe) {
+            protected_ids_.erase(key.bucket_id);
             // The file may belong to a different mount. Leave it for
             // reconciliation, even if the mount recovers later.
             cv_.notify_all();
@@ -237,6 +246,7 @@ void BucketPool::Worker() {
             Cleanup(*result.owned);
         }
         lock.lock();
+        protected_ids_.erase(key.bucket_id);
     }
 }
 
@@ -276,6 +286,7 @@ void BucketPool::Stop() {
         ready_count_.store(ready_.size(), std::memory_order_relaxed);
     }
     Lock lock(mutex_);
+    protected_ids_.clear();
     if (state_ == State::Stopping) state_ = State::Stopped;
 }
 

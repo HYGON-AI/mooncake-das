@@ -15,8 +15,9 @@ Python 辅助函数每 128 项划窗。Client 按 etcd 成员快照计算 WRH，
 | 启动与下线 | 已接入挂载检查、etcd 注册续租、预建桶池、终态排空和失租自停 |
 | 写入 | Start 分配，Store 暂存并异步直写，EndV2 或 RevokeV2 定向原进程 |
 | 读取 | Get 和 Exist 查本机索引，Client 复用 Store 的 DFS 读取、校验和预取 |
-| 缺桶 | Client 已按代际反馈。Server 已有入口，文件复核和自动退役待接入 |
-| 空间回收 | 有桶状态和索引清理接口。自动淘汰、延迟删盘、内存自保和对账待接入 |
+| 缺桶 | Client 已按代际反馈。属主复核文件并按代际退役 |
+| 运行监控 | 每台 Server 提供 [Prometheus 指标、摘要与健康检查](source/design/eviction.md)，默认监听 `0.0.0.0:9004` |
+| 空间回收 | Leader 主动下发，属主退役、清表、延迟删盘和自保。各 Server 独立核对本代在线目录 |
 
 [生产入口](../src/server.cpp)和[协议说明](source/design/rpc-protocol.md)
 列出了已接入的处理器。[淘汰与 GC](source/design/eviction.md)保留目标设计。

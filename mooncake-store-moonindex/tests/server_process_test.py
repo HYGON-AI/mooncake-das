@@ -85,6 +85,8 @@ def server(
             binary,
             "--listen_address=127.0.0.1",
             "--listen_port=0",
+            "--metrics_host=127.0.0.1",
+            "--metrics_port=0",
             "--write_lanes=1",
             "--object_index_shards=16",
             "--read_pool_threads=2",
@@ -102,6 +104,12 @@ def server(
             )
         try:
             address, epoch = wait_ready(proc, log)
+            match = re.search(r"READY .* metrics_port=(\d+)", log.read_text())
+            if not match:
+                raise RuntimeError("Missing HTTP metrics port in READY")
+            port = int(match.group(1))
+            url_prefix = f"http://127.0.0.1:{port}"
+            proc.metrics_url = f"{url_prefix}/metrics" if port else None
             prefix = f"/moonindex/{cluster}"
             member = f"{prefix}/servers/{address}"
             owner = f"{prefix}/epochs/{epoch}"
@@ -177,6 +185,71 @@ def check_collision(binary, endpoint, trigger):
         )
 
 
+def request_metrics(proc, path, status=200):
+    address = proc.metrics_url.split("/")[2]
+    conn = HTTPConnection(address, timeout=3)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        text = response.read().decode()
+        if response.status != status:
+            raise RuntimeError(f"{path}: {response.status}, {text[:120]}")
+        if path.startswith("/metrics"):
+            mime = response.getheader("Content-Type")
+            if mime != "text/plain; version=0.0.4":
+                raise RuntimeError("wrong Prometheus content type")
+        return text
+    finally:
+        conn.close()
+
+
+def check_metrics(binary, endpoint):
+    with server(binary, endpoint) as (proc, root, _, _, _, epoch):
+        if request_metrics(proc, "/health").strip() != "OK":
+            raise RuntimeError("unexpected health response")
+        summary = request_metrics(proc, "/metrics/summary")
+        full = request_metrics(proc, "/metrics")
+        for text in (summary, full):
+            for expected in (
+                f'moonindex_server_info{{epoch="{epoch}"}} 1\n',
+                "moonindex_server_ready 1\n",
+                "moonindex_registration_lease_valid 1\n",
+                "moonindex_local_mem_budget_bytes 200000000000\n",
+                "moonindex_reclaim_cleaning_backlog 0\n",
+            ):
+                if expected not in text:
+                    raise RuntimeError(f"missing {expected}")
+        if "moonindex_rpc_" in summary or "moonindex_rpc_" not in full:
+            raise RuntimeError("wrong summary or full metrics")
+        if "moonindex_gc_high_watermark_buckets" in full:
+            raise RuntimeError("unspecified high watermark exported as zero")
+        marker = root / ".mooncake_dfs_root_identity"
+        original = marker.read_bytes()
+        marker.write_text("invalid\n")
+        try:
+            until = time.monotonic() + 8
+            while "moonindex_dfs_mount_healthy 0\n" not in request_metrics(
+                proc, "/metrics/summary"
+            ):
+                if time.monotonic() > until:
+                    raise RuntimeError("mount degradation not visible")
+                time.sleep(0.1)
+            request_metrics(proc, "/health", 503)
+        finally:
+            marker.write_bytes(original)
+        until = time.monotonic() + 8
+        while "moonindex_dfs_mount_healthy 1\n" not in request_metrics(
+            proc, "/metrics/summary"
+        ):
+            if time.monotonic() > until:
+                raise RuntimeError("mount recovery not visible")
+            time.sleep(0.1)
+        request_metrics(proc, "/health")
+    with server(binary, endpoint, extra_args=["--noenable_metrics"]) as info:
+        if info[0].metrics_url is not None:
+            raise RuntimeError("disabled HTTP service has a port")
+
+
 def check_lifecycle(binary, endpoint):
     with server(binary, endpoint, grace_ms=1000) as (
         proc,
@@ -193,6 +266,7 @@ def check_lifecycle(binary, endpoint):
             if value and json.loads(value)["state"] == "DRAINING":
                 if not lease or entry(endpoint, owner)[1] != lease:
                     raise RuntimeError("lost ownership while draining")
+                request_metrics(proc, "/health", 503)
                 break
             time.sleep(0.02)
         else:
@@ -219,4 +293,5 @@ def check_lifecycle(binary, endpoint):
 
 if __name__ == "__main__":
     with isolated_etcd(sys.argv[1]) as url:
+        check_metrics(sys.argv[2], url)
         check_lifecycle(sys.argv[2], url)

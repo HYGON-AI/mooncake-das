@@ -8,6 +8,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,7 +25,7 @@
 #include "moonindex/object_index.h"
 #include "moonindex/rpc_contract.h"
 #include "moonindex/rpc_server.h"
-#include "moonindex/server_event_writer.h"
+#include "moonindex/metrics_server.h"
 #include "moonindex/types.h"
 #include "scoped_temp_dir.h"
 
@@ -114,28 +115,23 @@ auto CallRpc(uint16_t port, const Req& req) {
     return async_simple::coro::syncAwait(client.call<Method>(req));
 }
 
-TEST(MoonIndexObservabilityTest,
-     ReclaimAndPolicyEventsRecordNodeEpochRoundAndStages) {
-    ScopedTempDir temp;
-    ASSERT_FALSE(temp.path().empty());
-    const auto events_path = (temp.path() / "reclaim_events.jsonl").string();
-
+TEST(MoonIndexObservabilityTest, PolicyAndReclaimMetricsSurviveLeaderLoss) {
     BucketSlabPool slabs;
     LocalBucketTable table(slabs);
     ObjectIndex index(table, 16);
     FakeClock clock;
     auto config = MakeTestConfig();
 
-    ServerEventWriter writer("10.0.0.9:50051", kLocalEpoch, events_path);
-    ASSERT_TRUE(writer.Enabled());
-
+    std::mutex lock;
+    std::vector<ReclaimEvent> stages;
     LocalReclaimExecutor reclaim(
         config, kLocalEpoch, table, index,
         {.unlink_bucket_file =
              [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
          .on_event =
-             [&writer](const ReclaimEvent& ev) {
-                 writer.RecordReclaimEvent(ev);
+             [&](const ReclaimEvent& ev) {
+                 std::lock_guard guard(lock);
+                 stages.push_back(ev);
              },
          .now_mono = [&] { return clock.Now(); }});
     ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
@@ -147,15 +143,12 @@ TEST(MoonIndexObservabilityTest,
 
     GcCoordinator::Hooks gc_hooks;
     gc_hooks.try_acquire_leader = [](const std::string&, const ServerEpoch&) {
-        return std::optional<uint64_t>(7u);
+        return GcLeaderLease{7, 15s};
     };
-    gc_hooks.renew_leader = [](uint64_t) { return true; };
+    gc_hooks.renew_leader = [](uint64_t t) { return GcLeaderLease{t, 15s}; };
     gc_hooks.list_online_members = [](std::vector<GcOnlineMember>& out) {
         out = {{"10.0.0.9:50051", kLocalEpoch, true}};
         return true;
-    };
-    gc_hooks.on_policy_round = [&writer](const GcPolicyRoundEvent& ev) {
-        writer.RecordPolicyRound(ev);
     };
     gc_hooks.now_unix_s = [&] { return clock.NowUnix(); };
     gc_hooks.now_mono = [&] { return clock.Now(); };
@@ -173,30 +166,100 @@ TEST(MoonIndexObservabilityTest,
     reclaim.NotifyClockChanged();
     ASSERT_TRUE(WaitUntil([&] { return table.Find(1) == nullptr; }));
 
-    ServerStatusEventSnapshot status_snap;
-    status_snap.serving_state = ServingState::READY;
-    status_snap.reclaim = reclaim.MetricsSnapshot();
-    status_snap.gc = gc.MetricsSnapshot();
-    writer.RecordStatusSnapshot(status_snap);
-
     gc.Stop();
     reclaim.Stop();
+    ASSERT_EQ(stages.size(), 4u);
+    for (const auto& event : stages) {
+        EXPECT_EQ(event.round.leader_term, 7u);
+        EXPECT_EQ(event.round.round_id, 1u);
+        EXPECT_EQ(event.round.report_seq, 1u);
+    }
 
-    std::ifstream in(events_path);
-    std::string all((std::istreambuf_iterator<char>(in)),
-                    std::istreambuf_iterator<char>());
-    EXPECT_NE(all.find("\"server_id\":\"10.0.0.9:50051\""), std::string::npos);
-    EXPECT_NE(all.find("\"epoch\":\"55555555-5555-4555-8555-555555555555\""),
+    ServerMetricsSnapshot snap{.epoch = kLocalEpoch};
+    snap.reclaim = reclaim.MetricsSnapshot();
+    snap.gc = gc.MetricsSnapshot();
+    snap.directories.online_missing_retired_total = 123;
+    const auto text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_gc_is_leader 0\n"), std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_buckets_selected_total 1\n"),
               std::string::npos);
-    EXPECT_NE(all.find("\"event\":\"policy_round\""), std::string::npos);
-    EXPECT_NE(all.find("\"round_id\":1"), std::string::npos);
-    EXPECT_NE(all.find("\"selected_count\":1"), std::string::npos);
-    EXPECT_NE(all.find("\"retired_count\":1"), std::string::npos);
-    EXPECT_NE(all.find("\"stage\":\"retired\""), std::string::npos);
-    EXPECT_NE(all.find("\"stage\":\"arena_cleaned\""), std::string::npos);
-    EXPECT_NE(all.find("\"stage\":\"disk_unlinked\""), std::string::npos);
-    EXPECT_NE(all.find("\"stage\":\"bucket_removed\""), std::string::npos);
-    EXPECT_NE(all.find("\"event\":\"server_status\""), std::string::npos);
+    EXPECT_NE(text.find("moonindex_reclaim_arena_cleaned_total 1\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_reclaim_disk_unlinked_total 1\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_online_missing_retired_total 123\n"),
+              std::string::npos);
+    EXPECT_EQ(text.find("bucket_id="), std::string::npos);
+    EXPECT_EQ(text.find("round_id="), std::string::npos);
+}
+
+TEST(MoonIndexObservabilityTest, SummaryOmitsRpcAndGatesLeaderMetrics) {
+    ServerMetricsSnapshot snap{.epoch = kLocalEpoch};
+    snap.memory.effective_bytes = 170;
+    snap.memory.budget_bytes = 200;
+    snap.gc.is_leader = true;
+    snap.gc.current_term = 9;
+    snap.gc.coverage = {3, 1, 1};
+    auto text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_local_mem_usage_ratio 0.85\n"),
+              std::string::npos);
+    EXPECT_EQ(text.find("moonindex_gc_high_watermark"), std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_valid_reports 1\n"), std::string::npos);
+    snap.gc.high_watermark = 0;
+    text = RenderMetrics(snap);
+    EXPECT_EQ(text.find("moonindex_gc_shortfall"), std::string::npos);
+    snap.gc.decision.emplace();
+    snap.gc.decision->policy.shortfall = 17;
+    text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_gc_high_watermark_buckets 0\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_shortfall_buckets 17\n"),
+              std::string::npos);
+    EXPECT_EQ(text.find("moonindex_rpc_"), std::string::npos);
+    snap.gc.is_leader = false;
+    EXPECT_EQ(RenderMetrics(snap).find("moonindex_gc_shortfall"),
+              std::string::npos);
+}
+
+TEST(MoonIndexObservabilityTest, PrometheusBucketsAreCumulative) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    RpcMetrics rpc;
+    rpc.RecordCompleted(RpcMethod::kPing, 1, 5, 6);
+    rpc.RecordCompleted(RpcMethod::kPing, 20, 7, 27);
+    rpc.RecordCompleted(RpcMethod::kPing, 20, 7, 100000000, false);
+    const MetricsDetail detail{rpc.Snapshot({}), index, table, slabs};
+    const auto text = RenderMetrics({.epoch = kLocalEpoch}, &detail);
+    EXPECT_NE(text.find("moonindex_rpc_succeeded_total{method=\"Ping\"} 2\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_rpc_failed_total{method=\"Ping\"} 1\n"),
+              std::string::npos);
+    const std::string header =
+        "moonindex_rpc_latency_microseconds_bucket{method=\"Ping\","
+        "stage=\"total\",le=\"";
+    EXPECT_NE(text.find(header + "16\"} 1\n"), std::string::npos);
+    EXPECT_NE(text.find(header + "32\"} 2\n"), std::string::npos);
+    EXPECT_NE(text.find(header + "+Inf\"} 3\n"), std::string::npos);
+    EXPECT_EQ(text.find("method=\"BatchPutEnd\""), std::string::npos);
+    EXPECT_NE(text.find("method=\"BatchPutEndV2\""), std::string::npos);
+    EXPECT_NE(text.find("method=\"BatchPutRevokeV2\""), std::string::npos);
+}
+
+TEST(MoonIndexObservabilityTest, MetricsServerLifecycle) {
+    MetricsServer server;
+    const auto render = [](bool) { return std::string("ok"); };
+    const auto ready = [] { return true; };
+    EXPECT_FALSE(server.Start("", 0, render, ready));
+    ASSERT_TRUE(server.Start("127.0.0.1", 0, render, ready));
+    EXPECT_NE(server.Port(), 0);
+    EXPECT_FALSE(server.Start("127.0.0.1", 0, render, ready));
+    MetricsServer collision;
+    EXPECT_FALSE(collision.Start("127.0.0.1", server.Port(), render, ready));
+    server.Stop();
+    server.Stop();
+    EXPECT_EQ(server.Port(), 0);
+    ASSERT_TRUE(server.Start("127.0.0.1", 0, render, ready));
 }
 
 TEST(MoonIndexObservabilityTest, V2EndAndRevokeMetricsRemainSeparate) {

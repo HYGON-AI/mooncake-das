@@ -14,6 +14,7 @@ import time
 
 import cluster_config as cluster
 from cluster_process import CLIENT_KNOBS
+from prometheus_scrape import collect
 from workload import ALIGNMENT, load, write_json_atomic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
@@ -86,6 +87,7 @@ def server_config(args, scenario):
         "read_pool_queue_size": read,
         "write_lane_queue_size": start,
         "write_end_queue_size": args.end_queue_size,
+        # Historical report metadata. Only the controller uses this value.
         "rpc_metrics_interval_ms": args.metrics_interval_ms,
     }
     for name, value in flags.items():
@@ -295,14 +297,14 @@ def execute(args, output, run):
     flags = [
         f"--{name}={value}"
         for name, value in run["server_config"].items()
-        if name not in FIXTURE_FLAGS
+        if name not in FIXTURE_FLAGS and name != "rpc_metrics_interval_ms"
     ]
     with isolated_etcd(binaries["etcd"]["path"]) as endpoint:
         with server(
             binaries["server"]["path"],
             endpoint,
             capacity=args.capacity,
-            extra_args=(*flags, f"--rpc_metrics_file={metrics}"),
+            extra_args=flags,
             log_path=output / "server.log",
         ) as info:
             proc, root, cluster, member, _, epoch = info
@@ -317,23 +319,22 @@ def execute(args, output, run):
                 server_argv=list(map(str, proc.args)),
             )
             write_json_atomic(output / "run.json", run)
-            clients(output, run, proc)
+            with collect(output, run, proc.metrics_url):
+                clients(output, run, proc)
         if proc.returncode != 0:
             raise RuntimeError(f"server shutdown failed: {proc.returncode}")
     run["server_snapshots"] = snapshot_count(metrics, epoch)
 
 
 def execute_cluster(output, run):
-    for node in run["servers"]:
-        if not Path(node["metrics"]).is_file():
-            raise ValueError(f"missing metrics for {node['address']}")
     run["revision_before"] = cluster.check_members(run, post, encode)
     run.update(
         status="running",
         deadline_ns=time.time_ns() + run["run_timeout_s"] * 10**9,
     )
     write_json_atomic(output / "run.json", run)
-    clients(output, run, None)
+    with collect(output, run):
+        clients(output, run, None)
     run["revision_after"] = cluster.check_members(run, post, encode)
     cluster.capture(output, run)
 

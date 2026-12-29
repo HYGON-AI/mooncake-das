@@ -80,6 +80,13 @@ ErrorCode AllocationLane::AcquireAndActivateLocked(Clock::time_point deadline,
     if (rc != ErrorCode::OK) {
         return rc;
     }
+    struct Handoff {
+        BucketPool* pool;
+        uint32_t id;
+        ~Handoff() {
+            if (pool) pool->FinishHandoff(id);
+        }
+    } handoff{pool_, acquired.bucket_id};
     if (!LeaseValid()) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }

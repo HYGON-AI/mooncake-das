@@ -8,8 +8,6 @@
 namespace mooncake::moonindex {
 namespace {
 
-constexpr size_t kCooldownPruneThreshold = 1024;
-
 bool CheckInMemoryShortCircuit(LocalBucketTable& table, uint32_t bucket_id,
                                MissingBucketVerifyStatus* status_out) {
     auto bucket = table.Find(bucket_id);
@@ -80,28 +78,49 @@ void MissingBucketVerifier::RecordOutcome(MissingBucketVerifyStatus status) {
 }
 
 void MissingBucketVerifier::PruneExpiredCooldownLocked(Clock::time_point now) {
-    if (cooldown_map_.size() < kCooldownPruneThreshold) {
-        return;
-    }
-    for (auto it = cooldown_map_.begin(); it != cooldown_map_.end();) {
-        if (now >= it->second.expires_at) {
-            it = cooldown_map_.erase(it);
-        } else {
-            ++it;
+    // All entries have the same TTL and are recorded under cooldown_mutex_.
+    while (!expirations_.empty() && expirations_.front().first <= now) {
+        const auto [expires, id] = expirations_.front();
+        expirations_.pop_front();
+        const auto it = cooldown_map_.find(id);
+        if (it != cooldown_map_.end() && it->second.expires_at == expires) {
+            cooldown_map_.erase(it);
         }
     }
 }
 
+bool MissingBucketVerifier::VerifyLocalMissing(uint32_t bucket_id,
+                                               const Hooks& local,
+                                               bool* unavailable) {
+    if (unavailable) *unavailable = true;
+    if (!valid_init_ || !local.lease_valid || !local.probe_bucket_file ||
+        !local.on_bucket_retired) {
+        return false;
+    }
+    auto status = MissingBucketVerifyStatus::VERIFY_UNAVAILABLE;
+    const auto rc =
+        VerifySingleBucket(bucket_id, "local", "reconcile", &status, &local);
+    if (unavailable) {
+        *unavailable = rc != ErrorCode::OK ||
+                       status == MissingBucketVerifyStatus::VERIFY_UNAVAILABLE;
+    }
+    return rc == ErrorCode::OK &&
+           status == MissingBucketVerifyStatus::MARKED_CLEANING;
+}
+
 ErrorCode MissingBucketVerifier::VerifySingleBucket(
     uint32_t bucket_id, const std::string& client_id, const std::string& reason,
-    MissingBucketVerifyStatus* status_out) {
+    MissingBucketVerifyStatus* status_out, const Hooks* local) {
+    const auto allowed = [&] {
+        return LeaseValid() && (!local || local->lease_valid());
+    };
     if (!IsValidBucketId(bucket_id)) {
         *status_out = MissingBucketVerifyStatus::VERIFY_UNAVAILABLE;
         return ErrorCode::OK;
     }
 
     for (;;) {
-        if (!LeaseValid()) {
+        if (!allowed()) {
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
         if (CheckInMemoryShortCircuit(bucket_table_, bucket_id, status_out)) {
@@ -167,7 +186,7 @@ ErrorCode MissingBucketVerifier::VerifySingleBucket(
         }
     } cleanup{finish_in_flight};
 
-    if (!LeaseValid()) {
+    if (!allowed()) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
     if (CheckInMemoryShortCircuit(bucket_table_, bucket_id, status_out)) {
@@ -176,12 +195,16 @@ ErrorCode MissingBucketVerifier::VerifySingleBucket(
         return ErrorCode::OK;
     }
 
-    disk_probes_total_.fetch_add(1, std::memory_order_relaxed);
-    const BucketFileProbeStatus probe =
-        hooks_.probe_bucket_file(BucketKey{local_epoch_, bucket_id});
-
-    if (!LeaseValid()) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    const auto& source = local ? *local : hooks_;
+    const auto probe_once = [&] {
+        disk_probes_total_.fetch_add(1, std::memory_order_relaxed);
+        return source.probe_bucket_file({local_epoch_, bucket_id});
+    };
+    auto probe = probe_once();
+    if (!allowed()) return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    if (probe == BucketFileProbeStatus::kMissing) {
+        probe = probe_once();
+        if (!allowed()) return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
     switch (probe) {
@@ -207,6 +230,7 @@ ErrorCode MissingBucketVerifier::VerifySingleBucket(
 
         case BucketFileProbeStatus::kMissing: {
             RetireRequest retire_req;
+            retire_req.can_retire = allowed;
             retire_req.allow_active = true;
             retire_req.check_submission_protection = false;
             retire_req.now_mono = NowMono();
@@ -222,8 +246,8 @@ ErrorCode MissingBucketVerifier::VerifySingleBucket(
                 *status_out = MissingBucketVerifyStatus::MARKED_CLEANING;
                 finish_in_flight(/*record_cooldown=*/false, *status_out,
                                  /*clear_cooldown=*/true);
-                if (hooks_.on_bucket_retired) {
-                    hooks_.on_bucket_retired(bucket_id, retired_at);
+                if (source.on_bucket_retired) {
+                    source.on_bucket_retired(bucket_id, retired_at);
                 }
                 return ErrorCode::OK;
             }

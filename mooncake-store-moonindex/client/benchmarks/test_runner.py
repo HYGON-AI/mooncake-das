@@ -8,8 +8,42 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import prometheus_scrape as metrics_http
 import run_benchmark as runner
 from workload import Config, save
+
+
+class MetricsScrapeTest(unittest.TestCase):
+    def test_controller_captures_both_boundaries(self):
+        run = {"server_config": {"rpc_metrics_interval_ms": 60000}}
+        run["servers"] = [
+            {"metrics": "http://host-a:9004/metrics", "epoch": "a"},
+            {"metrics": "http://host-b:9004/metrics", "epoch": "b"},
+        ]
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            with patch.object(metrics_http, "scrape") as scrape:
+                scrape.side_effect = lambda _, epoch: {"epoch": epoch}
+                with metrics_http.collect(folder, run):
+                    self.assertEqual(scrape.call_count, 2)
+                self.assertEqual(scrape.call_count, 4)
+            for i, epoch in enumerate(("a", "b")):
+                path = folder / f"server-{i}.jsonl"
+                rows = [json.loads(s) for s in path.read_text().splitlines()]
+                self.assertEqual(rows, [{"epoch": epoch}] * 2)
+
+    def test_rejects_files_wrong_epochs_and_corrupt_samples(self):
+        with self.assertRaises(ValueError):
+            metrics_http.endpoint("/shared/node.jsonl")
+        with self.assertRaises(ValueError):
+            metrics_http.endpoint("http://node:9004/health")
+        info = 'moonindex_server_info{epoch="a"} 1\n'
+        with self.assertRaisesRegex(ValueError, "epoch"):
+            metrics_http.decode(info, "b")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            metrics_http.decode(info + info, "a")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            metrics_http.decode(info, "a")
 
 
 class RunnerTest(unittest.TestCase):
@@ -47,6 +81,7 @@ class RunnerTest(unittest.TestCase):
         self.popen = self.mocked(patch.object(runner.subprocess, "Popen"))
         self.etcd = self.mocked(patch.object(runner, "isolated_etcd"))
         self.server = self.mocked(patch.object(runner, "server"))
+        self.collect = self.mocked(patch.object(runner, "collect"))
         self.etcd.return_value.__enter__.return_value = "loopback"
         proc = Mock(args=["server"], returncode=0)
         proc.poll.return_value = None
@@ -180,7 +215,7 @@ class RunnerTest(unittest.TestCase):
                     row = {"epoch": "epoch", "time_ns": stamp}
                     print(json.dumps(row), file=stream)
 
-        self.server.return_value.__exit__.side_effect = flush_metrics
+        self.collect.return_value.__exit__.side_effect = flush_metrics
         self.popen.side_effect = self.peer
         runner.run(
             self.execute
@@ -211,12 +246,14 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["server_config"]["write_end_pool_threads"], 4)
         self.assertEqual(result["server_snapshots"], 2)
         flags = self.server.call_args.kwargs["extra_args"]
-        self.assertIn(f"--rpc_metrics_file={metrics}", flags)
+        self.collect.assert_called_once()
+        self.assertFalse(any("--rpc_metrics_" in f for f in flags))
+        flags_config = result["server_config"]
+        self.assertEqual(flags_config["rpc_metrics_interval_ms"], 200)
         for name, value in (
             ("read_pool_queue_size", 3),
             ("write_lane_queue_size", 4),
             ("write_end_queue_size", 5),
-            ("rpc_metrics_interval_ms", 200),
         ):
             self.assertIn(f"--{name}={value}", flags)
             self.assertEqual(result["server_config"][name], value)

@@ -87,7 +87,7 @@ class AllocationLane {
     ErrorCode AcquireAndActivateLocked(Clock::time_point deadline,
                                        uint64_t now_s);
 
-    const BucketPool* pool_ = nullptr;
+    BucketPool* pool_ = nullptr;
     const ServerConfig config_;
     const ServerEpoch local_epoch_;
     std::string local_epoch_str_;

@@ -34,7 +34,8 @@ GcCoordinator::GcCoordinator(const ServerConfig& config, std::string server_id,
       reclaim_executor_(reclaim_executor),
       hooks_(std::move(hooks)),
       eviction_state_(local_epoch, kDefaultMaxSnapshotVersions,
-                      config.max_snapshot_age_ms) {
+                      config.max_snapshot_age_ms),
+      senders_(config.gc_push_threads, config.gc_push_queue_size) {
     const auto formatted = FormatServerEpoch(local_epoch_);
     if (formatted.has_value()) {
         local_epoch_str_ = *formatted;
@@ -61,76 +62,106 @@ GcCoordinator::Clock::time_point GcCoordinator::NowMono() const {
     return hooks_.now_mono ? hooks_.now_mono() : Clock::now();
 }
 
-void GcCoordinator::StepDownLocked(bool release_remote, bool* notify_lost_out) {
-    const bool was_leader =
-        is_leader_.exchange(false, std::memory_order_acq_rel);
-    leader_term_.store(0, std::memory_order_release);
-    round_id_ = 0;
-    report_cache_ = HeatReportCache{};
-    if (was_leader) {
-        leader_losses_total_.fetch_add(1, std::memory_order_relaxed);
-        if (notify_lost_out != nullptr) {
-            *notify_lost_out = true;
-        }
-        if (release_remote && hooks_.release_leader) {
-            hooks_.release_leader();
-        }
+uint64_t GcCoordinator::LeaderTerm() const {
+    const auto term = leader_term_.load();
+    if (!term || stopping_ || NowMono() >= leader_until_.load()) return 0;
+    return leader_term_.load() == term ? term : 0;
+}
+
+bool GcCoordinator::IsLeaderTermValid(uint64_t term) const {
+    return term && LeaseValid() && ServingReady() && LeaderTerm() == term;
+}
+
+std::unique_lock<std::mutex> GcCoordinator::LockLeadership(
+    uint64_t term) const {
+    std::unique_lock lock(leader_mutex_);
+    if (!IsLeaderTermValid(term)) return {};
+    return lock;
+}
+
+bool GcCoordinator::Authorized(uint64_t term) const {
+    if (!term || stopping_ || !LeaseValid() || !ServingReady()) return false;
+    if (observed_leader_term_.load() != term) return false;
+    return !leader_term_.load() || LeaderTerm() == term;
+}
+
+void GcCoordinator::StepDown() {
+    {
+        std::lock_guard lock(leader_mutex_);
+        const auto term = leader_term_.load();
+        if (!term) return;
+        retired_term_ = term;
+        observed_leader_term_.store(0);
+        eviction_state_.ClearSnapshots();
+        leader_term_.store(0);
+        round_id_ = 0;
+        members_ready_ = false;
+        next_discovery_ = Clock::time_point::min();
+        report_cache_ = HeatReportCache{};
+        ++leader_losses_total_;
     }
+    // Never hold the report/authorization lock across etcd or DFS callbacks.
+    if (hooks_.on_leader_lost) hooks_.on_leader_lost();
+    if (hooks_.release_leader) hooks_.release_leader();
 }
 
 ErrorCode GcCoordinator::Start() {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!valid_init_) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (started_) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
+    std::unique_lock lock(lifecycle_mutex_);
+    if (!valid_init_) return ErrorCode::INVALID_PARAMS;
+    if (election_.joinable()) return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     stopping_ = false;
     try {
-        worker_ = std::thread(&GcCoordinator::BackgroundLoop, this);
+        election_ = std::thread(&GcCoordinator::BackgroundLoop, this,
+                                &GcCoordinator::TickElectionOnce,
+                                config_.keepalive_interval_ms, true);
+        reporter_ = std::thread(&GcCoordinator::BackgroundLoop, this,
+                                &GcCoordinator::ReportSummaryOnce,
+                                config_.summary_report_interval_ms, true);
+        decision_ = std::thread(&GcCoordinator::BackgroundLoop, this,
+                                &GcCoordinator::RunLeaderDecisionOnce,
+                                config_.eviction_check_interval_ms, false);
     } catch (const std::system_error& e) {
-        LOG(ERROR) << "Failed to start GcCoordinator thread: " << e.what();
+        LOG(ERROR) << "Cannot start GC scheduler: " << e.what();
+        lock.unlock();
+        Stop();
         return ErrorCode::INTERNAL_ERROR;
     }
-    started_ = true;
     return ErrorCode::OK;
 }
 
-void GcCoordinator::Stop() {
-    std::thread to_join;
+void GcCoordinator::RequestStop() {
     {
-        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-        if (started_) {
-            stopping_ = true;
-            to_join = std::move(worker_);
-            started_ = false;
-        }
+        std::lock_guard wait(wait_mutex_);
+        stopping_ = true;
     }
     wake_cv_.notify_all();
-    if (to_join.joinable()) {
-        to_join.join();
-    }
-    bool notify_lost = false;
-    {
-        std::lock_guard<std::mutex> lock(leader_mutex_);
-        StepDownLocked(/*release_remote=*/true, &notify_lost);
-    }
-    if (notify_lost && hooks_.on_leader_lost) {
-        hooks_.on_leader_lost();
-    }
+}
+
+void GcCoordinator::Stop() {
+    std::lock_guard lock(lifecycle_mutex_);
+    RequestStop();
+    if (election_.joinable()) election_.join();
+    StepDown();
+    observed_leader_term_.store(0);
+    eviction_state_.ClearSnapshots();
+    if (reporter_.joinable()) reporter_.join();
+    if (decision_.joinable()) decision_.join();
+    senders_.Stop();
+    senders_started_ = false;
 }
 
 ReportBucketSummaryResponse GcCoordinator::HandleReportBucketSummary(
     const RpcCallContext& ctx, const ReportBucketSummaryRequest& request) {
-    if (!valid_init_ || !LeaseValid() || !ServingReady()) {
+    // A remote owner can report before our first local report after election.
+    if (!valid_init_ || request.target_epoch != local_epoch_ ||
+        !RefreshMembers(request.leader_term, &request)) {
         reports_rejected_total_.fetch_add(1, std::memory_order_relaxed);
         return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, 0};
     }
 
     std::lock_guard<std::mutex> lock(leader_mutex_);
     const uint64_t term = leader_term_.load(std::memory_order_acquire);
-    if (!is_leader_.load(std::memory_order_acquire) || term == 0) {
+    if (!IsLeaderTermValid(term)) {
         reports_rejected_total_.fetch_add(1, std::memory_order_relaxed);
         return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, 0};
     }
@@ -160,59 +191,67 @@ ApplyEvictionPolicyResponse GcCoordinator::HandleApplyEvictionPolicy(
         return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS};
     }
 
+    const auto term = request.leader_term;
+    if (request.target_epoch != local_epoch_) {
+        ++policies_rejected_total_;
+        return {ErrorCode::INVALID_PARAMS};
+    }
+    if (!Authorized(term)) {
+        ++policies_rejected_total_;
+        return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS};
+    }
+    // A previous summary alone is not proof of current leadership.
+    if (leader_term_.load() != term) {
+        const auto leader =
+            hooks_.get_leader ? hooks_.get_leader() : std::nullopt;
+        if (!leader || !leader->IsValid() || leader->leader_term != term) {
+            ++policies_rejected_total_;
+            return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS};
+        }
+    }
+
     const auto protection =
         std::chrono::milliseconds(config_.submission_protection_ms);
 
     LocalEvictionHooks exec_hooks{
         .now = [this] { return NowMono(); },
-        .authorized =
-            [this, term = request.leader_term] {
-                if (!LeaseValid()) {
-                    return false;
-                }
-                const uint64_t observed =
-                    observed_leader_term_.load(std::memory_order_acquire);
-                return observed == term;
-            },
+        .authorized = [this, term] { return Authorized(term); },
         .try_retire =
             [this, protection](
                 const FrozenBucket& bucket, bool low_utilization,
                 const EvictionCheck& check) -> std::optional<RetireResult> {
-            if (!LeaseValid() ||
-                observed_leader_term_.load(std::memory_order_acquire) !=
-                    check.request.leader_term ||
+            if (!Authorized(check.request.leader_term) ||
                 !check.Fresh(NowMono())) {
                 return std::nullopt;
             }
-            auto live = bucket_table_.Find(bucket.bucket_id);
-            if (!live) {
-                return RetireResult::kNotFound;
-            }
-            const auto snap = live->Snapshot();
-            if (snap.state != LocalBucketState::SEALED) {
-                return snap.state == LocalBucketState::RETIRING ||
-                               snap.state == LocalBucketState::CLEANING
-                           ? RetireResult::kAlreadyRetiring
-                           : RetireResult::kNotEligible;
-            }
-            const bool is_low = IsLowUtilizationBucket(
-                snap.valid_bytes, snap.capacity,
-                config_.low_utilization_threshold_pct);
-            if (low_utilization && !is_low && !snap.low_utilization) {
-                return RetireResult::kNotEligible;
-            }
-
             RetireRequest retire_req;
             retire_req.allow_active = false;
             retire_req.check_submission_protection = true;
             retire_req.submission_protection = protection;
             retire_req.now_mono = NowMono();
             retire_req.max_last_hit_sec = bucket.last_hit_sec;
+            retire_req.expected_low = low_utilization;
+            retire_req.low_threshold_pct =
+                config_.low_utilization_threshold_pct;
+            retire_req.skip_cooldown =
+                std::chrono::milliseconds(config_.summary_report_interval_ms);
             const auto trigger = low_utilization
                                      ? ReclaimTrigger::kLowUtilization
                                      : ReclaimTrigger::kGlobalPolicy;
-            return reclaim_executor_.RetireAndReclaim(
-                bucket.bucket_id, retire_req, trigger, check.request.round_id);
+            retire_req.lock_authorization = [this, &check] {
+                std::unique_lock lock(leader_mutex_);
+                if (!Authorized(check.request.leader_term) ||
+                    !check.Fresh(NowMono())) {
+                    return std::unique_lock<std::mutex>{};
+                }
+                return lock;
+            };
+            const auto& req = check.request;
+            const auto result = reclaim_executor_.RetireAndReclaim(
+                bucket.bucket_id, retire_req, trigger,
+                {req.leader_term, req.round_id, req.report_seq});
+            if (result == RetireResult::kUnauthorized) return std::nullopt;
+            return result;
         },
     };
 
@@ -231,6 +270,7 @@ ApplyEvictionPolicyResponse GcCoordinator::HandleApplyEvictionPolicy(
     if (hooks_.on_policy_round) {
         hooks_.on_policy_round(GcPolicyRoundEvent{
             .leader_term = request.leader_term,
+            .report_seq = request.report_seq,
             .round_id = request.round_id,
             .selected_count = resp.selected_count,
             .retired_count = resp.retired_count,
@@ -242,133 +282,132 @@ ApplyEvictionPolicyResponse GcCoordinator::HandleApplyEvictionPolicy(
 }
 
 bool GcCoordinator::TickElectionOnce() {
-    if (!valid_init_) {
+    if (!valid_init_ || stopping_ || !LeaseValid() || !ServingReady()) {
+        StepDown();
         return false;
     }
-
-    bool notify_acquired = false;
-    uint64_t acquired_term = 0;
-    bool notify_lost = false;
-
-    if (!LeaseValid() || !ServingReady()) {
-        {
-            std::lock_guard<std::mutex> lock(leader_mutex_);
-            StepDownLocked(/*release_remote=*/true, &notify_lost);
+    const auto term = leader_term_.load();
+    const auto sent = NowMono();
+    std::optional<GcLeaderLease> lease;
+    if (term) {
+        if (LeaderTerm() == term && hooks_.renew_leader) {
+            lease = hooks_.renew_leader(term);
         }
-        if (notify_lost && hooks_.on_leader_lost) {
-            hooks_.on_leader_lost();
-        }
+    } else if (hooks_.try_acquire_leader) {
+        lease = hooks_.try_acquire_leader(server_id_, local_epoch_);
+    }
+    if (!lease) {
+        StepDown();
         return false;
     }
 
-    if (is_leader_.load(std::memory_order_acquire)) {
-        const uint64_t term = leader_term_.load(std::memory_order_acquire);
-        const bool renewed =
-            !hooks_.renew_leader || hooks_.renew_leader(term);
-        if (!renewed) {
-            LOG(WARNING) << "GC Leader lease renewal failed, stepping down, "
-                            "epoch="
-                         << local_epoch_str_ << " term=" << term;
-            {
-                std::lock_guard<std::mutex> lock(leader_mutex_);
-                StepDownLocked(/*release_remote=*/false, &notify_lost);
-            }
-            if (notify_lost && hooks_.on_leader_lost) {
-                hooks_.on_leader_lost();
-            }
-            return false;
+    using Ms = std::chrono::milliseconds;
+    const auto ttl = std::min(lease->ttl, Ms(config_.server_lease_ttl_ms));
+    const auto margin = Ms(config_.lease_safety_margin_ms);
+    const auto until = sent + ttl - margin;
+    const bool push = config_.high_watermark_buckets.has_value();
+    if (push && !term && !senders_started_) {
+        senders_started_ = senders_.Start();
+    }
+    {
+        std::lock_guard lock(leader_mutex_);
+        const auto now = NowMono();
+        const bool current =
+            !term || (term == lease->term && now < leader_until_.load());
+        if (current && !stopping_ && (!push || senders_started_) &&
+            LeaseValid() && ServingReady() && lease->term > retired_term_ &&
+            now < until &&
+            eviction_state_.AdvanceTerm(lease->term) == ErrorCode::OK) {
+            leader_until_.store(until);
+            if (term) return true;
+            observed_leader_term_.store(lease->term);
+            last_decision_.reset();
+            leader_term_.store(lease->term);
+            ++leader_elections_won_total_;
+        } else {
+            lease.reset();
         }
-        return true;
     }
-
-    if (!hooks_.try_acquire_leader) {
-        return false;
-    }
-    const auto maybe_term = hooks_.try_acquire_leader(server_id_, local_epoch_);
-    if (!maybe_term || *maybe_term == 0) {
-        return false;
-    }
-    if (!LeaseValid() || !ServingReady()) {
-        if (hooks_.release_leader) {
+    if (!lease) {
+        if (term) {
+            StepDown();
+        } else if (hooks_.release_leader) {
             hooks_.release_leader();
         }
         return false;
     }
-
-    std::vector<GcOnlineMember> initial_members;
-    if (hooks_.list_online_members) {
-        (void)hooks_.list_online_members(initial_members);
-    } else {
-        initial_members.push_back(
-            GcOnlineMember{server_id_, local_epoch_, true});
-    }
-    std::vector<HeatReportOwner> initial_owners;
-    initial_owners.reserve(initial_members.size());
-    for (const auto& m : initial_members) {
-        if (m.ready && !m.server_id.empty() &&
-            FormatServerEpoch(m.server_epoch)) {
-            initial_owners.push_back(
-                HeatReportOwner{m.server_id, m.server_epoch});
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(leader_mutex_);
-        leader_term_.store(*maybe_term, std::memory_order_release);
-        is_leader_.store(true, std::memory_order_release);
-        round_id_ = 0;
-        report_cache_ = HeatReportCache{};
-        if (!initial_owners.empty()) {
-            const HeatReportContext ctx{*maybe_term, local_epoch_,
-                                        config_.group_size};
-            (void)report_cache_.Configure(ctx, initial_owners);
-        }
-        leader_elections_won_total_.fetch_add(1, std::memory_order_relaxed);
-        notify_acquired = true;
-        acquired_term = *maybe_term;
-    }
     LOG(INFO) << "Acquired GC Leader role, server_id=" << server_id_
-              << " epoch=" << local_epoch_str_ << " term=" << acquired_term;
-    if (notify_acquired && hooks_.on_leader_acquired) {
-        hooks_.on_leader_acquired(acquired_term);
+              << " epoch=" << local_epoch_str_ << " term=" << lease->term;
+    if (hooks_.on_leader_acquired) hooks_.on_leader_acquired(lease->term);
+    return true;
+}
+
+// Membership discovery can block. Run it on the report/decision paths,
+// never on the election thread. Discard old results after re-election.
+bool GcCoordinator::RefreshMembers(uint64_t term, const HeatSummary* report) {
+    uint64_t version;
+    {
+        auto guard = LockLeadership(term);
+        if (!guard) return false;
+        if (report && members_ready_) {
+            if (report_cache_.Contains(*report)) return true;
+            // Throttle unknown owners and same-address restarts only.
+            const auto now = NowMono();
+            if (now < next_discovery_) return false;
+            next_discovery_ = now + std::chrono::seconds(1);
+        }
+        version = membership_version_;
     }
+    std::vector<GcOnlineMember> members;
+    if (hooks_.list_online_members) {
+        if (!hooks_.list_online_members(members)) return false;
+    } else {
+        members.push_back({server_id_, local_epoch_, true});
+    }
+    std::vector<HeatReportOwner> owners;
+    for (const auto& m : members) {
+        if (m.ready) owners.push_back({m.server_id, m.server_epoch});
+    }
+    auto guard = LockLeadership(term);
+    if (!guard) return false;
+    // A concurrent successful discovery supersedes this in-flight read.
+    if (version != membership_version_) return true;
+    const HeatReportContext ctx{term, local_epoch_, config_.group_size};
+    if (report_cache_.Configure(ctx, owners) != ErrorCode::OK) return false;
+    ++membership_version_;
+    members_ready_ = true;
     return true;
 }
 
 bool GcCoordinator::ReportSummaryOnce() {
-    if (!valid_init_ || !LeaseValid() || !ServingReady()) {
+    if (!valid_init_ || stopping_ || !LeaseValid() || !ServingReady()) {
         return false;
     }
 
     std::optional<GcLeaderInfo> leader;
-    if (is_leader_.load(std::memory_order_acquire)) {
-        leader = GcLeaderInfo{
-            .leader_term = leader_term_.load(std::memory_order_acquire),
-            .server_id = server_id_,
-            .server_epoch = local_epoch_,
-        };
+    const auto local_term = LeaderTerm();
+    if (local_term) {
+        leader = GcLeaderInfo{local_term, server_id_, local_epoch_};
     } else if (hooks_.get_leader) {
         leader = hooks_.get_leader();
-    }
-    if (!leader || !leader->IsValid()) {
-        return false;
-    }
-
-    const uint64_t prev_term =
-        observed_leader_term_.load(std::memory_order_acquire);
-    if (leader->leader_term < prev_term) {
-        return false;
-    }
-    if (leader->leader_term > prev_term) {
+        std::lock_guard lock(leader_mutex_);
+        if (stopping_ || leader_term_.load()) return false;
+        if (!leader || !leader->IsValid() ||
+            leader->server_epoch == local_epoch_ ||
+            leader->leader_term <= retired_term_) {
+            observed_leader_term_.store(0);
+            eviction_state_.ClearSnapshots();
+            return false;
+        }
         if (eviction_state_.AdvanceTerm(leader->leader_term) != ErrorCode::OK) {
             return false;
         }
-        observed_leader_term_.store(leader->leader_term,
-                                    std::memory_order_release);
+        observed_leader_term_.store(leader->leader_term);
+    } else {
+        return false;
     }
 
     const auto now_mono = NowMono();
-    const uint64_t now_s = NowUnixSec();
     const auto protection =
         std::chrono::milliseconds(config_.submission_protection_ms);
 
@@ -385,7 +424,14 @@ bool GcCoordinator::ReportSummaryOnce() {
     opts.server_id = server_id_;
     opts.server_epoch = local_epoch_;
     opts.report_seq = seq;
-    opts.report_time_s = now_s;
+    // Get can advance a later bucket across a wall-clock second during
+    // SnapshotAll. Keep the earlier monotonic freeze for expiry.
+    opts.report_time_s = NowUnixSec();
+    for (const auto& bucket : buckets) {
+        if (now_mono < bucket.cooling_until) {
+            opts.cooling_bucket_ids.insert(bucket.bucket_id);
+        }
+    }
     opts.frozen_at_mono = now_mono;
     opts.group_size = config_.group_size;
     opts.submission_protection_ms = config_.submission_protection_ms;
@@ -406,7 +452,8 @@ bool GcCoordinator::ReportSummaryOnce() {
         return false;
     }
 
-    if (eviction_state_.Publish(std::move(snapshot)) != ErrorCode::OK) {
+    if (!Authorized(leader->leader_term) ||
+        eviction_state_.Publish(std::move(snapshot)) != ErrorCode::OK) {
         reports_failed_total_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -431,62 +478,34 @@ bool GcCoordinator::ReportSummaryOnce() {
 }
 
 bool GcCoordinator::RunLeaderDecisionOnce() {
-    if (!valid_init_ || !LeaseValid() || !ServingReady() ||
-        !is_leader_.load(std::memory_order_acquire)) {
+    const auto term = LeaderTerm();
+    if (!RefreshMembers(term)) {
+        if (term) {
+            std::lock_guard lock(leader_mutex_);
+            if (LeaderTerm() == term) last_decision_.reset();
+        }
         return false;
     }
-
-    std::vector<GcOnlineMember> members;
-    if (hooks_.list_online_members) {
-        if (!hooks_.list_online_members(members)) {
-            LOG(WARNING) << "GC Leader failed to list online members";
-            return false;
-        }
-    } else {
-        members.push_back(GcOnlineMember{server_id_, local_epoch_, true});
-    }
-
-    std::vector<HeatReportOwner> owners;
-    owners.reserve(members.size());
-    for (const auto& m : members) {
-        if (m.ready && !m.server_id.empty() &&
-            FormatServerEpoch(m.server_epoch)) {
-            owners.push_back(HeatReportOwner{m.server_id, m.server_epoch});
-        }
-    }
-
-    uint64_t term = 0;
-    uint64_t round_id = 0;
+    uint64_t round_id;
     HeatReportRound round;
     {
-        std::lock_guard<std::mutex> lock(leader_mutex_);
-        term = leader_term_.load(std::memory_order_acquire);
-        if (!is_leader_.load(std::memory_order_acquire) || term == 0) {
-            return false;
-        }
-        const HeatReportContext ctx{term, local_epoch_, config_.group_size};
-        if (report_cache_.Configure(ctx, owners) != ErrorCode::OK) {
-            return false;
-        }
-        if (!config_.high_watermark_buckets.has_value()) {
-            return true;
-        }
-        const ErrorCode rc = report_cache_.ComputeRound(
-            NowMono(), config_.max_snapshot_age_ms,
-            *config_.high_watermark_buckets, round);
-        if (rc != ErrorCode::OK) {
-            return false;
-        }
+        auto guard = LockLeadership(term);
+        if (!guard) return false;
+        last_decision_.reset();
+        if (!config_.high_watermark_buckets) return true;
+        const auto rc =
+            report_cache_.ComputeRound(NowMono(), config_.max_snapshot_age_ms,
+                                       *config_.high_watermark_buckets, round);
+        if (rc != ErrorCode::OK) return false;
         if (!round.ready) {
-            rounds_skipped_not_ready_total_.fetch_add(
-                1, std::memory_order_relaxed);
+            ++rounds_skipped_not_ready_total_;
             return false;
         }
-        rounds_computed_total_.fetch_add(1, std::memory_order_relaxed);
-        if (!round.policy.ShouldSend()) {
-            return true;
-        }
-        round_id = ++round_id_;
+        // Publish even when no candidates exist and no push will follow.
+        last_decision_ = GcDecisionMetrics{round.policy, round.reused.size(),
+                                           round.reports.size()};
+        ++rounds_computed_total_;
+        round_id = round.policy.ShouldSend() ? ++round_id_ : 0;
     }
 
     if (!round.missing.empty() || !round.reused.empty() ||
@@ -496,86 +515,121 @@ bool GcCoordinator::RunLeaderDecisionOnce() {
                      << " reused_owners=" << round.reused.size()
                      << " shortfall=" << round.policy.shortfall;
     }
+    if (!round_id) return true;
 
     for (const auto& report : round.reports) {
-        if (!LeaseValid() || !ServingReady() ||
-            !is_leader_.load(std::memory_order_acquire) ||
-            leader_term_.load(std::memory_order_acquire) != term) {
-            break;
-        }
+        if (!IsLeaderTermValid(term)) break;
         ApplyEvictionPolicyRequest req;
         if (MakeEvictionPolicyRequest(round.policy, *report, round_id,
                                       config_.max_snapshot_age_ms,
                                       req) != ErrorCode::OK) {
             continue;
         }
-        policies_sent_total_.fetch_add(1, std::memory_order_relaxed);
-        ApplyEvictionPolicyResponse resp;
-        if (report->server_epoch == local_epoch_) {
-            RpcCallContext local_ctx{NowMono(), Clock::time_point::max(), 0};
-            resp = HandleApplyEvictionPolicy(local_ctx, req);
-        } else if (hooks_.send_policy) {
-            resp = hooks_.send_policy(report->server_id, req);
-        } else {
-            policies_failed_total_.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
-        if (resp.status != ErrorCode::OK) {
-            policies_failed_total_.fetch_add(1, std::memory_order_relaxed);
-        }
+        SubmitPolicy(report->server_id, req,
+                     round.received.at(report->server_epoch));
     }
     return true;
 }
 
-void GcCoordinator::BackgroundLoop() {
-    const auto elect_period =
-        std::chrono::milliseconds(config_.keepalive_interval_ms);
-    const auto report_period =
-        std::chrono::milliseconds(config_.summary_report_interval_ms);
-    const auto decision_period =
-        std::chrono::milliseconds(config_.eviction_check_interval_ms);
-
-    auto next_elect = NowMono();
-    auto next_report = NowMono();
-    auto next_decision = NowMono() + decision_period;
-
-    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
-    while (!stopping_) {
-        const auto now = NowMono();
-        const bool do_elect = now >= next_elect;
-        const bool do_report = now >= next_report;
-        const bool do_decision = now >= next_decision;
-        lock.unlock();
-
-        if (do_elect) {
-            TickElectionOnce();
-            next_elect = NowMono() + elect_period;
-        }
-        if (do_report) {
-            ReportSummaryOnce();
-            next_report = NowMono() + report_period;
-        }
-        if (do_decision) {
-            if (is_leader_.load(std::memory_order_acquire)) {
-                RunLeaderDecisionOnce();
-            }
-            next_decision = NowMono() + decision_period;
-        }
-
-        const auto next_wake =
-            std::min({next_elect, next_report, next_decision});
-        lock.lock();
-        if (stopping_) {
-            break;
-        }
-        wake_cv_.wait_until(lock, next_wake, [&] { return stopping_; });
+void GcCoordinator::SubmitPolicy(const std::string& target,
+                                 const ApplyEvictionPolicyRequest& request,
+                                 Clock::time_point received) {
+    // Keep only the small wire request, not the round's histograms.
+    BoundedWorkerPool::Task task{
+        .run = [this, target, request, received](
+                   uint32_t) { DispatchPolicy(target, request, received); },
+        .cancel = [this] { ++policies_dropped_total_; }};
+    if (!senders_.TryEnqueue(std::move(task))) {
+        ++policies_dropped_total_;
+        LOG(WARNING) << "GC push rejected target=" << target
+                     << " term=" << request.leader_term
+                     << " round=" << request.round_id;
     }
 }
 
+void GcCoordinator::DispatchPolicy(const std::string& target,
+                                   const ApplyEvictionPolicyRequest& request,
+                                   Clock::time_point received) {
+    const auto term = request.leader_term;
+    if (!IsLeaderTermValid(term)) {
+        ++policies_dropped_total_;
+        return;
+    }
+    const auto now = NowMono();
+    const auto age = std::chrono::milliseconds(request.max_snapshot_age_ms);
+    if (now < received || now - received > age) {
+        ++policies_expired_total_;
+        LOG(WARNING) << "GC push expired target=" << target << " term=" << term
+                     << " round=" << request.round_id;
+        return;
+    }
+
+    ++policies_sent_total_;
+    ApplyEvictionPolicyResponse reply{ErrorCode::INTERNAL_ERROR};
+    try {
+        if (request.target_epoch == local_epoch_) {
+            RpcCallContext ctx{now, Clock::time_point::max(), 0};
+            reply = HandleApplyEvictionPolicy(ctx, request);
+        } else if (hooks_.send_policy) {
+            // Connecting may have consumed the remaining lease or snapshot.
+            reply = hooks_.send_policy(target, request, [=, this] {
+                return IsLeaderTermValid(term) && NowMono() - received <= age;
+            });
+        }
+    } catch (const std::exception& e) {
+        LOG(WARNING) << "GC push to " << target << " failed: " << e.what();
+    } catch (...) {
+        LOG(WARNING) << "GC push to " << target << " threw";
+    }
+    // A reply is diagnostic only. Never change placement or retry a task.
+    if (reply.status != ErrorCode::OK) ++policies_failed_total_;
+    if (reply.status == ErrorCode::DFS_NETWORK_TIMEOUT) {
+        ++policies_timed_out_total_;
+    }
+    LOG_IF(INFO, reply.status == ErrorCode::OK)
+        << "GC push target=" << target << " term=" << term
+        << " round=" << request.round_id << " seq=" << request.report_seq
+        << " selected=" << reply.selected_count
+        << " retired=" << reply.retired_count
+        << " skipped=" << reply.skipped_count;
+    LOG_IF(WARNING, reply.status != ErrorCode::OK)
+        << "GC push target=" << target << " term=" << term
+        << " round=" << request.round_id << " seq=" << request.report_seq
+        << " status=" << static_cast<int>(reply.status);
+    ++policies_completed_total_;
+}
+
+void GcCoordinator::BackgroundLoop(bool (GcCoordinator::*tick)(),
+                                   uint32_t period_ms, bool immediate) {
+    const auto period = std::chrono::milliseconds(period_ms);
+    const bool election = tick == &GcCoordinator::TickElectionOnce;
+    auto next = Clock::now() + (immediate ? Clock::duration::zero() : period);
+    std::unique_lock lock(wait_mutex_);
+    const auto stopped = [this] { return stopping_.load(); };
+    while (!wake_cv_.wait_until(lock, next, stopped)) {
+        lock.unlock();
+        const auto sent = Clock::now();
+        (this->*tick)();
+        // Keep renewal cadence relative to send, with no catch-up burst.
+        next = (election ? sent : Clock::now()) + period;
+        lock.lock();
+    }
+    lock.unlock();
+    if (election) StepDown();
+}
+
 GcCoordinatorMetrics GcCoordinator::MetricsSnapshot() const {
+    std::lock_guard lock(leader_mutex_);
+    const auto term = LeaderTerm();
+    const auto coverage =
+        term ? report_cache_.Coverage(NowMono(), config_.max_snapshot_age_ms)
+             : ReportCoverage{};
     return GcCoordinatorMetrics{
-        .is_leader = is_leader_.load(std::memory_order_acquire),
-        .current_term = leader_term_.load(std::memory_order_acquire),
+        .coverage = coverage,
+        .high_watermark = config_.high_watermark_buckets,
+        .decision = term ? last_decision_ : std::nullopt,
+        .is_leader = term != 0,
+        .current_term = term,
         .leader_elections_won_total =
             leader_elections_won_total_.load(std::memory_order_relaxed),
         .leader_losses_total =
@@ -596,6 +650,10 @@ GcCoordinatorMetrics GcCoordinator::MetricsSnapshot() const {
             policies_sent_total_.load(std::memory_order_relaxed),
         .policies_failed_total =
             policies_failed_total_.load(std::memory_order_relaxed),
+        .policies_dropped_total = policies_dropped_total_.load(),
+        .policies_expired_total = policies_expired_total_.load(),
+        .policies_timed_out_total = policies_timed_out_total_.load(),
+        .policies_completed_total = policies_completed_total_.load(),
         .policies_applied_total =
             policies_applied_total_.load(std::memory_order_relaxed),
         .policies_rejected_total =

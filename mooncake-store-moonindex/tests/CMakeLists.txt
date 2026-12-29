@@ -143,9 +143,14 @@ if(TARGET moonindex_mount)
 endif()
 
 if(TARGET moonindex_registration)
-  add_test(NAME moonindex_bad_interval COMMAND moonindex_server --check
-                                               --rpc_metrics_interval_ms=0)
-  set_tests_properties(moonindex_bad_interval PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME moonindex_bad_metrics_port COMMAND moonindex_server --check
+                                                   --metrics_port=65536)
+  add_test(NAME moonindex_bad_metrics_host COMMAND moonindex_server --check
+                                                   --metrics_host=)
+  add_test(NAME moonindex_metrics_disabled COMMAND moonindex_server --check
+                                                   --noenable_metrics)
+  set_tests_properties(moonindex_bad_metrics_port moonindex_bad_metrics_host
+                       PROPERTIES WILL_FAIL TRUE)
 
   add_executable(moonindex_registration_test moonindex_registration_test.cpp)
   add_dependencies(moonindex_registration_test build_etcd_wrapper)

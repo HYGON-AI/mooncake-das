@@ -31,8 +31,7 @@ class ClusterTest(unittest.TestCase):
         (root / ".mooncake_dfs_root_identity").write_text(
             "mooncake-dfs-root-identity-v1\noffline\n11-22\n"
         )
-        self.file = base / "node.jsonl"
-        self.file.touch()
+        self.file = self.output / "server-0.jsonl"
         self.spec = {
             "cluster": "offline",
             "root": str(root),
@@ -44,7 +43,7 @@ class ClusterTest(unittest.TestCase):
                 dict(
                     address="127.0.0.1:50051",
                     epoch=EPOCH,
-                    metrics=str(self.file),
+                    metrics="http://127.0.0.1:9004/metrics",
                 )
             ],
             "clients": [
@@ -128,13 +127,11 @@ class ClusterTest(unittest.TestCase):
             dest = self.output / str(width)
             dest.mkdir(parents=True)
             row = dict(sample(10, 0), epoch=EPOCH, wall_ns=10, queues=queues)
-            write_jsonl(self.file, [row])
-            with patch("cluster_config.time.time_ns", return_value=10):
-                runner.cluster.capture(dest, run)
+            write_jsonl(dest / "server-0.jsonl", [row])
+            runner.cluster.capture(dest, run)
             self.assertEqual(run["server_snapshots"], [1])
-            self.assertEqual(
-                (dest / "server-0.jsonl").read_bytes(), self.file.read_bytes()
-            )
+            captured = json.loads((dest / "server-0.jsonl").read_text())
+            self.assertEqual(captured, row)
 
     def test_capture_rejects_missing_write_metrics(self):
         run = self.run_plan()
@@ -150,16 +147,15 @@ class ClusterTest(unittest.TestCase):
         run = self.run_plan()
         run["started_ns"] = 1
         self.output.mkdir()
-        other = self.file.with_name("second.jsonl")
-        second = dict(run["servers"][0], metrics=str(other), epoch="other")
+        other = self.output / "server-1.jsonl"
+        second = dict(run["servers"][0], epoch="other")
         run["servers"].append(second)
         write_jsonl(self.file, [dict(sample(10, 0), epoch=EPOCH, wall_ns=10)])
         row = dict(sample(10, 0), epoch="other", wall_ns=10)
         row["queues"] = shared_queue(2)
         write_jsonl(other, [row])
-        with patch("cluster_config.time.time_ns", return_value=10):
-            with self.assertRaisesRegex(ValueError, "mixed write queue"):
-                runner.cluster.capture(self.output, run)
+        with self.assertRaisesRegex(ValueError, "mixed write queue"):
+            runner.cluster.capture(self.output, run)
 
     def test_abort_reaps_client(self):
         run = self.run_plan()
@@ -196,6 +192,7 @@ class ClusterTest(unittest.TestCase):
         with (
             patch.object(runner, "post", return_value=self.membership(EPOCH)),
             patch.object(runner.cluster, "capture", snapshots),
+            patch.object(runner, "collect"),
         ):
             run = self.run_plan(
                 "--execute",
