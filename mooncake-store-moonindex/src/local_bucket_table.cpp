@@ -6,6 +6,25 @@
 
 namespace mooncake::moonindex {
 
+bool IsLowUtilizationBucket(uint64_t valid_bytes, uint64_t capacity,
+                            uint8_t threshold_pct) {
+    if (threshold_pct == 0 || capacity == 0) {
+        return false;
+    }
+    if (threshold_pct >= 100) {
+        return valid_bytes < capacity;
+    }
+#ifdef __SIZEOF_INT128__
+    return static_cast<unsigned __int128>(valid_bytes) * 100U <
+           static_cast<unsigned __int128>(capacity) * threshold_pct;
+#else
+    const uint64_t q = capacity / 100;
+    const uint64_t r = capacity % 100;
+    const uint64_t limit = q * threshold_pct + (r * threshold_pct) / 100;
+    return valid_bytes < limit;
+#endif
+}
+
 BucketAdmissionGuard::BucketAdmissionGuard(std::shared_ptr<LocalBucket> bucket,
                                            LocalBucketState observed_state)
     : bucket_(std::move(bucket)), observed_state_(observed_state) {}
@@ -86,6 +105,13 @@ bool LocalBucket::TryEnterAdmission(BucketAdmissionMode mode,
                                     LocalBucketState* observed_out) {
     uint64_t cur = gate_.load(std::memory_order_acquire);
     for (;;) {
+        if (cur & kChecking) {
+            // A GC candidate is under final review. Never report a miss
+            // merely because an ultimately rejected eviction raced us.
+            gate_.wait(cur, std::memory_order_acquire);
+            cur = gate_.load(std::memory_order_acquire);
+            continue;
+        }
         const LocalBucketState state = DecodeState(cur);
         const bool allowed = (mode == BucketAdmissionMode::kActiveOnly)
                                  ? (state == LocalBucketState::ACTIVE)
@@ -185,14 +211,54 @@ RetireResult LocalBucket::TryRetire(const RetireRequest& request,
             return RetireResult::kNotEligible;
         }
     }
-    if (request.max_last_hit_sec.has_value() &&
-        last_hit_sec_.load(std::memory_order_acquire) >
-            *request.max_last_hit_sec) {
-        return RetireResult::kHeatedUp;
-    }
-
-    if (!TransitionGateStateLocked(state, LocalBucketState::RETIRING)) {
-        return RetireResult::kNotEligible;
+    {
+        // Serialize the transition with revocation, never the drain.
+        std::unique_lock<std::mutex> authorization;
+        if (request.lock_authorization) {
+            authorization = request.lock_authorization();
+            if (!authorization) return RetireResult::kUnauthorized;
+        }
+        if (request.can_retire && !request.can_retire()) {
+            return RetireResult::kUnauthorized;
+        }
+        if (request.max_last_hit_sec || request.expected_low) {
+            if (request.skip_cooldown.count() &&
+                request.now_mono < cooling_until_) {
+                return RetireResult::kNotEligible;
+            }
+            // Get and End update heat/bytes without state_mutex_. Reserve
+            // an idle gate after authorization. Never wait for readers
+            // while holding the leader lock or perform I/O in this window.
+            auto idle = EncodeGate(state);
+            if (!gate_.compare_exchange_strong(idle, idle | kChecking,
+                                               std::memory_order_acq_rel)) {
+                return RetireResult::kNotEligible;
+            }
+            const bool hot = request.max_last_hit_sec &&
+                             LastHitSec() > *request.max_last_hit_sec;
+            const bool changed =
+                request.expected_low &&
+                *request.expected_low !=
+                    IsLowUtilizationBucket(ValidBytes(), capacity_,
+                                           request.low_threshold_pct);
+            if (hot || changed) {
+                if (request.skip_cooldown.count()) {
+                    cooling_until_ = request.now_mono + request.skip_cooldown;
+                }
+                gate_.store(idle, std::memory_order_release);
+                gate_.notify_all();
+                return hot ? RetireResult::kHeatedUp
+                           : RetireResult::kNotEligible;
+            }
+            gate_.store(EncodeGate(LocalBucketState::RETIRING),
+                        std::memory_order_release);
+            gate_.notify_all();
+        } else if (!TransitionGateStateLocked(state,
+                                              LocalBucketState::RETIRING)) {
+            return RetireResult::kNotEligible;
+        }
+        retired_from_active_.store(state == LocalBucketState::ACTIVE,
+                                   std::memory_order_release);
     }
     drain_cv_.wait(lock, [this] {
         return DecodeInFlight(gate_.load(std::memory_order_acquire)) == 0;
@@ -247,6 +313,7 @@ BucketMetaSnapshot LocalBucket::Snapshot() const {
         .sealed_at_s = sealed_at_s_,
         .sealed_at_mono = sealed_at_mono_,
         .retired_at_mono = retired_at_mono_,
+        .cooling_until = cooling_until_,
         .last_hit_sec = last_hit_sec_.load(std::memory_order_acquire),
         .low_utilization = low_utilization_,
         .arena_cleaned = arena_cleaned_,
@@ -384,6 +451,7 @@ std::optional<BucketArenaUsage> LocalBucketTable::TryArenaUsage() const {
         if (!lock.owns_lock()) return std::nullopt;
         // Two atomic loads per bucket. Never acquire bucket or index locks.
         for (const auto& [id, bucket] : shard.buckets) {
+            ++usage.states[static_cast<size_t>(bucket->State())];
             const auto used = bucket->Arena().UsedBytes();
             const auto allocated = bucket->Arena().SlabBytes();
             if (used > allocated) return std::nullopt;

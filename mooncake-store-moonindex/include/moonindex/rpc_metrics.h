@@ -43,6 +43,9 @@ struct LatencyStageSnapshot {
 struct RpcMethodMetricsSnapshot {
     uint64_t accepted_total = 0;
     uint64_t completed_total = 0;
+    // Batch status excludes admission rejects and per-key errors.
+    uint64_t succeeded_total = 0;
+    uint64_t failed_total = 0;
     uint64_t rejected_unavailable_total = 0;
     uint64_t rejected_invalid_params_total = 0;
     uint64_t rejected_queue_full_total = 0;
@@ -82,7 +85,8 @@ class RpcMetrics {
    public:
     void RecordAccepted(RpcMethod method);
     void RecordCompleted(RpcMethod method, uint64_t queue_wait_us,
-                         uint64_t exec_us, uint64_t total_us);
+                         uint64_t exec_us, uint64_t total_us,
+                         bool success = true);
     void RecordRejectedUnavailable(RpcMethod method);
     void RecordRejectedInvalidParams(RpcMethod method);
     void RecordRejectedQueueFull(RpcMethod method);
@@ -105,7 +109,8 @@ class RpcMetrics {
 
     struct AtomicMethodMetrics {
         std::atomic<uint64_t> accepted_total{0};
-        std::atomic<uint64_t> completed_total{0};
+        std::atomic<uint64_t> succeeded_total{0};
+        std::atomic<uint64_t> failed_total{0};
         std::atomic<uint64_t> rejected_unavailable_total{0};
         std::atomic<uint64_t> rejected_invalid_params_total{0};
         std::atomic<uint64_t> rejected_queue_full_total{0};

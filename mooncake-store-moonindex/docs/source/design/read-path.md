@@ -17,7 +17,7 @@
 - **单跳低延迟元数据查询**：正常运行时，读 RPC（`BatchGetReplicaList`、`BatchExistKey`）算术平均延迟 **≤ 20 ms**，同时报告 P99、P99.9、样本量与超时率；切主、Server 故障及恢复期间单独统计。
 - **零放大未命中**：`ObjectIndex` 仅保存本进程当前 UUID 分配的记录；记录缺失、`PENDING` 或本机桶已 `RETIRING` 时立即返回 `MISS`，**绝不向其他节点二次跳查**，无恢复会话与索引回传。
 - **本机直接原子计热**：仅 `BatchGetReplicaList` 命中时在锁内原子更新本机桶表的 `last_hit_sec`；`BatchExistKey` 不计热、不读文件；彻底取消外部 DB 热度写回线程。
-- **计时独立**。Client 沿用 Store 的批量读超时。规划的延迟删除从退役排空后起算，
+- **计时独立**。Client 沿用 Store 的批量读超时。延迟删除从退役排空后起算，
   慢读可以跨过删除时刻。
 - **对外接口与 L3 分流完全兼容**：保持既有 `mooncake-store` 对外 API 不变；默认读策略先查 L3 内存缓存，仅明确未命中项透传 MoonIndex L4，保留 L3 命中与错误原样返回。
 
@@ -40,7 +40,7 @@
 | **R2** | 绝不返回损坏或截断数据 | 短读或 I/O 报错严格 Fail-Closed；开启 `MOONCAKE_STORE_CHECKSUM` 且对象携带校验值时，必须通过有效字节的 CRC-32C 校验才返回成功。 |
 | **R3** | 分层不可变路径防串读 | 桶文件 append-only 不可变且 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 永不复用；Client 同时核对 `file_path` 与 `shard_idx` 打开文件与复用 fd，慢读跨过删盘时刻，按实际读取或校验结果返回，禁止改读新代同号桶。 |
 | **R4** | 逐 Key 独立返回且保持原序 | 跨多目标 Server 并发查询后按原下标还原；单个 key 未命中、单子批 RPC 失败、单桶缺失或单对象 CRC 失败仅影响对应项，且**绝不把 RPC 失败伪装成未命中**。 |
-| **R5** | 读取资源生命周期 | 查表时拷贝位置。在途读持有句柄和目标缓冲区直到结束。延迟删盘待接入 |
+| **R5** | 读取资源生命周期 | 查表时拷贝位置。在途读持有句柄和目标缓冲区直到结束。排空后延迟 30 秒删盘 |
 | **R6** | 仅 Get 命中计热 | `BatchGetReplicaList` 命中时原子刷新本机桶 `last_hit_sec`（单调取大）；未命中、`BatchExistKey` 均不更新热度。 |
 | **R7** | 缺桶反馈 | 定向原进程，按代际校验。属主复核挂载和文件后再决定是否退役 |
 
@@ -118,8 +118,8 @@ sequenceDiagram
 - **缓冲区与结果**　有缓冲区所有者时，超时可提前返回，后台任务完成前仍持有缓冲区和在途配额。
   无所有者时沿用阻塞读，避免返回后继续写调用方内存。慢读跨过删盘时刻，完整读取且校验通过仍成功。
   桶文件缺失时仍异步反馈。短读、校验错误、根目录失效和普通超时不触发缺桶复核。
-- **延迟删盘（规划）**。属主置 RETIRING 并排空本机查表后，再按单调时钟等待至少
-  30 秒，复核挂载和文件身份后删除。
+- **延迟删盘**。属主置 RETIRING 并排空本机查表后，再按单调时钟等待至少
+  30 秒，复核租约、共享挂载、本代目录身份和文件类型后删除。
 
 ### 3.4 现有 Mooncake Client 对外接口兼容映射
 
@@ -189,6 +189,10 @@ sequenceDiagram
 [分发器](../../../src/rpc_dispatcher.cpp)校验代际。跨代返回
 `VERIFY_UNAVAILABLE`。同代有效非空请求进入独立队列，交给
 [MissingBucketVerifier](../../../src/missing_bucket_verifier.cpp)复核。
+客户端反馈和定时对账共用同一套目录身份校验、按桶去重与双重确认。
+仅桶文件连续两次返回 ENOENT 才能退役。父目录缺失、目录被替换、挂载不可信、
+权限错误以及其他 DFS 异常均保留索引。两次检查之间文件恢复也保留索引。
+文件存在或无法复核的结果默认冷却 10 秒，到期记录按时间顺序清理。
 
 ```mermaid
 flowchart TD
@@ -200,12 +204,12 @@ flowchart TD
     RPC --> EPOCH{"属主核验全部 report.server_epoch == local_uuid?"}
     EPOCH -->|"否"| UNAVAIL["返回 VERIFY_UNAVAILABLE"]
     EPOCH -->|"同代"| COOL["属主检查桶状态和冷却记录"]
-    COOL --> MNT{"挂载健康且根目录身份一致？"}
+    COOL --> MNT{"原共享挂载、根目录及本代目录均可信？"}
     MNT -->|"否"| UNAVAIL
     MNT -->|"是"| STAT["按 root/epoch_UUID/bucket_ID.data 执行 stat()"]
     STAT -->|"文件存在"| FALSE["返回 STILL_EXISTS_ON_DFS 并告警 (绝不误伤健康桶)"]
     STAT -->|"其他 errno"| UNAVAIL
-    STAT -->|"确认 ENOENT"| RET["本机桶锁复核 ACTIVE/SEALED -> 置 RETIRING 排空清表"]
+    STAT -->|"连续两次 ENOENT"| RET["桶锁内复核租约与状态，置 RETIRING 排空清表"]
     RET --> DONE["返回 MARKED_CLEANING (或已退役返 ALREADY_CLEANING_OR_DELETED)"]
 ```
 
@@ -221,10 +225,10 @@ flowchart LR
     QR --> RW["Read Pool 工作线程 (去重 · 查本机 ObjectIndex)"]
     RW --> STRIPE["key 条带锁 (值拷贝 · 微秒级临界区)"]
     STRIPE --> BKT["local_buckets 共享准入 · 原子刷新 last_hit_sec"]
-    QINV --> VER["复核处理器待接入，当前不修改桶状态"]
+    QINV --> VER["属主复核，确认缺桶后退役清表"]
 ```
 
-- **资源隔离**。查询、分配、终态与缺桶请求分开排队。内存水位拒写待接入。
+- **资源隔离**。查询、分配、终态与缺桶请求分开排队。达到内存硬上限只拒绝新 Start。
 - **入口与出队**。要求 READY 和租约有效。队满快速拒绝，排队超出请求预算则返回超时。
   [查询处理器](../../../src/data_handlers.cpp)在查表前后检查租约和挂载健康。
   检查失败返回业务错误，不作为未命中。
@@ -245,7 +249,7 @@ flowchart LR
 | | 10 | 批内重复 key（`[k1, k2, k1]`） | Read Pool 预去重 | 只查一次 `ObjectIndex`，仅 Get 命中计一次热，按原下标展开返回 | 守住 R4、R6 |
 | | 11 | 同址重启后新进程收到旧视图发来的读请求 | 本机空索引 | 直接返回干净 `MISS`（不误报错），由上层重算回填新桶 | 零放大平滑恢复 |
 | | 12 | 查到 `PENDING` 或桶已 `RETIRING` | 槽位状态 / 桶共享准入 | 严格返回 `OBJECT_NOT_FOUND`（`Exist` 返 `0`），不计热 | 守住 R1、R6 |
-| | 13 | 写入洪峰 | 独立读队列 | 读写分别排队，95% 拒写策略待接入 | 延迟需实测 |
+| | 13 | 写入洪峰 | 独立读队列 | 读写分别排队，95% 时只拒绝新 Start | 延迟需实测 |
 | **DFS 读超时与缺失复核** | 14 | 已取得准入名额的可计时读超时 | Store 动态 I/O 截止时间 | 返回 `DFS_BATCH_GET_TIMEOUT`，保留缓冲区直到实际读取结束，不上报缺桶 | 守住 R5 |
 | | 15 | 极端慢读越过 30 秒删盘保护期撞上已 `unlink` 文件 | `open` 返 `ENOENT`/`ESTALE` | 单项返 `FILE_NOT_FOUND`，按原代际异步反馈。冷打开失败不移除并发打开的句柄 | 守住 R3、R4 |
 | | 16 | 同代有效报告 | 属主复核 | 按桶返回复核结果，不改变原读结果 | R7 |
@@ -267,7 +271,7 @@ flowchart LR
 | 兼容旧配置 | `max_read_batch_keys` | `0` | 已停用。旧配置字段和命令行参数仍可传入，任何值均不限制 Get 或 Exist 的 key 数量 |
 | 服务端隔离 | `read_pool_threads` / `read_pool_queue_size` | 如 `32` 线程 / 队列 `2048` | 与 Write Pool 及后台任务完全隔离 |
 | 读 | `batch_get_timeout_ms` / `batch_timeout_fixed_ms` | 10 / 70 秒 | §3.3 |
-| 删盘延迟（规划） | `gc_retire_grace_period_ms` | 30000 ms | 从排空查表后起算 |
+| 删盘延迟 | `gc_retire_grace_period_ms` | 30000 ms | 从排空查表后起算 |
 | 数据校验 | `MOONCAKE_STORE_CHECKSUM` | 可选 | 开启且对象带校验值时校验有效字节 CRC-32C，`0` 合法 |
 | 缺桶复核 | `server_missing_bucket_cooldown_ms` | 10000 ms | 属主按桶冷却 |
 | Client 读句柄 | `MOONCAKE_MOONINDEX_FD_READ_CAPACITY` | 65536 项 | 每个专用后端的直接读与缓冲读合计，按实际模式分别缓存 |
@@ -295,7 +299,10 @@ flowchart LR
 
 ### 7.2 目标观测指标
 
-按 [设计基线](baseline.md) 分开统计元数据 RPC、本机索引查找与 Client 直读 DFS I/O，以及正常运行与故障切换时段：
+[当前 Server 接口](eviction.md)提供 `moonindex_rpc_latency_microseconds`、
+`moonindex_rpc_read_queue_depth`、`moonindex_index_lookup_ns_total` 和
+`moonindex_missing_bucket_*`。按 [设计基线](baseline.md) 区分元数据 RPC、
+本机索引查找与 Client 直读 DFS I/O。下列分阶段、逐 key 和客户端指标属于扩展目标。
 
 - **读 RPC 与路由**：`moonindex_read_rpc_latency_us{method=batch_get_replica_list|batch_exist_key, phase=normal|fault}`（正常均值 ≤ 20 ms，重点监控 P99 / P99.9）、`moonindex_read_rpc_total{method, status}`、`moonindex_client_server_excluded_total{reason}`、`moonindex_read_pool_queue_depth`。
 - **本机索引命中**：`moonindex_read_lookup_latency_us`、`moonindex_read_keys_total{method, outcome=hit|miss|pending|retiring}`。

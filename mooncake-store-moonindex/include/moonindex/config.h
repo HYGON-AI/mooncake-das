@@ -68,11 +68,13 @@ struct ServerConfig {
     uint32_t max_snapshot_age_ms = 15000;
     // Missing quota disables scheduling. An explicit zero is a valid target.
     std::optional<uint64_t> high_watermark_buckets = std::nullopt;
+    uint32_t gc_push_threads = 4;
+    uint32_t gc_push_queue_size = 32;
+    uint32_t gc_peer_timeout_ms = 2000;
     uint32_t worker_reclaim_concurrency = 4;
     uint32_t cleaning_retry_min_ms = 5000;
     uint32_t cleaning_retry_max_ms = 300000;
     uint32_t online_reconcile_interval_ms = 1800000;
-    uint32_t online_reconcile_max_actions_per_round = 32;
     uint32_t online_reconcile_orphan_cooldown_ms = 1800000;
     uint32_t server_missing_bucket_cooldown_ms = 10000;
 

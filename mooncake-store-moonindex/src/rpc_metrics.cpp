@@ -33,6 +33,8 @@ void MergeMethod(RpcMethodMetricsSnapshot& dst,
                  const RpcMethodMetricsSnapshot& src) {
     dst.accepted_total += src.accepted_total;
     dst.completed_total += src.completed_total;
+    dst.succeeded_total += src.succeeded_total;
+    dst.failed_total += src.failed_total;
     dst.rejected_unavailable_total += src.rejected_unavailable_total;
     dst.rejected_invalid_params_total += src.rejected_invalid_params_total;
     dst.rejected_queue_full_total += src.rejected_queue_full_total;
@@ -138,9 +140,11 @@ void RpcMetrics::RecordAccepted(RpcMethod method) {
 }
 
 void RpcMetrics::RecordCompleted(RpcMethod method, uint64_t queue_wait_us,
-                                 uint64_t exec_us, uint64_t total_us) {
+                                 uint64_t exec_us, uint64_t total_us,
+                                 bool success) {
     auto& slot = MethodSlot(method);
-    slot.completed_total.fetch_add(1, std::memory_order_relaxed);
+    auto& result = success ? slot.succeeded_total : slot.failed_total;
+    result.fetch_add(1, std::memory_order_relaxed);
     slot.queue_wait.Record(queue_wait_us);
     slot.handler_exec.Record(exec_us);
     slot.total.Record(total_us);
@@ -185,8 +189,10 @@ RpcMetricsSnapshot RpcMetrics::Snapshot(RpcQueueMetricsSnapshot queues) const {
         const auto& src = methods_[i];
         auto& dst = snapshot.methods[i];
         dst.accepted_total = src.accepted_total.load(std::memory_order_relaxed);
-        dst.completed_total =
-            src.completed_total.load(std::memory_order_relaxed);
+        dst.succeeded_total =
+            src.succeeded_total.load(std::memory_order_relaxed);
+        dst.failed_total = src.failed_total.load(std::memory_order_relaxed);
+        dst.completed_total = dst.succeeded_total + dst.failed_total;
         dst.rejected_unavailable_total =
             src.rejected_unavailable_total.load(std::memory_order_relaxed);
         dst.rejected_invalid_params_total =

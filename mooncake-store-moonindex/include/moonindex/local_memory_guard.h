@@ -18,11 +18,6 @@
 
 namespace mooncake::moonindex {
 
-// Overflow-safe low-utilization check: true iff threshold_pct > 0, capacity > 0
-// and valid_bytes / capacity < threshold_pct / 100.
-bool IsLowUtilizationBucket(uint64_t valid_bytes, uint64_t capacity,
-                            uint8_t threshold_pct);
-
 // Evaluates and updates low_utilization on sealed buckets past submission
 // protection, refreshing both the snapshot copy and LocalBucketTable state.
 void RefreshLowUtilizationSnapshots(

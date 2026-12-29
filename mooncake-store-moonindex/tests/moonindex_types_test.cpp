@@ -276,6 +276,19 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     cfg.max_snapshot_age_ms = 0;
     EXPECT_FALSE(cfg.Validate());
 
+    EXPECT_EQ(base.gc_push_threads, 4u);
+    EXPECT_EQ(base.gc_push_queue_size, 32u);
+    EXPECT_EQ(base.gc_peer_timeout_ms, 2000u);
+    cfg = base;
+    cfg.gc_push_threads = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.gc_push_queue_size = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.gc_peer_timeout_ms = 0;
+    EXPECT_FALSE(cfg.Validate());
+
     // GC cleaning retry and reconcile bounds.
     cfg = base;
     cfg.cleaning_retry_max_ms = cfg.cleaning_retry_min_ms - 1;
@@ -284,7 +297,10 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     cfg.worker_reclaim_concurrency = 0;
     EXPECT_FALSE(cfg.Validate());
     cfg = base;
-    cfg.online_reconcile_max_actions_per_round = 0;
+    cfg.online_reconcile_interval_ms = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.online_reconcile_orphan_cooldown_ms = 0;
     EXPECT_FALSE(cfg.Validate());
 }
 

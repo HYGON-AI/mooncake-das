@@ -14,25 +14,6 @@
 
 namespace mooncake::moonindex {
 
-bool IsLowUtilizationBucket(uint64_t valid_bytes, uint64_t capacity,
-                            uint8_t threshold_pct) {
-    if (threshold_pct == 0 || capacity == 0) {
-        return false;
-    }
-    if (threshold_pct >= 100) {
-        return valid_bytes < capacity;
-    }
-#ifdef __SIZEOF_INT128__
-    return static_cast<unsigned __int128>(valid_bytes) * 100U <
-           static_cast<unsigned __int128>(capacity) * threshold_pct;
-#else
-    const uint64_t q = capacity / 100;
-    const uint64_t r = capacity % 100;
-    const uint64_t limit = q * threshold_pct + (r * threshold_pct) / 100;
-    return valid_bytes < limit;
-#endif
-}
-
 void RefreshLowUtilizationSnapshots(
     LocalBucketTable& table, std::vector<BucketMetaSnapshot>& snapshots,
     uint8_t threshold_pct, std::chrono::steady_clock::time_point now_mono,
@@ -259,6 +240,8 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
         req.submission_protection = protection;
         req.now_mono = NowMono();
         req.max_last_hit_sec = cand.last_hit_sec;
+        req.expected_low = cand.low_utilization;
+        req.low_threshold_pct = config_.low_utilization_threshold_pct;
         const RetireResult rr = reclaim_executor_.RetireAndReclaim(
             cand.bucket_id, req, ReclaimTrigger::kLocalSelfEvict);
         if (rr == RetireResult::kRetired) {

@@ -4,7 +4,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <utility>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -28,7 +30,7 @@ struct MissingBucketVerifierMetrics {
     uint64_t disk_probes_total = 0;
 };
 
-// Owner-side missing-bucket verifier for BatchInvalidateDfsBuckets.
+// Owner-side verification for client reports and local reconciliation.
 // Enforces local-epoch validation, in-memory bucket-state short-circuiting,
 // per-bucket 10s cooldown and concurrent single-flight deduplication, fresh
 // mount/root/stat(ENOENT) probing, and immediate RETIRING transition.
@@ -61,6 +63,11 @@ class MissingBucketVerifier {
         const RpcCallContext& ctx,
         const BatchInvalidateDfsBucketsRequest& request);
 
+    // Share cooldown and in-flight work with client reports. Require two
+    // fresh ENOENTs, a nonblocking READY/lease guard and local cleanup.
+    bool VerifyLocalMissing(uint32_t bucket_id, const Hooks& local,
+                            bool* unavailable = nullptr);
+
     MissingBucketVerifierMetrics MetricsSnapshot() const;
 
    private:
@@ -75,7 +82,8 @@ class MissingBucketVerifier {
     ErrorCode VerifySingleBucket(uint32_t bucket_id,
                                  const std::string& client_id,
                                  const std::string& reason,
-                                 MissingBucketVerifyStatus* status_out);
+                                 MissingBucketVerifyStatus* status_out,
+                                 const Hooks* local = nullptr);
     void RecordOutcome(MissingBucketVerifyStatus status);
     void PruneExpiredCooldownLocked(Clock::time_point now);
 
@@ -90,6 +98,7 @@ class MissingBucketVerifier {
     std::condition_variable in_flight_cv_;
     std::unordered_set<uint32_t> in_flight_buckets_;
     std::unordered_map<uint32_t, CooldownEntry> cooldown_map_;
+    std::deque<std::pair<Clock::time_point, uint32_t>> expirations_;
 
     std::atomic<uint64_t> marked_cleaning_total_{0};
     std::atomic<uint64_t> already_cleaning_or_deleted_total_{0};

@@ -129,7 +129,8 @@ stateDiagram-v2
    - 对首次出现的项，校验 `0 < object_size <= 4 GiB − 1`、`key_len <= 65,535` 与 `aligned_size = align_up(object_size, alignment) <= bucket_capacity`（64 位算术防溢出）；遇非法参数立即前缀截断后续项；
    - 在 `key 条带锁` 内查 `ObjectIndex` 并通过本机桶共享准入核对旧桶非 `RETIRING`，按第 2.1 节决策表排重；
    - 剩余空间不足时先封存旧桶，再从共享池取桶并激活。封存时记录时间，
-     当前 `low_utilization` 置为 `false`，利用率判定待接入。
+     封存时 `low_utilization` 初值为 `false`。保护期后按有效字节占比
+     划分候选。退役前重新计算，迟到的 End 改变类别时跳过该桶。
      取桶失败保留已分配前缀，封存桶不重新打开。
    - 在条带锁保护下：推进 64 位 `append_tail += aligned_size`，向本机桶 `BucketArena` 追加 32 B 紧凑头（`state = PENDING`，`put_start_time_s = now_s`）+ 完整 key，同时将 `ObjectIndex[key]` 指向该新槽位，确保正反向索引原子可见。
    - Lane 返回实际桶号和字节偏移。RpcChannel 按[位置编码](index-store.md#23-由位置计算-v2-分配代号)
@@ -213,7 +214,7 @@ stateDiagram-v2
    return results
    ```
    占位满 30 秒只允许后续写入覆盖，原占位仍匹配时，即使已封桶也可发布。
-   规划的封存保护期为 33 秒，计划下线给终态的默认宽限期为 30 秒。
+   封存保护期为 33 秒，计划下线给终态的默认宽限期为 30 秒。
    两者都可能短于 Client 写入预算。慢写如遇覆盖、退役或原进程退出，可能无法发布。
 
 ## 5. 并发隔离、共享 `BucketPool` 与耗尽降级
@@ -291,8 +292,8 @@ flowchart LR
 | | 8 | 原进程失联或换代 | RPC 错误或代际拒收 | 不重试，旧目录待 GC 处理 | I6、I8 |
 | | 9 | EndV2 超时 | 结果未知 | 不重发、不补发撤销，已提交项生效 | I6 |
 | **Server 与内存防线** | 10 | 两条 Lane 并发写同 key | `key 条带锁` 互斥 | 本机最多一个有效占位，后到项返回 `-705` | 守住 I4 |
-| | 11 | 内存高水位（规划） | 85% | 触发本机冷桶淘汰 | 待接入 |
-| | 12 | 内存硬上限（规划） | 95% | 拒绝新 Start，保留终态和读取 | 待接入 |
+| | 11 | 内存高水位 | 85% | 触发本机冷桶淘汰 | 降到 75% 停止 |
+| | 12 | 内存硬上限 | 95% | 拒绝新 Start，保留终态和读取 | 返回 NO_AVAILABLE_HANDLE |
 | | 13 | 预建池耗尽、退避中或桶号耗尽 | `BucketPool::Acquire` | 快速失败或等满 200 ms 后子批前缀截断返 `NO_AVAILABLE_HANDLE` | 守住 I5 |
 | | 14 | `O_EXCL` 遇 `EEXIST` 或失租满 12 秒 | `BucketPool` / `LeaseWatchdog` | 保留原文件，立即停服退出，新进程换新 UUID 与新目录 | 守住 I2、I8 |
 | | 15 | 占位满 30 秒被新写覆盖后旧 `End` 晚到 | 核对完整 key、桶号和偏移 | 位置不匹配返回 INVALID_WRITE，保护新占位 | 守住 I4、I8 |
@@ -315,7 +316,7 @@ flowchart LR
 | 预建池 | `ReadyBucketTarget()` | 16 | 根据 Lane 数计算 |
 | 预建池 | `bucket_create_concurrency` | 2 | 排他建桶线程数 |
 | 预建池 | `bucket_rollover_wait_ms` | `200 ms` | 切桶等待上限（受 RPC 剩余预算截断） |
-| 内存防线（待接入） | 本地淘汰 / 硬拒绝 | 85% / 95% | 目前只有配置和检查入口 |
+| 内存防线 | 本地淘汰 / 硬拒绝 | 85% / 95% | RSS 和逻辑内存取较大值 |
 | Server 占位 | `pending_ttl_ms` | 30000 ms | 允许新写覆盖的最小年龄 |
 | Client 写入 | `dfs_batch_put_timeout_ms` | 10000 ms | 按大小乘系数 |
 | Client 读写 | `dfs_batch_timeout_fixed_ms` | 70000 ms | 共用固定时间 |
@@ -334,27 +335,21 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
 按[设计基线](baseline.md)分别统计 Start、EndV2 和 RevokeV2 的 RPC 延迟。
 正常均值目标各不超过 100 ms，同时报告 P99、P99.9 与超时率。Client 异步写耗时单独统计。
 
-[RPC 快照](../../../src/rpc_metrics_writer.cpp) 中，`write_start_queue_depth` 是等待数，
-`write_start_in_flight` 是执行中的总数，`write_lane_in_flight` 按 Lane 记录忙闲（1 或 0）。
+[Prometheus 指标](eviction.md) 中，`moonindex_rpc_write_start_queue_depth` 是等待数，
+`moonindex_rpc_write_start_in_flight` 是执行中的总数，
+`moonindex_rpc_write_lane_in_flight` 按 Lane 记录忙闲（1 或 0）。
 各字段独立采样，忙闲之和与总数可能短暂不同。判断队满应查看 Start 方法的
-`rejected_queue_full_total` 增量，瞬时深度只能说明采样当时的排队情况。
+`moonindex_rpc_rejected_queue_full_total{method="BatchPutStart"}` 增量，瞬时深度只能说明采样当时的排队情况。
 
 [M13 报告](../../../client/benchmarks/M13.md) 保留旧版 `write_lane_queue_depths`，
 先按采样时刻合计各 Lane 等待数，再计算峰值。缺少忙闲数据时，利用率保持未知。
 旧版每条 Lane 独立限额，新版仅有共享限额，即使通道数和配置值相同也要分开对照。
 
-- **Server 写与桶池**
-  `moonindex_batch_put_start_latency_us`、
-  `moonindex_batch_put_start_keys_total`
-  （`outcome=ok|exists|dup|truncated|rejected`）、
-  `moonindex_bucket_rollover_total`、
-  `moonindex_bucket_pool_ready_count`、
-  `moonindex_bucket_pool_exhausted_total`、
-  `moonindex_local_mem_hard_reject_total`、
-  `moonindex_batch_put_end_latency_us`、
-  `moonindex_batch_put_end_items_total{action=end|revoke|skipped}`、
-  `moonindex_batch_put_end_epoch_mismatch_total`、
-  `moonindex_bucket_hole_bytes_total`。
+- **Server 写与桶池**。当前从 `moonindex_rpc_latency_microseconds` 按方法和阶段查看耗时。
+  用 `moonindex_precreated_pool_buckets` 查看待用桶数，
+  用 `moonindex_rpc_rejected_mem_hard_limit_total` 查看内存拒写次数。
+  全局策略、主动自保和缺桶清表的指标见[回收设计](eviction.md) §8.2。
+  逐 key 结果、换桶次数、空洞字节等仍属于扩展目标。
 - **Client 数据面**：`moonindex_client_staging_wait_us`、`moonindex_client_dfs_write_latency_us`、`moonindex_client_merged_write_runs_per_batch`、`moonindex_client_write_deadline_expired_total`。
 
 ### 7.3 故障注入与验证矩阵
@@ -367,7 +362,7 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
 3. **30 秒覆盖边界与迟到 `End`（I4、I8）**：占位 29 秒新写返 `-705`，满 30 秒新写换新偏移后注入旧 `End` 和旧 `Revoke`，验证均被安全跳过不改变新占位。
 4. **切桶、封存提交与预建池耗尽（I2、I5）**：切桶时让已发放在途 `End` 落到 `SEALED` 桶验证发布成功；注入 `ENOSPC` 耗尽预建池验证前桶前缀可读、后续截断返 `NO_AVAILABLE_HANDLE`。
 5. **同址重启与代际拒收（I8）**：`BatchPutStart` 后重启同址 Server，验证旧代提交和撤销均被新进程以 `INVALID_WRITE` 逐项拒绝，绝不污染新代际索引。
-6. **内存硬上限（待接入）**。达到 95% 时只拒绝新 Start，终态和读取正常，不改变路由。
+6. **内存硬上限**。达到 95% 时只拒绝新 Start，终态和读取正常，不改变路由。
 7. **退役并发与可选 CRC-32C**。验证退役后到达的 EndV2 不再发布。
    覆盖校验关闭、开启及 `crc32c == 0` 三种情况。
 8. **延迟压测**。分别统计 Start、EndV2 和 RevokeV2 的 RPC 延迟及异步 DFS 写耗时。

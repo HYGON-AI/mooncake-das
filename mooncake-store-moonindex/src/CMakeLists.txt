@@ -43,7 +43,8 @@ add_library(
   local_memory_guard.cpp
   local_reclaim_executor.cpp
   missing_bucket_verifier.cpp
-  server_event_writer.cpp)
+  metrics_server.cpp
+  prometheus_metrics.cpp)
 target_link_libraries(
   moonindex_data_handlers
   PUBLIC moonindex_rpc moonindex_index moonindex_gc_policy
@@ -72,8 +73,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       PUBLIC moonindex_lifecycle moonindex_data_handlers
       PRIVATE "${etcd_dir}/libetcd_wrapper.so" JsonCpp::JsonCpp glog::glog)
     target_compile_definitions(moonindex_server PRIVATE MOONINDEX_WITH_ETCD)
-    target_sources(moonindex_server PRIVATE rpc_metrics_writer.cpp)
-    target_link_libraries(moonindex_server PRIVATE JsonCpp::JsonCpp)
     target_link_libraries(
       moonindex_server PRIVATE moonindex_registration moonindex_mount
                                moonindex_data_handlers)

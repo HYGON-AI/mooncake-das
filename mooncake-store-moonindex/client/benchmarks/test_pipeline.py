@@ -59,6 +59,7 @@ class Pipeline(unittest.TestCase):
         with (
             patch.object(runner, "check_dfs", return_value=2**40),
             patch.object(runner, "server", self.server),
+            patch.object(runner, "collect", return_value=nullcontext()),
             patch.object(runner, "isolated_etcd", return_value=fake),
         ):
             runner.run(args)

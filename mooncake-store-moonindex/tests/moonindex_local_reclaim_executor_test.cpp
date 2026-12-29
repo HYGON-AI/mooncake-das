@@ -135,7 +135,7 @@ TEST(LocalReclaimExecutorTest,
     RetireRequest req;
     req.now_mono = clock.Now();
     ASSERT_EQ(executor.RetireAndReclaim(1, req, ReclaimTrigger::kGlobalPolicy,
-                                        /*round_id=*/7),
+                                        {.round_id = 7}),
               RetireResult::kRetired);
 
     // Path A finishes immediately and releases all slabs, while the bucket
@@ -376,10 +376,9 @@ TEST(LocalReclaimExecutorTest,
              [](const BucketKey&) { return BucketFileProbeStatus::kMissing; },
          .on_bucket_retired =
              [&](uint32_t bucket_id, Clock::time_point retired_at) {
-                 executor.SubmitAlreadyRetired(bucket_id, retired_at,
-                                               ReclaimTrigger::kMissingBucket,
-                                               /*round_id=*/0,
-                                               /*skip_disk_unlink=*/true);
+                 executor.SubmitAlreadyRetired(
+                     bucket_id, retired_at, ReclaimTrigger::kMissingBucket, {},
+                     /*skip_disk_unlink=*/true);
              },
          .now_mono = [&] { return clock.Now(); }});
 
@@ -403,6 +402,29 @@ TEST(LocalReclaimExecutorTest,
     ASSERT_EQ(start2.allocated_items.size(), 1u);
     EXPECT_EQ(start2.allocated_items[0].shard_idx, 2);
 
+    // A locally discovered missing bucket follows the same index cleanup.
+    unsigned probes = 0;
+    const MissingBucketVerifier::Hooks local{
+        .lease_valid = [] { return true; },
+        .probe_bucket_file =
+            [&](const BucketKey&) {
+                ++probes;
+                return BucketFileProbeStatus::kMissing;
+            },
+        .on_bucket_retired =
+            [&](uint32_t id, Clock::time_point retired_at) {
+                EXPECT_TRUE(executor.SubmitAlreadyRetired(
+                    id, retired_at, ReclaimTrigger::kOnlineReconcile, {},
+                    /*skip_disk_unlink=*/true));
+            }};
+    ASSERT_TRUE(verifier.VerifyLocalMissing(2, local));
+    EXPECT_EQ(probes, 2u);
+    EXPECT_EQ(lane.ActiveBucketId(), 0u);
+    ASSERT_TRUE(WaitUntil([&] { return table.Find(2) == nullptr; }));
+    EXPECT_EQ(index.EntryCount(), 0u);
+    EXPECT_EQ(unlink_calls.load(), 0);
+    EXPECT_EQ(executor.MetricsSnapshot().disk_unlinked_total, 0u);
+    EXPECT_EQ(executor.MetricsSnapshot().already_missing_total, 2u);
     executor.Stop();
 }
 
@@ -455,7 +477,7 @@ TEST(LocalReclaimExecutorPosixTest,
               BucketUnlinkResult::kUnlinked);
     EXPECT_FALSE(fs::exists(file1));
     EXPECT_EQ(mount.UnlinkBucketFile({kLocalEpoch, 1}),
-              BucketUnlinkResult::kUnlinked);
+              BucketUnlinkResult::kAlreadyMissing);
 
     // Tampered root identity blocks unlink and preserves file2.
     std::ofstream(marker) << "mooncake-dfs-root-identity-v1\ntest-w2\n99-99\n";

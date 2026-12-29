@@ -317,6 +317,9 @@ bool RpcDispatcher::HardMemoryRejected() const {
 }
 
 bool RpcDispatcher::AdmitState(bool allow_draining) const {
+    if (!allow_draining && hooks_.stop_requested && hooks_.stop_requested()) {
+        return false;
+    }
     if (!LeaseValid()) {
         return false;
     }
@@ -429,7 +432,8 @@ void RpcDispatcher::DispatchBatchPutStart(
                 metrics_.RecordCompleted(
                     RpcMethod::kBatchPutStart, queue_wait_us,
                     ElapsedUs(dequeued_at, finished_at),
-                    ElapsedUs(state->call_ctx.received_at, finished_at));
+                    ElapsedUs(state->call_ctx.received_at, finished_at),
+                    response.status == ErrorCode::OK);
                 state->reply(std::move(response));
             },
         .cancel =
@@ -531,7 +535,8 @@ void RpcDispatcher::DispatchBatchPutEnd(
                 const auto finished_at = Clock::now();
                 metrics_.RecordCompleted(
                     method, queue_wait_us, ElapsedUs(dequeued_at, finished_at),
-                    ElapsedUs(state->call_ctx.received_at, finished_at));
+                    ElapsedUs(state->call_ctx.received_at, finished_at),
+                    response.status == ErrorCode::OK);
                 state->reply(std::move(response));
             },
         .cancel =
@@ -635,7 +640,8 @@ void RpcDispatcher::DispatchBatchGetReplicaList(
                 metrics_.RecordCompleted(
                     RpcMethod::kBatchGetReplicaList, queue_wait_us,
                     ElapsedUs(dequeued_at, finished_at),
-                    ElapsedUs(state->call_ctx.received_at, finished_at));
+                    ElapsedUs(state->call_ctx.received_at, finished_at),
+                    response.status == ErrorCode::OK);
                 state->reply(std::move(response));
             },
         .cancel =
@@ -737,7 +743,8 @@ void RpcDispatcher::DispatchBatchExistKey(
                 metrics_.RecordCompleted(
                     RpcMethod::kBatchExistKey, queue_wait_us,
                     ElapsedUs(dequeued_at, finished_at),
-                    ElapsedUs(state->call_ctx.received_at, finished_at));
+                    ElapsedUs(state->call_ctx.received_at, finished_at),
+                    response.status == ErrorCode::OK);
                 state->reply(std::move(response));
             },
         .cancel =
@@ -843,7 +850,8 @@ void RpcDispatcher::DispatchBatchInvalidateDfsBuckets(
                 metrics_.RecordCompleted(
                     RpcMethod::kBatchInvalidateDfsBuckets, queue_wait_us,
                     ElapsedUs(dequeued_at, finished_at),
-                    ElapsedUs(state->call_ctx.received_at, finished_at));
+                    ElapsedUs(state->call_ctx.received_at, finished_at),
+                    response.status == ErrorCode::OK);
                 state->reply(std::move(response));
             },
         .cancel =
@@ -952,7 +960,8 @@ void RpcDispatcher::DispatchReportBucketSummary(
                 metrics_.RecordCompleted(
                     RpcMethod::kReportBucketSummary, queue_wait_us,
                     ElapsedUs(dequeued_at, finished_at),
-                    ElapsedUs(state->call_ctx.received_at, finished_at));
+                    ElapsedUs(state->call_ctx.received_at, finished_at),
+                    response.status == ErrorCode::OK);
                 state->reply(std::move(response));
             },
         .cancel =
@@ -1043,7 +1052,8 @@ void RpcDispatcher::DispatchApplyEvictionPolicy(
                 const auto finished_at = Clock::now();
                 metrics_.RecordCompleted(
                     method, queue_wait_us, ElapsedUs(dequeued_at, finished_at),
-                    ElapsedUs(state->call_ctx.received_at, finished_at));
+                    ElapsedUs(state->call_ctx.received_at, finished_at),
+                    response.status == ErrorCode::OK);
                 state->reply(std::move(response));
             },
         .cancel =

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <libetcd_wrapper.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <string>
 #include <thread>
 
+#include "moonindex/etcd_gc_backend.h"
 #include "moonindex/etcd_registration.h"
 #include "moonindex/rpc_server.h"
 
@@ -89,6 +91,50 @@ class RegistrationTest : public ::testing::Test {
         ASSERT_EQ(rc, 0);
     }
 };
+
+TEST_F(RegistrationTest, ReleasingGcLeaseKeepsServerRegistered) {
+    ASSERT_EQ(Write(Stage::ClaimEpoch), Result::Confirmed);
+    ASSERT_EQ(Write(Stage::Ready), Result::Confirmed);
+    EtcdGcBackend backend(config, cluster);
+    const auto first = backend.TryAcquireLeader(address, epoch);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->ttl, 2s);
+    ASSERT_TRUE(backend.RenewLeader(first->term));
+    backend.ReleaseLeader();
+    EXPECT_TRUE(Read(prefix + "gc_leader").empty());
+    EXPECT_EQ(Read(owner), address);
+    EXPECT_FALSE(Read(server).empty());
+    const auto next = backend.TryAcquireLeader(address, epoch);
+    ASSERT_TRUE(next);
+    EXPECT_GT(next->term, first->term);
+    EXPECT_FALSE(backend.RenewLeader(first->term));
+    EXPECT_TRUE(backend.RenewLeader(next->term));
+}
+
+TEST_F(RegistrationTest, PeerTimeoutDoesNotRetrySlowPolicy) {
+    config.gc_peer_timeout_ms = 200;
+    std::atomic<int> attempts{0};
+    RpcServiceHandlers handlers;
+    handlers.apply_eviction_policy = [&](const auto&, const auto&) {
+        ++attempts;
+        std::this_thread::sleep_for(500ms);
+        return ApplyEvictionPolicyResponse{ErrorCode::OK};
+    };
+    RpcServer peer(config, epoch, {"127.0.0.1", 0}, std::move(handlers));
+    ASSERT_EQ(peer.Start(true), ErrorCode::OK);
+    EtcdGcBackend backend(config, cluster);
+    const auto target = "127.0.0.1:" + std::to_string(peer.port());
+    const ApplyEvictionPolicyRequest policy{
+        1, 1, epoch, 1, 15000, true, OrdinaryMode::NONE, std::nullopt};
+    EXPECT_EQ(
+        backend.SendPolicyRpc(target, policy, [] { return false; }).status,
+        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    const auto reply =
+        backend.SendPolicyRpc(target, policy, [] { return true; });
+    EXPECT_EQ(reply.status, ErrorCode::DFS_NETWORK_TIMEOUT);
+    peer.Stop();
+    EXPECT_EQ(attempts, 1);
+}
 
 TEST_F(RegistrationTest, RegistersRenewsDrainsAndRevokesOnlyOnce) {
     EXPECT_FALSE(registration->Lost());

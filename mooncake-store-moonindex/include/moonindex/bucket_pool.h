@@ -7,6 +7,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "moonindex/bucket_file.h"
@@ -47,15 +48,27 @@ class BucketPool {
     uint64_t ReadyCount() const {
         return ready_count_.load(std::memory_order_relaxed);
     }
-    // Snapshot of PRECREATED bucket IDs currently buffered in the pool.
-    std::vector<uint32_t> PrecreatedBucketIds() const;
+    // Freeze the allocation boundary before walking DFS. IDs are monotonic.
+    struct ReconcileSnapshot {
+        uint32_t next_id;
+        std::unordered_set<uint32_t> protected_ids;
+
+        bool CanCheck(uint32_t id) const {
+            return IsValidBucketId(id) && id < next_id &&
+                   !protected_ids.contains(id);
+        }
+    };
+    ReconcileSnapshot SnapshotForReconcile() const;
+    bool CanRemoveOrphan(uint32_t id) const;
 
     ErrorCode Start();
     // Startup barrier for the shared reserve, separate from Lane activation.
     ErrorCode WaitUntilReady(Clock::time_point deadline);
     // Transfers ownership only on OK. Even an uncertain activation must never
-    // return this bucket to the pool.
+    // return this bucket to the pool. FinishHandoff ends protection after
+    // registration or abandonment, including failed activations.
     ErrorCode Acquire(Clock::time_point rpc_deadline, BucketKey& out);
+    void FinishHandoff(uint32_t id);
     // The local watchdog can fence the epoch even when every worker is
     // inside DFS. Does not wait for outstanding file operations.
     void NotifyLeaseLost();
@@ -90,6 +103,8 @@ class BucketPool {
     std::deque<BucketFile> ready_;
     std::atomic<uint64_t> ready_count_{0};
     std::atomic<uint32_t> next_id_{1};
+    // From reservation through creation, buffering and Lane registration.
+    std::unordered_set<uint32_t> protected_ids_;
     uint32_t in_flight_ = 0;
     uint64_t failure_sequence_ = 0;
     Clock::time_point retry_after_{};

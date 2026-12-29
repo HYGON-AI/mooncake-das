@@ -85,6 +85,11 @@ ErrorCode ServerLifecycle::PrepareBuckets(Clock::time_point deadline) {
 }
 
 ErrorCode ServerLifecycle::Start(Clock::time_point deadline) {
+    const auto rc = Prepare(deadline);
+    return rc == ErrorCode::OK ? Publish(deadline) : rc;
+}
+
+ErrorCode ServerLifecycle::Prepare(Clock::time_point deadline) {
     if (attempted_ || rpc_.GetServingState() != ServingState::STOPPED) {
         return kUnavailable;
     }
@@ -96,7 +101,20 @@ ErrorCode ServerLifecycle::Start(Clock::time_point deadline) {
         status = rpc_.Start(false);
         if (status != ErrorCode::OK) return status;
         status = Register(Stage::ClaimEpoch, deadline);
-        if (status == ErrorCode::OK) status = PrepareBuckets(deadline);
+    } catch (...) {
+        status = ErrorCode::INTERNAL_ERROR;
+    }
+    prepared_ = status == ErrorCode::OK;
+    if (!prepared_) Abort();
+    return status;
+}
+
+ErrorCode ServerLifecycle::Publish(Clock::time_point deadline) {
+    if (!prepared_) return kUnavailable;
+    prepared_ = false;
+    ErrorCode status;
+    try {
+        status = PrepareBuckets(deadline);
         if (status == ErrorCode::OK) status = Register(Stage::Ready, deadline);
         if (status == ErrorCode::OK) {
             // No foreground consumer yet. Recheck the lease, mount and
@@ -165,6 +183,10 @@ ErrorCode ServerLifecycle::Drain(Clock::time_point deadline,
 
 ErrorCode ServerLifecycle::Stop(Clock::time_point deadline,
                                 std::chrono::milliseconds terminal_grace) {
+    if (prepared_) {
+        prepared_ = false;
+        Abort();
+    }
     if (!serving_) return stop_result_;
     serving_ = false;
     try {

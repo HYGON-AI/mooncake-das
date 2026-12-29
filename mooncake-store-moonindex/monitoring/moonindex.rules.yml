@@ -1,0 +1,185 @@
+# One scrape job per cluster. Replace "moonindex" with its configured job.
+groups:
+  - name: moonindex
+    rules:
+      - alert: MoonIndexTargetDown
+        expr: >-
+          up{job="moonindex"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: '无法抓取 {{ $labels.instance }} 的指标'
+      - alert: MoonIndexServerNotReady
+        expr: >-
+          moonindex_server_ready{job="moonindex"} == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.instance }} 尚未就绪'
+      - alert: MoonIndexRegistrationLost
+        expr: >-
+          moonindex_registration_lease_valid{job="moonindex"} == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.instance }} 注册租约已失效'
+      - alert: MoonIndexDfsMountUnhealthy
+        expr: >-
+          moonindex_dfs_mount_healthy{job="moonindex"} == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.instance }} 的 DFS 挂载或根目录身份异常'
+      - alert: MoonIndexBackgroundWorkerDown
+        expr: >-
+          (moonindex_gc_running{job="moonindex"} == 0
+          or moonindex_reconcile_running{job="moonindex"} == 0)
+          and moonindex_server_ready{job="moonindex"} == 1
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.instance }} GC 或对账未运行'
+      - alert: MoonIndexOnlineReconcileStalled
+        expr: >-
+          time() -
+            moonindex_online_last_success_timestamp_seconds{job="moonindex"}
+          > 3600
+          and moonindex_online_reconcile_enabled{job="moonindex"} == 1
+          and moonindex_server_uptime_seconds{job="moonindex"} > 3600
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 在线对账已超时'
+      - alert: MoonIndexOfflineCleanupStalled
+        expr: >-
+          time() -
+            moonindex_offline_last_success_timestamp_seconds{job="moonindex"}
+          > 300
+          and moonindex_gc_is_leader{job="moonindex"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 离线巡检已超时'
+      - alert: MoonIndexOnlineReconcileDisabled
+        expr: >-
+          moonindex_online_reconcile_enabled{job="moonindex"} == 0
+          and moonindex_reconcile_running{job="moonindex"} == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 未绑定共享目录，在线对账已停用'
+      - alert: MoonIndexNoGcLeader
+        expr: >-
+          sum by (job) (moonindex_gc_is_leader{job="moonindex"}) == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: '集群没有 GC Leader'
+      - alert: MoonIndexReportsMissing
+        expr: >-
+          moonindex_gc_summary_missing_servers{job="moonindex"} > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: '仍有 {{ $value }} 台 Server 未上报'
+      - alert: MoonIndexReportsExpired
+        expr: >-
+          moonindex_gc_summary_expired_servers{job="moonindex"} > 0
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: '有 {{ $value }} 台 Server 的报告已超龄'
+      - alert: MoonIndexCapacityShortfall
+        expr: >-
+          moonindex_gc_shortfall_buckets{job="moonindex"} > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '可淘汰候选不足，尚缺 {{ $value }} 个桶'
+      - alert: MoonIndexGcDispatchProblem
+        expr: >-
+          increase(moonindex_gc_policies_failed_total{job="moonindex"}[5m])
+          + increase(moonindex_gc_policies_dropped_total{job="moonindex"}[5m])
+          + increase(moonindex_gc_policies_expired_total{job="moonindex"}[5m])
+          > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 策略下发失败、丢弃或超龄'
+      - alert: MoonIndexMemoryPressure
+        expr: >-
+          moonindex_local_mem_effective_bytes{job="moonindex"}
+          / moonindex_local_mem_budget_bytes{job="moonindex"} >= 0.85
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 内存占用持续达到预算的 85%'
+      - alert: MoonIndexRejectingWrites
+        expr: >-
+          moonindex_local_mem_hard_reject_active{job="moonindex"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.instance }} 正在拒绝新写入'
+      - alert: MoonIndexCleaningBacklog
+        expr: >-
+          moonindex_reclaim_cleaning_backlog{job="moonindex"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 有持续的删盘重试积压'
+      - alert: MoonIndexOfflineOwnershipUntrusted
+        expr: >-
+          increase(moonindex_offline_aborts_mount_total{job="moonindex"}[5m])
+          + increase(
+            moonindex_offline_aborts_untrusted_etcd_total{job="moonindex"}[5m]
+            ) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.instance }} 离线目录归属不明'
+      - alert: MoonIndexOfflineCleanupErrors
+        expr: >-
+          increase(
+            moonindex_offline_epoch_check_failures_total{job="moonindex"}[5m]
+          )
+          + increase(
+              moonindex_offline_rmdir_failures_total{job="moonindex"}[5m]
+            )
+          + increase(
+              moonindex_offline_scan_failures_total{job="moonindex"}[5m]
+            )
+          + increase(
+              moonindex_offline_unlink_failures_total{job="moonindex"}[5m]
+            )
+          > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 离线目录清理失败或中止'
+      - alert: MoonIndexOnlineReconcileErrors
+        expr: >-
+          increase(moonindex_online_aborts_mount_total{job="moonindex"}[5m])
+          + increase(
+              moonindex_online_verify_failures_total{job="moonindex"}[5m]
+            )
+          + increase(
+              moonindex_online_unlink_failures_total{job="moonindex"}[5m]
+            )
+          > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 在线对账或修复失败'

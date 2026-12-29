@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
+#include <thread>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -62,6 +64,16 @@ ServerConfig MakeTestConfig(std::optional<uint64_t> high_watermark = 2) {
     return config;
 }
 
+template <typename Predicate>
+bool WaitFor(Predicate ready) {
+    const auto end = Clock::now() + 5s;
+    while (!ready()) {
+        if (Clock::now() >= end) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
 class FakeClock {
    public:
     Clock::time_point Now() const {
@@ -94,25 +106,29 @@ class FakeCluster {
         return leader_;
     }
 
-    std::optional<uint64_t> TryAcquire(const std::string& server_id,
-                                       const ServerEpoch& epoch) {
+    std::optional<GcLeaderLease> TryAcquire(const std::string& server_id,
+                                            const ServerEpoch& epoch) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (leader_.has_value()) {
             return std::nullopt;
         }
         ++term_seq_;
         leader_ = GcLeaderInfo{term_seq_, server_id, epoch};
-        return term_seq_;
+        return GcLeaderLease{term_seq_, 15s};
     }
 
-    bool Renew(const ServerEpoch& epoch, uint64_t term) {
+    std::optional<GcLeaderLease> Renew(const ServerEpoch& epoch,
+                                       uint64_t term) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (fail_renew_for_.has_value() && *fail_renew_for_ == epoch) {
             leader_.reset();
-            return false;
+            return std::nullopt;
         }
-        return leader_.has_value() && leader_->server_epoch == epoch &&
-               leader_->leader_term == term;
+        if (!leader_ || leader_->server_epoch != epoch ||
+            leader_->leader_term != term) {
+            return std::nullopt;
+        }
+        return GcLeaderLease{term, 15s};
     }
 
     void Release(const ServerEpoch& epoch) {
@@ -150,6 +166,397 @@ class FakeCluster {
     std::optional<ServerEpoch> fail_renew_for_;
     std::vector<GcOnlineMember> members_;
 };
+
+// Timeouts are a backstop against a broken implementation hanging CTest.
+// Every ordering assertion below is gated by a worker or a fake clock.
+struct Pause {
+    std::promise<void> release;
+    std::shared_future<void> ready = release.get_future().share();
+    std::atomic<bool> entered{false};
+
+    void Hold() {
+        entered = true;
+        EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
+    }
+};
+
+class GcPushTest : public testing::Test {
+   protected:
+    FakeClock clock;
+    ServerConfig config = MakeTestConfig(0);
+    BucketSlabPool slabs;
+    LocalBucketTable table{slabs};
+    ObjectIndex index{table, 16};
+    LocalReclaimExecutor reclaim{config,
+                                 kEpochA,
+                                 table,
+                                 index,
+                                 {.unlink_bucket_file = [](const BucketKey&) {
+                                     return BucketUnlinkResult::kUnlinked;
+                                 }}};
+    GcCoordinator::Hooks hooks;
+    std::vector<GcOnlineMember> members{{"b", kEpochB, true}};
+    std::atomic<int> calls{0};
+    std::atomic<int> renewals{0};
+    std::atomic<bool> renew{true};
+    uint64_t term = 0;
+    Pause pause;
+    std::unique_ptr<GcCoordinator> gc;
+
+    void SetUp() override {
+        config.gc_push_threads = 1;
+        config.gc_push_queue_size = 1;
+        hooks.now_mono = [&] { return clock.Now(); };
+        hooks.try_acquire_leader = [&](const auto&, const auto&) {
+            return GcLeaderLease{++term, 15s};
+        };
+        hooks.renew_leader = [&](uint64_t t) -> std::optional<GcLeaderLease> {
+            ++renewals;
+            if (!renew) return std::nullopt;
+            return GcLeaderLease{t, 15s};
+        };
+        hooks.list_online_members = [&](auto& out) {
+            out = members;
+            return true;
+        };
+        hooks.send_policy = [&](const auto&, const auto&, const auto&) {
+            ++calls;
+            pause.Hold();
+            return ApplyEvictionPolicyResponse{ErrorCode::OK};
+        };
+    }
+
+    void Create() {
+        gc = std::make_unique<GcCoordinator>(config, "a", kEpochA, table,
+                                             reclaim, std::move(hooks));
+    }
+
+    bool Report(const GcOnlineMember& member, uint64_t seq = 1) {
+        HeatSummary report{.leader_term = gc->LeaderTerm(),
+                           .target_epoch = kEpochA,
+                           .server_id = member.server_id,
+                           .server_epoch = member.server_epoch,
+                           .report_seq = seq,
+                           .group_size = config.group_size,
+                           .sealed_count = 1,
+                           .low_utilization_count = 1};
+        return gc->HandleReportBucketSummary({}, report).status ==
+               ErrorCode::OK;
+    }
+
+    bool BeginBlockedPush() {
+        Create();
+        return gc->TickElectionOnce() && Report(members.front()) &&
+               gc->RunLeaderDecisionOnce() &&
+               WaitFor([&] { return pause.entered.load(); });
+    }
+};
+
+TEST_F(GcPushTest, CoverageDistinguishesNeverReportedAndExpired) {
+    config.max_snapshot_age_ms = 100;
+    members.push_back({"c", kEpochC, true});
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    ASSERT_TRUE(Report(members.front()));
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+    auto snapshot = gc->MetricsSnapshot();
+    EXPECT_EQ(snapshot.coverage.online, 2u);
+    EXPECT_EQ(snapshot.coverage.missing, 1u);
+    EXPECT_EQ(snapshot.coverage.expired, 0u);
+    EXPECT_FALSE(snapshot.decision);
+    clock.Advance(100ms);
+    EXPECT_EQ(gc->MetricsSnapshot().coverage.expired, 0u);
+    clock.Advance(1ms);
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+    snapshot = gc->MetricsSnapshot();
+    EXPECT_EQ(snapshot.coverage.missing, 1u);
+    EXPECT_EQ(snapshot.coverage.expired, 1u);
+    EXPECT_FALSE(snapshot.decision);
+    ASSERT_TRUE(Report(members.front(), 2));
+    EXPECT_EQ(gc->MetricsSnapshot().coverage.expired, 0u);
+}
+
+TEST_F(GcPushTest, NoCandidatesStillPublishShortfallUntilTermChange) {
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    HeatSummary report{.leader_term = gc->LeaderTerm(),
+                       .target_epoch = kEpochA,
+                       .server_id = "b",
+                       .server_epoch = kEpochB,
+                       .report_seq = 1,
+                       .group_size = config.group_size,
+                       .active_count = 23};
+    ASSERT_EQ(gc->HandleReportBucketSummary({}, report).status, ErrorCode::OK);
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    auto snapshot = gc->MetricsSnapshot();
+    ASSERT_TRUE(snapshot.decision);
+    EXPECT_EQ(snapshot.high_watermark, 0u);
+    EXPECT_EQ(snapshot.decision->policy.shortfall, 23u);
+    EXPECT_EQ(snapshot.decision->policy.ordinary_target, 0u);
+    EXPECT_EQ(snapshot.policies_sent_total, 0u);
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().decision->reused, 1u);
+    renew = false;
+    EXPECT_FALSE(gc->TickElectionOnce());
+    EXPECT_FALSE(gc->MetricsSnapshot().decision);
+    ASSERT_TRUE(gc->TickElectionOnce());
+    EXPECT_FALSE(gc->MetricsSnapshot().decision);
+}
+
+TEST_F(GcPushTest, SlowOwnerDoesNotHoldDecisionOrHealthyPeer) {
+    config.gc_push_threads = 2;
+    config.gc_push_queue_size = 2;
+    members.push_back({"c", kEpochC, true});
+    std::atomic<bool> healthy{false};
+    hooks.send_policy = [&](const auto& target, const auto& req,
+                            const auto& can_send) {
+        EXPECT_TRUE(can_send());
+        ++calls;
+        EXPECT_EQ(req.leader_term, 1u);
+        EXPECT_EQ(req.round_id, 1u);
+        if (target == "b") {
+            EXPECT_EQ(req.report_seq, 5u);
+            EXPECT_EQ(req.target_epoch, kEpochB);
+            pause.Hold();
+            return ApplyEvictionPolicyResponse{ErrorCode::DFS_NETWORK_TIMEOUT};
+        }
+        EXPECT_EQ(target, "c");
+        EXPECT_EQ(req.report_seq, 9u);
+        EXPECT_EQ(req.target_epoch, kEpochC);
+        healthy = true;
+        return ApplyEvictionPolicyResponse{ErrorCode::OK};
+    };
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    ASSERT_TRUE(Report(members[0], 5));
+    ASSERT_TRUE(Report(members[1], 9));
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    EXPECT_TRUE(WaitFor([&] { return healthy && pause.entered; }));
+    EXPECT_TRUE(gc->TickElectionOnce());
+    pause.release.set_value();
+    ASSERT_TRUE(WaitFor(
+        [&] { return gc->MetricsSnapshot().policies_completed_total == 2; }));
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(gc->MetricsSnapshot().policies_failed_total, 1u);
+    EXPECT_EQ(gc->MetricsSnapshot().policies_timed_out_total, 1u);
+}
+
+TEST_F(GcPushTest, FullQueueAndExpiredReportNeverReachPeer) {
+    config.max_snapshot_age_ms = 100;
+    ASSERT_TRUE(BeginBlockedPush());
+    clock.Advance(80ms);
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    EXPECT_EQ(gc->MetricsSnapshot().policies_dropped_total, 1u);
+    clock.Advance(21ms);
+    pause.release.set_value();
+    EXPECT_TRUE(WaitFor(
+        [&] { return gc->MetricsSnapshot().policies_expired_total == 1; }));
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(GcPushTest, ReElectionDropsOldQueueAndKeepsNewTermReports) {
+    ASSERT_TRUE(BeginBlockedPush());
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    renew = false;
+    EXPECT_FALSE(gc->TickElectionOnce());
+    ASSERT_TRUE(gc->TickElectionOnce());
+    EXPECT_EQ(gc->LeaderTerm(), 2u);
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+    pause.release.set_value();
+    ASSERT_TRUE(WaitFor(
+        [&] { return gc->MetricsSnapshot().policies_dropped_total == 1; }));
+    EXPECT_EQ(calls, 1);
+    ASSERT_TRUE(Report(members.front(), 2));
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    EXPECT_TRUE(WaitFor(
+        [&] { return gc->MetricsSnapshot().policies_completed_total == 2; }));
+    EXPECT_EQ(calls, 2);
+}
+
+TEST_F(GcPushTest, StopCancelsPendingAndJoinsInFlight) {
+    ASSERT_TRUE(BeginBlockedPush());
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    auto stop = std::async(std::launch::async, [&] { gc->Stop(); });
+    EXPECT_TRUE(WaitFor([&] { return !gc->IsLeader(); }));
+    EXPECT_EQ(stop.wait_for(0ms), std::future_status::timeout);
+    pause.release.set_value();
+    stop.get();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(gc->MetricsSnapshot().policies_dropped_total, 1u);
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+}
+
+TEST_F(GcPushTest, LateRenewalCannotReviveAnExpiredTerm) {
+    hooks.renew_leader = [&](uint64_t t) {
+        pause.Hold();
+        return GcLeaderLease{t, 15s};
+    };
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    clock.Advance(11s);
+    auto result =
+        std::async(std::launch::async, [&] { return gc->TickElectionOnce(); });
+    EXPECT_TRUE(WaitFor([&] { return pause.entered.load(); }));
+    clock.Advance(1s);
+    EXPECT_FALSE(gc->IsLeader());
+    EXPECT_FALSE(gc->RunLeaderDecisionOnce());
+    pause.release.set_value();
+    EXPECT_FALSE(result.get());
+    EXPECT_TRUE(gc->TickElectionOnce());
+    EXPECT_EQ(gc->LeaderTerm(), 2u);
+}
+
+TEST_F(GcPushTest, SlowMembershipReadDoesNotBlockRenewal) {
+    config.keepalive_interval_ms = 20;
+    config.summary_report_interval_ms = 20;
+    hooks.list_online_members = [&](auto& out) {
+        pause.Hold();
+        out = {{"a", kEpochA, true}};
+        return true;
+    };
+    Create();
+    ASSERT_EQ(gc->Start(), ErrorCode::OK);
+    ASSERT_TRUE(WaitFor([&] { return pause.entered.load(); }));
+    const auto before = renewals.load();
+    EXPECT_TRUE(WaitFor([&] { return renewals > before; }));
+    pause.release.set_value();
+    gc->Stop();
+}
+
+TEST_F(GcPushTest, AllThreeSchedulersAdvanceDuringBlockedPush) {
+    config.keepalive_interval_ms = 20;
+    config.summary_report_interval_ms = 20;
+    config.eviction_check_interval_ms = 30;
+    config.gc_push_queue_size = 2;
+    members.push_back({"a", kEpochA, true});
+    Create();
+    ASSERT_EQ(gc->Start(), ErrorCode::OK);
+    ASSERT_TRUE(WaitFor([&] { return gc->IsLeader(); }));
+    ASSERT_TRUE(Report(members.front()));
+    ASSERT_TRUE(WaitFor([&] { return pause.entered.load(); }));
+    const auto before = gc->MetricsSnapshot();
+    const auto renewed = renewals.load();
+    EXPECT_TRUE(WaitFor([&] {
+        const auto after = gc->MetricsSnapshot();
+        return after.reports_sent_total > before.reports_sent_total &&
+               after.rounds_computed_total > before.rounds_computed_total &&
+               renewals > renewed;
+    }));
+    pause.release.set_value();
+    gc->Stop();
+}
+
+TEST_F(GcPushTest, UnconfiguredQuotaNeverSends) {
+    config.high_watermark_buckets.reset();
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    ASSERT_TRUE(Report(members.front()));
+    EXPECT_TRUE(gc->RunLeaderDecisionOnce());
+    gc->Stop();
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(gc->MetricsSnapshot().policies_dropped_total, 0u);
+}
+
+TEST_F(GcPushTest, LocalPolicyRunsOffDecisionThread) {
+    members = {{"a", kEpochA, true}};
+    hooks.on_policy_round = [&](const auto& event) {
+        EXPECT_EQ(event.status, ErrorCode::OK);
+        EXPECT_EQ(event.retired_count, 1u);
+        pause.Hold();
+    };
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+    ASSERT_TRUE(table.RegisterActive(1, kBucketCapacity, 100));
+    ASSERT_TRUE(table.Seal(1, 100, clock.Now(), false));
+    clock.Advance(34s);
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    ASSERT_TRUE(gc->ReportSummaryOnce());
+    ASSERT_TRUE(gc->RunLeaderDecisionOnce());
+    EXPECT_TRUE(WaitFor([&] { return pause.entered.load(); }));
+    EXPECT_TRUE(gc->TickElectionOnce());
+    pause.release.set_value();
+    gc->Stop();
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(gc->MetricsSnapshot().policies_completed_total, 1u);
+}
+
+TEST_F(GcPushTest, NoRetirementAfterStepDownBeforeNextReport) {
+    members = {{"a", kEpochA, true}};
+    ASSERT_TRUE(table.RegisterActive(1, kBucketCapacity, 100));
+    ASSERT_TRUE(table.Seal(1, 100, clock.Now(), false));
+    clock.Advance(34s);
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    ASSERT_TRUE(gc->ReportSummaryOnce());
+    renew = false;
+    EXPECT_FALSE(gc->TickElectionOnce());
+    const ApplyEvictionPolicyRequest old{
+        1, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+    EXPECT_EQ(gc->HandleApplyEvictionPolicy({}, old).status,
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::SEALED);
+    // Loss of GC leadership alone does not stop local self-protection.
+    RetireRequest local;
+    local.now_mono = clock.Now();
+    EXPECT_EQ(table.TryRetire(1, local), RetireResult::kRetired);
+}
+
+TEST_F(GcPushTest, RecheckRemoteLeaderEvenWithFreshFrozenSnapshot) {
+    std::optional<GcLeaderInfo> leader = GcLeaderInfo{7, "b", kEpochB};
+    hooks.get_leader = [&] { return leader; };
+    hooks.send_report = [](const auto&, const auto& report) {
+        return ReportBucketSummaryResponse{ErrorCode::OK, report.leader_term};
+    };
+    ASSERT_TRUE(table.RegisterActive(1, kBucketCapacity, 100));
+    ASSERT_TRUE(table.Seal(1, 100, clock.Now(), false));
+    clock.Advance(34s);
+    Create();
+    ASSERT_TRUE(gc->ReportSummaryOnce());
+    const ApplyEvictionPolicyRequest old{
+        7, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+    leader = std::nullopt;
+    EXPECT_NE(gc->HandleApplyEvictionPolicy({}, old).status, ErrorCode::OK);
+    leader = GcLeaderInfo{8, "c", kEpochC};
+    EXPECT_NE(gc->HandleApplyEvictionPolicy({}, old).status, ErrorCode::OK);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::SEALED);
+}
+
+TEST_F(GcPushTest, LossBeforeFinalBucketTransitionVetoesRetirement) {
+    ASSERT_TRUE(table.RegisterActive(1, kBucketCapacity, 100));
+    ASSERT_TRUE(table.Seal(1, 100, clock.Now(), false));
+    clock.Advance(34s);
+    Create();
+    ASSERT_TRUE(gc->TickElectionOnce());
+    RetireRequest req;
+    req.now_mono = clock.Now();
+    req.lock_authorization = [&] {
+        pause.Hold();
+        return gc->LockLeadership(1);
+    };
+    const auto retire = [&] { return table.TryRetire(1, req); };
+    auto retiring = std::async(std::launch::async, retire);
+    EXPECT_TRUE(WaitFor([&] { return pause.entered.load(); }));
+    renew = false;
+    EXPECT_FALSE(gc->TickElectionOnce());
+    pause.release.set_value();
+    EXPECT_EQ(retiring.get(), RetireResult::kUnauthorized);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::SEALED);
+}
+
+TEST_F(GcPushTest, LateGrantAndShortConfirmedTtlAreFenced) {
+    hooks.try_acquire_leader = [&](const auto&, const auto&) {
+        if (term == 0) clock.Advance(2s);
+        return GcLeaderLease{++term, 5s};
+    };
+    Create();
+    EXPECT_FALSE(gc->TickElectionOnce());
+    ASSERT_TRUE(gc->TickElectionOnce());
+    clock.Advance(1999ms);
+    EXPECT_TRUE(gc->IsLeader());
+    clock.Advance(1ms);
+    EXPECT_FALSE(gc->IsLeader());
+}
 
 TEST(GcCoordinatorTest,
      FixedPolicyRejectsStaleTermWrongEpochExpiredDuplicateAndSkipsHeated) {
@@ -345,9 +752,9 @@ TEST(GcCoordinatorTest, ThreeNodeElectionFailoverAndStatelessEndToEndRound) {
             return reply.value();
         };
         hooks.send_policy =
-            [](const std::string& addr,
-               const ApplyEvictionPolicyRequest& req)
-                -> ApplyEvictionPolicyResponse {
+            [](const std::string& addr, const ApplyEvictionPolicyRequest& req,
+               const auto& can_send) -> ApplyEvictionPolicyResponse {
+            EXPECT_TRUE(can_send());
             const auto pos = addr.rfind(':');
             coro_rpc::coro_rpc_client client;
             auto ec = async_simple::coro::syncAwait(
@@ -391,6 +798,9 @@ TEST(GcCoordinatorTest, ThreeNodeElectionFailoverAndStatelessEndToEndRound) {
 
     // All 3 reported -> leader computes cutoff (T=6, H=2 -> K=4) over real RPC.
     ASSERT_TRUE(nodes[0]->gc->RunLeaderDecisionOnce());
+    ASSERT_TRUE(WaitFor([&] {
+        return nodes[0]->gc->MetricsSnapshot().policies_completed_total == 3;
+    }));
     uint64_t total_retired = 0;
     for (auto& n : nodes) {
         total_retired += n->gc->MetricsSnapshot().buckets_retired_total;
@@ -416,9 +826,15 @@ TEST(GcCoordinatorTest, ThreeNodeElectionFailoverAndStatelessEndToEndRound) {
         ASSERT_TRUE(n->gc->ReportSummaryOnce());
     }
     EXPECT_TRUE(nodes[1]->gc->RunLeaderDecisionOnce());
+    if (total_retired < 4) {
+        ASSERT_TRUE(WaitFor([&] {
+            auto m = nodes[1]->gc->MetricsSnapshot();
+            return m.policies_completed_total == 3;
+        }));
+    }
 
+    for (auto& n : nodes) n->gc->Stop();
     for (auto& n : nodes) {
-        n->gc->Stop();
         n->rpc->Stop();
         n->reclaim->Stop();
     }
