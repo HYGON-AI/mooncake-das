@@ -3,63 +3,72 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 #include "moonindex/bucket_file.h"
+#include "moonindex/bucket_pool.h"
 #include "moonindex/config.h"
 #include "moonindex/error_code.h"
+#include "moonindex/local_bucket_table.h"
 #include "moonindex/types.h"
 
 namespace mooncake::moonindex {
 
-struct OnlineOwnerBucketInventory {
-    ServerEpoch server_epoch{};
-    std::unordered_set<uint32_t> active_or_sealed;
-    std::unordered_set<uint32_t> precreated;
-    std::unordered_set<uint32_t> reclaiming;  // RETIRING or CLEANING.
-};
-
 struct DirectoryReconcilerMetrics {
+    uint64_t offline_epoch_check_failures_total = 0;
+    uint64_t offline_rmdir_failures_total = 0;
+    uint64_t offline_nonempty_total = 0;
+    uint64_t online_scan_changes_total = 0;
+    uint64_t online_verify_failures_total = 0;
+    uint64_t online_last_success_timestamp_seconds = 0;
+    uint64_t offline_last_success_timestamp_seconds = 0;
+
     uint64_t offline_scans_total = 0;
     uint64_t offline_aborts_mount_total = 0;
     uint64_t offline_aborts_untrusted_etcd_total = 0;
     uint64_t offline_epochs_cleaned_total = 0;
     uint64_t offline_files_unlinked_total = 0;
+    uint64_t offline_unlink_failures_total = 0;
+    uint64_t offline_scan_failures_total = 0;
+    uint64_t offline_uncleaned_buckets = 0;
     uint64_t online_scans_total = 0;
     uint64_t online_aborts_mount_total = 0;
     uint64_t online_diff_orphans_total = 0;
     uint64_t online_diff_missing_total = 0;
-    uint64_t online_circuit_breaker_tripped_total = 0;
     uint64_t online_orphans_unlinked_total = 0;
     uint64_t online_missing_retired_total = 0;
+    uint64_t online_unlink_failures_total = 0;
 };
 
-// Two-tier GC Leader directory reconciler (eviction.md section 6):
-// - Layer 1 (every 30s): scans canonical top-level epoch_* dirs, compares
-//   against a linearizable etcd epochs/ read (requiring non-empty + own UUID),
-//   enforces a 30s monotonic grace period reset on leadership change, and
-//   rate-limit deletes offline epoch dirs WITHOUT a 5% circuit breaker.
-// - Layer 2 (every 30min): reconciles online epoch_*/ bucket files against
-//   owner inventories, 100% excluding PRECREATED and RETIRING/CLEANING buckets,
-//   with a max(50, ceil(5% * online_buckets)) circuit breaker, 30min orphan
-//   cooldown, and 32 actions/round rate limit.
+// Layer 1: the GC Leader sweeps offline epochs after a 30s grace period.
+// Layer 2: every READY server checks all differences in its own epoch.
+// Local orphan cooldowns are independent of GC terms.
 class DirectoryReconciler {
    public:
     using Clock = std::chrono::steady_clock;
 
-    static constexpr uint32_t kDefaultOfflineMaxFilesPerSweep = 256;
+    // The filesystem calls this immediately before unlinkat.
+    using DeleteGuard = std::function<bool()>;
+
+    struct Verification {
+        bool retired;
+        bool unavailable;
+        Verification(bool ok) : retired(ok), unavailable(!ok) {}
+        Verification(bool ok, bool err) : retired(ok), unavailable(err) {}
+    };
 
     struct Hooks {
-        // Leadership and term guards.
-        std::function<bool()> is_leader = {};
+        // Leadership and term guards for offline sweeps only.
+        std::function<bool(uint64_t)> is_leader_term_valid = {};
         std::function<uint64_t()> leader_term = {};
 
         // Pre-flight fresh mount + root-identity verification.
@@ -71,11 +80,10 @@ class DirectoryReconciler {
         std::function<bool(const ServerEpoch& epoch,
                            std::vector<uint32_t>& out)>
             scan_epoch_bucket_files = {};
-        std::function<BucketFileProbeStatus(const BucketKey& key)>
-            probe_bucket_file = {};
-        std::function<BucketUnlinkResult(const BucketKey& key)>
+        // File deletions can run concurrently. Guards are synchronous.
+        std::function<BucketUnlinkResult(const BucketKey&, const DeleteGuard&)>
             unlink_bucket_file = {};
-        std::function<bool(const ServerEpoch& epoch)>
+        std::function<EpochRemoval(const ServerEpoch&, const DeleteGuard&)>
             remove_offline_epoch_dir = {};
 
         // Linearizable etcd hooks.
@@ -83,15 +91,22 @@ class DirectoryReconciler {
         std::function<bool(const ServerEpoch& epoch, bool& exists_out)>
             check_epoch_exists = {};
 
-        // Layer 2 online owner inventory & missing-bucket retire hooks.
-        std::function<bool(std::vector<OnlineOwnerBucketInventory>& out)>
-            fetch_online_inventories = {};
-        std::function<bool(const ServerEpoch& epoch, uint32_t bucket_id)>
-            retire_missing_bucket = {};
+        std::function<void()> check_self_registration = {};
 
-        // Optional monotonic clock & offline rate-limit override for tests.
+        // Layer 2: local operations only. Recheck READY and registration
+        // inside the repair hooks at the point of mutation.
+        std::function<bool()> online_ready = {};
+        std::function<BucketPool::ReconcileSnapshot()> snapshot_pool = {};
+        std::function<std::vector<BucketMetaSnapshot>()> snapshot_table = {};
+        std::function<BucketUnlinkResult(uint32_t)> unlink_local_orphan = {};
+        std::function<Verification(uint32_t)> verify_local_missing = {};
+
+        // True only when a file disappeared during the last local scan.
+        std::function<bool()> scan_changed = {};
+
+        // Test clock. The optional wait advances it without sleeping.
         std::function<Clock::time_point()> now_mono = {};
-        uint32_t offline_max_files_per_sweep = kDefaultOfflineMaxFilesPerSweep;
+        std::function<void(Clock::time_point)> wait_until = {};
     };
 
     DirectoryReconciler(const ServerConfig& config,
@@ -102,9 +117,10 @@ class DirectoryReconciler {
     DirectoryReconciler& operator=(const DirectoryReconciler&) = delete;
 
     ErrorCode Start();
+    void RequestStop();
     void Stop();
 
-    // Clears all first-seen timers; must be called on leadership acquisition
+    // Clear only offline timers on leadership acquisition
     // or loss so a new Leader always restarts the 30s offline countdown.
     void ResetOfflineTimers();
 
@@ -112,15 +128,31 @@ class DirectoryReconciler {
     bool RunOfflineSweepOnce();
     bool RunOnlineReconcileOnce();
 
-    // Returns max(50, ceil(5% * online_bucket_count)).
-    static uint64_t OnlineCircuitBreakerThreshold(uint64_t online_bucket_count);
+    // Returns the latest count of uncleaned bucket files across offline epochs.
+    uint64_t OfflineUncleanedBuckets() const noexcept {
+        return offline_uncleaned_buckets_.load(std::memory_order_acquire);
+    }
 
     DirectoryReconcilerMetrics MetricsSnapshot() const;
 
    private:
     bool IsStillLeader(uint64_t expected_term) const;
+    bool CheckTimersLocked(uint64_t term);
     Clock::time_point NowMono() const;
-    void BackgroundLoop();
+    void BackgroundLoop(bool online);
+    void StopWorkers();
+    struct DeleteBatch {
+        size_t total;
+        size_t cursor = 0;
+        uint32_t concurrency = 0;
+    };
+    bool ReserveDeleteSlot(const DeleteGuard& allowed, DeleteBatch& batch,
+                           size_t& index);
+    void ChargeDeleteSlot();
+    enum class DeleteStatus { Complete, Retry, Abort };
+    DeleteStatus DeleteOfflineFiles(const ServerEpoch& ep, uint64_t term,
+                                    const std::vector<uint32_t>& ids,
+                                    uint64_t* remaining_out = nullptr);
 
     const ServerConfig config_;
     const ServerEpoch local_epoch_;
@@ -129,25 +161,42 @@ class DirectoryReconciler {
     Hooks hooks_;
 
     mutable std::mutex state_mutex_;
+    uint64_t timers_term_ = 0;
     std::map<ServerEpoch, Clock::time_point> offline_first_seen_;
-    std::map<BucketKey, Clock::time_point> orphan_first_seen_;
+    std::map<uint32_t, Clock::time_point> orphan_first_seen_;
 
     std::mutex lifecycle_mutex_;
+    std::mutex wait_mutex_;
     std::condition_variable wake_cv_;
-    bool started_ = false;
-    bool stopping_ = false;
-    std::thread worker_;
+    std::atomic<bool> stopping_{false};
+    std::thread offline_worker_;
+    std::thread online_worker_;
 
+    // All offline directories and sweeps share the same admission history.
+    std::mutex sweep_mutex_;
+    std::deque<Clock::time_point> attempts_;
+    size_t reserved_ = 0;
+
+    std::atomic<uint64_t> offline_epoch_check_failures_total_{0};
+    std::atomic<uint64_t> offline_rmdir_failures_total_{0};
+    std::atomic<uint64_t> offline_nonempty_total_{0};
+    std::atomic<uint64_t> online_scan_changes_total_{0};
+    std::atomic<uint64_t> online_verify_failures_total_{0};
+    std::atomic<uint64_t> online_last_success_timestamp_seconds_{0};
+    std::atomic<uint64_t> offline_last_success_timestamp_seconds_{0};
     std::atomic<uint64_t> offline_scans_total_{0};
     std::atomic<uint64_t> offline_aborts_mount_total_{0};
     std::atomic<uint64_t> offline_aborts_untrusted_etcd_total_{0};
     std::atomic<uint64_t> offline_epochs_cleaned_total_{0};
     std::atomic<uint64_t> offline_files_unlinked_total_{0};
+    std::atomic<uint64_t> offline_unlink_failures_total_{0};
+    std::atomic<uint64_t> offline_scan_failures_total_{0};
+    std::atomic<uint64_t> offline_uncleaned_buckets_{0};
+    std::atomic<uint64_t> online_unlink_failures_total_{0};
     std::atomic<uint64_t> online_scans_total_{0};
     std::atomic<uint64_t> online_aborts_mount_total_{0};
     std::atomic<uint64_t> online_diff_orphans_total_{0};
     std::atomic<uint64_t> online_diff_missing_total_{0};
-    std::atomic<uint64_t> online_circuit_breaker_tripped_total_{0};
     std::atomic<uint64_t> online_orphans_unlinked_total_{0};
     std::atomic<uint64_t> online_missing_retired_total_{0};
 };

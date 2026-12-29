@@ -15,6 +15,7 @@ struct RoutingSnapshot;
 struct BatchRouteContext {
     const BatchRouteHints& hints;
     std::shared_ptr<const moonindex::RoutingSnapshot> snapshot;
+    std::shared_ptr<moonindex::WriteBatch> write{};
 };
 
 // Per-client data-path interface. The default implementation forwards to
@@ -26,6 +27,10 @@ class StoreMetadataClient {
     using Replicas = std::vector<Replica::Descriptor>;
     using Locations = std::vector<DistributedFSDescriptor>;
     using Checksums = std::vector<std::optional<uint64_t>>;
+    using WritePlan = std::shared_ptr<moonindex::WriteBatch>;
+    using TimePoint = std::chrono::steady_clock::time_point;
+    using OnFinish =
+        std::function<void(TimePoint, size_t, size_t, size_t, size_t)>;
     template <class T>
     using Result = tl::expected<T, ErrorCode>;
     template <class T>
@@ -82,6 +87,10 @@ class StoreMetadataClient {
     // Only adapt the backend's copy. Query results and asynchronous
     // completion contexts retain the original allocation credentials.
     virtual bool PrepareDfsIo(DistributedFSDescriptor&) const { return true; }
+    virtual bool AllowWrite(const WritePlan&, const UUID&) const {
+        return true;
+    }
+    virtual void DrainBackground() {}
 
     // One writer per allocation batch. A provider can defer the per-group
     // response until Finish, without retrying partially published work.
@@ -95,9 +104,16 @@ class StoreMetadataClient {
             const std::vector<RevokeObjectMetaV2>& metas, ReplicaType type,
             const UUID& epoch) = 0;
         virtual void Finish(size_t&, size_t&, size_t&, size_t&) {}
+        // True transfers completion to the provider, including inline
+        // replies. False leaves Finish and accounting with the worker.
+        virtual bool FinishAsync(OnFinish) { return false; }
     };
     virtual std::unique_ptr<Completion> BeginCompletion(
         const Keys& keys, const Locations& locations);
+    virtual std::unique_ptr<Completion> BeginCompletion(
+        const Keys& keys, const Locations& locations, const WritePlan&) {
+        return BeginCompletion(keys, locations);
+    }
 
     // Same-node transfers only accept memory replicas. Decide once per
     // batch whether the DFS path must handle any part of the read.
@@ -126,7 +142,6 @@ class StoreMetadataClient {
 
     // Only MoonIndex's immutable DFS locations are unleased. Preserve the
     // Master's original lease for L3 hits, including mixed batches.
-    using TimePoint = std::chrono::steady_clock::time_point;
     TimePoint LeaseTimeout(TimePoint start,
                            const GetReplicaListResponse& reply) const {
         if (!policy_.master_managed && reply.replicas.size() == 1 &&
@@ -141,11 +156,15 @@ class StoreMetadataClient {
     Client& client_;
     MasterClient& master_;
     bool WriteReady() const;
+    std::shared_ptr<DfsMetric> SharedDfsMetric() const;
     ThreadPool& Workers();
     Results<void> SubmitDfsOnly(const Keys& keys, const Buffers& slices,
                                 const ReplicateConfig& config,
                                 const BatchRouteContext& route);
     virtual void Revoke(Keys, Locations) {}
+    virtual void Revoke(Keys keys, Locations locations, const WritePlan&) {
+        Revoke(std::move(keys), std::move(locations));
+    }
     bool ChecksumEnabled() const;
 
    private:
@@ -154,7 +173,7 @@ class StoreMetadataClient {
     // PutOperation is private to client_service.cpp. Only staged entries
     // belong to the async worker. Revoke the remaining allocations here.
     template <class Operations>
-    void FinishStaging(Operations& ops) {
+    void FinishStaging(Operations& ops, const WritePlan& write) {
         Keys failed;
         std::vector<DistributedFSDescriptor> locations;
         for (auto& op : ops) {
@@ -170,7 +189,7 @@ class StoreMetadataClient {
             op.SetError(error, "DFS staging failed");
         }
         if (!failed.empty()) {
-            Revoke(std::move(failed), std::move(locations));
+            Revoke(std::move(failed), std::move(locations), write);
         }
     }
 };

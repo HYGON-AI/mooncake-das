@@ -6,7 +6,7 @@
 
 本文说明 MoonIndex 的异步 BatchPut。Client 按[路由规则](routing.md)拆批，
 由目标 Server 分配位置，再由 Store 暂存和直写 DFS，最后定向提交或撤销。
-文中的内存水位与自动淘汰是后续目标。
+内存水位与自动淘汰见[淘汰与 GC](eviction.md)，配置方法见[Server 参数管理](server-config.md)。
 
 ## 1. 设计范围与两个可见性时点
 
@@ -24,21 +24,29 @@ sequenceDiagram
     participant S as 目标属主 Server
     participant F as ParaStor
     E->>C: BatchPut，窗口提示可选
-    C->>S: 按目标并发 BatchPutStart，只传完整 key 和长度等业务字段
+    C->>C: 按目标检查写入状态并预留收尾容量
+    C->>S: 对通过检查的目标并发 BatchPutStart
     S->>S: Lane 判重，按需切桶，创建 PENDING
     S-->>C: 逐项状态和稀疏位置
     C->>C: 汇总待写有效字节，设置 DFS 截止时间
-    alt 暂存或入队失败
-        C->>S: 对原分配尝试 BatchPutRevokeV2
+    alt 暂存前发现属主变慢，或暂存、入队失败
+        C-)S: 对已分配项异步尝试 BatchPutRevokeV2
         C-->>E: 返回写入失败
     else 暂存并入队成功
         C-->>E: 返回已接收
-        C->>F: 未超期时直写已有桶文件
-        F-->>C: 返回写入结果
+        opt 未超期且复查后有可写项
+            C->>F: 仅直写可写项
+            F-->>C: 返回写入结果
+        end
         C->>C: 检查整批超时，再按项决定提交或撤销
-        C->>S: 按原进程分别发 BatchPutEndV2 和 BatchPutRevokeV2
-        S->>S: 核验代际、PENDING、位置和桶状态
-        S-->>C: 返回逐项终态结果
+        C-)S: 按原进程异步提交 End 或 Revoke，写线程返回
+        alt 非空请求跨代
+            S-->>C: 整批 INVALID_WRITE，逐项数组为空
+            C->>C: 按发送下标展开批错误
+        else 同代且通过入口检查
+            S->>S: 逐项核对 PENDING、位置和桶准入
+            S-->>C: 返回逐项结果
+        end
     end
 ```
 
@@ -57,30 +65,30 @@ sequenceDiagram
 | **I1** | 绝不暴露未发布或未落盘数据 | `PENDING` 槽位读路径严格不命中；仅当 DFS 完整写入、满足跨客户端可见性且原分配进程 `END` 翻转 `COMMITTED` 后才可读。 |
 | **I2** | 物理文件区间绝不重叠写串 | 单 Lane 64 位 `append_tail` 严格单调递增，任何响应丢失、写盘失败、撤回或覆盖均**绝不回退尾指针**；进程重启换新 UUID 与新 `epoch_{uuid}/` 目录。 |
 | **I3** | 单个对象不跨桶 | 对象非空，大小和 key 长度在编码范围内，对齐后不得超过桶容量 |
-| **I4** | 本机排重边界 | 批内后续重复项返回 `-703`；本机非 `RETIRING` 桶的 `COMMITTED` 或未满 30 秒的 `PENDING` 返回 `-705`；满 30 秒 `PENDING` 或旧桶已 `RETIRING` 允许重新分配新位置。 |
+| **I4** | 本机排重边界 | 同批后续重复项返回 -703。旧桶可取得 ACTIVE 或 SEALED 准入时，已提交或未到覆盖阈值的占位返回 -705。占位到期或旧桶已退役时可另分配位置。 |
 | **I5** | 分配阶段按目标截断 | 分配失败保留已分配前缀，不回滚其他目标。暂存失败另见第 4.3 节 |
 | **I6** | 定向单发 | WRH 选址，同目标合批。终态按原进程和动作各发一次 |
 | **I7** | 废弃区间与槽位随整桶回收 | 写失败、撤回或被覆盖留下的文件空洞与旧 `BucketArena` 槽位均不原地复用，随整桶退役一并释放。 |
-| **I8** | 严守代际与桶准入边界 | `BatchPutStart` 仅向本代 `ACTIVE` 桶追加；两个终态方法均核对批次代际和逐项位置，仅对非 `RETIRING` 桶中匹配的 `PENDING` 执行发布或撤回。 |
+| **I8** | 代际与桶准入 | Start 只向本代 ACTIVE 桶追加。两个终态方法先核对批次代际，再逐项核对位置。仅当占位匹配且取得 ACTIVE 或 SEALED 准入时才发布或撤销。 |
 
 ### 2.1 单 Key 内存状态机与同 Key 冲突决策表
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PENDING : 缺失或旧桶已 RETIRING · BatchPutStart 分配新偏移
+    [*] --> PENDING : 缺失或旧桶已退役，Start 分配新偏移
     PENDING --> PENDING : 满 30s 后新 BatchPutStart 覆盖新偏移 (旧区间不复用)
-    PENDING --> COMMITTED : 同代原进程 END 匹配 (bucket_id, offset) 且桶非 RETIRING
-    PENDING --> [*] : 同代原进程 REVOKE 匹配 或 整桶退役清表
-    COMMITTED --> [*] : 整桶退役清表 (旧桶 RETIRING 后允许新 Put 写入新桶)
+    PENDING --> COMMITTED : 同代 End 位置匹配且获 ACTIVE 或 SEALED 准入
+    PENDING --> [*] : 同代 Revoke 匹配且准入成功，或整桶清表
+    COMMITTED --> [*] : 整桶退役清表或退役后同名重写
 ```
 
 | 锁内检查条件 | Server 处理动作 | 单项 `key_status` |
 | --- | --- | --- |
 | 同子批内后续重复 key | Lane 仅处理首次出现项，不消耗空间 | `REPLICA_IS_NOT_READY`（-703） |
-| 正向记录缺失，或旧记录所在桶已 `RETIRING` | 分配新偏移，追加 `BucketArena` 槽位并指向新 `PENDING` | `OK` |
-| 非 `RETIRING` 桶的 `PENDING` 且未满 30 秒 | 保留现有占位，不消耗空间 | `OBJECT_ALREADY_EXISTS`（-705） |
-| 非 `RETIRING` 桶的 `PENDING` 且已满 30 秒 | 分配新偏移覆盖正向指针，旧区间与旧槽位随旧桶回收 | `OK` |
-| 非 `RETIRING` 桶的 `COMMITTED` | 保留当前位置，不消耗空间 | `OBJECT_ALREADY_EXISTS`（-705） |
+| 正向记录缺失，或旧桶已进入 `RETIRING` 或 `CLEANING` | 分配新偏移，追加 `BucketArena` 槽位并指向新 `PENDING` | `OK` |
+| `ACTIVE` 或 `SEALED` 桶的 `PENDING` 且未满 30 秒 | 保留现有占位，不消耗空间 | `OBJECT_ALREADY_EXISTS`（-705） |
+| `ACTIVE` 或 `SEALED` 桶的 `PENDING` 且已满 30 秒 | 分配新偏移覆盖正向指针，旧区间与旧槽位随旧桶回收 | `OK` |
+| `ACTIVE` 或 `SEALED` 桶的 `COMMITTED` | 保留当前位置，不消耗空间 | `OBJECT_ALREADY_EXISTS`（-705） |
 
 比较 `now_s` 与 `put_start_time_s` 前先检查 `now_s >= put_start_time_s`，遇到时钟回退不触发覆盖，防止无符号下溢。
 同批跳过项（`-703` / `-705`）不推进尾指针，也不触发前缀截断；全部跳过时 Lane 的 `allocated_items` 为空，RPC 逐项返回跳过原因。
@@ -88,7 +96,7 @@ stateDiagram-v2
 ## 3. RPC 协议与选路边界
 
 网络方法、字段与内部处理器约定见[单副本业务 RPC](rpc-protocol.md)。
-本文的 BatchPutEnd 队列和指标合计两个 V2 终态方法。
+两个 V2 终态方法共用 BatchPutEnd 队列。Prometheus 分别导出两个方法的计数和延迟。
 
 - RpcChannel 发送 client_id、逐项 key 和总长度、rpc_timeout_ms。
   收到批级状态、对齐粒度、逐项 key_status 和稀疏 allocated_items 后，
@@ -106,6 +114,10 @@ stateDiagram-v2
 2. **选址与拆批**。固定 READY 快照。按窗口首或未覆盖项的完整 key 选址，
    同目标合批并保存原下标。候选为空返回 `DFS_SERVICE_UNAVAILABLE`。
    Python 辅助函数以 128 项划窗，窗口信息只在 Client 使用。
+   MoonIndex 在 Start 前检查[慢节点状态](routing.md)并按目标
+   [预留收尾容量](#461-写入容量预留)。已暂停的目标返回
+   `DFS_SERVICE_UNAVAILABLE`。未获得额度时返回 `NO_AVAILABLE_HANDLE`。
+   两种情况均不发送该子批、不占暂存区，也不改投其他目标。
 3. **并发发送与独立透传**：向各目标 Server 并发直发 `BatchPutStart`（绝不重试），并记住每个成功分配项所属的原分配进程 `(server_id, server_epoch)`。若某目标子批失败或前缀截断，仅按原下标标记该子批对应项失败，**不回滚或撤回其他已成功目标子批的分配结果**。
 
 ### 4.2 阶段二：Server Write Pool、Lane 调度与本机内存占位
@@ -116,15 +128,21 @@ stateDiagram-v2
 2. **Lane 调度**。空闲工作线程从队首领取一个完整子批。出队时复核租约和截止时间，
    超出请求预算返回 `DFS_NETWORK_TIMEOUT`。[处理器](../../../src/data_handlers.cpp)
    检查挂载健康后，将子批交给该线程固定绑定的 Lane，按原序分配。
-   不同 Lane 可并行，通过对象索引的条带锁协调同 key 互斥。
+   不同 Lane 可并行，通过对象索引的分片写锁协调同 key 互斥。
 3. **排重、空间布局与切桶**：
    - 先做批内去重（后续重复标 `-703`）；
    - 对首次出现的项，校验 `0 < object_size <= 4 GiB − 1`、`key_len <= 65,535` 与 `aligned_size = align_up(object_size, alignment) <= bucket_capacity`（64 位算术防溢出）；遇非法参数立即前缀截断后续项；
-   - 在 `key 条带锁` 内查 `ObjectIndex` 并通过本机桶共享准入核对旧桶非 `RETIRING`，按第 2.1 节决策表排重；
+   - 在 `key 条带锁` 内查 `ObjectIndex` 并通过本机桶共享准入核对旧桶为 ACTIVE 或 SEALED，按第 2.1 节决策表排重。
    - 剩余空间不足时先封存旧桶，再从共享池取桶并激活。封存时记录时间，
-     当前 `low_utilization` 置为 `false`，利用率判定待接入。
+     此时已退出 `ReservePending`，等待桶池不会占用 key 分片锁。
+     激活后重试当前项并重新判重，另一 Lane 可能已经占位。
+     封存时 `low_utilization` 初值为 `false`。本机扫描在保护期后按有效字节占比
+     分类，本机回收前复核类别。全局策略只按热度选桶，不按利用率分类。
      取桶失败保留已分配前缀，封存桶不重新打开。
-   - 在条带锁保护下：推进 64 位 `append_tail += aligned_size`，向本机桶 `BucketArena` 追加 32 B 紧凑头（`state = PENDING`，`put_start_time_s = now_s`）+ 完整 key，同时将 `ObjectIndex[key]` 指向该新槽位，确保正反向索引原子可见。
+   - [ReservePending](../../../src/object_index.cpp) 在分片写锁和目标桶准入下，
+     先保证目录容量，再向 Arena 追加 PENDING 记录和完整 key，
+     推进 64 位 `append_tail` 到对齐后的末端，最后更新目录指针。
+     目录扩容失败不会消耗桶内偏移。
    - Lane 返回实际桶号和字节偏移。RpcChannel 按[位置编码](index-store.md#23-由位置计算-v2-分配代号)
      计算 allocation_generation。槽位仅保留现有位置字段，发布后 Get 仍可重算。
 4. **发放前复核租约**：整子批规划完成后再次检查本地 12 秒租约截止点；已超期则放弃返回位置并按租约失效流程退出，有效则按原顺序返回各项描述符或错误。
@@ -136,7 +154,8 @@ stateDiagram-v2
    此时用单调时钟设置截止时间，覆盖暂存、排队和写入。Start 和终态 RPC 单独计时。
    没有待写项时不启动 DFS 写入。
 2. [MoonIndex 适配器](../../../client/src/adapter.cpp)设置 `split_writes = false`。
-   本次待写子集共用一个异步写上下文，可以跨多个 Server。申请对齐 Buffer，
+   暂存前按实际属主代际复核写入许可。许可失效的项返回失败，原位置只撤销一次。
+   其余待写项共用一个异步写上下文，可以跨多个 Server。申请对齐 Buffer，
    等待受暂存区上限和剩余预算约束。按原下标复制有效数据并清零对齐填充。
 3. 暂存区分配、拷贝或入队失败时，不把已暂存的前缀单独送去写盘。
    对本次无法写入的分配尝试撤销。无法通知时占位保留，满 30 秒后新写可覆盖。
@@ -156,7 +175,9 @@ stateDiagram-v2
    DFE 扩展可用时尝试合并相邻区间。基础路径逐对象写入。
    合并效果和跨节点可见性需在目标 DFS 验证。
    [RunAsyncDfsWrite](../../../../mooncake-store/src/l4/client_service_l4.cpp)
-   在发起 I/O 前发现超期则跳过写入。已发起的系统调用等待实际返回。
+   发起 I/O 前发现超期则跳过写入。未超期时按原属主复查许可，只提交仍可写的项，
+   全部被拦截则不调用 DFS。校验值与后端结果按原下标配对。跳过项异步撤销，
+   不计作物理写入，也不追改已返回的前台结果。已发起的系统调用等待实际返回。
    - 结果判定时整个上下文超期，统一按 `DFS_BATCH_PUT_TIMEOUT` 处理，
      即使个别写入已成功也不提交。回包数量不符时整批按失败处理。
    - 未超期且结果完整时，成功项提交，失败项撤销。同一批可同时有两个动作。
@@ -164,13 +185,22 @@ stateDiagram-v2
 
 ### 4.5 阶段五　按原分配进程提交与撤销
 
-1. 每个原进程的成功项调用一次 BatchPutEndV2，失败或放弃项调用一次
-   BatchPutRevokeV2，跳过空组。两组分别按输入顺序接收回执。
+1. [PutCompletion](../../../client/src/client.cpp)收集 Store 每 128 项给出的动作，
+   按原进程与动作合批。每个非空组异步发一次 `BatchPutEndV2` 或 `BatchPutRevokeV2`。
+   暂存或入队失败的项由前台单独交给异步撤销，已入队项只由写线程收尾。
+   写线程提交后即可处理下一批。同步入口按原下标回填。后台逐组统计逐项结果，
+   及时释放该组元数据，只保留汇总计数，最后一组完成时确定收尾时间。
+   `completion_us` 包含实际等待回包的时间。若开启跟踪，沿用写线程输出计时，
+   关停时补齐剩余日志。每个 Client 最多暂存 1,024 条待输出日志，
+   超限丢弃诊断行并告警，不影响写入结果。输出等待不计入 RPC 耗时。
 2. 接收端检查租约有效、终态入口仍然开放且状态为 READY 或 DRAINING，校验批次代际。
-   跨代逐项返回 INVALID_WRITE。两个方法共用终态线程池。
+   对携带有效身份的非空请求，若代际不匹配，[分发器](../../../src/rpc_dispatcher.cpp)
+   直接返回批级 `INVALID_WRITE`（-700），`key_status` 为空，不进入终态队列。
+   [RpcChannel](../../../client/src/rpc_channel.cpp)把批错误展开到本次发送的各项。
+   同代 EndV2 与 RevokeV2 共用终态线程池。
 3. RpcChannel 拒绝非法编码，终态队列复核桶号和字节偏移，非法项返回 INVALID_PARAMS。
    处理器按完整 key 加条带锁，直接比较当前占位和请求的桶号、偏移。
-   只有当前占位匹配才执行。缺失、已提交、已撤销、被覆盖或桶已退役时，
+   当前占位匹配且获得 ACTIVE 或 SEALED 准入才执行。缺失、已提交、已撤销、被覆盖或桶已退役时，
    合法格式的迟到或重复请求返回 `INVALID_WRITE`（-700），不重试。
 
    ```text
@@ -184,8 +214,8 @@ stateDiagram-v2
            if code != OK:
                record(code)
                continue
-           with bucket_shared_admission(slot.bucket_id):
-               if bucket.state == RETIRING:
+           with active_or_sealed_admission(slot.bucket_id):
+               if admission_failed:
                    record(INVALID_WRITE)
                elif item.action == END:
                    publish(slot, item.object_checksum)
@@ -197,8 +227,54 @@ stateDiagram-v2
    return results
    ```
    占位满 30 秒只允许后续写入覆盖，原占位仍匹配时，即使已封桶也可发布。
-   规划的封存保护期为 33 秒，计划下线给终态的默认宽限期为 30 秒。
+   封存保护期默认 33 秒。计划下线为终态预留最多 30 秒（默认配置），还受剩余退出预算限制。
    两者都可能短于 Client 写入预算。慢写如遇覆盖、退役或原进程退出，可能无法发布。
+
+### 4.6 异步收尾与慢节点隔离
+
+同一 Client 默认有 8 个 DFS 写线程。原来的同步流程中，如果这些线程都在等
+Server A 的 End 或 Revoke 回包，发往 B、C 的写入也会排队。
+暂存失败时发起的撤销和缺桶反馈也会占用这个线程池。
+
+[MoonIndex 适配器](../../../client/src/adapter.cpp)将收尾所需的元数据和回调交给
+[异步通道](../../../client/src/rpc_channel.cpp)。各原分配进程的 End、Revoke 独立发送，
+[缺桶反馈](read-path.md#42-缺失桶定向反馈与属主复核)也按原进程逐组异步发送。
+等待回包时挂起协程，写线程可以继续处理其他目标。后台请求复用 Store RPC I/O 线程池。
+
+Start、Get、Exist 仍同步返回。旧 Master 管理的 DFS、Upsert、直接调用的三个 V2
+同步入口和只提供同步接口的自定义通道保留原行为。线上报文和引擎接口保持不变。
+同一进程中的 Master 和 MoonIndex 仍共享网络线程、CPU 和带宽。
+下列限额只约束未完成的子批数和元数据占用。
+
+#### 4.6.1 写入容量预留
+
+[WriteBatch](../../../client/src/write_gate.cpp)在每个目标的 Start 前预留收尾容量。
+按地址计费，按进程代际判断健康。未分配到位置时释放预留。已分配项的发布和撤销
+共用原预留，无需排队等新额度。额度不足时，只拒绝该次无法预留的子批，
+返回 `NO_AVAILABLE_HANDLE`，不将目标标记为慢节点。
+
+| 写入预留范围 | 未完成的目标子批数 | 估算的元数据上限 |
+| --- | ---: | ---: |
+| 单个 Client 对一个地址 | 128 | 32 MiB |
+| 单个 Client 合计 | 1,024 | 128 MiB |
+| 同进程对一个地址 | 512 | 128 MiB |
+| 同进程合计 | 4,096 | 512 MiB |
+
+这些值来自 [Client 默认值](../../../client/include/moonindex/write_gate.h)
+和进程内预留逻辑。每个子批按 1,024 字节加每项 `512 + 4 × key 字节数` 估算，
+不含 KV 数据。计数单位为子批，同一子批可同时有发布项和撤销项。
+恢复 Ping 单独计数，进程内每地址最多 4 个、合计 64 个在途，不占写入预留。
+
+#### 4.6.2 暂停写入与关停
+
+- A 被[暂停写入](routing.md#31-候选列表连接隔离与网络故障恢复)后，发往 A 的新写在申请位置前失败。
+  已分配但尚未交给 DFS 的项跳过写盘，按原代际尝试一次撤销。
+  后台失败不改变已返回的前台接收结果。
+- 关闭单个 Client 时先停新反馈，等前台和 DFS 写线程交出已接收的终态任务。
+  再停止新探测，等待终态与在途反馈回调，最多 30 秒，另按 RPC 预算排空 Ping。
+  超时后由在途任务持有所需状态。其他 Client 可继续使用共享 Router。
+
+隔离用例与现场验证范围见[第 7.4 节](#74-异步收尾与慢节点隔离验证)。
 
 ## 5. 并发隔离、共享 `BucketPool` 与耗尽降级
 
@@ -230,9 +306,9 @@ flowchart LR
 
 1. **目录与排他预建**。启动先在 etcd 占住 `epochs/{local_epoch}`，创建
    `{root}/epoch_{local_epoch}/` 目录后启动 `BucketPool`。后台建桶线程默认有 2 个，
-   原子递增本机 `bucket_id`（上限 `INT32_MAX`），以
+   在池锁内分配本机递增的 `bucket_id`（上限 `INT32_MAX`），在锁外以
    `O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC` 打开 `bucket_{bucket_id:06d}.data`，
-   再调用 `ftruncate(bucket_capacity)`。共享预建池目标为 Lane 数的两倍。
+   再调用 `ftruncate(bucket_capacity)`。共享预建池目标为 Lane 数乘以 `ready_buckets_per_lane`，默认每条 2 个。
    每条 Lane 激活首桶并补满预建池后才写入 `servers/{ip:port} = READY`。
    默认每台有 8 个活跃桶、16 个预建桶。按每桶 4 GiB 计算，三台启动时共需预留
    288 GiB 的逻辑容量，写入切桶需要另留空间。
@@ -246,7 +322,7 @@ flowchart LR
      所有工作线程都阻塞在 DFS 时，外部租约监控可调用 [BucketPool::NotifyLeaseLost](../../../include/moonindex/bucket_pool.h)。
      失租触发一次 `FatalError::LeaseLost`，唤醒等待者并永久停用该代。正在执行的系统调用可返回，结果不得入池。
      进程退出仍由 Server 负责，致命回调只通知，不能在建桶线程内等待自身退出。
-   - 其他 I/O 错误（如 `ENOSPC`）按 1、2、4、8、16、30 秒退避，30 秒封顶。退避结束后只允许一个试建，较早发起的建桶迟到成功不能取消新退避。
+   - 其他 I/O 错误（如 `ENOSPC`）默认按 1、2、4、8、16、30 秒退避。上下限由 `bucket_create_retry_min_ms` 与 `bucket_create_retry_max_ms` 控制，修改后下次安排重试时生效。退避结束后只允许一个试建，较早发起的建桶迟到成功不能取消新退避。
      对于半成品和未交付的空桶，先核对租约与挂载，使用 `fstatat` 核对普通文件及 `st_dev`、`st_ino`，在 `unlinkat` 前再核对租约与挂载。
 3. **切桶耗尽有界等待与前缀截断**：Lane 切桶调用 `BucketPool::Acquire` 时，若共享池为空且无在途建桶（处于失败退避期或桶号耗尽），立即快速失败返回 `NO_AVAILABLE_HANDLE`；否则最多等待 `min(bucket_rollover_wait_ms, 剩余 RPC 预算)`（默认 200 ms），超时仍无可用桶则保留旧桶已分配前缀，触发切桶的对象及同子批后续项全部截断。
 4. **启动与下线**由 [ServerLifecycle](../../../src/server_lifecycle.cpp)
@@ -254,9 +330,9 @@ flowchart LR
    - 先监听并关闭业务准入。占代确认后启动预建池，先等共享储备建好，再逐条激活
      Lane，最后等共享储备重新补满。确认注册为 `READY` 并复核保护条件后才开放准入。
      写注册结果不明时只回查归属，不重发。激活失败或无法确认归属时停止本次启动。
-   - 正常下线先确认 `DRAINING`，拒绝新分配和读取。等已接收的 Start 完成后，
-     给仍在写 DFS 的客户端保留终态提交窗口。即使队列暂时为空，也不能提前关闭
-     EndV2 和 RevokeV2。窗口结束后关闭入队，排空已接收的终态，复核注册归属。
+   - 退出信号阻止新分配和读取。发布 `DRAINING` 并排空已接收的 Start 后，
+     终态接收窗口取 `terminal_grace_ms` 与剩余退出预算的较小值。队列暂时为空不缩短窗口。
+     预算不足或失租时中止正常下线。预算充足时关闭入队并排空终态，复核注册归属。
    - 封存活动桶，停止补桶，只清理身份相符且未移交的预建文件，按归属注销双键再撤租。
      确认失租或无法确认归属时停止服务，保留文件，不以旧身份注销。
      运行中的文件系统调用可能阻塞，失租强制退出由进程级监控负责。
@@ -275,8 +351,8 @@ flowchart LR
 | | 8 | 原进程失联或换代 | RPC 错误或代际拒收 | 不重试，旧目录待 GC 处理 | I6、I8 |
 | | 9 | EndV2 超时 | 结果未知 | 不重发、不补发撤销，已提交项生效 | I6 |
 | **Server 与内存防线** | 10 | 两条 Lane 并发写同 key | `key 条带锁` 互斥 | 本机最多一个有效占位，后到项返回 `-705` | 守住 I4 |
-| | 11 | 内存高水位（规划） | 85% | 触发本机冷桶淘汰 | 待接入 |
-| | 12 | 内存硬上限（规划） | 95% | 拒绝新 Start，保留终态和读取 | 待接入 |
+| | 11 | 内存高水位 | 85% | 触发本机冷桶淘汰 | 降到 75% 停止 |
+| | 12 | 内存硬上限 | 95% | 拒绝新 Start，保留终态和读取 | 返回 NO_AVAILABLE_HANDLE |
 | | 13 | 预建池耗尽、退避中或桶号耗尽 | `BucketPool::Acquire` | 快速失败或等满 200 ms 后子批前缀截断返 `NO_AVAILABLE_HANDLE` | 守住 I5 |
 | | 14 | `O_EXCL` 遇 `EEXIST` 或失租满 12 秒 | `BucketPool` / `LeaseWatchdog` | 保留原文件，立即停服退出，新进程换新 UUID 与新目录 | 守住 I2、I8 |
 | | 15 | 占位满 30 秒被新写覆盖后旧 `End` 晚到 | 核对完整 key、桶号和偏移 | 位置不匹配返回 INVALID_WRITE，保护新占位 | 守住 I4、I8 |
@@ -296,10 +372,10 @@ flowchart LR
 | 桶与通道 | `--write_lanes` | 8 | 对应 `write_lanes_per_server`，每条 Lane 独占一个活跃桶 |
 | Start 队列 | `--write_lane_queue_size` | 2048 | 整台 Server 等待的子批上限，执行中的子批另计 |
 | 终态队列 | `--write_end_queue_size` | 2048 | EndV2 与 RevokeV2 共用，独立于 Start |
-| 预建池 | `ReadyBucketTarget()` | 16 | 根据 Lane 数计算 |
+| 预建池 | `ready_buckets_per_lane` | 2 | 乘以 Lane 数得到共享池目标，默认 16 个 |
 | 预建池 | `bucket_create_concurrency` | 2 | 排他建桶线程数 |
 | 预建池 | `bucket_rollover_wait_ms` | `200 ms` | 切桶等待上限（受 RPC 剩余预算截断） |
-| 内存防线（待接入） | 本地淘汰 / 硬拒绝 | 85% / 95% | 目前只有配置和检查入口 |
+| 内存防线 | 本地淘汰 / 硬拒绝 | 85% / 95% | RSS 和逻辑内存取较大值 |
 | Server 占位 | `pending_ttl_ms` | 30000 ms | 允许新写覆盖的最小年龄 |
 | Client 写入 | `dfs_batch_put_timeout_ms` | 10000 ms | 按大小乘系数 |
 | Client 读写 | `dfs_batch_timeout_fixed_ms` | 70000 ms | 共用固定时间 |
@@ -318,27 +394,21 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
 按[设计基线](baseline.md)分别统计 Start、EndV2 和 RevokeV2 的 RPC 延迟。
 正常均值目标各不超过 100 ms，同时报告 P99、P99.9 与超时率。Client 异步写耗时单独统计。
 
-[RPC 快照](../../../src/rpc_metrics_writer.cpp) 中，`write_start_queue_depth` 是等待数，
-`write_start_in_flight` 是执行中的总数，`write_lane_in_flight` 按 Lane 记录忙闲（1 或 0）。
+[Prometheus 指标](eviction.md) 中，`moonindex_rpc_write_start_queue_depth` 是等待数，
+`moonindex_rpc_write_start_in_flight` 是执行中的总数，
+`moonindex_rpc_write_lane_in_flight` 按 Lane 记录忙闲（1 或 0）。
 各字段独立采样，忙闲之和与总数可能短暂不同。判断队满应查看 Start 方法的
-`rejected_queue_full_total` 增量，瞬时深度只能说明采样当时的排队情况。
+`moonindex_rpc_rejected_queue_full_total{method="BatchPutStart"}` 增量，瞬时深度只能说明采样当时的排队情况。
 
 [M13 报告](../../../client/benchmarks/M13.md) 保留旧版 `write_lane_queue_depths`，
 先按采样时刻合计各 Lane 等待数，再计算峰值。缺少忙闲数据时，利用率保持未知。
 旧版每条 Lane 独立限额，新版仅有共享限额，即使通道数和配置值相同也要分开对照。
 
-- **Server 写与桶池**
-  `moonindex_batch_put_start_latency_us`、
-  `moonindex_batch_put_start_keys_total`
-  （`outcome=ok|exists|dup|truncated|rejected`）、
-  `moonindex_bucket_rollover_total`、
-  `moonindex_bucket_pool_ready_count`、
-  `moonindex_bucket_pool_exhausted_total`、
-  `moonindex_local_mem_hard_reject_total`、
-  `moonindex_batch_put_end_latency_us`、
-  `moonindex_batch_put_end_items_total{action=end|revoke|skipped}`、
-  `moonindex_batch_put_end_epoch_mismatch_total`、
-  `moonindex_bucket_hole_bytes_total`。
+- **Server 写与桶池**。当前从 `moonindex_rpc_latency_microseconds` 按方法和阶段查看耗时。
+  用 `moonindex_precreated_pool_buckets` 查看待用桶数，
+  用 `moonindex_rpc_rejected_mem_hard_limit_total` 查看内存拒写次数。
+  全局策略、主动自保和缺桶清表的指标见[回收设计](eviction.md) §8.2。
+  逐 key 结果、换桶次数、空洞字节等仍属于扩展目标。
 - **Client 数据面**：`moonindex_client_staging_wait_us`、`moonindex_client_dfs_write_latency_us`、`moonindex_client_merged_write_runs_per_batch`、`moonindex_client_write_deadline_expired_total`。
 
 ### 7.3 故障注入与验证矩阵
@@ -350,8 +420,8 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
    仅释放一个线程，确认它能领取排队子批并继续处理后续请求。
 3. **30 秒覆盖边界与迟到 `End`（I4、I8）**：占位 29 秒新写返 `-705`，满 30 秒新写换新偏移后注入旧 `End` 和旧 `Revoke`，验证均被安全跳过不改变新占位。
 4. **切桶、封存提交与预建池耗尽（I2、I5）**：切桶时让已发放在途 `End` 落到 `SEALED` 桶验证发布成功；注入 `ENOSPC` 耗尽预建池验证前桶前缀可读、后续截断返 `NO_AVAILABLE_HANDLE`。
-5. **同址重启与代际拒收（I8）**：`BatchPutStart` 后重启同址 Server，验证旧代提交和撤销均被新进程以 `INVALID_WRITE` 逐项拒绝，绝不污染新代际索引。
-6. **内存硬上限（待接入）**。达到 95% 时只拒绝新 Start，终态和读取正常，不改变路由。
+5. **同址重启与代际拒收（I8）**：`BatchPutStart` 后重启同址 Server，验证新进程对旧代提交和撤销返回批级 `INVALID_WRITE` 和空逐项数组，Client 展开后各项均失败，新代际索引保持不变。
+6. **内存硬上限**。达到 95% 时只拒绝新 Start，终态和读取正常，不改变路由。
 7. **退役并发与可选 CRC-32C**。验证退役后到达的 EndV2 不再发布。
    覆盖校验关闭、开启及 `crc32c == 0` 三种情况。
 8. **延迟压测**。分别统计 Start、EndV2 和 RevokeV2 的 RPC 延迟及异步 DFS 写耗时。
@@ -359,3 +429,18 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
    注入同批成功与失败，验证未超期时按动作分组，超期时全部撤销。
 10. **动态预算与迟到提交**。覆盖 1 GiB、4 GiB 两侧和关闭计时。
     分别验证超过 30 秒但占位仍匹配、已被覆盖和下线窗口已关闭三个场景。
+
+### 7.4 异步收尾与慢节点隔离验证
+
+以下隔离用例和 TCP 回环均已通过。
+
+- [DFS 读写测试](../../../client/tests/io_test.cpp)按同一组输入对比同步与异步通道。
+  只设一个写线程，暂停 A 的发布、写后撤销或暂存失败撤销，B、C 在 A 放行前仍能写盘并发布。
+  另测 A 挂起 8 个 End，以及关停等待最后一个回包。
+- [准入测试](../../../client/tests/write_gate_test.cpp)覆盖超龄、配额、并发恢复和同址换代。
+  [反馈测试](../../../client/tests/route_plan_test.cpp)覆盖去重、过载和停止后跳过后续属主。
+- [TCP 回环](../../../client/tests/rpc_channel_test.cpp)在单 RPC I/O 线程下验证
+  跨进程独立完成、晚回不重发和关停排空。
+
+现场故障压测和限额调优仍待完成。需观察在途量、内存占用、B、C 与旧 Master
+的尾延迟，以及故障恢复时间。

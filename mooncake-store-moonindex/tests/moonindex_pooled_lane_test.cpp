@@ -96,6 +96,7 @@ TEST_F(PooledLaneTest, TwoLanesActivateOnceAndRefillSharedReserve) {
     EXPECT_EQ(FileCount(), 6u);
     EXPECT_EQ(table.Size(), 2u);
     for (auto id : {a, b}) {
+        EXPECT_TRUE(pool.SnapshotForReconcile().CanCheck(id));
         auto bucket = table.Find(id);
         ASSERT_NE(bucket, nullptr);
         const auto snap = bucket->Snapshot();

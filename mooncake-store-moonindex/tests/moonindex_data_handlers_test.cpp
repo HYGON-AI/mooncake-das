@@ -6,6 +6,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -267,6 +268,109 @@ TEST_F(DataHandlersTest, BinaryKeysAndLargeBatchesPreserveAllPositions) {
     }
 }
 
+TEST(DataHandlerExpansion, PreservesOrderAcrossInlineBoundary) {
+    for (size_t n : {size_t{511}, size_t{512}, size_t{513}}) {
+        Keys keys;
+        keys.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            keys.push_back(std::string("k\0", 2) + std::to_string(i % 257));
+        }
+        std::vector<size_t> out;
+        size_t calls = 0;
+        auto lookup = [&](const ObjectKey&, size_t& value) {
+            value = calls++;
+            return kOk;
+        };
+        ASSERT_EQ(detail::ReadDistinct(keys, out, lookup), kOk);
+        ASSERT_EQ(out.size(), n);
+        EXPECT_EQ(calls, 257u);
+        for (size_t i = 0; i < n; ++i) EXPECT_EQ(out[i], i % 257);
+    }
+}
+
+TEST(DataHandlerExpansion, HandlesHashCollisionsWrapAroundAndBinaryKeys) {
+    constexpr size_t kMask = 1023;
+    std::vector<ObjectKey> tail_slot_keys;
+    std::vector<ObjectKey> head_slot_keys;
+    for (size_t n = 0;
+         tail_slot_keys.size() < 4 || head_slot_keys.size() < 3; ++n) {
+        ObjectKey candidate = "c-" + std::to_string(n);
+        const size_t slot = std::hash<std::string_view>{}(candidate) & kMask;
+        if (slot == kMask && tail_slot_keys.size() < 4) {
+            tail_slot_keys.push_back(std::move(candidate));
+        } else if (slot == 0 && head_slot_keys.size() < 3) {
+            head_slot_keys.push_back(std::move(candidate));
+        }
+    }
+
+    Keys keys;
+    // Interleave slot 1023 (wrap-around to 0..2), slot 0, and NUL-embedded keys
+    // with duplicates and repeated misses.
+    keys.insert(keys.end(), tail_slot_keys.begin(), tail_slot_keys.end());
+    keys.insert(keys.end(), head_slot_keys.begin(), head_slot_keys.end());
+    keys.emplace_back("bin", 3);
+    keys.emplace_back("bin\0", 4);
+    keys.emplace_back("bin\0a", 5);
+    keys.emplace_back("bin\0b", 5);
+    keys.push_back("miss");
+    const size_t unique_count = keys.size();
+
+    // Repeat every key in reverse order to exercise hit/miss replication across
+    // wrapped probe chains.
+    for (size_t i = unique_count; i > 0; --i) {
+        keys.push_back(keys[i - 1]);
+    }
+
+    Keys lookups;
+    std::vector<int> out;
+    auto lookup = [&](const ObjectKey& key, int& value) {
+        lookups.push_back(key);
+        value = (key == "miss") ? -1 : static_cast<int>(lookups.size());
+        return kOk;
+    };
+    ASSERT_EQ(detail::ReadDistinct(keys, out, lookup), kOk);
+    ASSERT_EQ(lookups.size(), unique_count);
+    ASSERT_EQ(out.size(), unique_count * 2);
+    for (size_t i = 0; i < unique_count; ++i) {
+        EXPECT_EQ(out[unique_count + (unique_count - 1 - i)], out[i]);
+    }
+    EXPECT_EQ(out[unique_count - 1], -1);
+    EXPECT_EQ(out[unique_count], -1);
+}
+
+TEST(DataHandlerExpansion, PreservesNonEmptyOutputPrefixAcrossPaths) {
+    for (size_t n : {size_t{512}, size_t{513}}) {
+        Keys keys;
+        keys.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            keys.push_back((i % 3 == 0) ? ObjectKey("miss")
+                                        : ("k-" + std::to_string(i % 17)));
+        }
+        std::vector<int> out{900, 901};
+        size_t calls = 0;
+        auto lookup = [&](const ObjectKey& key, int& value) {
+            ++calls;
+            value = (key == "miss") ? -1 : static_cast<int>(calls);
+            return kOk;
+        };
+        ASSERT_EQ(detail::ReadDistinct(keys, out, lookup), kOk);
+        ASSERT_EQ(out.size(), 2 + n);
+        EXPECT_EQ(out[0], 900);
+        EXPECT_EQ(out[1], 901);
+        EXPECT_EQ(calls, 18u);
+        for (size_t i = 0; i < n; ++i) {
+            if (keys[i] == "miss") {
+                EXPECT_EQ(out[2 + i], -1);
+            } else {
+                EXPECT_GT(out[2 + i], 0);
+            }
+        }
+        // Verify repeated keys map to the exact same output value.
+        EXPECT_EQ(out[2 + 1], out[2 + 1 + 51]);
+        EXPECT_EQ(out[2 + 0], out[2 + 3]);
+    }
+}
+
 TEST(DataHandlerExpansion, EachDistinctKeyIncludingMissIsReadOnce) {
     const Keys keys{"x", "miss", "x", "y", "miss", "y"};
     Keys lookups;
@@ -411,6 +515,90 @@ TEST_F(DataHandlersTest, InvalidKeysAndLostLeaseNeverBecomeMisses) {
     EXPECT_EQ(done->status, kUnavailable);
     EXPECT_FALSE(index.Exists("k"));
     EXPECT_EQ(fatals, 1u);
+}
+
+TEST_F(DataHandlersTest, BatchReadHandlesDecisionSlotCollisionsAndOver128Keys) {
+    // The two lanes already own 1 and 2. Keep the same decision slots:
+    // 25, 9 and 17 collide in slot 1, while 26 uses slot 2.
+    constexpr uint32_t kFirst = 25;
+    constexpr uint32_t kSecond = 26;
+    auto b1 = table.RegisterActive(kFirst, config.bucket_capacity, 1);
+    auto b2 = table.RegisterActive(kSecond, config.bucket_capacity, 1);
+    auto b9 = table.RegisterActive(9, config.bucket_capacity, 1);
+    auto b17 = table.RegisterActive(17, config.bucket_capacity, 1);
+    ASSERT_TRUE(b1 && b2 && b9 && b17);
+
+    auto put = [&](const std::shared_ptr<LocalBucket>& b, const ObjectKey& key,
+                   uint32_t size, std::optional<uint64_t> crc) {
+        const auto r = index.ReservePending(key, size, config.alignment, 2,
+                                            config.pending_ttl_ms, b);
+        ASSERT_EQ(r.status, ReserveStatus::kOk) << key;
+        ASSERT_EQ(index.CompletePending({key, kEpoch, b->BucketId(), r.offset,
+                                         PutAction::END, crc}),
+                  kOk)
+            << key;
+    };
+
+    put(b1, "k1", 100, 0ULL);
+    put(b2, "k2", 200, std::nullopt);
+    put(b9, "k9", 300, 99ULL);
+    put(b17, "k17", 400, 17ULL);
+    ASSERT_TRUE(table.Seal(17, 3, LocalBucket::Clock::now(), false));
+
+    RetireRequest retire;
+    retire.allow_active = true;
+    retire.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(9, retire), RetireResult::kRetired);
+
+    Keys keys;
+    keys.reserve(160);
+    for (int i = 0; i < 32; ++i) {
+        keys.push_back("k1");
+        keys.push_back("k9");
+        keys.push_back("k17");
+        keys.push_back("k2");
+        keys.push_back("miss-" + std::to_string(i));
+    }
+
+    auto exist_resp = Exist(keys);
+    ASSERT_TRUE(exist_resp.has_value());
+    ASSERT_EQ(exist_resp->status, kOk);
+    ASSERT_EQ(exist_resp->exists.size(), keys.size());
+    EXPECT_EQ(b1->LastHitSec(), 1u);
+    EXPECT_EQ(b2->LastHitSec(), 1u);
+    EXPECT_EQ(b9->LastHitSec(), 1u);
+    EXPECT_EQ(b17->LastHitSec(), 1u);
+
+    auto get_resp = Get(keys);
+    ASSERT_TRUE(get_resp.has_value());
+    ASSERT_EQ(get_resp->status, kOk);
+    ASSERT_EQ(get_resp->items.size(), keys.size());
+    for (size_t i = 0; i < 32; ++i) {
+        const size_t base = i * 5;
+        EXPECT_EQ(exist_resp->exists[base + 0], 1u);
+        EXPECT_EQ(exist_resp->exists[base + 1], 0u);
+        EXPECT_EQ(exist_resp->exists[base + 2], 1u);
+        EXPECT_EQ(exist_resp->exists[base + 3], 1u);
+        EXPECT_EQ(exist_resp->exists[base + 4], 0u);
+
+        EXPECT_EQ(get_resp->items[base + 0].status, kOk);
+        EXPECT_EQ(get_resp->items[base + 0].shard_idx, kFirst);
+        EXPECT_EQ(get_resp->items[base + 0].object_checksum,
+                  std::optional<uint32_t>{0});
+        EXPECT_EQ(get_resp->items[base + 1].status, kMiss);
+        EXPECT_EQ(get_resp->items[base + 2].status, kOk);
+        EXPECT_EQ(get_resp->items[base + 2].shard_idx, 17);
+        EXPECT_EQ(get_resp->items[base + 2].object_checksum,
+                  std::optional<uint32_t>{17});
+        EXPECT_EQ(get_resp->items[base + 3].status, kOk);
+        EXPECT_EQ(get_resp->items[base + 3].shard_idx, kSecond);
+        EXPECT_FALSE(get_resp->items[base + 3].object_checksum.has_value());
+        EXPECT_EQ(get_resp->items[base + 4].status, kMiss);
+    }
+    EXPECT_GT(b1->LastHitSec(), 1u);
+    EXPECT_GT(b2->LastHitSec(), 1u);
+    EXPECT_EQ(b9->LastHitSec(), 1u);
+    EXPECT_GT(b17->LastHitSec(), 1u);
 }
 
 }  // namespace

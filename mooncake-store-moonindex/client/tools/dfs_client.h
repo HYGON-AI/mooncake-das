@@ -22,10 +22,34 @@
 namespace mooncake::moonindex::tools {
 
 // Keep tests and the replay driver on the same discovery and DFS paths.
-class ForwardingChannel : public Channel {
+class ForwardingChannel : public Channel, public AsyncChannel {
    public:
     explicit ForwardingChannel(std::shared_ptr<Channel> rpc)
         : rpc_(std::move(rpc)) {}
+
+    AsyncChannel* Async() noexcept override {
+        return rpc_->Async() ? this : nullptr;
+    }
+
+    void SubmitEnd(AsyncRequest<ObjectMetaV2> request,
+                   AsyncDone<void> done) override {
+        rpc_->Async()->SubmitEnd(std::move(request), std::move(done));
+    }
+
+    void SubmitRevoke(AsyncRequest<RevokeObjectMetaV2> request,
+                      AsyncDone<void> done) override {
+        rpc_->Async()->SubmitRevoke(std::move(request), std::move(done));
+    }
+
+    void SubmitMissing(AsyncRequest<Reports::value_type> request,
+                       AsyncDone<Verify> done) override {
+        rpc_->Async()->SubmitMissing(std::move(request), std::move(done));
+    }
+
+    void SubmitPing(Deadline deadline, ChannelContext client, UUID epoch,
+                    std::function<void(bool)> done) override {
+        rpc_->Async()->SubmitPing(deadline, client, epoch, std::move(done));
+    }
 
     void Unsent(ClientRpcMethod method, size_t count,
                 RpcOutcome reason) const noexcept override {

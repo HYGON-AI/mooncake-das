@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "dfs_filesystem.h"
@@ -121,6 +122,13 @@ struct ServerMount::Binding {
     DfsMountInfo mount;
     std::string marker;
 
+    // Probe checks /proc/storage for vendor mounts. The test allowlist
+    // alone must never authorize reconciliation on a local filesystem.
+    bool SharedEpoch(int fd) const {
+        return IsVendorDfsType(mount.fs_type) &&
+               ReadDfsMountInfo(fd).mount_id == mount.mount_id;
+    }
+
     bool Probe(const std::string& path, const std::string& cluster,
                const Binding* expected = nullptr) noexcept {
         try {
@@ -155,8 +163,111 @@ struct ServerMount::Binding {
     }
 };
 
-ServerMount::ServerMount(std::string root, std::string cluster_id)
-    : root_(std::move(root)), cluster_id_(std::move(cluster_id)) {}
+struct ServerMount::OnlineEpoch {
+    ServerEpoch epoch{};
+    Fd dir{-1};
+    struct stat identity{};
+};
+
+struct ServerMount::OfflineEpoch {
+    ServerEpoch epoch{};
+    Fd dir{-1};
+    struct stat identity{};
+    std::unordered_map<uint32_t, std::pair<dev_t, ino_t>> files;
+};
+
+bool ServerMount::MatchesOfflineEpoch(const OfflineScan& scan,
+                                      const ServerEpoch& epoch) const {
+    if (!scan || epoch != scan->epoch) return false;
+    std::shared_ptr<const Binding> root;
+    {
+        std::lock_guard lock(mutex_);
+        root = original_;
+    }
+    const auto name = EpochDirName(epoch);
+    if (!root || !name) return false;
+    Fd current(::openat(root->root.value, name->c_str(), kDirFlags));
+    struct stat st{};
+    return current.value >= 0 && !::fstat(current.value, &st) &&
+           SameFile(st, scan->identity) && root->SharedEpoch(current.value);
+}
+
+BucketUnlinkResult ServerMount::UnlinkOfflineBucket(
+    const OfflineScan& scan, const BucketKey& key,
+    const std::function<bool()>& allowed) const noexcept {
+    using Result = BucketUnlinkResult;
+    try {
+        if (!allowed || !MatchesOfflineEpoch(scan, key.server_epoch)) {
+            return Result::kMountUnhealthy;
+        }
+        const auto name = BucketFileName(key.bucket_id);
+        const auto it = scan->files.find(key.bucket_id);
+        if (!name || it == scan->files.end()) return Result::kIoError;
+        const int fd = scan->dir.value;
+        struct stat st{};
+        if (::fstatat(fd, name->c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+            if (errno == ENOENT) return Result::kAlreadyMissing;
+            return Result::kIoError;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_dev != it->second.first ||
+            st.st_ino != it->second.second || !allowed()) {
+            return Result::kIoError;
+        }
+        if (!::unlinkat(fd, name->c_str(), 0)) return Result::kUnlinked;
+        return errno == ENOENT ? Result::kAlreadyMissing : Result::kIoError;
+    } catch (...) {
+        return Result::kIoError;
+    }
+}
+
+bool ServerMount::BindOnlineEpoch(const ServerEpoch& epoch) noexcept {
+    try {
+        std::shared_ptr<const Binding> original;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !original_ || online_) return false;
+            original = original_;
+        }
+        const auto name = EpochDirName(epoch);
+        if (!name || !VerifyNow()) return false;
+        auto bound = std::make_shared<OnlineEpoch>();
+        bound->epoch = epoch;
+        bound->dir.value =
+            ::openat(original->root.value, name->c_str(), kDirFlags);
+        if (bound->dir.value < 0 || !original->SharedEpoch(bound->dir.value) ||
+            ::fstat(bound->dir.value, &bound->identity)) {
+            return false;
+        }
+        std::lock_guard lock(mutex_);
+        if (stopping_ || online_ || original_ != original) return false;
+        online_ = std::move(bound);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ServerMount::MatchesOnlineEpoch(const ServerEpoch& epoch, int fd) const {
+    std::shared_ptr<const OnlineEpoch> bound;
+    std::shared_ptr<const Binding> original;
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_ || !online_ || online_->epoch != epoch) return false;
+        bound = online_;
+        original = original_;
+    }
+    struct stat current{};
+    return original && original->SharedEpoch(fd) && !::fstat(fd, &current) &&
+           SameFile(current, bound->identity);
+}
+
+ServerMount::ServerMount(std::string root, std::string cluster_id,
+                         std::chrono::milliseconds period,
+                         std::chrono::milliseconds max_age)
+    : root_(std::move(root)),
+      cluster_id_(std::move(cluster_id)),
+      period_(period),
+      max_age_(max_age) {}
 
 ServerMount::~ServerMount() { Stop(); }
 
@@ -166,7 +277,7 @@ bool ServerMount::Healthy() const noexcept {
 }
 
 BucketFileProbeStatus ServerMount::ProbeBucketFile(
-    const BucketKey& key) const noexcept {
+    const BucketKey& key, bool online_reconcile) const noexcept {
     try {
         std::shared_ptr<const Binding> expected;
         {
@@ -188,18 +299,31 @@ BucketFileProbeStatus ServerMount::ProbeBucketFile(
             return BucketFileProbeStatus::kUnavailable;
         }
 
-        auto confirm_missing = [&]() noexcept {
-            return Binding{}.Probe(root_, cluster_id_, expected.get())
-                       ? BucketFileProbeStatus::kMissing
-                       : BucketFileProbeStatus::kUnavailable;
+        auto confirm_missing = [&] {
+            Binding current;
+            if (!current.Probe(root_, cluster_id_, expected.get())) {
+                return BucketFileProbeStatus::kUnavailable;
+            }
+            if (online_reconcile) {
+                Fd child(::openat(current.root.value, epoch_dir->c_str(),
+                                  kDirFlags));
+                if (child.value < 0 ||
+                    !MatchesOnlineEpoch(key.server_epoch, child.value)) {
+                    return BucketFileProbeStatus::kUnavailable;
+                }
+            }
+            return BucketFileProbeStatus::kMissing;
         };
 
         Fd dir(::openat(live.root.value, epoch_dir->c_str(), kDirFlags));
         if (dir.value < 0) {
-            return errno == ENOENT ? confirm_missing()
-                                   : BucketFileProbeStatus::kUnavailable;
+            return BucketFileProbeStatus::kUnavailable;
         }
 
+        if (online_reconcile &&
+            !MatchesOnlineEpoch(key.server_epoch, dir.value)) {
+            return BucketFileProbeStatus::kUnavailable;
+        }
         struct stat st{};
         if (::fstatat(dir.value, file_name->c_str(), &st,
                       AT_SYMLINK_NOFOLLOW) == 0) {
@@ -214,7 +338,8 @@ BucketFileProbeStatus ServerMount::ProbeBucketFile(
 }
 
 BucketUnlinkResult ServerMount::UnlinkBucketFile(
-    const BucketKey& key) const noexcept {
+    const BucketKey& key, const std::function<bool()>& guard,
+    bool online_reconcile) const noexcept {
     try {
         std::shared_ptr<const Binding> expected;
         {
@@ -237,21 +362,40 @@ BucketUnlinkResult ServerMount::UnlinkBucketFile(
         }
 
         Fd dir(::openat(live.root.value, epoch_dir->c_str(), kDirFlags));
+        if (online_reconcile &&
+            (!guard || dir.value < 0 ||
+             !MatchesOnlineEpoch(key.server_epoch, dir.value))) {
+            return BucketUnlinkResult::kMountUnhealthy;
+        }
         if (dir.value < 0) {
             if (errno == ENOENT) {
                 return Binding{}.Probe(root_, cluster_id_, expected.get())
-                           ? BucketUnlinkResult::kUnlinked
+                           ? BucketUnlinkResult::kAlreadyMissing
                            : BucketUnlinkResult::kMountUnhealthy;
             }
             return BucketUnlinkResult::kIoError;
         }
 
+        // A scanned path may have been replaced since the directory walk.
+        if (guard) {
+            struct stat st{};
+            if (::fstatat(dir.value, file_name->c_str(), &st,
+                          AT_SYMLINK_NOFOLLOW) != 0) {
+                if (errno != ENOENT) return BucketUnlinkResult::kIoError;
+                return Binding{}.Probe(root_, cluster_id_, expected.get())
+                           ? BucketUnlinkResult::kAlreadyMissing
+                           : BucketUnlinkResult::kMountUnhealthy;
+            } else if (!S_ISREG(st.st_mode)) {
+                return BucketUnlinkResult::kIoError;
+            }
+            if (!guard()) return BucketUnlinkResult::kIoError;
+        }
         if (::unlinkat(dir.value, file_name->c_str(), 0) == 0) {
             return BucketUnlinkResult::kUnlinked;
         }
         if (errno == ENOENT) {
             return Binding{}.Probe(root_, cluster_id_, expected.get())
-                       ? BucketUnlinkResult::kUnlinked
+                       ? BucketUnlinkResult::kAlreadyMissing
                        : BucketUnlinkResult::kMountUnhealthy;
         }
         return BucketUnlinkResult::kIoError;
@@ -312,8 +456,9 @@ bool ServerMount::ScanTopLevelEpochs(
             }
             struct stat st{};
             if (::fstatat(live.root.value, ent->d_name, &st,
-                          AT_SYMLINK_NOFOLLOW) == 0 &&
-                S_ISDIR(st.st_mode)) {
+                          AT_SYMLINK_NOFOLLOW)) {
+                if (errno != ENOENT) return false;
+            } else if (S_ISDIR(st.st_mode)) {
                 out.push_back(*parsed);
             }
             errno = 0;
@@ -325,8 +470,12 @@ bool ServerMount::ScanTopLevelEpochs(
     }
 }
 
-bool ServerMount::ScanEpochBucketFiles(
-    const ServerEpoch& epoch, std::vector<uint32_t>& out) const noexcept {
+bool ServerMount::ScanEpochBucketFiles(const ServerEpoch& epoch,
+                                       std::vector<uint32_t>& out, bool online,
+                                       OfflineScan* scan,
+                                       bool* changed) const noexcept {
+    if (scan) scan->reset();
+    if (changed) *changed = false;
     try {
         out.clear();
         std::shared_ptr<const Binding> expected;
@@ -345,7 +494,7 @@ bool ServerMount::ScanEpochBucketFiles(
         const int dir_fd =
             ::openat(live.root.value, epoch_dir->c_str(), kDirFlags);
         if (dir_fd < 0) {
-            if (errno == ENOENT) {
+            if (!online && !scan && errno == ENOENT) {
                 return Binding{}.Probe(root_, cluster_id_, expected.get());
             }
             return false;
@@ -361,6 +510,20 @@ bool ServerMount::ScanEpochBucketFiles(
                 if (d) ::closedir(d);
             }
         } guard{dir};
+        if (online && !MatchesOnlineEpoch(epoch, dir_fd)) {
+            return false;
+        }
+
+        std::shared_ptr<OfflineEpoch> pinned;
+        if (scan) {
+            pinned = std::make_shared<OfflineEpoch>();
+            pinned->epoch = epoch;
+            pinned->dir.value = ::fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
+            if (pinned->dir.value < 0 || !live.SharedEpoch(dir_fd) ||
+                ::fstat(dir_fd, &pinned->identity)) {
+                return false;
+            }
+        }
 
         errno = 0;
         while (const struct dirent* ent = ::readdir(dir)) {
@@ -371,21 +534,33 @@ bool ServerMount::ScanEpochBucketFiles(
                 continue;
             }
             struct stat st{};
-            if (::fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-                S_ISREG(st.st_mode)) {
+            if (::fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW)) {
+                if (changed && errno == ENOENT) *changed = true;
+                // A partial inventory must never authorize repairs.
+                out.clear();
+                return false;
+            }
+            if (S_ISREG(st.st_mode)) {
                 out.push_back(*bucket_id);
+                if (pinned) {
+                    pinned->files.emplace(*bucket_id,
+                                          std::pair{st.st_dev, st.st_ino});
+                }
             }
             errno = 0;
         }
-        return errno == 0;
+        if (errno) return false;
+        if (scan) *scan = std::move(pinned);
+        return true;
     } catch (...) {
         out.clear();
         return false;
     }
 }
 
-bool ServerMount::RemoveOfflineEpochDir(
-    const ServerEpoch& epoch) const noexcept {
+EpochRemoval ServerMount::RemoveOfflineEpochDir(
+    const ServerEpoch& epoch, const std::function<bool()>& allowed,
+    const OfflineScan* scan) const noexcept {
     try {
         std::shared_ptr<const Binding> expected;
         {
@@ -400,6 +575,8 @@ bool ServerMount::RemoveOfflineEpochDir(
         if (!live.Probe(root_, cluster_id_, expected.get())) {
             return false;
         }
+        if (scan && !MatchesOfflineEpoch(*scan, epoch)) return false;
+        if (allowed && !allowed()) return false;
         if (::unlinkat(live.root.value, epoch_dir->c_str(), AT_REMOVEDIR) ==
             0) {
             return true;
@@ -407,7 +584,7 @@ bool ServerMount::RemoveOfflineEpochDir(
         if (errno == ENOENT) {
             return Binding{}.Probe(root_, cluster_id_, expected.get());
         }
-        return false;
+        return {false, errno == ENOTEMPTY || errno == EEXIST};
     } catch (...) {
         return false;
     }
@@ -450,6 +627,7 @@ void ServerMount::Stop() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
+        online_.reset();
         original_.reset();
         valid_until_.store(Clock::time_point::min());
     }

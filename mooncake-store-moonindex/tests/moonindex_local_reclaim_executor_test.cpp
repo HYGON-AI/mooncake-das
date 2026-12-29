@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -135,7 +136,7 @@ TEST(LocalReclaimExecutorTest,
     RetireRequest req;
     req.now_mono = clock.Now();
     ASSERT_EQ(executor.RetireAndReclaim(1, req, ReclaimTrigger::kGlobalPolicy,
-                                        /*round_id=*/7),
+                                        {.round_id = 7}),
               RetireResult::kRetired);
 
     // Path A finishes immediately and releases all slabs, while the bucket
@@ -376,10 +377,9 @@ TEST(LocalReclaimExecutorTest,
              [](const BucketKey&) { return BucketFileProbeStatus::kMissing; },
          .on_bucket_retired =
              [&](uint32_t bucket_id, Clock::time_point retired_at) {
-                 executor.SubmitAlreadyRetired(bucket_id, retired_at,
-                                               ReclaimTrigger::kMissingBucket,
-                                               /*round_id=*/0,
-                                               /*skip_disk_unlink=*/true);
+                 executor.SubmitAlreadyRetired(
+                     bucket_id, retired_at, ReclaimTrigger::kMissingBucket, {},
+                     /*skip_disk_unlink=*/true);
              },
          .now_mono = [&] { return clock.Now(); }});
 
@@ -403,7 +403,183 @@ TEST(LocalReclaimExecutorTest,
     ASSERT_EQ(start2.allocated_items.size(), 1u);
     EXPECT_EQ(start2.allocated_items[0].shard_idx, 2);
 
+    // A locally discovered missing bucket follows the same index cleanup.
+    unsigned probes = 0;
+    const MissingBucketVerifier::Hooks local{
+        .lease_valid = [] { return true; },
+        .probe_bucket_file =
+            [&](const BucketKey&) {
+                ++probes;
+                return BucketFileProbeStatus::kMissing;
+            },
+        .on_bucket_retired =
+            [&](uint32_t id, Clock::time_point retired_at) {
+                EXPECT_TRUE(executor.SubmitAlreadyRetired(
+                    id, retired_at, ReclaimTrigger::kOnlineReconcile, {},
+                    /*skip_disk_unlink=*/true));
+            }};
+    ASSERT_TRUE(verifier.VerifyLocalMissing(2, local));
+    EXPECT_EQ(probes, 2u);
+    EXPECT_EQ(lane.ActiveBucketId(), 0u);
+    ASSERT_TRUE(WaitUntil([&] { return table.Find(2) == nullptr; }));
+    EXPECT_EQ(index.EntryCount(), 0u);
+    EXPECT_EQ(unlink_calls.load(), 0);
+    EXPECT_EQ(executor.MetricsSnapshot().disk_unlinked_total, 0u);
+    EXPECT_EQ(executor.MetricsSnapshot().already_missing_total, 2u);
     executor.Stop();
+}
+
+TEST(LocalReclaimExecutorTest,
+     StopDrainsQueuedArenaCleanupsAndRejectsLateSubmissions) {
+    BucketSlabPool slabs(BucketSlabPool::Options{.max_cached_slabs = 0});
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+
+    constexpr uint32_t kCount = 16;
+    for (uint32_t id = 1; id <= kCount; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        for (int k = 0; k < 8; ++k) {
+            PutAndCommit(index, b,
+                         "drain-" + std::to_string(id) + "-" +
+                             std::to_string(k),
+                         100);
+        }
+        ASSERT_TRUE(table.Seal(id, 101, clock.Now(), false));
+    }
+    auto late = table.RegisterActive(kCount + 1, kBucketCapacity, 100);
+    ASSERT_NE(late, nullptr);
+    ASSERT_TRUE(table.Seal(kCount + 1, 101, clock.Now(), false));
+
+    LocalReclaimExecutor executor(
+        MakeTestConfig(), kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(executor.Start(), ErrorCode::OK);
+
+    clock.Advance(33000ms);
+    RetireRequest req;
+    req.now_mono = clock.Now();
+    for (uint32_t id = 1; id <= kCount; ++id) {
+        ASSERT_EQ(
+            executor.RetireAndReclaim(id, req, ReclaimTrigger::kGlobalPolicy),
+            RetireResult::kRetired);
+    }
+
+    // Immediately Stop() without polling first: all queued Path A arena
+    // cleanups must drain cleanly before Stop() returns.
+    executor.Stop();
+
+    const auto m = executor.MetricsSnapshot();
+    EXPECT_EQ(m.arena_cleaned_total, kCount);
+    EXPECT_EQ(m.entries_removed_total, kCount * 8u);
+    EXPECT_EQ(m.arena_backlog, 0u);
+    EXPECT_EQ(index.EntryCount(), 0u);
+    EXPECT_EQ(slabs.ActiveSlabBytes(), 0u);
+    for (uint32_t id = 1; id <= kCount; ++id) {
+        auto b = table.Find(id);
+        ASSERT_NE(b, nullptr);
+        EXPECT_TRUE(b->Snapshot().arena_cleaned);
+        EXPECT_EQ(b->Arena().SlabBytes(), 0u);
+    }
+
+    // Late submissions after Stop() must be rejected without leaking tasks.
+    ASSERT_EQ(table.TryRetire(kCount + 1, req), RetireResult::kRetired);
+    EXPECT_FALSE(executor.SubmitAlreadyRetired(kCount + 1, clock.Now(),
+                                               ReclaimTrigger::kGlobalPolicy));
+    EXPECT_EQ(executor.MetricsSnapshot().arena_backlog, 0u);
+}
+
+TEST(LocalReclaimExecutorTest,
+     ConcurrentReadRewriteAndAsyncCleanupStressZeroUaf) {
+    // max_cached_slabs = 0 triggers immediate munmap in ReleaseAll().
+    BucketSlabPool slabs(BucketSlabPool::Options{.max_cached_slabs = 0});
+    LocalBucketTable table(slabs, 16);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+
+    LocalReclaimExecutor executor(
+        MakeTestConfig(), kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(executor.Start(), ErrorCode::OK);
+
+    constexpr int kKeySpace = 48;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> corrupted{false};
+    std::atomic<uint64_t> logical_sec{1000};
+    std::atomic<uint64_t> read_hits{0};
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 4; ++r) {
+        readers.emplace_back([&, r] {
+            uint64_t iter = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const int k = static_cast<int>((iter++ + r * 7) % kKeySpace);
+                const std::string key = "stress-k-" + std::to_string(k);
+                const auto hit = index.Lookup(key, logical_sec.load());
+                if (hit.has_value()) {
+                    if (!IsValidBucketId(hit->bucket_id) ||
+                        hit->object_size != 128u || hit->checksum != 7u) {
+                        corrupted.store(true, std::memory_order_relaxed);
+                    }
+                    read_hits.fetch_add(1, std::memory_order_relaxed);
+                }
+                (void)index.Exists(key);
+            }
+        });
+    }
+
+    uint32_t next_id = 1;
+    for (int round = 0; round < 20; ++round) {
+        const uint32_t id = next_id++;
+        const uint64_t ts = logical_sec.fetch_add(1);
+        auto b = table.RegisterActive(id, kBucketCapacity, ts);
+        ASSERT_NE(b, nullptr);
+        for (int i = 0; i < 16; ++i) {
+            const int k = (round * 11 + i) % kKeySpace;
+            const std::string key = "stress-k-" + std::to_string(k);
+            auto res = index.ReservePending(key, 128, kAlignment, ts, 30000, b);
+            if (res.status == ReserveStatus::kOk) {
+                ASSERT_EQ(
+                    index.CompletePending(BatchPutEndItem{
+                        key, kLocalEpoch, res.bucket_id, res.offset,
+                        PutAction::END, 7u}),
+                    ErrorCode::OK);
+            }
+        }
+        ASSERT_TRUE(table.Seal(id, ts, clock.Now(), false));
+        clock.Advance(33000ms);
+
+        // Retire asynchronously without blocking on CleanupRetiredBucket, then
+        // immediately rewrite overlapping keys in the next round.
+        RetireRequest req;
+        req.now_mono = clock.Now();
+        req.check_submission_protection = true;
+        const auto rr = executor.RetireAndReclaim(
+            id, req, ReclaimTrigger::kGlobalPolicy,
+            GcRoundContext{1, static_cast<uint64_t>(round + 1), 1},
+            /*skip_disk_unlink=*/true);
+        ASSERT_EQ(rr, RetireResult::kRetired);
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& r : readers) {
+        r.join();
+    }
+
+    executor.Stop();
+    EXPECT_FALSE(corrupted.load());
+    EXPECT_GT(read_hits.load(), 0u);
+    const auto m = executor.MetricsSnapshot();
+    EXPECT_EQ(m.arena_cleaned_total, 20u);
+    EXPECT_GT(m.entries_removed_total, 0u);
+    EXPECT_EQ(index.EntryCount(), 0u);
+    EXPECT_EQ(slabs.ActiveSlabBytes(), 0u);
+    EXPECT_EQ(table.Size(), 0u);
 }
 
 #ifdef __linux__
@@ -455,7 +631,7 @@ TEST(LocalReclaimExecutorPosixTest,
               BucketUnlinkResult::kUnlinked);
     EXPECT_FALSE(fs::exists(file1));
     EXPECT_EQ(mount.UnlinkBucketFile({kLocalEpoch, 1}),
-              BucketUnlinkResult::kUnlinked);
+              BucketUnlinkResult::kAlreadyMissing);
 
     // Tampered root identity blocks unlink and preserves file2.
     std::ofstream(marker) << "mooncake-dfs-root-identity-v1\ntest-w2\n99-99\n";

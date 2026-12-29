@@ -43,15 +43,23 @@ add_library(
   local_memory_guard.cpp
   local_reclaim_executor.cpp
   missing_bucket_verifier.cpp
-  server_event_writer.cpp)
+  prometheus_metrics.cpp)
 target_link_libraries(
   moonindex_data_handlers
   PUBLIC moonindex_rpc moonindex_index moonindex_gc_policy
   PRIVATE moonindex_bucket_pool glog::glog)
 
+add_library(moonindex_settings STATIC server_settings.cpp http_server.cpp
+                                      server_cli.cpp)
+target_link_libraries(
+  moonindex_settings
+  PUBLIC moonindex_types
+  PRIVATE moonindex_index asio_shared yalantinglibs::yalantinglibs
+          JsonCpp::JsonCpp glog::glog gflags::gflags)
+
 add_executable(moonindex_server server.cpp)
-target_link_libraries(moonindex_server PRIVATE moonindex_rpc gflags::gflags
-                                               glog::glog)
+target_link_libraries(moonindex_server PRIVATE moonindex_rpc moonindex_settings
+                                               gflags::gflags glog::glog)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_library(moonindex_mount STATIC
@@ -72,8 +80,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       PUBLIC moonindex_lifecycle moonindex_data_handlers
       PRIVATE "${etcd_dir}/libetcd_wrapper.so" JsonCpp::JsonCpp glog::glog)
     target_compile_definitions(moonindex_server PRIVATE MOONINDEX_WITH_ETCD)
-    target_sources(moonindex_server PRIVATE rpc_metrics_writer.cpp)
-    target_link_libraries(moonindex_server PRIVATE JsonCpp::JsonCpp)
     target_link_libraries(
       moonindex_server PRIVATE moonindex_registration moonindex_mount
                                moonindex_data_handlers)

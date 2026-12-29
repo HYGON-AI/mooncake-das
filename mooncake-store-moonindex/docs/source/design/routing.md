@@ -35,22 +35,21 @@ Server 之间不接管彼此的桶尾指针。
 
 | 模块 | Mooncake Client 内 | MoonIndex Server 内 |
 | --- | --- | --- |
-| 成员发现 | 启动时和每 30 秒全量读取 | 当前只维护自身注册和租约 |
+| 成员发现 | 启动时和每 30 秒全量读取 | 维护自身注册，GC Leader 还读取在线成员 |
 | 选路 | 对 READY 成员打分，再对故障目标限流 | 本机处理，不转发 |
-| 连接 | 按地址、代际和连接策略复用 | GC 进程间通信待接入 |
+| 连接 | 按地址、代际和连接策略复用 | GC 远端请求按次建连，建连和调用共用超时预算 |
 | etcd | 只读 `servers/` | 两步注册、续租复核及条件注销 |
 
 ### 1.1 各类 RPC 路由目标与代际校验边界
 
 | RPC 方法 | 选择目标方式 | 接收端目标 UUID 校验 | 失败处理 |
 | --- | --- | --- | --- |
-| `BatchPutStart` | WRH 选址并合批 | 可由同址新进程受理 | 单发，网络失败后限流 |
-| `BatchGetReplicaList` / `BatchExistKey` | 同上 | 查接收进程的索引 | 同上 |
+| `BatchPutStart` | WRH 选址并合批 | 可由同址新进程受理 | 单发，另查写入许可 |
+| `BatchGetReplicaList` / `BatchExistKey` | 同上 | 查接收进程的索引 | 单发，网络失败后限流 |
 | `BatchPutEndV2` / `BatchPutRevokeV2` | 按原分配进程 `(server_id, server_epoch)` 聚合定向发送 | **强制核对** `server_epoch == local_uuid`，跨代拒绝 | 绕过限流，原进程可定位时只尝试一次 |
 | `BatchInvalidateDfsBuckets` | 原进程 | 跨代拒绝 | 限流或无法定位时跳过 |
 
-缺桶反馈已有入口和队列，同代有效请求目前返回 `UNAVAILABLE_IN_CURRENT_STATUS`。
-[控制面协议](rpc-protocol.md)中的摘要和淘汰方法尚未接入生产处理逻辑。
+同代有效的[缺桶反馈](read-path.md)交给原进程复核，回包不改变原始读取结果。
 
 ## 2. 服务注册与成员同步
 
@@ -66,7 +65,7 @@ Server 之间不接管彼此的桶尾指针。
 | --- | --- | --- |
 | `servers/10.0.0.2:50051` | `{"server_epoch":"U","state":"READY"}` | 对外发布成员 |
 | `epochs/U` | `10.0.0.2:50051` | 占用 UUID，复核进程身份 |
-| `gc_leader` | 规划使用独立租约 | 选主待接入 |
+| `gc_leader` | `{"server_id":"10.0.0.2:50051","server_epoch":"U"}` | 独立租约，键的创建修订号作为任期 |
 
 `epochs/{uuid}` 与 `servers/{ip:port}` 绑定**同一个注册 Lease**。
 [注册端](../../../src/etcd_registration.cpp)只发布进程 UUID 和状态。
@@ -80,7 +79,7 @@ Server 之间不接管彼此的桶尾指针。
 flowchart TD
     CHECK["校验挂载，生成 UUID，监听 RPC，关闭业务准入"] --> LEASE["申请 Lease"]
     LEASE --> TX1{"占用 epochs/UUID"}
-    TX1 -->|"确认成功"| POOL["续租，备齐预建桶，逐 Lane 激活，再补满"]
+    TX1 -->|"确认成功"| POOL["续租，绑定目录及共享 HTTP 端口，激活 Lane 并补满预建池"]
     TX1 -->|"冲突或无法确认"| STOP["停止本次启动"]
     POOL -->|"失败"| STOP
     POOL --> TX2{"校验归属并写入 servers/IP:Port = READY"}
@@ -88,12 +87,14 @@ flowchart TD
     TX2 -->|"确认成功"| VALID{"复核租约、挂载和桶池"}
     VALID -->|"失败"| STOP
     VALID -->|"通过"| READY["放开前台读写"]
-    READY -->|"计划下线"| DRAIN["DRAINING，停止新业务并等待已接收的 Start"]
-    DRAIN --> GRACE["保留同代终态入口，宽限期后关队列并排空"]
-    GRACE --> FIN["复核归属，封桶，清理未激活预建文件"]
-    FIN --> OK["条件注销双键，撤销 Lease"]
+    READY -->|"计划下线"| DRAIN["关闭新准入，发布 DRAINING，等待已接收的 Start"]
+    DRAIN --> GRACE["接收同代终态，最多等到宽限期或总截止点"]
+    GRACE -->|"留足窗口且仍有预算"| FIN["关队列、排空、复核归属并封桶"]
+    FIN -->|"正常完成"| OK["清理未交付的预建文件，条件注销并撤租"]
     READY -->|"失租"| FAIL["关闭准入，退出进程"]
-    DRAIN -->|"失租"| FAIL
+    DRAIN -->|"失租或注册失败"| FAIL
+    GRACE -->|"失租或预算耗尽"| FAIL
+    FIN -->|"超时或复核失败"| FAIL
 ```
 
 **为什么要拆成两步事务且去掉 `STARTING` 态？**
@@ -106,9 +107,13 @@ flowchart TD
   ELSE Get(E)
   ```
   新目录创建前即可查到在线身份，供后续 GC 巡检判活。
-- **桶池准备好后发布 READY**。预建池先备齐 `2 × L` 个桶，
-  为 `L` 条 Lane 各激活一个，再把预建池补回 `2 × L`。
-  默认 `L = 8`，共 8 个活跃桶和 16 个预建桶。随后执行事务二。
+- **发布前准备**。占用代际后创建本代目录，先尝试绑定共享目录身份。
+  发布 READY 前必须绑定共享 HTTP 端口，端口占用则取消启动。
+  即使关闭指标，管理接口与健康检查仍需要该端口。
+  共享目录身份无法确认时禁用在线修复，缺桶反馈保留索引，已退役桶的删盘任务退避。
+- **桶池准备好后发布 READY**。预建池先备齐 `ready_buckets_per_lane × L` 个桶，
+  为 `L` 条 Lane 各激活一个，再把共享池补回同一目标。
+  默认 `L = 8`，每条 Lane 贡献 2 个待用名额，共 8 个活跃桶和 16 个预建桶。随后执行事务二。
   ```text
   S = servers/{ip:port}
   E = epochs/{uuid}
@@ -120,10 +125,14 @@ flowchart TD
   不在本进程内循环换 UUID 或等待地址释放。默认启动总预算 60 秒。
   READY 发布后还有一次本地检查，期间请求仍可能收到业务拒绝。
 
-**计划下线**。校验双键及租约，切换到 `DRAINING`，停止接收新 Start、Get 和 Exist。
-等待已接收的 Start 处理完成，再留出默认 30 秒供同代 EndV2、RevokeV2 到达。
-即使队列暂时为空也保留该窗口。随后关闭入口、排空、复核归属、封桶并清理未激活文件，
-最后条件删除双键并撤销租约。总退出预算为终态宽限期加配置的租约 TTL。
+**计划下线**。退出信号立即阻止新 Start、Get 和 Exist。主线程启动整体退出计时，
+通知 GC 和目录对账线程停止，校验双键及租约，切换到 `DRAINING`。
+[总退出预算](../../../src/server.cpp)为 `terminal_grace_ms + server_lease_ttl_ms`，
+默认 45 秒，包括 DRAINING 注册、排空已接收的 Start、终态接收和后续收尾。
+[ServerLifecycle::Drain](../../../src/server_lifecycle.cpp)在 Start 排空后重算剩余时间，
+接收同代 EndV2、RevokeV2 的窗口为 `min(配置宽限期, 剩余预算)`，队列暂时为空也会继续等。
+例如前序步骤耗时 20 秒时，默认最多再等 25 秒，无法留足 30 秒，正常排空将返回超时。
+预算充足时才继续关队列、排空、复核归属、封桶、清理未交付文件、条件注销并撤租。
 失租时按第 4.3 节自停。
 
 | `servers/` 注册状态 | Client 选路行为 |
@@ -140,13 +149,13 @@ etcd 地址来自配置。Client 共享发现结果，Server 独立维护本进�
 
 **Client 每 30 秒读取一次完整列表。**
 
-1. 启动时同步读取 `/moonindex/{cluster}/servers/` 全部记录。同一进程内，同集群、同 etcd 地址配置共享一个轮询线程。Client 不创建 Watch。
+1. 启动时同步读取 `/moonindex/{cluster}/servers/` 全部记录。同一进程内仅当集群、etcd 地址串、轮询周期和恢复间隔均相同时共享 Router 及轮询线程。Client 不创建 Watch。
 2. 此后按单调时钟每 30 秒读取一次。上一轮未结束时跳过错过的周期，查询失败不加速轮询。业务 RPC 不触发查询。
 3. 整批检查前缀、地址、UUID、状态、权重和版本。重复地址或 UUID、解析失败、版本倒退均保留上一次完整快照。
 4. 完整读取成功时按 `(server_id, server_epoch)` 对比新旧成员，清理已下线或换代的旧连接；成功读到空列表时发布空快照，禁止继续沿用旧成员；读取失败或超时保留最近成功快照，下一轮重试。首次成功前或候选为空时，业务请求立即返回 `DFS_SERVICE_UNAVAILABLE`。
 
-**Server 成员同步待开发**。现有续租只复核自身键。
-GC 所需的成员订阅、选主和跨进程摘要上报见[淘汰方案](eviction.md)。
+**Server 成员同步**。注册续租复核自身键。GC Leader 首次收报和决策前读取在线成员。
+未知地址、同址换代可触发额外刷新，每秒最多一次。详见[淘汰方案](eviction.md)。
 
 ## 3. Client 端前缀窗口路由与扁平合批
 
@@ -172,9 +181,28 @@ GC 所需的成员订阅、选主和跨进程摘要上报见[淘汰方案](evict
 - **已分配写入和缺桶反馈**　EndV2、RevokeV2 在原进程仍可定位时各尝试一次，
   不受限流影响。缺桶反馈遇到限流直接跳过，也不占恢复机会。终态和反馈结果均不改变普通请求的网络状态。
 
+**慢节点写入保护。** 除共享网络状态外，每个 Client 还用
+[WriteGate](../../../client/src/write_gate.cpp)单独管理每个目标的写入许可。
+判断依据是地址、实际进程代际和本次许可的版本。拒写不改变 WRH 排名、其他目标或读准入。
+
+1. Start、End 或 Revoke 断连、网络超时，或单次耗时达到
+   `min(1000 ms, timeout_ms)` 时暂停该目标的新写。新写可通过最早的在途请求
+   提前发现超龄，不必等它超时。DFS 等待与写盘耗时、缺桶反馈不参与判慢。
+2. 仍有超龄请求时继续拦截。冷却 `retry_interval_ms`（默认 1 秒）后，
+   新写按需触发一次 [Ping](../../../src/rpc_dispatcher.cpp)。触发检查的子批仍失败，
+   不申请位置或写 DFS。Ping 独立于普通网络探测，失败或代际不符则再次冷却。
+3. Ping 只验证原进程 READY 且能应答。成功后仅放行一个新的正常写子批，
+   仍须遵守网络限流及[容量预留](write-path.md#461-写入容量预留)。
+   没拿到位置时保留试写状态。终态能及时正常回包后才全面放行。
+   若只有终态队列慢，试写子批可能已写盘，随后再次暂停。旧代或旧许可的回包不能解除限制。
+
 ### 3.2 可选窗口与加权 Rendezvous 哈希（WRH）
 
-**引擎传参**。[Python 辅助函数](../../../../python/mooncake/store/routing.py)
+**引擎传参**。优先看[逐项路由入口](client-modes.md)。`route_keys`
+与物理 key 一一对应，每项为窗口首或 `None`。部分入口也接受 `route_hints`，
+两者不能同时传非空值。下面以区间形式给出同一规则。
+
+[Python 辅助函数](../../../../python/mooncake/store/routing.py)
 从 root 后第一项开始，每 128 项划一个窗口。原链位置从 0 开始，
 位置 `i` 对应的窗口首位置为 `i - i % 128`。调用方传入本批实际选择的原链位置。
 [BatchRouteHints](../../../../mooncake-store/include/batch_route_hints.h)
@@ -194,7 +222,7 @@ assert build_route_hints(chain, positions) == [("K129", 126, 129)]
 ```
 
 - 示例第二次调用中，K3 到 K128 各自按完整 key 选址，K129 到 K131 仍按 K129。
-  不传 `route_hints` 时整批按完整 key 选址。两种调用混用允许冷未命中。
+  两种参数均省略时整批按完整 key 选址。两种调用混用允许冷未命中。
 - 区间须有序、非空、互不重叠且不越界，窗口首不能为空。
   同批重复对象的有效路由键须一致。旧二元组不接受。
 - L3 过滤、写入子集、Session 和预取按保留项重建段表。
@@ -241,8 +269,8 @@ flowchart LR
     IN --> QWS["Start 共享有界队列"]
     QWS -->|"空闲线程领取整个子批"| LANES["每个线程绑定一条 Lane"]
     IN --> QWE["终态队列 EndV2 / RevokeV2 · 校验代际"]
-    IN --> QINV["缺桶反馈队列 · 复核逻辑待接入"]
-    IN --> QGC["控制面队列 · GC 处理待接入"]
+    IN --> QINV["缺桶反馈队列 · 同代复核"]
+    IN --> QGC["控制面队列 · 摘要上报与 GC 策略"]
     REG["注册与续租复核"] -->|"失租关停"| IN
 ```
 
@@ -253,23 +281,23 @@ flowchart LR
 1. Start、Get 和 Exist 要求本机 READY、租约有效、挂载健康。
    同代终态可在排空宽限期内继续受理，短暂挂载异常不改变既有分配的归属。
 2. 读、写、终态和控制请求隔离。队列满时快速返回 `UNAVAILABLE_IN_CURRENT_STATUS`。
-3. [生产入口](../../../src/server.cpp)已绑定 Start、共用终态处理、Get 和 Exist。
-   缺桶、摘要和淘汰已有协议入口，生产回调尚未绑定。
+3. [生产入口](../../../src/server.cpp)已绑定 Start、共用终态处理、Get、Exist
+   和缺桶复核。摘要和策略通过独立的控制面回调处理。
 
-### 4.2 Server 间定向调用（GC 目标设计）
+### 4.2 Server 间定向调用（GC）
 
 常规 GC 的两种调用均按地址与进程 UUID 定向，目标在本机时直接走相同处理逻辑。
-远端按 `(server_id, server_epoch)` 复用连接，禁止转发给其他实例。
+远端按地址建连，接收方核对目标代际。建连与调用默认共用 2 秒，不改投其他实例。
 
-- **属主 → Leader**　每 5 秒发送 `ReportBucketSummary`，包含状态计数、
-  低利用率数量及等深直方图（默认每组 16 桶）。Leader 校验目标代际、任期、
+- **属主 → Leader**　每 5 秒发送 `ReportBucketSummary`，包含状态计数
+  和等深直方图（默认每组 16 桶）。Leader 校验目标代际、任期、
   上报者身份和递增的 `report_seq`，每个在线进程只保留最新有效版本。
 - **Leader → 属主**　每 30 秒计算统一策略，有回收目标时并行发送
   `ApplyEvictionPolicy`。各节点共享同一轮次和复合阈值，每份请求单独绑定
   `target_epoch` 与对应 `report_seq`。重复轮次不重复执行，拒绝旧代际、
   旧任期和缺失或过期的快照。失败时按后续报告重算。
 
-一个决策周期内不追加明细查询。常规 GC 不传桶 ID，低频在线对账仍拉取属主桶清单，
+一个决策周期内不追加明细查询。常规 GC 不传桶 ID，低频在线对账由各 Server 在本机完成，
 Client 缺失反馈仍按 UUID 与桶号定向。详见[GC 详设](eviction.md) §4、§6。
 
 ### 4.3 注册租约监控与提前自停
@@ -308,7 +336,7 @@ deadline = request_sent_at + ttl - lease_safety_margin
 | 计划内滚动升级 | 节点发布 `DRAINING`，排空后主动撤租。Client 在读到状态或删除后切流 | 轮询前可能收到业务拒绝。正常情况下成员变更到切流需等待至多一个轮询周期加查询耗时。etcd 异常时可能更久 |
 | 同地址重启 | 下一次成功读取新 UUID 后换用新连接和独立网络状态 | 同一地址仍参与相同打分。原终态不改投新进程 |
 | 等权扩容（20 → 21 台） | 成功刷新后纳入新节点 | 均匀哈希时预期约 1/21 路由键迁移，可能冷未命中 |
-| GC 切主（规划） | Server 重新发现 Leader | Client 不参与选主 |
+| GC 切主 | Server 重新发现 Leader | Client 不参与选主 |
 | etcd 长时间不可达 | Client 保留最近成功快照，Server 最多沿用原 12 秒安全截止点 | 到达 12 秒后 Server 停服退出，Client 侧 L4 失败由上层推理引擎回退重算，L3 独立运行 |
 
 ## 6. 规模估算与验证要点
@@ -320,7 +348,7 @@ deadline = request_sent_at + ttl - lease_safety_margin
 | Client 全量轮询 | 4,000 进程各每 30 秒读取一次 | 平均约 133 次 Range/s，每次返回 ≤ 20 条记录。集中启动时存在瞬时峰值 |
 | Client → Server 长连接 | 按需建立，全连接最坏情况每对复用 1 条 | 全群上限 80,000 条（单台 Server 上限 4,000 条），建议分批预热 |
 | Server 续租归属复核 | 20 台每 5 秒复核一次 | 约 4 次只读事务/s，etcd 常态零业务写 |
-| Server 间长连接（规划） | GC Leader 与其余 19 台通信 | 按每方向一条估算 38 条 |
+| Server 间 GC 请求 | 远端按次建连 | 发送策略默认最多并发 4 个目标 |
 
 **核心验证矩阵：**
 

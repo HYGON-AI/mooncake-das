@@ -17,7 +17,6 @@ ErrorCode MakeEvictionPolicyRequest(const EvictionPolicy& policy,
         .target_epoch = report.server_epoch,
         .report_seq = report.report_seq,
         .max_snapshot_age_ms = max_snapshot_age_ms,
-        .evict_low_utilization = policy.evict_low_utilization,
         .mode = policy.mode,
         .cutoff = policy.cutoff,
     };
@@ -36,10 +35,7 @@ ErrorCode ValidateEvictionPolicyRequest(
     const auto& cutoff = request.cutoff;
     switch (request.mode) {
         case OrdinaryMode::NONE:
-            if (!request.evict_low_utilization) {
-                return ErrorCode::INVALID_PARAMS;
-            }
-            [[fallthrough]];
+            return ErrorCode::INVALID_PARAMS;
         case OrdinaryMode::ALL:
             return cutoff ? ErrorCode::INVALID_PARAMS : ErrorCode::OK;
         case OrdinaryMode::CUTOFF:
@@ -62,9 +58,6 @@ ErrorCode SelectLocalPrefix(const LocalHeatSnapshot& snapshot,
     }
 
     LocalEvictionPrefix prefix;
-    if (request.evict_low_utilization) {
-        prefix.low_utilization = snapshot.low_utilization;
-    }
     const auto& buckets = snapshot.ordinary;
     if (request.mode == OrdinaryMode::ALL) {
         prefix.ordinary = buckets;
@@ -121,9 +114,7 @@ void LocalEvictionState::ClearSnapshots() {
 ErrorCode LocalEvictionState::Publish(LocalHeatSnapshot snapshot) {
     if (!max_versions_ || !max_age_ms_ || !snapshot.leader_term ||
         snapshot.server_epoch != owner_ || !FormatServerEpoch(owner_) ||
-        snapshot.ordinary.size() > UINT32_MAX ||
-        snapshot.low_utilization.size() >
-            UINT32_MAX - snapshot.ordinary.size()) {
+        snapshot.ordinary.size() > UINT32_MAX) {
         return ErrorCode::INVALID_PARAMS;
     }
     std::lock_guard lock(mutex_);
@@ -185,27 +176,22 @@ ApplyEvictionPolicyResponse LocalEvictionState::Apply(
     LocalEvictionPrefix prefix;
     const auto status = SelectLocalPrefix(*snapshot, request, prefix);
     if (status != ErrorCode::OK) return {status};
-    const auto count = prefix.low_utilization.size() + prefix.ordinary.size();
+    const auto count = prefix.ordinary.size();
     ApplyEvictionPolicyResponse result{stopped, static_cast<uint32_t>(count)};
-    const auto run = [&](std::span<const FrozenBucket> buckets, bool low) {
-        for (const auto& bucket : buckets) {
-            if (!hooks.authorized() || !check.Fresh(hooks.now()) ||
-                generation != generation_.load()) {
-                return false;
-            }
-            const auto outcome = hooks.try_retire(bucket, low, check);
-            if (!outcome) return false;
-            if (*outcome == RetireResult::kRetired) {
-                ++result.retired_count;
-            } else {
-                ++result.skipped_count;
-            }
+    for (const auto& bucket : prefix.ordinary) {
+        if (!hooks.authorized() || !check.Fresh(hooks.now()) ||
+            generation != generation_.load()) {
+            return result;
         }
-        return true;
-    };
-    if (run(prefix.low_utilization, true) && run(prefix.ordinary, false)) {
-        result.status = ErrorCode::OK;
+        const auto outcome = hooks.try_retire(bucket, check);
+        if (!outcome) return result;
+        if (*outcome == RetireResult::kRetired) {
+            ++result.retired_count;
+        } else {
+            ++result.skipped_count;
+        }
     }
+    result.status = ErrorCode::OK;
     return result;
 }
 

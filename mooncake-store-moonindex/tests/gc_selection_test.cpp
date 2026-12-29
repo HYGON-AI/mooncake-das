@@ -72,7 +72,7 @@ struct Owner {
 
     LocalEvictionHooks Hooks() {
         auto retire =
-            [this](const FrozenBucket& bucket, bool low,
+            [this](const FrozenBucket& bucket,
                    const EvictionCheck& check) -> std::optional<RetireResult> {
             if (!leased || !check.Fresh(now)) return std::nullopt;
             attempts.push_back(bucket.bucket_id);
@@ -84,7 +84,6 @@ struct Owner {
                 return RetireResult::kHeatedUp;
             }
             if (current.state != LocalBucketState::SEALED ||
-                current.low_utilization != low ||
                 now - current.sealed_at_mono < 33s ||
                 options.cooling_bucket_ids.contains(current.bucket_id)) {
                 return RetireResult::kNotEligible;
@@ -124,7 +123,6 @@ TEST(GcSelectionTest, BindsEachOwnerAndIncludesTheFullCompositeBoundary) {
             LocalEvictionPrefix prefix;
             ASSERT_EQ(SelectLocalPrefix(owner.snapshot, request, prefix), kOk);
             EXPECT_EQ(prefix.ordinary.size(), expected);
-            EXPECT_TRUE(prefix.low_utilization.empty());
             if (high == 12) {
                 ASSERT_TRUE(request.cutoff);
                 EXPECT_EQ(request.cutoff->boundary_epoch, Epoch(2));
@@ -147,30 +145,24 @@ TEST(GcSelectionTest, LowOnlyAndChangedEligibilityNeverRefillThePrefix) {
     Owner owner(1, 4);
     owner.live[1].low_utilization = true;
     ASSERT_EQ(owner.Publish(), kOk);
+    // Low-utilization buckets are reclaimed locally; global policy below high
+    // watermark does not schedule eviction.
     const HeatSummary* reports[]{&owner.report};
     EvictionPolicy policy;
     ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, 4, policy), kOk);
-    ApplyEvictionPolicyRequest request;
-    ASSERT_EQ(
-        MakeEvictionPolicyRequest(policy, owner.report, 1, 10000, request),
-        kOk);
-    EXPECT_EQ(request.mode, OrdinaryMode::NONE);
-    ASSERT_TRUE(request.evict_low_utilization);
-    EXPECT_FALSE(request.cutoff);
-    const auto low = owner.state.Apply(request, owner.Hooks());
-    ASSERT_EQ(low.status, kOk);
-    EXPECT_EQ(low.selected_count, 1u);
-    EXPECT_EQ(low.retired_count, 1u);
-    EXPECT_EQ(owner.attempts, std::vector<uint32_t>{2});
+    EXPECT_FALSE(policy.ShouldSend());
 
-    owner.live[0].low_utilization = true;
+    // Selecting a cutoff prefix that skips ineligible buckets never refills
+    // beyond the frozen cutoff.
+    owner.live[0].state = LocalBucketState::ACTIVE;
     owner.options.cooling_bucket_ids.insert(3);
     owner.live[3].sealed_at_mono = owner.now - 32s;
     const auto all = owner.state.Apply(owner.All(2), owner.Hooks());
     EXPECT_EQ(all.status, kOk);
-    EXPECT_EQ(all.selected_count, 3u);
-    EXPECT_EQ(all.retired_count, 0u);
+    EXPECT_EQ(all.selected_count, 4u);
+    EXPECT_EQ(all.retired_count, 1u);
     EXPECT_EQ(all.skipped_count, 3u);
+    EXPECT_EQ(owner.attempts, (std::vector<uint32_t>{1, 2, 3, 4}));
 }
 
 TEST(GcSelectionTest, UsesSpecifiedVersionUntilItIsEvicted) {
@@ -225,6 +217,7 @@ TEST(GcSelectionTest, RejectsMalformedWireFieldsAndInvalidLocalBoundary) {
     reject([](auto& r) { r.report_seq = 0; });
     reject([](auto& r) { r.max_snapshot_age_ms = 0; });
     reject([](auto& r) { r.mode = static_cast<OrdinaryMode>(99); });
+    reject([](auto& r) { r.mode = OrdinaryMode::NONE; });
     reject([](auto& r) { r.mode = OrdinaryMode::CUTOFF; });
     reject([](auto& r) { r.cutoff = EvictionCutoff{100, Epoch(1), 1}; });
     reject([](auto& r) {
@@ -275,13 +268,12 @@ TEST(GcSelectionTest, DoesNotConsumeAnotherRoundWhileApplying) {
     auto hooks = owner.Hooks();
     const auto retire = hooks.try_retire;
     const auto second = owner.All(2);
-    hooks.try_retire = [&](const auto& bucket, bool low,
-                           const EvictionCheck& check) {
+    hooks.try_retire = [&](const auto& bucket, const EvictionCheck& check) {
         // Model another delivery inside the critical portion of Apply.
         auto busy = owner.state.Apply(second, owner.Hooks());
         EXPECT_EQ(busy.status, kStopped);
         EXPECT_EQ(busy.selected_count, 0u);
-        return retire(bucket, low, check);
+        return retire(bucket, check);
     };
     auto first = owner.state.Apply(owner.All(1), hooks);
     ASSERT_EQ(first.status, kOk);
@@ -296,15 +288,12 @@ TEST(GcSelectionTest, StopsMidRoundOnLeaseTimeOrConfigurationChange) {
     for (int fault = 0; fault < 4; ++fault) {
         SCOPED_TRACE(fault);
         Owner owner(1, 3);
-        owner.live[2].low_utilization = true;
         ASSERT_EQ(owner.Publish(), kOk);
         auto request = owner.All(1);
-        request.evict_low_utilization = true;
         auto hooks = owner.Hooks();
         const auto retire = hooks.try_retire;
-        hooks.try_retire = [&](const auto& bucket, bool low,
-                               const EvictionCheck& check) {
-            const auto outcome = retire(bucket, low, check);
+        hooks.try_retire = [&](const auto& bucket, const EvictionCheck& check) {
+            const auto outcome = retire(bucket, check);
             if (fault == 0) owner.leased = false;
             if (fault == 1) owner.now += 11s;
             if (fault == 2) owner.state.ClearSnapshots();
@@ -318,7 +307,7 @@ TEST(GcSelectionTest, StopsMidRoundOnLeaseTimeOrConfigurationChange) {
         EXPECT_EQ(result.selected_count, 3u);
         EXPECT_EQ(result.retired_count, 1u);
         EXPECT_EQ(result.skipped_count, 0u);
-        EXPECT_EQ(owner.attempts, std::vector<uint32_t>{3});
+        EXPECT_EQ(owner.attempts, std::vector<uint32_t>{1});
         EXPECT_EQ(owner.state.Apply(request, hooks).status, kStopped);
     }
 }

@@ -1,13 +1,12 @@
 """One serial functional test on the existing isolated M07 fixture."""
 
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
+from prometheus_scrape import scrape
 from queue_metrics import parse_write_queue
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
@@ -39,8 +38,7 @@ def check_resources(rows):
         raise RuntimeError("inconsistent slab usage after drain")
 
 
-def check_metrics(path, epoch):
-    rows = [json.loads(line) for line in path.read_text().splitlines()]
+def check_metrics(rows, epoch):
     if len(rows) < 2:
         raise RuntimeError("no periodic RPC metrics")
     last = -1
@@ -51,7 +49,7 @@ def check_metrics(path, epoch):
         queue = parse_write_queue(row["queues"])
         if not queue or queue.queue_model != "shared" or queue.lane_count != 1:
             raise RuntimeError(f"unexpected single-Lane Start queue: {queue}")
-    # The writer appends a final snapshot after the workers have joined.
+    # The final scrape follows the last completed operation.
     if queue.queue_depth or queue.in_flight or queue.lane_in_flight != (0,):
         raise RuntimeError(f"Start queue did not drain: {queue}")
     check_resources(rows)
@@ -79,11 +77,10 @@ def main():
     if not os.getenv("MOONINDEX_TEST_DFS_PARENT"):
         return 77
     etcd, binary, driver = sys.argv[1:]
-    with tempfile.TemporaryDirectory() as work, isolated_etcd(etcd) as ep:
-        path = Path(work) / "metrics.jsonl"
-        flags = [f"--rpc_metrics_file={path}", "--rpc_metrics_interval_ms=25"]
-        with server(binary, ep, capacity=4 << 20, extra_args=flags) as info:
-            _, root, cluster, _, _, epoch = info
+    with isolated_etcd(etcd) as ep:
+        with server(binary, ep, capacity=4 << 20) as info:
+            proc, root, cluster, _, _, epoch = info
+            rows = [scrape(proc.metrics_url, epoch)]
             env = dict(
                 os.environ,
                 MC_RPC_PROTOCOL="tcp",
@@ -104,7 +101,8 @@ def main():
             timing += rb".*enqueue_to_completion_us=\d+"
             if not re.search(timing, result.stderr):
                 raise RuntimeError("missing DFS write completion timing")
-        check_metrics(path, epoch)
+            rows.append(scrape(proc.metrics_url, epoch))
+        check_metrics(rows, epoch)
     return 0
 
 

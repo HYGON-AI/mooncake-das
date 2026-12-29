@@ -170,6 +170,35 @@ TEST_F(BucketPoolTest, StartupRequiresHealthyMountAndLease) {
     EXPECT_EQ(creates, 0u);
 }
 
+TEST_F(BucketPoolTest, ProtectsBucketFromCreationThroughHandoff) {
+    config.bucket_create_concurrency = 1;
+    auto pool = MakePool();
+    create_error = [&](uint32_t id) {
+        const auto snapshot = pool.SnapshotForReconcile();
+        EXPECT_TRUE(snapshot.protected_ids.contains(id));
+        EXPECT_FALSE(snapshot.CanCheck(id));
+        EXPECT_FALSE(pool.CanRemoveOrphan(id));
+        return 0;
+    };
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    const auto before = pool.SnapshotForReconcile();
+    EXPECT_EQ(before.protected_ids.size(), config.ReadyBucketTarget());
+    EXPECT_FALSE(before.CanCheck(before.next_id));
+    EXPECT_FALSE(pool.CanRemoveOrphan(before.next_id));
+    BucketKey key;
+    ASSERT_EQ(pool.Acquire(Clock::now() + 1s, key), ErrorCode::OK);
+    const auto during = pool.SnapshotForReconcile();
+    EXPECT_FALSE(during.CanCheck(key.bucket_id));
+    EXPECT_FALSE(pool.CanRemoveOrphan(key.bucket_id));
+    pool.FinishHandoff(key.bucket_id);
+    EXPECT_FALSE(during.CanCheck(key.bucket_id));
+    EXPECT_TRUE(pool.SnapshotForReconcile().CanCheck(key.bucket_id));
+    EXPECT_TRUE(pool.CanRemoveOrphan(key.bucket_id));
+    pool.Stop();
+    EXPECT_FALSE(pool.CanRemoveOrphan(key.bucket_id));
+}
+
 TEST_F(BucketPoolTest, BadMountBlocksReadyAndHandoffUntilRecovery) {
     auto pool = MakePool();
     ASSERT_EQ(pool.Start(), ErrorCode::OK);
@@ -208,6 +237,7 @@ TEST_F(BucketPoolTest, MountLostDuringCreateDiscardsUncertainFile) {
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(BucketPoolTestPeer::Ready(pool), 0u);
     EXPECT_EQ(creates, 1u);
+    EXPECT_TRUE(pool.SnapshotForReconcile().CanCheck(1));
     mounted = true;
     ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
     BucketKey key;
@@ -479,6 +509,28 @@ TEST_F(BucketPoolTest, PartialFileFailureBacksOffThenRecovers) {
     EXPECT_TRUE(removed.contains(1));
     EXPECT_FALSE(removed.contains(2));
     EXPECT_EQ(failures, 0u);
+}
+
+TEST_F(BucketPoolTest, LiveRetryBoundsAndConfiguredReadyTarget) {
+    config.write_lanes_per_server = 2;
+    config.ready_buckets_per_lane = 3;
+    config.bucket_create_concurrency = 1;
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    create_error = [&](uint32_t id) {
+        if (id > 2) return 0;
+        auto next = config.Current();
+        next.bucket_create_retry_min_ms = id == 1 ? 3000 : 1000;
+        next.bucket_create_retry_max_ms = id == 1 ? 8000 : 2000;
+        config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+        return ENOSPC;
+    };
+    auto pool = MakePool();
+    ASSERT_EQ(pool.Start(), ErrorCode::OK);
+    ASSERT_NO_FATAL_FAILURE(BucketPoolTestPeer::AdvanceRetry(pool, 1, 3s));
+    ASSERT_NO_FATAL_FAILURE(BucketPoolTestPeer::AdvanceRetry(pool, 2, 2s));
+    ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), ErrorCode::OK);
+    EXPECT_EQ(pool.ReadyCount(), 6u);
+    pool.Stop();
 }
 
 TEST_F(BucketPoolTest, DiskFullBackoffCapsAndFailedIdsStayConsumed) {

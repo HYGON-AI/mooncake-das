@@ -10,7 +10,7 @@
 
 namespace mooncake::moonindex {
 
-using namespace std::chrono_literals;
+using Ms = std::chrono::milliseconds;
 
 BucketPool::BucketPool(const ServerConfig& config, const ServerEpoch& epoch,
                        BucketFiles& files, Hooks hooks)
@@ -75,14 +75,20 @@ bool BucketPool::LeaseValidForAllocation() {
     return state_.load(std::memory_order_acquire) == State::Running;
 }
 
-std::vector<uint32_t> BucketPool::PrecreatedBucketIds() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<uint32_t> ids;
-    ids.reserve(ready_.size());
-    for (const auto& file : ready_) {
-        ids.push_back(file.key.bucket_id);
-    }
-    return ids;
+BucketPool::ReconcileSnapshot BucketPool::SnapshotForReconcile() const {
+    std::lock_guard lock(mutex_);
+    return {next_id_.load(), protected_ids_};
+}
+
+bool BucketPool::CanRemoveOrphan(uint32_t id) const {
+    std::lock_guard lock(mutex_);
+    return state_ == State::Running && IsValidBucketId(id) && id < next_id_ &&
+           !protected_ids_.contains(id);
+}
+
+void BucketPool::FinishHandoff(uint32_t id) {
+    std::lock_guard lock(mutex_);
+    protected_ids_.erase(id);
 }
 
 bool BucketPool::CheckLeaseLocked(Lock& lock) {
@@ -146,7 +152,7 @@ ErrorCode BucketPool::WaitUntilReady(Clock::time_point deadline) {
 
 ErrorCode BucketPool::Acquire(Clock::time_point rpc_deadline, BucketKey& out) {
     const auto budget =
-        std::chrono::milliseconds(config_.bucket_rollover_wait_ms);
+        std::chrono::milliseconds(config_.Current().bucket_rollover_wait_ms);
     const auto deadline = std::min(rpc_deadline, Clock::now() + budget);
     Lock lock(mutex_);
     const auto status = WaitLocked(lock, 1, deadline);
@@ -166,7 +172,7 @@ void BucketPool::Worker() {
         if (state_ != State::Running) return;
         if (!healthy || !IsValidBucketId(next_id_) ||
             ready_.size() + in_flight_ >= config_.ReadyBucketTarget() ||
-            (retry_delay_ > 1s && in_flight_ != 0)) {
+            (retry_delay_ != Ms::zero() && in_flight_ != 0)) {
             cv_.wait_until(lock, NextCheck());
             continue;
         }
@@ -177,6 +183,7 @@ void BucketPool::Worker() {
 
         // Reserve a slot before dropping the lock. Failed IDs stay consumed.
         const BucketKey key{epoch_, next_id_++};
+        protected_ids_.insert(key.bucket_id);
         ++in_flight_;
         const auto sequence = failure_sequence_;
         lock.unlock();
@@ -195,6 +202,7 @@ void BucketPool::Worker() {
 
         if (result.error == EEXIST) {
             --in_flight_;
+            protected_ids_.erase(key.bucket_id);
             FailLocked(lock, FatalError::NameCollision);
             return;
         }
@@ -202,6 +210,7 @@ void BucketPool::Worker() {
         const bool safe = !unsafe && CheckHealthLocked(lock);
         --in_flight_;
         if (!safe) {
+            protected_ids_.erase(key.bucket_id);
             // The file may belong to a different mount. Leave it for
             // reconciliation, even if the mount recovers later.
             cv_.notify_all();
@@ -213,15 +222,19 @@ void BucketPool::Worker() {
             // An older concurrent success cannot cancel a newer backoff.
             if (sequence == failure_sequence_) {
                 retry_after_ = {};
-                retry_delay_ = 1s;
+                retry_delay_ = Ms::zero();
             }
             cv_.notify_all();
             continue;
         }
         if (state_ == State::Running) {
             ++failure_sequence_;
-            retry_after_ = Clock::now() + retry_delay_;
-            retry_delay_ = std::min(2 * retry_delay_, 30s);
+            const auto tuning = config_.Current();
+            const auto min = Ms(tuning.bucket_create_retry_min_ms);
+            const auto max = Ms(tuning.bucket_create_retry_max_ms);
+            const auto delay = std::clamp(retry_delay_, min, max);
+            retry_after_ = Clock::now() + delay;
+            retry_delay_ = std::min(2 * delay, max);
         }
         // Stop can cancel a refill between two filesystem operations.
         // Still clean any owned file, but do not report an I/O failure.
@@ -237,6 +250,7 @@ void BucketPool::Worker() {
             Cleanup(*result.owned);
         }
         lock.lock();
+        protected_ids_.erase(key.bucket_id);
     }
 }
 
@@ -276,6 +290,7 @@ void BucketPool::Stop() {
         ready_count_.store(ready_.size(), std::memory_order_relaxed);
     }
     Lock lock(mutex_);
+    protected_ids_.clear();
     if (state_ == State::Stopping) state_ = State::Stopped;
 }
 

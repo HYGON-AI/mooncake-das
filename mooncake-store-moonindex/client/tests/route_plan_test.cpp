@@ -29,7 +29,7 @@ const Member b{"10.0.0.2:50051", *ParseServerEpoch(kOther), Member::READY};
 const Keys keys{"K3", "K128", "K130", "K257", "K260"};
 const BatchRouteHints runs{{"K1", 0, 2}, {"K129", 2, 3}, {"K257", 3, 5}};
 
-class Peer final : public Channel {
+class Peer : public Channel {
    public:
     explicit Peer(const char* file) : file(file) {}
     const char* file;
@@ -1213,6 +1213,209 @@ TEST_F(Routing, BlockedGroupsBypassFullWorkerQueue) {
     EXPECT_EQ(right->exists, 1);
 }
 
+class AsyncPeer final : public Peer, public AsyncChannel {
+   public:
+    explicit AsyncPeer(const char* epoch = kFirst) : Peer(epoch) {}
+    AsyncChannel* Async() noexcept override { return this; }
+
+    std::function<void(AsyncDone<void>)> on_end;
+    std::function<void(AsyncDone<Verify>)> on_missing;
+    Reports buckets;
+    int pings = 0;
+    void SubmitEnd(AsyncRequest<ObjectMetaV2> req,
+                   AsyncDone<void> done) override {
+        EXPECT_EQ(req.epoch, StoreEpoch(a.epoch));
+        ++ends;
+        if (on_end) return on_end(std::move(done));
+        done(Batch<void>(req.items->size()));
+    }
+    void SubmitRevoke(AsyncRequest<RevokeObjectMetaV2> req,
+                      AsyncDone<void> done) override {
+        ++revokes;
+        done(Batch<void>(req.items->size()));
+    }
+    void SubmitMissing(AsyncRequest<Reports::value_type> req,
+                       AsyncDone<Verify> done) override {
+        EXPECT_EQ(req.epoch, StoreEpoch(*ParseServerEpoch(file)));
+        ++feedback;
+        buckets = *req.items;
+        if (on_missing) return on_missing(std::move(done));
+        done(Batch<Verify>(req.items->size(), Verify::STILL_EXISTS_ON_DFS));
+    }
+    void SubmitPing(Deadline, ChannelContext, UUID epoch,
+                    std::function<void(bool)> done) override {
+        ++pings;
+        done(epoch == StoreEpoch(a.epoch));
+    }
+};
+
+class AsyncRouting : public Routing {
+   protected:
+    std::shared_ptr<AsyncPeer> peer = std::make_shared<AsyncPeer>();
+    UUID owner = StoreEpoch(a.epoch);
+    ChannelContext context{{1, 2}, {12288, 4096}};
+
+    void SetUp() override {
+        left = peer;
+        router->Update({a});
+    }
+
+    template <class T>
+    AsyncRequest<T> Request(T item) {
+        auto vec = std::make_shared<std::vector<T>>();
+        vec->push_back(std::move(item));
+        return {Clock::now() + 2s, context, owner, vec};
+    }
+};
+
+TEST_F(AsyncRouting, AdmitsTerminalsWithoutUsingDataProbe) {
+    peer->fail_get = RpcFailure::Timeout;
+    ASSERT_FALSE(client.BatchGetReplicaList({"K1"}, "default").front());
+    now_ms += router->RetryInterval().count();
+    int replies = 0;
+    auto complete = [&](auto result) {
+        ++replies;
+        ASSERT_TRUE(result);
+        EXPECT_TRUE(result->front());
+    };
+    router->SubmitEnd(Request(ObjectMetaV2{"e", {}, 1}), complete);
+    router->SubmitRevoke(Request(RevokeObjectMetaV2{"r", 1}), complete);
+    router->SubmitPing(Clock::now() + 2s, context, owner, [&](bool ok) {
+        EXPECT_TRUE(ok);
+        ++replies;
+    });
+    router->SubmitMissing(Request(Reports::value_type{7}), [&](auto r) {
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), RpcFailure::Timeout);
+        ++replies;
+    });
+    EXPECT_EQ(replies, 4);
+    EXPECT_EQ(peer->feedback, 0);
+    peer->fail_get.reset();
+    EXPECT_TRUE(client.BatchGetReplicaList({"K1"}, "default").front());
+    router->SubmitMissing(Request(Reports::value_type{7}), complete);
+    EXPECT_EQ(replies, 5);
+    EXPECT_EQ(peer->feedback, 1);
+    EXPECT_EQ(peer->gets, 2);
+    EXPECT_EQ(peer->pings, 1);
+}
+
+TEST_F(AsyncRouting, EnforcesOwnershipAndReportsUnsentTerminals) {
+    auto member = a;
+    member.state = Member::DRAINING;
+    router->Update({member, b});
+    auto target = router->FindOwner(owner);
+    ASSERT_TRUE(ServerRouter::SupportsAsync(target));
+    EXPECT_EQ(ServerRouter::Identity(target).state, Member::DRAINING);
+    EXPECT_FALSE(ServerRouter::SupportsAsync(router->SelectTarget()));
+    int replies = 0;
+    router->SubmitEnd(Request(ObjectMetaV2{"e", {}, 1}), [&](auto result) {
+        EXPECT_TRUE(result);
+        ++replies;
+    });
+    router->SubmitMissing(Request(Reports::value_type{9}), [&](auto result) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), RpcFailure::NoServer);
+        ++replies;
+    });
+    router->SubmitPing(Clock::now() + 2s, context, owner, [&](bool ok) {
+        EXPECT_FALSE(ok);
+        ++replies;
+    });
+    EXPECT_EQ(peer->pings + peer->feedback, 0);
+    EXPECT_EQ(peer->ends, 1);
+    Keys unsent;
+    router->SetUnsentTerminalObserver(
+        [&](const auto& key, RpcFailure) { unsent.push_back(key); });
+    auto req = Request(RevokeObjectMetaV2{"r", 1});
+    req.deadline = Deadline{};
+    router->SubmitRevoke(req, [&](auto result) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), RpcFailure::Deadline);
+        ++replies;
+    });
+    member.epoch.back() ^= 8;
+    member.state = Member::READY;
+    router->Update({member, b});
+    auto absent = [&](auto result) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), RpcFailure::NoServer);
+        ++replies;
+    };
+    router->SubmitEnd(Request(ObjectMetaV2{"e", {}, 1}), absent);
+    req.deadline = Clock::now() + 2s;
+    req.epoch = StoreEpoch(b.epoch);
+    router->SubmitRevoke(req, absent);
+    EXPECT_EQ(replies, 6);
+    EXPECT_EQ(unsent, (Keys{"r", "e", "r"}));
+    EXPECT_EQ(peer->ends, 1);
+    EXPECT_EQ(peer->revokes + right->revokes, 0);
+}
+
+TEST_F(AsyncRouting, ObserverFailurePreservesUnsentOutcome) {
+    Keys seen;
+    router->SetUnsentTerminalObserver([&](const std::string& key, RpcFailure) {
+        seen.push_back(key);
+        if (key == "x") throw std::runtime_error("observer");
+    });
+    auto req = Request(ObjectMetaV2{"x", {}, 1});
+    using Items = std::vector<ObjectMetaV2>;
+    req.items = std::make_shared<Items>(Items{{"x", {}, 1}, {"y", {}, 2}});
+    req.deadline = Clock::now();
+    int replies = 0;
+    router->SubmitEnd(std::move(req), [&](auto result) {
+        ++replies;
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), RpcFailure::Deadline);
+    });
+    EXPECT_EQ(replies, 1);
+    EXPECT_EQ(seen, (Keys{"x", "y"}));
+    EXPECT_EQ(peer->ends, 0);
+}
+
+TEST_F(AsyncRouting, InlineThrowAndBadLengthEachCompleteOnlyOnce) {
+    int replies = 0;
+    auto invalid = [&](auto result) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), RpcFailure::InvalidResponse);
+        ++replies;
+    };
+    peer->on_end = [](auto done) {
+        done(Batch<void>{});
+        done(Batch<void>(1));
+        throw std::runtime_error("throw after completion");
+    };
+    router->SubmitEnd(Request(ObjectMetaV2{"e", {}, 1}), invalid);
+    peer->on_end = [](auto) { throw std::runtime_error("failed submit"); };
+    router->SubmitEnd(Request(ObjectMetaV2{"f", {}, 1}), invalid);
+    EXPECT_EQ(replies, 2);
+    EXPECT_EQ(peer->ends, 2);
+    EXPECT_TRUE(router->Shutdown(0ms));
+}
+
+TEST_F(AsyncRouting, RetiredCallPinsOwnerAndDrainsThroughCallback) {
+    AsyncDone<void> resume;
+    peer->on_end = [&](auto done) { resume = std::move(done); };
+    int replies = 0;
+    router->SubmitEnd(Request(ObjectMetaV2{"e", {}, 1}), [&](auto result) {
+        EXPECT_TRUE(result);
+        EXPECT_FALSE(router->Shutdown(0ms));
+        ++replies;
+    });
+    ASSERT_TRUE(resume);
+    std::weak_ptr<Channel> retained = peer;
+    router->Update({});
+    left.reset();
+    peer.reset();
+    EXPECT_FALSE(retained.expired());
+    EXPECT_FALSE(router->Shutdown(0ms));
+    resume(Batch<void>(1));
+    EXPECT_TRUE(retained.expired());
+    EXPECT_TRUE(router->Shutdown(0ms));
+    resume(Batch<void>(1));
+    EXPECT_EQ(replies, 1);
+}
+
 class Feedback : public Routing {
    protected:
     std::shared_ptr<MoonIndexClient> api = std::make_shared<MoonIndexClient>(
@@ -1238,6 +1441,168 @@ class Feedback : public Routing {
         ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
     }
 };
+
+class AsyncFeedback : public Feedback {
+   protected:
+    std::shared_ptr<AsyncPeer> first = std::make_shared<AsyncPeer>();
+    std::shared_ptr<AsyncPeer> last = std::make_shared<AsyncPeer>(kOther);
+    ThreadPool stopped{1};
+
+    void SetUp() override {
+        left = first;
+        right = last;
+        Routing::SetUp();
+        // No DFS worker is available, even for the first submission.
+        stopped.stop();
+    }
+
+    static auto Ack() { return Batch<Verify>(1, Verify::STILL_EXISTS_ON_DFS); }
+
+    void SwitchClient(uint64_t id) {
+        const UUID identity{9, id};
+        api = std::make_shared<MoonIndexClient>(router, identity, 12288, 4096,
+                                                3000);
+    }
+};
+
+TEST_F(AsyncFeedback, DeduplicatesPerEpochAndHoldsOneBatchUntilLastAck) {
+    AsyncDone<Verify> release, finish;
+    std::weak_ptr<void> read_buffer;
+    first->on_missing = [&](auto done) { release = std::move(done); };
+    last->on_missing = [&](auto done) { finish = std::move(done); };
+    {
+        std::vector<DfsReadRequest> input(6);
+        for (auto& item : input) {
+            item.descriptor.file_path = kFirst;
+            item.descriptor.shard_idx = 7;
+        }
+        input[0].descriptor.file_path = kOther;
+        input[0].buffer_owner = std::make_shared<int>(0);
+        read_buffer = input[0].buffer_owner;
+        for (int i = 3; i < 6; ++i) input[i].descriptor.shard_idx = i;
+        Batch<void> results(input.size(), tl::unexpected(E::FILE_NOT_FOUND));
+        results[3] = tl::unexpected(E::DFS_NETWORK_TIMEOUT);
+        results[4] = tl::unexpected(E::FILE_READ_FAIL);
+        results[5] = {};
+        api->ReportMissing(input, results, stopped);
+    }
+    EXPECT_TRUE(read_buffer.expired());
+    ASSERT_TRUE(release);
+    ASSERT_EQ(first->buckets.size(), 1u);
+    EXPECT_EQ(first->buckets.front().bucket_id, 7);
+    EXPECT_EQ(last->feedback, 0);
+    Report(stopped, true);
+    EXPECT_EQ(first->feedback, 1);
+    release(tl::unexpected(RpcFailure::Timeout));
+    ASSERT_TRUE(finish);
+    ASSERT_EQ(last->buckets.size(), 1u);
+    EXPECT_EQ(last->buckets.front().bucket_id, 7);
+    Report(stopped);
+    EXPECT_EQ(first->feedback, 1);
+    finish(Ack());
+    EXPECT_TRUE(api->BatchExistKey({"K4"})[0]);
+    first->on_missing = [](auto) { throw std::runtime_error("submit"); };
+    Report(stopped);
+    first->on_missing = {};
+    Report(stopped);
+    EXPECT_EQ(first->feedback, 3);
+    EXPECT_EQ(last->feedback, 1);
+}
+
+TEST_F(AsyncFeedback, CloseSkipsNextOwnerAndDoesNotStopSharedRouter) {
+    AsyncDone<Verify> release;
+    first->on_missing = [&](auto done) { release = std::move(done); };
+    Report(stopped, true);
+    ASSERT_TRUE(release);
+    api->StopMissingReports();
+    release(Ack());
+    Report(stopped, true);
+    EXPECT_EQ(first->feedback, 1);
+    EXPECT_EQ(last->feedback, 0);
+    first->on_missing = {};
+    SwitchClient(8);
+    Report(stopped, true);
+    EXPECT_EQ(first->feedback, 2);
+    EXPECT_EQ(last->feedback, 1);
+}
+
+TEST_F(AsyncFeedback, RechecksEachOwnerAfterPriorReply) {
+    auto skipped = [&](auto change) {
+        AsyncDone<Verify> release;
+        first->on_missing = [&](auto done) { release = std::move(done); };
+        Report(stopped, true);
+        ASSERT_TRUE(release);
+        change();
+        release(Ack());
+        EXPECT_EQ(last->feedback, 0);
+        router->Update({a, b});
+    };
+    skipped([&] {
+        auto draining = b;
+        draining.state = Member::DRAINING;
+        router->Update({a, draining});
+    });
+    skipped([&] {
+        auto replacement = b;
+        replacement.epoch.back() = 9;
+        router->Update({a, replacement});
+    });
+    skipped([&] {
+        last->on_exist = [](const Keys&) -> BatchReply<bool> {
+            return tl::unexpected(RpcFailure::Timeout);
+        };
+        EXPECT_EQ(api->BatchExistKey({"K3"})[0].error(),
+                  E::DFS_NETWORK_TIMEOUT);
+        now_ms += router->RetryInterval().count();
+    });
+    last->on_exist = {};
+    EXPECT_TRUE(api->BatchExistKey({"K3"})[0]);
+    EXPECT_EQ(last->exists, 2);
+    first->on_missing = {};
+    Report(stopped, true);
+    EXPECT_EQ(first->feedback, 4);
+    EXPECT_EQ(last->feedback, 1);
+}
+
+TEST_F(AsyncFeedback, BudgetCountsDistinctReportsNotReadKeys) {
+    // The limit is for a best-effort report, never for Get or its results.
+    constexpr size_t limit = 4096;
+    std::vector<DfsReadRequest> input(limit + 2);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i].descriptor.file_path = kFirst;
+        input[i].descriptor.shard_idx = i ? i : 1;
+    }
+    Batch<void> missing(input.size(), tl::unexpected(E::FILE_NOT_FOUND));
+    api->ReportMissing(input, missing, stopped);
+    ASSERT_EQ(first->buckets.size(), limit);
+    for (size_t i = 0; i < limit; ++i) {
+        ASSERT_EQ(first->buckets[i].bucket_id, i + 1);
+    }
+    EXPECT_EQ(missing.size(), limit + 2);
+    EXPECT_EQ(missing.back().error(), E::FILE_NOT_FOUND);
+    api->ReportMissing({input.back()}, {missing.back()}, stopped);
+    EXPECT_EQ(first->feedback, 2);
+    ASSERT_EQ(first->buckets.size(), 1u);
+    EXPECT_EQ(first->buckets.front().bucket_id, limit + 1);
+}
+
+TEST_F(AsyncFeedback, SaturatedAddressReleasesAdmissionForNextReport) {
+    std::vector<AsyncDone<Verify>> held;
+    first->on_missing = [&](auto done) { held.push_back(std::move(done)); };
+    std::vector<std::shared_ptr<MoonIndexClient>> clients;
+    for (unsigned i = 1; i <= 5; ++i) {
+        SwitchClient(i);
+        clients.push_back(api);
+        // The fifth batch should skip the saturated first address only.
+        Report(stopped, i == 5);
+    }
+    EXPECT_EQ(held.size(), 4u);
+    EXPECT_EQ(last->feedback, 1);
+    first->on_missing = {};
+    for (auto& finish : held) finish(Ack());
+    Report(stopped);
+    EXPECT_EQ(first->feedback, 5);
+}
 
 TEST_F(Feedback, SingleTaskWhileQueuedAndInFlightThenAcceptsNext) {
     std::promise<void> entered, resume;

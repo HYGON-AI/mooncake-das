@@ -413,6 +413,39 @@ bool Client::StageDfsWriteData(
     return true;
 }
 
+// Check each owner once at handoff to DFS, after computing checksums.
+// The backend descriptors have already had their owner cleared; consult
+// the originals and leave the CRC and completion arrays in original order.
+static std::vector<size_t> FilterBlockedWrites(
+    const StoreMetadataClient& metadata,
+    const StoreMetadataClient::WritePlan& write,
+    const StoreMetadataClient::Locations& locations,
+    std::vector<DfsWriteRequest>& requests) {
+    std::map<UUID, bool> allowed;
+    std::vector<size_t> active;
+    bool filtered = false;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto owner = locations[i].MasterEpoch();
+        auto [it, first] = allowed.try_emplace(owner);
+        if (first) it->second = metadata.AllowWrite(write, owner);
+        // Allocate the remapping table only if something was dropped.
+        if (!it->second && !filtered) {
+            filtered = true;
+            active.reserve(requests.size());
+            active.resize(i);
+            std::iota(active.begin(), active.end(), 0);
+        }
+        if (it->second && filtered) active.push_back(i);
+    }
+    if (filtered) {
+        for (size_t i = 0; i < active.size(); ++i) {
+            if (i != active[i]) requests[i] = std::move(requests[active[i]]);
+        }
+        requests.resize(active.size());
+    }
+    return active;
+}
+
 void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
     // Always collect timings so timeouts remain diagnosable with trace off.
     const auto worker_started = std::chrono::steady_clock::now();
@@ -437,6 +470,7 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                                     ErrorCode::INTERNAL_ERROR);
     const auto write_started = std::chrono::steady_clock::now();
     std::vector<tl::expected<void, ErrorCode>> results;
+    std::vector<size_t> active;
     if (expired_before_io) {
         std::fill(outcomes.begin(), outcomes.end(),
                   ErrorCode::DFS_BATCH_PUT_TIMEOUT);
@@ -466,8 +500,18 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                 results =
                     context->backend->BatchWrite(requests, &backend_timings);
             } else {
-                results = context->backend->BatchWriteUntil(
-                    requests, &backend_timings, context->deadline);
+                if (context->write) {
+                    active =
+                        FilterBlockedWrites(*metadata_client_, context->write,
+                                            context->descriptors, requests);
+                    outcomes.resize(requests.size());
+                }
+                if (requests.empty()) {
+                    backend_timings.aborted_before_io = true;
+                } else {
+                    results = context->backend->BatchWriteUntil(
+                        requests, &backend_timings, context->deadline);
+                }
             }
         } catch (const std::exception& e) {
             LOG(ERROR) << "Async DFS BatchWrite failed: " << e.what();
@@ -555,7 +599,7 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
             if (!summary.empty()) summary += ",";
             summary += toString(error) + ":" + std::to_string(count);
         }
-        return expired_before_io ? std::string("skipped") : summary;
+        return requests.empty() ? std::string("skipped") : summary;
     };
     bool emit_timing = trace_enabled;
     uint64_t suppressed_timeouts = 0;
@@ -571,6 +615,7 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
             suppressed_timeouts = *suppressed;
         }
     }
+    const auto summary = emit_timing ? backend_summary() : std::string{};
     if (timed_out && emit_timing) {
         LOG(ERROR)
             << "DFS write timing: phase=before_completion, timed_out=true"
@@ -587,7 +632,7 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
             << ", dfs_write_us=" << backend_timings.io_us
             << ", io_requests=" << backend_timings.io_request_count
             << ", aborted_before_io=" << backend_timings.aborted_before_io
-            << ", backend_outcomes=" << backend_summary()
+            << ", backend_outcomes=" << summary
             << ", suppressed=" << suppressed_timeouts;
     }
     if (timed_out) {
@@ -602,11 +647,25 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
         successful_bytes = 0;
     }
 
+    // Physical counters above cover only submitted items. Bring skipped
+    // allocations back into the batch for service metrics and one revoke.
+    if (outcomes.size() != context->keys.size()) {
+        if (auto* metric = GetDfsMetricPtr()) {
+            metric->RecordMoonIndexWrites(
+                "skipped_slow", context->keys.size() - outcomes.size());
+        }
+        std::vector<ErrorCode> full(context->keys.size(),
+                                    ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        for (size_t i = 0; i < active.size(); ++i) {
+            full[active[i]] = outcomes[i];
+        }
+        outcomes.swap(full);
+    }
     CompleteAsyncDfsWriteMetrics(context, outcomes);
 
     // A task that never reached the backend has no I/O latency to observe;
     // recording one would make the direct-IO series look faster than it is.
-    if (!expired_before_io) {
+    if (!requests.empty()) {
         ObserveDirectIo("write", DirectStorageMetricSource(ReplicaType::DFS),
                         all_succeeded, successful_bytes,
                         write_duration_seconds);
@@ -619,10 +678,10 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
     context->slices.clear();
     context->ReleaseStagingBuffer();
 
-    auto writer = context->is_upsert
-                      ? nullptr
-                      : metadata_client_->BeginCompletion(
-                            context->keys, context->descriptors);
+    auto writer = context->is_upsert ? nullptr
+                                     : metadata_client_->BeginCompletion(
+                                           context->keys, context->descriptors,
+                                           context->write);
     // Completing a write used to cost one synchronous RPC per key on the same
     // worker that performed the I/O. Send bounded batches instead, so a worker
     // waits on a few round trips rather than hundreds. The batch APIs still
@@ -859,57 +918,83 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
         }
     }
 
+    // Reply processing may outlive this worker. Retain only the trace
+    // snapshot, never the staging context, Client, or stack references.
+    StoreMetadataClient::OnFinish timing;
+    if (emit_timing) {
+        timing = [count = context->keys.size(),
+                  timeout_ms = context->timeout_ms,
+                  buffer_wait_us = context->buffer_wait_us,
+                  staging_us = context->staging_us,
+                  submission_started = context->submission_started,
+                  queued = context->enqueued_at, queue_us, completion_started,
+                  end_terminal, revoke_terminal, backend_timings, summary,
+                  expired_before_io, timed_out, overrun_ms,
+                  suppressed_timeouts](auto finished, size_t end_ok,
+                                       size_t revoke_ok, size_t end_exhausted,
+                                       size_t revoke_exhausted) {
+            const auto elapsed = [finished](auto start) {
+                using namespace std::chrono;
+                return duration_cast<microseconds>(finished - start).count();
+            };
+            const auto completion_us = elapsed(completion_started);
+            const auto total_us = elapsed(submission_started);
+            const auto tick =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    queued.time_since_epoch());
+            const auto finish_us = elapsed(queued);
+            LOG_IF(INFO, !timed_out)
+                << "DFS write timing: keys=" << count
+                << ", timed_out=false, deadline_ms=" << timeout_ms
+                << ", total_us=" << total_us
+                << ", buffer_wait_us=" << buffer_wait_us
+                << ", staging_us=" << staging_us
+                << ", queue_wait_us=" << queue_us
+                << ", identity_us=" << backend_timings.epoch_validate_us
+                << ", prepare_us=" << backend_timings.prepare_us
+                << ", dfs_write_us=" << backend_timings.io_us
+                << ", backend_outcomes=" << summary
+                << ", completion_us=" << completion_us << ", end_ok=" << end_ok
+                << ", revoke_ok=" << revoke_ok
+                << ", end_terminal=" << end_terminal
+                << ", revoke_terminal=" << revoke_terminal
+                << ", end_exhausted=" << end_exhausted
+                << ", revoke_exhausted=" << revoke_exhausted
+                << ", enqueued_ns=" << tick.count()
+                << ", enqueue_to_completion_us=" << finish_us
+                << ", io_requests=" << backend_timings.io_request_count;
+            LOG_IF(ERROR, timed_out)
+                << "DFS write timing: error=DFS_BATCH_PUT_TIMEOUT, keys="
+                << count << ", deadline_ms=" << timeout_ms
+                << ", deadline_overrun_ms=" << overrun_ms
+                << ", expired_before_io=" << expired_before_io
+                << ", total_us=" << total_us
+                << ", buffer_wait_us=" << buffer_wait_us
+                << ", staging_us=" << staging_us
+                << ", queue_wait_us=" << queue_us
+                << ", identity_us=" << backend_timings.epoch_validate_us
+                << ", prepare_us=" << backend_timings.prepare_us
+                << ", dfs_write_us=" << backend_timings.io_us
+                << ", backend_outcomes=" << summary
+                << ", completion_us=" << completion_us << ", end_ok=" << end_ok
+                << ", revoke_ok=" << revoke_ok
+                << ", end_terminal=" << end_terminal
+                << ", revoke_terminal=" << revoke_terminal
+                << ", end_exhausted=" << end_exhausted
+                << ", revoke_exhausted=" << revoke_exhausted
+                << ", suppressed=" << suppressed_timeouts
+                << ", enqueued_ns=" << tick.count()
+                << ", enqueue_to_completion_us=" << finish_us
+                << ", io_requests=" << backend_timings.io_request_count;
+        };
+    }
     if (writer) {
+        if (context->write && writer->FinishAsync(timing)) return;
         writer->Finish(end_ok, revoke_ok, end_exhausted, revoke_exhausted);
     }
-    if (emit_timing) {
-        const auto completion_us = elapsed_us_since(completion_started);
-        const auto total_us = elapsed_us_since(context->submission_started);
-        const auto queued = context->enqueued_at;
-        const auto tick = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            queued.time_since_epoch());
-        const auto finish_us = elapsed_us_since(queued);
-        LOG_IF(INFO, !timed_out)
-            << "DFS write timing: keys=" << context->keys.size()
-            << ", timed_out=false, deadline_ms=" << context->timeout_ms
-            << ", total_us=" << total_us
-            << ", buffer_wait_us=" << context->buffer_wait_us
-            << ", staging_us=" << context->staging_us
-            << ", queue_wait_us=" << queue_us
-            << ", identity_us=" << backend_timings.epoch_validate_us
-            << ", prepare_us=" << backend_timings.prepare_us
-            << ", dfs_write_us=" << backend_timings.io_us
-            << ", backend_outcomes=" << backend_summary()
-            << ", completion_us=" << completion_us << ", end_ok=" << end_ok
-            << ", revoke_ok=" << revoke_ok << ", end_terminal=" << end_terminal
-            << ", revoke_terminal=" << revoke_terminal
-            << ", end_exhausted=" << end_exhausted
-            << ", revoke_exhausted=" << revoke_exhausted
-            << ", enqueued_ns=" << tick.count()
-            << ", enqueue_to_completion_us=" << finish_us
-            << ", io_requests=" << backend_timings.io_request_count;
-        LOG_IF(ERROR, timed_out)
-            << "DFS write timing: error=DFS_BATCH_PUT_TIMEOUT, keys="
-            << context->keys.size() << ", deadline_ms=" << context->timeout_ms
-            << ", deadline_overrun_ms=" << overrun_ms
-            << ", expired_before_io=" << expired_before_io
-            << ", total_us=" << total_us
-            << ", buffer_wait_us=" << context->buffer_wait_us
-            << ", staging_us=" << context->staging_us
-            << ", queue_wait_us=" << queue_us
-            << ", identity_us=" << backend_timings.epoch_validate_us
-            << ", prepare_us=" << backend_timings.prepare_us
-            << ", dfs_write_us=" << backend_timings.io_us
-            << ", backend_outcomes=" << backend_summary()
-            << ", completion_us=" << completion_us << ", end_ok=" << end_ok
-            << ", revoke_ok=" << revoke_ok << ", end_terminal=" << end_terminal
-            << ", revoke_terminal=" << revoke_terminal
-            << ", end_exhausted=" << end_exhausted
-            << ", revoke_exhausted=" << revoke_exhausted
-            << ", suppressed=" << suppressed_timeouts
-            << ", enqueued_ns=" << tick.count()
-            << ", enqueue_to_completion_us=" << finish_us
-            << ", io_requests=" << backend_timings.io_request_count;
+    if (timing) {
+        timing(std::chrono::steady_clock::now(), end_ok, revoke_ok,
+               end_exhausted, revoke_exhausted);
     }
 }
 
@@ -1043,6 +1128,7 @@ void Client::StopDfsWritesAndBufferLogging() {
     // dfs_storage_backend_, so they must not outlive this object.
     DrainAsyncDfsWrites();
     write_thread_pool_.stop();
+    metadata_client_->DrainBackground();
     StopServiceMetricsReporter();
 }
 

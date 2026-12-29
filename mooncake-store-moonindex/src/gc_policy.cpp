@@ -45,10 +45,14 @@ bool CollectBuckets(const std::vector<BucketMetaSnapshot>& buckets,
                 ++report.active_count;
                 continue;
             case LocalBucketState::RETIRING:
-                ++report.retiring_count;
+                if (!bucket.disk_unlinked) {
+                    ++report.retiring_count;
+                }
                 continue;
             case LocalBucketState::CLEANING:
-                ++report.cleaning_count;
+                if (!bucket.disk_unlinked) {
+                    ++report.cleaning_count;
+                }
                 continue;
             case LocalBucketState::SEALED:
                 ++report.sealed_count;
@@ -62,23 +66,22 @@ bool CollectBuckets(const std::vector<BucketMetaSnapshot>& buckets,
             options.cooling_bucket_ids.contains(id)) {
             continue;
         }
-        auto& candidates = bucket.low_utilization ? snapshot.low_utilization
-                                                  : snapshot.ordinary;
-        candidates.push_back({.bucket_id = id,
-                              .last_hit_sec = bucket.last_hit_sec,
-                              .sealed_at_s = bucket.sealed_at_s});
+        // Low-utilization buckets are proactively reclaimed locally by each
+        // server; global GC no longer splits or reports them separately.
+        snapshot.ordinary.push_back({.bucket_id = id,
+                                     .last_hit_sec = bucket.last_hit_sec,
+                                     .sealed_at_s = bucket.sealed_at_s});
     }
 
     const auto extra = options.unregistered_precreated_count;
     if (extra > UINT32_MAX - report.precreated_count) return false;
     report.precreated_count += static_cast<uint32_t>(extra);
-    report.low_utilization_count =
-        static_cast<uint32_t>(snapshot.low_utilization.size());
     report.eligible_count = static_cast<uint32_t>(snapshot.ordinary.size());
     return true;
 }
 
-bool SampleOrdinary(std::vector<FrozenBucket>& ordinary, HeatSummary& report) {
+HeatAgeError SampleOrdinary(std::vector<FrozenBucket>& ordinary,
+                            HeatSummary& report) {
     std::sort(ordinary.begin(), ordinary.end(),
               [](const FrozenBucket& a, const FrozenBucket& b) {
                   return std::tie(a.last_hit_sec, a.sealed_at_s, a.bucket_id) <
@@ -86,10 +89,12 @@ bool SampleOrdinary(std::vector<FrozenBucket>& ordinary, HeatSummary& report) {
               });
     const auto n = report.eligible_count;
     // A non-representative may also have a future hit after clock rollback.
+    if (n && ordinary.back().last_hit_sec > report.report_time_s) {
+        return HeatAgeError::kNegative;
+    }
     if (n &&
-        (ordinary.back().last_hit_sec > report.report_time_s ||
-         report.report_time_s - ordinary.front().last_hit_sec > UINT32_MAX)) {
-        return false;
+        report.report_time_s - ordinary.front().last_hit_sec > UINT32_MAX) {
+        return HeatAgeError::kOverflow;
     }
     for (uint32_t i = 0; i < n; ++i) ordinary[i].local_rank = i + 1;
 
@@ -101,7 +106,7 @@ bool SampleOrdinary(std::vector<FrozenBucket>& ordinary, HeatSummary& report) {
         const auto age = report.report_time_s - hit;
         report.heat_samples.push_back(static_cast<uint32_t>(age));
     }
-    return true;
+    return HeatAgeError::kNone;
 }
 
 bool ValidContext(const HeatReportContext& context) {
@@ -117,11 +122,9 @@ bool ValidReport(const HeatSummary& report, const HeatReportContext& context) {
         return false;
     }
 
-    const uint64_t candidates =
-        uint64_t{report.low_utilization_count} + report.eligible_count;
     const auto& ages = report.heat_samples;
     // The coldest representative has the largest age.
-    return candidates <= report.sealed_count &&
+    return report.eligible_count <= report.sealed_count &&
            ages.size() ==
                HeatGroupCount(report.eligible_count, report.group_size) &&
            (ages.empty() || ages.front() <= report.report_time_s) &&
@@ -167,7 +170,9 @@ std::optional<EvictionCutoff> FindCutoff(
 
 ErrorCode BuildHeatSummary(const std::vector<BucketMetaSnapshot>& buckets,
                            const HeatSummaryOptions& options,
-                           HeatSummary& report, LocalHeatSnapshot& snapshot) {
+                           HeatSummary& report, LocalHeatSnapshot& snapshot,
+                           HeatAgeError* age_error) {
+    if (age_error) *age_error = HeatAgeError::kNone;
     if (buckets.size() > UINT32_MAX || options.server_id.empty() ||
         !options.report_seq || !FormatServerEpoch(options.server_epoch) ||
         !ValidContext(
@@ -187,10 +192,12 @@ ErrorCode BuildHeatSummary(const std::vector<BucketMetaSnapshot>& buckets,
                                     .server_epoch = options.server_epoch,
                                     .report_seq = options.report_seq,
                                     .frozen_at_mono = options.frozen_at_mono};
-    if (!CollectBuckets(buckets, options, next_report, next_snapshot) ||
-        !SampleOrdinary(next_snapshot.ordinary, next_report)) {
+    if (!CollectBuckets(buckets, options, next_report, next_snapshot)) {
         return ErrorCode::INVALID_PARAMS;
     }
+    const auto error = SampleOrdinary(next_snapshot.ordinary, next_report);
+    if (age_error) *age_error = error;
+    if (error != HeatAgeError::kNone) return ErrorCode::INVALID_PARAMS;
     report = std::move(next_report);
     snapshot = std::move(next_snapshot);
     return ErrorCode::OK;
@@ -205,7 +212,7 @@ ErrorCode ValidateHeatSummary(const HeatSummary& report,
 
 ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
                                 const HeatReportContext& context,
-                                uint64_t high_watermark_buckets,
+                                const EvictionBudget& budget,
                                 EvictionPolicy& policy) {
     if (!ValidContext(context)) return ErrorCode::INVALID_PARAMS;
 
@@ -219,20 +226,45 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
             return ErrorCode::INVALID_PARAMS;
         }
         const uint64_t occupied =
-            uint64_t{report->active_count} + report->sealed_count;
+            uint64_t{report->active_count} + report->sealed_count +
+            report->retiring_count + report->cleaning_count;
         if (occupied > UINT64_MAX - next.total_count) {
             return ErrorCode::INVALID_PARAMS;
         }
         next.total_count += occupied;
-        // Both candidate counts are bounded by the validated sealed count.
-        next.low_utilization_count += report->low_utilization_count;
+        next.reclaiming_count +=
+            uint64_t{report->retiring_count} + report->cleaning_count;
+        next.retiring_count += report->retiring_count;
+        next.cleaning_count += report->cleaning_count;
         next.eligible_count += report->eligible_count;
     }
 
-    next.evict_low_utilization = next.low_utilization_count > 0;
-    const auto after_low = next.total_count - next.low_utilization_count;
-    if (after_low > high_watermark_buckets) {
-        next.deficit = after_low - high_watermark_buckets;
+    if (budget.offline_uncleaned_buckets > UINT64_MAX - next.total_count) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    next.total_count += budget.offline_uncleaned_buckets;
+    next.reclaiming_count += budget.offline_uncleaned_buckets;
+
+    // Low-utilization buckets are reclaimed locally by each server; global GC
+    // evaluates total physical occupancy against the high watermark, then
+    // deducts in-flight reclaiming buckets so grace-period overlap or DFS
+    // unlink failures cannot trigger runaway multi-round over-eviction.
+    uint64_t raw_deficit = 0;
+    if (budget.round_eviction_buckets > 0) {
+        if (next.total_count > 0 &&
+            next.total_count >= budget.high_watermark_buckets) {
+            raw_deficit = budget.round_eviction_buckets;
+        }
+    } else if (next.total_count > budget.high_watermark_buckets) {
+        raw_deficit = next.total_count - budget.high_watermark_buckets;
+    }
+    if (raw_deficit > 0 && next.reclaiming_count > 0) {
+        next.reclaim_throttled = true;
+        next.deficit = raw_deficit > next.reclaiming_count
+                           ? raw_deficit - next.reclaiming_count
+                           : 0;
+    } else {
+        next.deficit = raw_deficit;
     }
     next.ordinary_target = std::min(next.deficit, next.eligible_count);
     next.shortfall = next.deficit - next.ordinary_target;
@@ -248,6 +280,16 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
 
     policy = next;
     return ErrorCode::OK;
+}
+
+ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
+                                const HeatReportContext& context,
+                                uint64_t high_watermark_buckets,
+                                EvictionPolicy& policy) {
+    return ComputeEvictionPolicy(
+        reports, context,
+        EvictionBudget{.high_watermark_buckets = high_watermark_buckets},
+        policy);
 }
 
 }  // namespace mooncake::moonindex

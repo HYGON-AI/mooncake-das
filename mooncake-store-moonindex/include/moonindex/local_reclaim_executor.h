@@ -4,7 +4,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -35,12 +37,21 @@ enum class ReclaimEventStage : uint8_t {
     kDiskUnlinked = 2,
     kUnlinkFailed = 3,
     kBucketRemoved = 4,
+    kAlreadyMissing = 5,
+};
+
+// Captured at selection, kept by value until both cleanup paths finish.
+// Local self-protection and missing-file hints have no global round.
+struct GcRoundContext {
+    uint64_t leader_term = 0;
+    uint64_t round_id = 0;
+    uint64_t report_seq = 0;
 };
 
 struct ReclaimEvent {
     uint32_t bucket_id = 0;
     ReclaimTrigger trigger = ReclaimTrigger::kGlobalPolicy;
-    uint64_t round_id = 0;
+    GcRoundContext round{};
     ReclaimEventStage stage = ReclaimEventStage::kRetired;
     uint64_t removed_entries = 0;
     uint64_t skipped_superseded = 0;
@@ -59,6 +70,7 @@ struct LocalReclaimMetrics {
     uint64_t entries_skipped_superseded_total = 0;
     uint64_t slab_reclaimed_bytes_total = 0;
     uint64_t disk_unlinked_total = 0;
+    uint64_t already_missing_total = 0;
     uint64_t unlink_failures_mount_total = 0;
     uint64_t unlink_failures_io_total = 0;
     uint64_t buckets_removed_total = 0;
@@ -89,7 +101,7 @@ class LocalReclaimExecutor {
         // Required for normal unlink (Path B): verifies mount/root and unlinks.
         std::function<BucketUnlinkResult(const BucketKey&)> unlink_bucket_file =
             {};
-        // Optional hook notified when a bucket retires (e.g., drop lane ref).
+        // Only retired ACTIVE buckets may have a Lane reference.
         std::function<void(uint32_t bucket_id)> on_bucket_retired = {};
         // Optional structured event sink for observability (W6).
         std::function<void(const ReclaimEvent&)> on_event = {};
@@ -114,13 +126,13 @@ class LocalReclaimExecutor {
     RetireResult RetireAndReclaim(uint32_t bucket_id,
                                   const RetireRequest& request,
                                   ReclaimTrigger trigger,
-                                  uint64_t round_id = 0,
+                                  GcRoundContext gc = {},
                                   bool skip_disk_unlink = false);
 
     // Schedules Path A and Path B reclaim for a bucket already transitioned to
     // RETIRING (e.g., from MissingBucketVerifier). Idempotent per bucket_id.
     bool SubmitAlreadyRetired(uint32_t bucket_id, Clock::time_point retired_at,
-                              ReclaimTrigger trigger, uint64_t round_id = 0,
+                              ReclaimTrigger trigger, GcRoundContext gc = {},
                               bool skip_disk_unlink = false);
 
     // Wakes the Path B delay workers after advancing an injected fake clock.
@@ -130,9 +142,9 @@ class LocalReclaimExecutor {
 
    private:
     struct ArenaTask {
-        uint32_t bucket_id = 0;
+        std::shared_ptr<LocalBucket> bucket;
         ReclaimTrigger trigger = ReclaimTrigger::kGlobalPolicy;
-        uint64_t round_id = 0;
+        GcRoundContext round{};
     };
 
     struct DiskTask {
@@ -140,7 +152,7 @@ class LocalReclaimExecutor {
         uint32_t bucket_id = 0;
         uint32_t retry_delay_ms = 0;
         ReclaimTrigger trigger = ReclaimTrigger::kGlobalPolicy;
-        uint64_t round_id = 0;
+        GcRoundContext round{};
         bool in_cleaning = false;
     };
 
@@ -155,7 +167,7 @@ class LocalReclaimExecutor {
     void RecordTrigger(ReclaimTrigger trigger);
     void EmitEvent(const ReclaimEvent& event);
     void FinishBucketRemoval(uint32_t bucket_id, ReclaimTrigger trigger,
-                             uint64_t round_id);
+                             GcRoundContext round);
     void ArenaWorkerLoop();
     void DiskWorkerLoop();
 
@@ -176,7 +188,7 @@ class LocalReclaimExecutor {
 
     std::mutex arena_mutex_;
     std::condition_variable arena_cv_;
-    std::queue<ArenaTask> arena_queue_;
+    std::deque<ArenaTask> arena_queue_;
     std::thread arena_worker_;
 
     std::mutex disk_mutex_;
@@ -196,6 +208,7 @@ class LocalReclaimExecutor {
     std::atomic<uint64_t> entries_skipped_superseded_total_{0};
     std::atomic<uint64_t> slab_reclaimed_bytes_total_{0};
     std::atomic<uint64_t> disk_unlinked_total_{0};
+    std::atomic<uint64_t> already_missing_total_{0};
     std::atomic<uint64_t> unlink_failures_mount_total_{0};
     std::atomic<uint64_t> unlink_failures_io_total_{0};
     std::atomic<uint64_t> buckets_removed_total_{0};

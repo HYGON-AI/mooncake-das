@@ -11,6 +11,9 @@ struct DfsMountCheckResult {
     std::string reason;
 };
 
+// Only these types require /proc/storage source evidence in CheckDfsMount.
+bool IsVendorDfsType(const std::string& fs_type);
+
 // Fresh inspection on every call; no mount or proc records are cached.
 // With root_fd, identify exactly that mount by its mnt_id. Otherwise use
 // the deepest ancestor in mounts_path (last record wins for the same path).

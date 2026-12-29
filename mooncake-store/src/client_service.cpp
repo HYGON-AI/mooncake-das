@@ -3733,8 +3733,9 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
             return StoreMetadataClient::Results<StoreMetadataClient::Replicas>(
                 keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
         }
-        return metadata_client_->BatchPutStartWithRouting(
-            keys, slice_lengths, cfg, {*subset, route->snapshot});
+        BatchRouteContext compact{*subset, route->snapshot, route->write};
+        return metadata_client_->BatchPutStartWithRouting(keys, slice_lengths,
+                                                          cfg, compact);
     };
     auto start_responses = start(config);
 
@@ -4307,7 +4308,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
 }
 
 void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
-                             bool allow_async) {
+                             bool allow_async, const DfsWritePlan& write) {
     const auto dfs_started = std::chrono::steady_clock::now();
     auto backend = dfs_storage_backend_;
     uint64_t total_dfs_payload_bytes = 0;
@@ -4335,7 +4336,7 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
         std::vector<size_t> all_indices(ops.size());
         std::iota(all_indices.begin(), all_indices.end(), 0);
         SubmitDfsWriteChunk(ops, all_indices, is_upsert, allow_async, deadline,
-                            nullptr, nullptr, dfs_started, timeout_ms);
+                            nullptr, nullptr, dfs_started, timeout_ms, write);
         return;
     }
 
@@ -4408,7 +4409,8 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
         bool staging_exceeds_limit = false;
         SubmitDfsWriteChunk(ops, chunks[chunk_index], is_upsert, allow_async,
                             deadline, &staging_timed_out,
-                            &staging_exceeds_limit, dfs_started, timeout_ms);
+                            &staging_exceeds_limit, dfs_started, timeout_ms,
+                            write);
         if (staging_exceeds_limit) {
             LOG(WARNING) << "DFS staging request exceeds the unified buffer "
                             "limit; refusing chunk "
@@ -5059,8 +5061,8 @@ StoreMetadataClient::Results<void> StoreMetadataClient::SubmitDfsOnly(
     const BatchRouteContext& route) {
     auto ops = client_.CreatePutOperations(keys, slices, config);
     client_.StartBatchPut(ops, config, &route);
-    client_.SubmitDfsWrites(ops);
-    FinishStaging(ops);
+    client_.SubmitDfsWrites(ops, false, true, route.write);
+    FinishStaging(ops, route.write);
     return client_.CollectResults(ops);
 }
 
@@ -7705,7 +7707,8 @@ void Client::SubmitDfsWriteChunk(
     bool is_upsert, bool allow_async,
     std::chrono::steady_clock::time_point deadline, bool* staging_timed_out_out,
     bool* staging_exceeds_limit_out,
-    std::chrono::steady_clock::time_point dfs_started, uint64_t timeout_ms) {
+    std::chrono::steady_clock::time_point dfs_started, uint64_t timeout_ms,
+    const DfsWritePlan& write) {
     if (staging_timed_out_out) *staging_timed_out_out = false;
     if (staging_exceeds_limit_out) *staging_exceeds_limit_out = false;
     std::vector<std::string> keys;
@@ -7714,6 +7717,8 @@ void Client::SubmitDfsWriteChunk(
     std::vector<size_t> op_indices;
     auto* dfs_metric = GetDfsMetricPtr();
     int64_t skipped_writes = 0;
+    size_t blocked_writes = 0;
+    std::map<UUID, bool> allowed;
     const bool bucket_mode =
         dfs_storage_backend_ != nullptr &&
         dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
@@ -7760,13 +7765,29 @@ void Client::SubmitDfsWriteChunk(
             }
             continue;
         }
+        const auto& dfs = dfs_it->get_dfs_descriptor();
+        if (write) {
+            const auto owner = dfs.MasterEpoch();
+            auto [it, first] = allowed.try_emplace(owner);
+            if (first) it->second = metadata_client_->AllowWrite(write, owner);
+            if (!it->second) {
+                ++blocked_writes;
+                op.transfer_summary.RecordFailure(
+                    ReplicaType::DFS, ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                // Keep the allocation for FinishStaging to revoke.
+                continue;
+            }
+        }
         keys.push_back(op.key);
         slice_lists.push_back(&op.slices);
-        descriptors.push_back(dfs_it->get_dfs_descriptor());
+        descriptors.push_back(dfs);
         op_indices.push_back(i);
     }
     if (dfs_metric && skipped_writes > 0) {
         dfs_metric->RecordSkippedWrites(skipped_writes);
+    }
+    if (dfs_metric && blocked_writes) {
+        dfs_metric->RecordMoonIndexWrites("skipped_slow", blocked_writes);
     }
 
     if (keys.empty()) return;
@@ -7835,6 +7856,7 @@ void Client::SubmitDfsWriteChunk(
         context->timeout_ms = timeout_ms;
         context->keys = keys;
         context->descriptors = descriptors;
+        context->write = write;
         context->backend = std::move(backend);
         context->unified_buffer_allocator = unified_buffer_allocator_;
         if (!context->unified_buffer_allocator) {

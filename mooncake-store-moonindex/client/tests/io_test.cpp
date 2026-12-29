@@ -44,6 +44,7 @@ namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 constexpr char kEpoch[] = "550e8400-e29b-41d4-a716-446655440000";
 constexpr char kOther[] = "550e8400-e29b-41d4-a716-446655440001";
+constexpr char kThird[] = "550e8400-e29b-41d4-a716-446655440002";
 // Exercise the Store's 128-item completion boundary with mixed actions.
 constexpr size_t kCount = 129;
 constexpr size_t kCapacity = kCount * 4096;
@@ -118,6 +119,7 @@ class BucketServer : public mi::Channel {
     std::vector<ErrorCode> start_codes;
     size_t missing_index = 1;
     size_t stride = 4096;
+    size_t base_offset = 0;
     std::atomic<int> starts{0};
     std::atomic<uint64_t> read_ms{25000};
     std::atomic<int> feedback{0};
@@ -130,6 +132,7 @@ class BucketServer : public mi::Channel {
     std::promise<std::vector<RevokeObjectMetaV2>> revoked;
     std::promise<Report> reported;
     std::function<void()> before_start_reply;
+    std::function<void()> before_terminal_reply;
     std::atomic<int> ends{0}, revokes{0};
     bool drop_end_reply = false;
     UUID writer_id;
@@ -149,7 +152,7 @@ class BucketServer : public mi::Channel {
                 continue;
             }
             const int bucket = i == missing_index ? 2 : 1;
-            const auto offset = i * stride;
+            const auto offset = base_offset + i * stride;
             const auto gen =
                 mi::EncodeDfsGeneration(id.layout, bucket, offset).value();
             result.emplace_back(
@@ -171,6 +174,7 @@ class BucketServer : public mi::Channel {
                   client.client_id == writer_id,
               "end identity");
         completed.set_value(metas);
+        if (before_terminal_reply) before_terminal_reply();
         if (drop_end_reply) return tl::unexpected(mi::RpcFailure::Timeout);
         return mi::Batch<void>(metas.size());
     }
@@ -184,6 +188,7 @@ class BucketServer : public mi::Channel {
                   client.client_id == writer_id,
               "revoke identity");
         revoked.set_value(metas);
+        if (before_terminal_reply) before_terminal_reply();
         return mi::Batch<void>(metas.size());
     }
     mi::BatchReply<mi::QueryResponse> BatchGetReplicaList(
@@ -752,6 +757,52 @@ void RoundTrip(bool enabled) {
           "report missing bucket to the correct epoch");
 }
 
+// The server receives a request immediately. The test owns its reply
+// until it explicitly completes the RPC, with no sleeping RPC worker.
+class AsyncBucket final : public BucketServer, public mi::AsyncChannel {
+   public:
+    using BucketServer::BucketServer;
+    using Ack = mi::AsyncDone<void>;
+    std::function<void(Ack)> hold;
+
+    mi::AsyncChannel* Async() noexcept override { return this; }
+    void SubmitEnd(mi::AsyncRequest<ObjectMetaV2> req, Ack done) override {
+        if (++ends == 1) completed.set_value(*req.items);
+        Reply(req, std::move(done));
+    }
+    void SubmitRevoke(mi::AsyncRequest<RevokeObjectMetaV2> req,
+                      Ack done) override {
+        ++revokes;
+        revoked.set_value(*req.items);
+        Reply(req, std::move(done));
+    }
+    std::promise<mi::AsyncDone<mi::Verify>> verification;
+    void SubmitMissing(mi::AsyncRequest<mi::Reports::value_type> request,
+                       mi::AsyncDone<mi::Verify> done) override {
+        ++feedback;
+        reported.set_value(
+            {request.client.client_id, request.epoch, *request.items});
+        verification.set_value(std::move(done));
+    }
+    void SubmitPing(mi::Deadline, mi::ChannelContext, UUID,
+                    std::function<void(bool)> done) override {
+        done(false);
+    }
+
+   private:
+    void Reply(const auto& req, Ack done) {
+        Check(req.epoch == mi::StoreEpoch(*mi::ParseServerEpoch(epoch)) &&
+                  req.client.client_id == writer_id,
+              "wrong asynchronous owner or caller");
+        if (hold) {
+            hold(std::move(done));
+        } else {
+            done(mi::Batch<void>(req.items->size()));
+        }
+        if (before_terminal_reply) before_terminal_reply();
+    }
+};
+
 // The same two owners and window heads as the routed Session test.
 struct WritePeers {
     std::shared_ptr<BucketServer> a = std::make_shared<BucketServer>();
@@ -759,19 +810,27 @@ struct WritePeers {
     std::shared_ptr<mi::ServerRouter> router;
     ReplicateConfig dfs;
 
-    WritePeers() {
+    explicit WritePeers(std::shared_ptr<BucketServer> third = {},
+                        std::shared_ptr<BucketServer> first_peer = {},
+                        std::shared_ptr<BucketServer> second_peer = {}) {
+        if (first_peer) a = std::move(first_peer);
+        if (second_peer) b = std::move(second_peer);
         dfs.replica_num = 0;
         dfs.dfs_replica_num = 1;
         a->missing_index = b->missing_index = kCount;
         const auto first = mi::ParseServerEpoch(kEpoch).value();
+        const auto last = mi::ParseServerEpoch(kThird).value();
         router = std::make_shared<mi::ServerRouter>(
-            [first, left = a, right = b](const mi::Member& member) {
-                return member.epoch == first ? left : right;
+            [first, last, left = a, right = b, third](const mi::Member& m) {
+                if (third && m.epoch == last) return third;
+                return m.epoch == first ? left : right;
             });
         using M = mi::Member;
-        router->Update(
-            {M{"10.0.0.1:50051", first, M::READY},
-             M{"10.0.0.2:50051", *mi::ParseServerEpoch(kOther), M::READY}});
+        std::vector<M> members{
+            {"10.0.0.1:50051", first, M::READY},
+            {"10.0.0.2:50051", *mi::ParseServerEpoch(kOther), M::READY}};
+        if (third) members.push_back({"10.0.0.3:50051", last, M::READY});
+        router->Update(members);
     }
 };
 
@@ -1441,6 +1500,236 @@ void CheckDualFailures(Client& reader, const ReplicateConfig& dual,
     run(ports[3], "write-failed", WriteFailed);
     run(ports[4], "write-deadline", LateWrite);
     run(ports[5], "end-timeout", EndTimeout);
+}
+
+enum class HeldTerminal { End, WriteFailure, StagingFailure, SameBatch };
+
+// K1, K129 and K257 map to A, B and C. Use the same gate to compare
+// synchronous custom channels (threads == 0) with background completions.
+void CheckTerminalIsolation(HeldTerminal scenario, size_t threads = 0) {
+    const bool same = scenario == HeldTerminal::SameBatch;
+    const bool failed = scenario == HeldTerminal::WriteFailure;
+    const bool unstaged = scenario == HeldTerminal::StagingFailure;
+    const bool revoke = failed || unstaged;
+    Directory dir;
+    dir.Create(kThird, 1, "z");
+    std::promise<AsyncBucket::Ack> suspended;
+    auto a = std::make_shared<AsyncBucket>();
+    auto b = std::make_shared<AsyncBucket>(kOther);
+    auto c = threads ? std::make_shared<AsyncBucket>(kThird)
+                     : std::make_shared<BucketServer>(kThird);
+    WritePeers peers(c, threads ? a : nullptr, threads ? b : nullptr);
+    a->hold = [&](auto done) { suspended.set_value(std::move(done)); };
+    auto fs = std::make_unique<BlockedWriteFs>();
+    auto* io = fs.get();
+    io->fail_write = failed;
+    io->resume.set_value();  // Only delay the RPC, never the first write.
+
+    std::promise<std::thread::id> entered, second, third;
+    std::promise<void> release;
+    auto gate = release.get_future();
+    std::atomic<bool> timed_out{false};
+    peers.a->before_terminal_reply = [&] {
+        entered.set_value(std::this_thread::get_id());
+        if (!threads) {
+            timed_out = gate.wait_for(5s) != std::future_status::ready;
+        }
+    };
+    peers.b->before_terminal_reply = [&] {
+        second.set_value(std::this_thread::get_id());
+    };
+    c->before_terminal_reply = [&] {
+        third.set_value(std::this_thread::get_id());
+    };
+    auto opts = TestOptions();
+    opts.dfs_write_threads = threads ? threads : 1;
+    TestClient client(Setup(dir, peers.router, std::move(fs)), 8 << 20, opts);
+    char data[] = "abc";
+    mi::Keys keys{"K1"};
+    std::vector<std::vector<Slice>> inputs{{{data, 1}}};
+    if (unstaged) inputs[0].push_back({nullptr, 1});
+    auto append_healthy = [&] {
+        keys.insert(keys.end(), {"K129", "K257"});
+        inputs.push_back({{data + 1, 1}});
+        inputs.push_back({{data + 2, 1}});
+    };
+    if (same) append_healthy();
+    const auto result = client.BatchPut(keys, inputs, peers.dfs);
+    Check(result.size() == keys.size(), "incomplete foreground results");
+    for (const auto& item : result) {
+        Check(unstaged ? !item && item.error() == ErrorCode::TRANSFER_FAIL
+                       : item.has_value(),
+              "unexpected foreground result");
+    }
+    const auto worker = Await(entered);
+    Check(peers.a->ends == !revoke && peers.a->revokes == revoke &&
+              !client.usage->Snapshot().write_bytes,
+          "A did not release staging before the expected terminal RPC");
+    if (!same) {
+        keys.clear();
+        inputs.clear();
+        append_healthy();
+        const auto queued = client.BatchPut(keys, inputs, peers.dfs);
+        Check(queued.size() == 2 && queued[0] && queued[1],
+              "B and C were not accepted");
+    }
+    if (threads) {
+        auto ack = Await(suspended);
+        Await(second);
+        Await(third);
+        Check(io->attempts == (unstaged ? 2 : 3) && peers.b->ends && c->ends &&
+                  !client.usage->Snapshot().write_bytes,
+              "healthy publications waited on the first owner");
+        ack(mi::Batch<void>(1));
+    } else {
+        Check(peers.b->starts == 1 && c->starts == 1 && !peers.b->ends &&
+                  !c->ends && io->attempts == (same ? 3 : !unstaged) &&
+                  (same || client.usage->Snapshot().write_bytes),
+              "sync baseline progressed past the blocked RPC");
+        release.set_value();
+        Check(Await(second) == worker && Await(third) == worker && !timed_out,
+              "expected the same DFS worker to resume after A replied");
+    }
+    Check(peers.b->ends == 1 && c->ends == 1 && !peers.b->revokes &&
+              !c->revokes && !client.usage->Snapshot().write_bytes &&
+              std::ifstream(dir.File(kOther)).get() == 'b' &&
+              std::ifstream(dir.File(kThird)).get() == 'c',
+          "B or C did not write and publish after A replied");
+}
+
+enum class SlowAt { BeforeStart, BeforeStaging, BeforeIo };
+
+void CheckEightOutstandingEnds() {
+    Directory dir;
+    dir.Create(kThird, 1, "z");
+    auto a = std::make_shared<AsyncBucket>();
+    auto b = std::make_shared<AsyncBucket>(kOther);
+    auto c = std::make_shared<AsyncBucket>(kThird);
+    WritePeers peers(c, a, b);
+    constexpr size_t workers = 8;
+    std::vector<std::promise<AsyncBucket::Ack>> replies(workers);
+    a->hold = [&](auto done) {
+        replies.at(a->ends - 1).set_value(std::move(done));
+    };
+    auto options = TestOptions();
+    options.dfs_write_threads = workers;
+    auto opts = Setup(dir, peers.router);
+    auto client = std::make_unique<TestClient>(opts, 8 << 20, options);
+    std::vector<AsyncBucket::Ack> held;
+    char data[] = "abc";
+    for (size_t i = 0; i < workers; ++i) {
+        a->base_offset = i * a->stride;
+        std::vector<std::vector<Slice>> one{{{data, 1}}};
+        auto result = client->BatchPutWithRouting(
+            {"a-" + std::to_string(i)}, one, peers.dfs, {{"K1", 0, 1}});
+        Check(result[0].has_value(), "failed to reserve an independent slot");
+        held.push_back(Await(replies[i]));
+    }
+    std::vector<std::vector<Slice>> both{{{data + 1, 1}}, {{data + 2, 1}}};
+    auto result = client->BatchPut({"K129", "K257"}, both, peers.dfs);
+    Check(result[0] && result[1] && Await(b->completed)[0].key == "K129" &&
+              Await(c->completed)[0].key == "K257" &&
+              !client->usage->Snapshot().write_bytes,
+          "outstanding End calls exhausted the write pool");
+    std::promise<void> closing;
+    auto close = std::async(std::launch::async, [&] {
+        closing.set_value();
+        client.reset();
+    });
+    Await(closing);
+    for (size_t i = workers; --i > 0;) held[i](mi::Batch<void>(1));
+    const auto status = close.wait_for(20ms);
+    held.front()(mi::Batch<void>(1));
+    Check(status == std::future_status::timeout &&
+              close.wait_for(5s) == std::future_status::ready &&
+              a->ends == workers && !a->revokes,
+          "close did not drain exactly the original eight End calls");
+    close.get();
+}
+
+// Fail A's first End at three controlled points in the next Put. B's
+// synchronous reply can hold the sole worker between staging and I/O.
+void CheckSlowWriteFilter(SlowAt when, bool checksum = false) {
+    Directory dir;
+    dir.Create(kThird, 1, "z");
+    auto a = std::make_shared<AsyncBucket>();
+    auto c = std::make_shared<AsyncBucket>(kThird);
+    WritePeers peers(c, a);
+    std::promise<AsyncBucket::Ack> suspended;
+    a->hold = [&](auto done) {
+        if (a->revokes) {
+            done(mi::Batch<void>(1));
+        } else {
+            suspended.set_value(std::move(done));
+        }
+    };
+    auto fs = std::make_unique<BlockedWriteFs>();
+    auto* io = fs.get();
+    io->resume.set_value();
+    auto options = TestOptions();
+    options.dfs_write_threads = 1;
+    std::promise<void> blocked, release;
+    auto gate = release.get_future();
+    TestClient client(Setup(dir, peers.router, std::move(fs)), 8 << 20,
+                      options);
+    char data[] = "abc";
+    std::vector<std::vector<Slice>> one{{{data, 1}}};
+    Check(client.BatchPut({"K1"}, one, peers.dfs)[0].has_value(),
+          "first write was not staged");
+    auto finish = Await(suspended);
+    auto pause = [&] { finish(tl::unexpected(mi::RpcFailure::Timeout)); };
+    const bool queued = when == SlowAt::BeforeIo;
+    if (when == SlowAt::BeforeStart) {
+        pause();
+    } else if (when == SlowAt::BeforeStaging) {
+        a->before_start_reply = pause;
+    } else {
+        peers.b->before_terminal_reply = [&] {
+            blocked.set_value();
+            gate.wait_for(5s);
+        };
+        Check(client.BatchPut({"K129"}, one, peers.dfs)[0].has_value(),
+              "failed to schedule barrier write");
+        Await(blocked);
+    }
+
+    std::vector<std::vector<Slice>> both{{{data + 1, 1}}, {{data + 2, 1}}};
+    auto put = client.BatchPut({"K1", "K257"}, both, peers.dfs);
+    if (queued) {
+        pause();
+        release.set_value();
+    }
+    Check(put.size() == 2 && put[1] && put[0].has_value() == queued,
+          "wrong per-key admission or retroactive foreground failure");
+    if (!queued) {
+        Check(put[0].error() == ErrorCode::DFS_SERVICE_UNAVAILABLE,
+              "slow destination must fail locally");
+    }
+    const bool allocated = when != SlowAt::BeforeStart;
+    if (allocated) {
+        auto undo = Await(a->revoked);
+        Check(undo.size() == 1 && undo[0].key == "K1",
+              "only the abandoned allocation should be revoked");
+    }
+    auto published = Await(c->completed);
+    Check(published.size() == 1 && published[0].key == "K257" &&
+              a->starts == 1 + allocated && a->ends == 1 &&
+              a->revokes == allocated && io->attempts == 2 + queued &&
+              std::ifstream(dir.File(kEpoch)).get() == 'a' &&
+              std::ifstream(dir.File(kThird)).get() == 'c',
+          "unexpected I/O, wrong slot or wrong terminal action");
+    if (checksum) {
+        Check(published[0].object_checksum == Crc32cValue("c", 1),
+              "healthy checksum changed after filtering a slow owner");
+        auto* metrics = client.GetDfsMetricPtr();
+        Check(metrics &&
+                  metrics->moonindex_write_keys.value({"skipped_slow"}) == 1,
+              "write skipped before I/O counted incorrectly");
+    }
+    auto rejected = client.BatchPut({"K1"}, one, peers.dfs);
+    Check(!rejected[0] && a->starts == 1 + allocated &&
+              io->attempts == 2 + queued,
+          "a single-target Put bypassed slow owner admission");
 }
 
 void CheckPublicationDeadline() {
@@ -2254,6 +2543,56 @@ class DelayedVerifier final : public BucketServer {
                                      mi::Verify::VERIFY_UNAVAILABLE};
     }
 };
+
+void CheckFeedbackWhileWriting() {
+    Directory dir;
+    auto peer = std::make_shared<AsyncBucket>();
+    auto router = std::make_shared<mi::ServerRouter>(
+        [peer](const mi::Member&) { return peer; });
+    Select(router, false);
+    auto opts = TestOptions();
+    opts.dfs_write_threads = 1;
+    auto client =
+        std::make_unique<TestClient>(Setup(dir, router), 8 << 20, opts);
+    auto read = [&] {
+        std::vector<QueryResult> locations;
+        for (int id : {2, 1, 2}) {
+            locations.push_back(
+                ReadSlot(dir, kEpoch, id, 0, 3, mi::Deadline::max()));
+        }
+        char data[3][3]{};
+        std::vector<std::vector<Slice>> buffers;
+        for (auto& bytes : data) buffers.push_back({{bytes, 3}});
+        auto result = client->BatchGet({"a", "b", "c"}, locations, buffers);
+        Check(result.size() == 3 && !result[0] && result[1] && !result[2] &&
+                  result[0].error() == ErrorCode::FILE_NOT_FOUND &&
+                  result[2].error() == ErrorCode::FILE_NOT_FOUND &&
+                  std::string_view(data[1], 3) == "!!!",
+              "pending verification changed the read result");
+    };
+    read();
+    auto report = Await(peer->reported);
+    auto reply = Await(peer->verification);
+    read();
+    Check(peer->feedback == 1 && report.reports.size() == 1 &&
+              report.reports[0].bucket_id == 2,
+          "feedback should deduplicate without blocking another read");
+    char source[] = "xyz";
+    std::vector<std::vector<Slice>> input{{{source, 3}}};
+    ReplicateConfig dfs;
+    dfs.replica_num = 0;
+    dfs.dfs_replica_num = 1;
+    auto put = client->BatchPut({"put"}, input, dfs);
+    Check(put.front() && Await(peer->completed).front().key == "put",
+          "pending feedback blocked the only DFS write worker");
+    auto close = std::async(std::launch::async, [&] { client.reset(); });
+    const auto waiting = close.wait_for(20ms);
+    reply(mi::Batch<mi::Verify>{mi::Verify::STILL_EXISTS_ON_DFS});
+    Check(waiting == std::future_status::timeout &&
+              close.wait_for(3s) == std::future_status::ready,
+          "close did not drain pending feedback");
+    close.get();
+}
 
 void CheckAsyncFeedback() {
     Directory dir;
@@ -3401,6 +3740,17 @@ int main(int argc, char** argv) {
         CheckTargetTruncation();
         CheckInterruptedStaging();
         CheckIndependentWriteFailure();
+        for (auto scenario :
+             {HeldTerminal::End, HeldTerminal::WriteFailure,
+              HeldTerminal::StagingFailure, HeldTerminal::SameBatch}) {
+            CheckTerminalIsolation(scenario);
+            CheckTerminalIsolation(scenario, 1);
+            CheckTerminalIsolation(scenario, 8);
+        }
+        CheckEightOutstandingEnds();
+        CheckSlowWriteFilter(SlowAt::BeforeStart);
+        CheckSlowWriteFilter(SlowAt::BeforeStaging);
+        CheckSlowWriteFilter(SlowAt::BeforeIo);
         CheckPublicationDeadline();
         return 0;
     }
@@ -3410,6 +3760,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "shutdown") {
         CheckAsyncFeedback();
+        CheckFeedbackWhileWriting();
         CheckReadShutdown();
         CheckWriteShutdown();
         return 0;
@@ -3436,6 +3787,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "routing") {
         setenv("MC_STORE_CLIENT_METRIC", "1", 1);
         CheckRouting();
+        CheckSlowWriteFilter(SlowAt::BeforeIo, true);
         return 0;
     }
     StagingFailure();

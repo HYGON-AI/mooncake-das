@@ -37,20 +37,8 @@ Python 扩展的部署入口需要 `WITH_MOONINDEX=ON` 和
 `setup({"moonindex": mi, ...})` 使用同一套[启动解析][config]。
 字段按**显式配置、环境变量、默认值**的顺序取值。
 
-| `moonindex` 字段 | 环境变量 | 缺省值 |
-| --- | --- | --- |
-| `cluster` | `MOONCAKE_MOONINDEX_CLUSTER` | 必填 |
-| `etcd_endpoints` | `MOONCAKE_MOONINDEX_ETCD_ENDPOINTS` | 必填 |
-| `fsdir` | `MOONCAKE_MOONINDEX_ROOT_DIR` | 必填 |
-| `bucket_capacity` | `MOONCAKE_MOONINDEX_BUCKET_CAPACITY` | 4 GiB |
-| `alignment` | `MOONCAKE_MOONINDEX_ALIGNMENT` | 4096 字节 |
-| `namespace` | `MOONCAKE_MOONINDEX_NAMESPACE` | `default` |
-| `fd_read_capacity` | `MOONCAKE_MOONINDEX_FD_READ_CAPACITY` | 65536 个读句柄 |
-| `fd_write_capacity` | `MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY` | 1024 个写句柄 |
-| `fd_idle_timeout_ms` | `MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS` | 60000 毫秒 |
-| `fd_sweep_interval_ms` | `MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS` | 5000 毫秒 |
-| `etcd_poll_interval_ms` | `MOONCAKE_MOONINDEX_ETCD_POLL_INTERVAL_MS` | 30000 毫秒 |
-| `retry_interval_ms` | `MOONCAKE_MOONINDEX_RETRY_INTERVAL_MS` | 1000 毫秒 |
+完整字段、默认值和单位见[Client 参数](client-parameters.md)。
+部署时使用的变量、缺省行为和继承规则见[Client 环境变量](client-environment.md)。
 
 显式提供配置块（含空字典）、字典中的 `moonindex.*` 字段或任一个
 必填环境变量，都会触发完整校验。缺项时启动失败。仅设置可选环境变量
@@ -104,7 +92,8 @@ etcd 轮询单独计时。未设置或解析为非正值的通用请求超时不
 - 首次同步获取 etcd 成员，随后按配置周期全量轮询。网络失败不改变成员表。
   恢复间隔到达后，每个故障目标只放行一个新请求探测，成功后恢复。
   不重放失败请求。EndV2、RevokeV2 仍向原进程尝试一次。
-  连接池关闭自动重连和后台探活，`retry_interval_ms` 只控制路由层的准入。
+  连接池关闭自动重连和后台探活。`retry_interval_ms` 也用于慢写冷却，
+  冷却后由新写按需触发一次同代 Ping，见[写入准入](routing.md)。
 - 集群、etcd 地址串、轮询周期和恢复间隔均相同才共享 Router。
   不同路由域、文件缓存容量或 RPC 预算可以共用 Router，各实例独立生效。
   [路由设计](routing.md)中每 30 秒轮询和每秒按需尝试一次是默认行为。
@@ -224,8 +213,8 @@ with ExitStack() as cleanup:
 | `batch_get_session_start_with_policy` | 状态码和来源 | 支持 |
 
 `route_keys` 必须是和物理 `keys` 等长、同序的列表。每项传原始窗口
-首字符串，或用 `None` 让该项按完整物理 key 选址。省略参数或传
-`route_keys=None` 时整批按完整 key 选址。传入列表即要求实例启用
+首字符串，或用 `None` 让该项按完整物理 key 选址。省略两种路由参数或都传
+`None` 时整批按完整 key 选址。传入列表即要求实例启用
 MoonIndex，即使列表每一项都是 `None`。
 
 窗口首可以不在本批内。例如 `K3_k、K3_v、K4_k、K4_v、K5_k、K5_v`
@@ -272,6 +261,10 @@ L4 前台成功表示已分配、复制到统一 Buffer 并入队，返回后可
 `BatchPutRevokeV2`。终态定向到原分配进程。后台失败不会改变已返回
 的前台结果。混合写成功也可能只有 L3 成功，验证 L4 要单独用策略 2。
 
+若目标已暂停写入，L4 对该目标的新写直接失败。L3 仍独立完成，
+两侧前台均结束后按 key 合并。单独使用 MoonIndex 时，前台拒绝直接返回给调用者。
+后台终态和缺桶反馈复用已有 RPC I/O 线程，参见[异步收尾与慢节点隔离](write-path.md#46-异步收尾与慢节点隔离)。
+
 写前如需去重，分别用读策略 1 和 2 查存在，只有两层都命中才可跳过。
 默认 Exist 命中只能说明至少一层存在。查询错误应单独处理。
 
@@ -284,6 +277,7 @@ L4 前台成功表示已分配、复制到统一 Buffer 并入队，返回后可
 | `stage` | 含义 |
 | --- | --- |
 | `enqueued` | DFS 写入已入队 |
+| `skipped_slow` | 已分配但在暂存或写盘前因写入许可失效而跳过的项 |
 | `published`、`revoked` | 发布或撤销已确认成功 |
 | `end_failed`、`revoke_failed` | 相应终态未发送或确认失败 |
 | `end_unknown`、`revoke_unknown` | 未能确定相应终态结果 |

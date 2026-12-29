@@ -52,6 +52,13 @@ add_test(NAME moonindex_allocation_lane_test
          COMMAND moonindex_allocation_lane_test)
 
 if(NOT WIN32)
+  add_executable(moonindex_settings_test moonindex_settings_test.cpp)
+  target_link_libraries(
+    moonindex_settings_test PRIVATE moonindex_settings gflags::gflags
+                                    JsonCpp::JsonCpp asio_shared gtest_main)
+  add_test(NAME moonindex_settings_test COMMAND moonindex_settings_test)
+  set_tests_properties(moonindex_settings_test PROPERTIES TIMEOUT 30)
+
   add_executable(moonindex_pooled_lane_test moonindex_pooled_lane_test.cpp)
   target_link_libraries(
     moonindex_pooled_lane_test PRIVATE moonindex_index moonindex_bucket_pool
@@ -143,9 +150,14 @@ if(TARGET moonindex_mount)
 endif()
 
 if(TARGET moonindex_registration)
-  add_test(NAME moonindex_bad_interval COMMAND moonindex_server --check
-                                               --rpc_metrics_interval_ms=0)
-  set_tests_properties(moonindex_bad_interval PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME moonindex_bad_metrics_port COMMAND moonindex_server --check
+                                                   --metrics_port=65536)
+  add_test(NAME moonindex_bad_metrics_host COMMAND moonindex_server --check
+                                                   --metrics_host=)
+  add_test(NAME moonindex_metrics_disabled COMMAND moonindex_server --check
+                                                   --noenable_metrics)
+  set_tests_properties(moonindex_bad_metrics_port moonindex_bad_metrics_host
+                       PROPERTIES WILL_FAIL TRUE)
 
   add_executable(moonindex_registration_test moonindex_registration_test.cpp)
   add_dependencies(moonindex_registration_test build_etcd_wrapper)

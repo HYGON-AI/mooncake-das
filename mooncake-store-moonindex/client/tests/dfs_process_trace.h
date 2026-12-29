@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 
 #include "../tools/dfs_client.h"
@@ -47,6 +49,12 @@ class RpcTrace {
         return calls_;
     }
 
+    // Called after the writer FIFO fence, when all actions are submitted.
+    bool WaitForReplies(std::chrono::seconds timeout) const {
+        std::unique_lock lock(mutex_);
+        return finished_.wait_for(lock, timeout, [&] { return !pending_; });
+    }
+
     void DropNextStartReply() {
         std::lock_guard lock(mutex_);
         drop_start_ = true;
@@ -55,6 +63,8 @@ class RpcTrace {
    private:
     friend class TracedChannel;
     mutable std::mutex mutex_;
+    mutable std::condition_variable finished_;
+    size_t pending_ = 0;
     Calls calls_;
     bool drop_start_ = false;
 };
@@ -65,6 +75,19 @@ class TracedChannel final : public tools::ForwardingChannel {
    public:
     TracedChannel(std::shared_ptr<Channel> rpc, std::shared_ptr<RpcTrace> log)
         : ForwardingChannel(std::move(rpc)), trace_(std::move(log)) {}
+
+    void SubmitEnd(AsyncRequest<ObjectMetaV2> request,
+                   AsyncDone<void> done) override {
+        auto record = Trace(request, &RpcTrace::Calls::ends, std::move(done));
+        ForwardingChannel::SubmitEnd(std::move(request), std::move(record));
+    }
+
+    void SubmitRevoke(AsyncRequest<RevokeObjectMetaV2> request,
+                      AsyncDone<void> done) override {
+        auto record =
+            Trace(request, &RpcTrace::Calls::revokes, std::move(done));
+        ForwardingChannel::SubmitRevoke(std::move(request), std::move(record));
+    }
 
     BatchReply<Replicas> BatchPutStart(Deadline deadline,
                                        const ChannelContext& client,
@@ -112,6 +135,33 @@ class TracedChannel final : public tools::ForwardingChannel {
     }
 
    private:
+    template <class Meta, class Entries>
+    AsyncDone<void> Trace(const AsyncRequest<Meta>& request,
+                          Entries RpcTrace::Calls::* field,
+                          AsyncDone<void> done) {
+        if (!request.items) return done;
+        {
+            std::lock_guard lock(trace_->mutex_);
+            ++trace_->pending_;
+        }
+        return [trace = trace_, request, field,
+                done = std::move(done)](BatchReply<void> reply) {
+            try {
+                RpcTrace::Completion<Meta> entry{
+                    request.client.client_id, request.epoch,
+                    ReplicaType::DFS,         "default",
+                    *request.items,           reply};
+                std::lock_guard lock(trace->mutex_);
+                (trace->calls_.*field).push_back(std::move(entry));
+            } catch (...) {
+                // A failed observation must never suppress completion.
+            }
+            done(std::move(reply));
+            std::lock_guard lock(trace->mutex_);
+            if (--trace->pending_ == 0) trace->finished_.notify_all();
+        };
+    }
+
     std::shared_ptr<RpcTrace> trace_;
 };
 

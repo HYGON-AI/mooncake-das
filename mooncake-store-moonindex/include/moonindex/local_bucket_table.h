@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,7 +34,13 @@ enum class RetireResult : uint8_t {
     kNotEligible = 2,
     kHeatedUp = 3,
     kNotFound = 4,
+    kUnauthorized = 5,
 };
+
+// True iff threshold_pct > 0, capacity > 0
+// and valid_bytes / capacity < threshold_pct / 100.
+bool IsLowUtilizationBucket(uint64_t valid_bytes, uint64_t capacity,
+                            uint8_t threshold_pct);
 
 struct RetireRequest {
     using Clock = std::chrono::steady_clock;
@@ -46,6 +53,13 @@ struct RetireRequest {
     Clock::time_point now_mono = Clock::now();
     // If set, skip retirement when current last_hit_sec > *max_last_hit_sec.
     std::optional<uint64_t> max_last_hit_sec = std::nullopt;
+    std::optional<bool> expected_low = std::nullopt;
+    uint8_t low_threshold_pct = 0;
+    std::chrono::milliseconds skip_cooldown{0};
+    // Nonblocking local admission check, repeated under the bucket lock.
+    std::function<bool()> can_retire = {};
+    // Only global GC needs this guard. Never perform I/O in this callback.
+    std::function<std::unique_lock<std::mutex>()> lock_authorization = {};
 };
 
 // Pure value snapshot of a local bucket's metadata; holds no arena pointers.
@@ -61,6 +75,7 @@ struct BucketMetaSnapshot {
     uint64_t sealed_at_s = 0;
     Clock::time_point sealed_at_mono{};
     Clock::time_point retired_at_mono{};
+    Clock::time_point cooling_until{};
     uint64_t last_hit_sec = 0;
     bool low_utilization = false;
     bool arena_cleaned = false;
@@ -159,6 +174,9 @@ class LocalBucket {
     RetireResult TryRetire(const RetireRequest& request,
                            Clock::time_point* retired_at_out = nullptr);
     bool MarkCleaning();
+    bool RetiredFromActive() const {
+        return retired_from_active_.load(std::memory_order_acquire);
+    }
 
     // Dual-path reclaim completion tracking (Path A arena cleanup & Path B
     // disk unlink). Returns true once both paths have completed.
@@ -172,7 +190,8 @@ class LocalBucket {
     friend class LocalBucketTable;
 
     static constexpr uint32_t kStateShift = 61;
-    static constexpr uint64_t kInFlightMask = (uint64_t{1} << kStateShift) - 1;
+    static constexpr uint64_t kChecking = uint64_t{1} << 60;
+    static constexpr uint64_t kInFlightMask = kChecking - 1;
 
     static constexpr uint64_t EncodeGate(LocalBucketState state,
                                          uint64_t in_flight = 0) {
@@ -196,7 +215,7 @@ class LocalBucket {
     const uint32_t bucket_id_;
     const uint64_t capacity_;
 
-    // Encodes [3-bit LocalBucketState | 61-bit in_flight admission count].
+    // Encodes [3-bit state | 1-bit final check | 60-bit in_flight].
     alignas(64) std::atomic<uint64_t> gate_{
         EncodeGate(LocalBucketState::PRECREATED)};
     std::atomic<uint64_t> append_tail_{0};
@@ -209,6 +228,8 @@ class LocalBucket {
     uint64_t sealed_at_s_ = 0;
     Clock::time_point sealed_at_mono_{};
     Clock::time_point retired_at_mono_{};
+    Clock::time_point cooling_until_{};
+    std::atomic<bool> retired_from_active_{false};
     bool low_utilization_ = false;
     bool arena_cleaned_ = false;
     bool disk_unlinked_ = false;
@@ -218,6 +239,7 @@ class LocalBucket {
 
 // Registered arenas only. Unused tails exclude records awaiting reclamation.
 struct BucketArenaUsage {
+    uint64_t states[5]{};
     uint64_t used_bytes = 0;
     uint64_t fragmentation_bytes = 0;
 };

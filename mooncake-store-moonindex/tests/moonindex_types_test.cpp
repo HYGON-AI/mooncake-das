@@ -149,6 +149,7 @@ TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     EXPECT_TRUE(config.Validate());
     EXPECT_EQ(config.write_lanes_per_server, 8u);
     EXPECT_EQ(config.ReadyBucketTarget(), 16u);
+    EXPECT_EQ(config.rpc_io_threads, 8u);
     EXPECT_EQ(config.read_pool_queue_size, 2048u);
     EXPECT_EQ(config.write_lane_queue_size, 2048u);
     EXPECT_EQ(config.write_end_queue_size, 2048u);
@@ -213,6 +214,46 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
         err.object_index_shards = invalid;
         EXPECT_FALSE(err.Validate()) << invalid;
     }
+
+    EXPECT_EQ(config.object_index_initial_slots_per_shard, 0u);
+    for (uint32_t valid : {0u, 16u, 64u, 131072u}) {
+        auto ok = config;
+        ok.object_index_initial_slots_per_shard = valid;
+        EXPECT_TRUE(ok.Validate()) << valid;
+    }
+    for (uint32_t invalid :
+         {1u, 8u, 15u, 24u, 31u, (uint32_t{1} << 30) + 1, uint32_t{1} << 31}) {
+        auto err = config;
+        err.object_index_initial_slots_per_shard = invalid;
+        EXPECT_FALSE(err.Validate()) << invalid;
+    }
+    // Reject pre-reservation whose directory bytes exceed memory_budget_bytes.
+    auto budget_cfg = config;
+    budget_cfg.object_index_shards = 16;
+    budget_cfg.memory_budget_bytes = 10000;
+    budget_cfg.object_index_initial_slots_per_shard = 64;  // 9216 B <= 10000 B
+    EXPECT_TRUE(budget_cfg.Validate());
+    budget_cfg.object_index_initial_slots_per_shard = 128;  // 18432 B > 10000 B
+    EXPECT_FALSE(budget_cfg.Validate());
+}
+
+TEST(MoonIndexConfig, GcRenewalReservesTimeForBothCalls) {
+    ServerConfig cfg{.bucket_capacity = 4096};
+    EXPECT_EQ(cfg.gc_lease_renew_timeout_ms, 2000u);
+    // Two RPCs must fit strictly inside the 7s remaining after the tick.
+    cfg.gc_lease_renew_timeout_ms = 3499;
+    EXPECT_TRUE(cfg.Validate());
+    cfg.gc_lease_renew_timeout_ms = 3500;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.keepalive_interval_ms = 4999;
+    EXPECT_TRUE(cfg.Validate());
+    cfg.server_lease_ttl_ms = 14999;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.gc_lease_renew_timeout_ms = 0;
+    EXPECT_FALSE(cfg.Validate());
+    // A 32-bit sum of the interval and two timeouts would wrap here.
+    cfg.gc_lease_renew_timeout_ms = std::numeric_limits<int32_t>::max();
+    EXPECT_FALSE(cfg.Validate());
 }
 
 TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
@@ -266,14 +307,68 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
 
     EXPECT_EQ(base.group_size, 16u);
     EXPECT_EQ(base.max_snapshot_age_ms, 15000u);
-    EXPECT_FALSE(base.high_watermark_buckets.has_value());
+    EXPECT_EQ(base.low_utilization_threshold_pct, 5u);
+    EXPECT_EQ(base.low_utilization_evict_batch_size, 4u);
+    EXPECT_EQ(base.low_utilization_check_interval_ms, 30000u);
+    EXPECT_FALSE(base.max_cluster_buckets.has_value());
+    EXPECT_EQ(base.gc_high_watermark_pct, 85u);
+    EXPECT_EQ(base.gc_eviction_ratio_pct, 10u);
+    EXPECT_FALSE(base.HasGcCapacityConfig());
     cfg = base;
-    cfg.high_watermark_buckets = 0;
+    cfg.local_mem_check_interval_ms = kMinLocalMemCheckIntervalMs - 1;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.local_mem_check_interval_ms = kMinLocalMemCheckIntervalMs;
     EXPECT_TRUE(cfg.Validate());
+    cfg = base;
+    cfg.low_utilization_evict_batch_size = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.low_utilization_check_interval_ms =
+        kMinLowUtilizationCheckIntervalMs - 1;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.low_utilization_check_interval_ms = kMinLowUtilizationCheckIntervalMs;
+    EXPECT_TRUE(cfg.Validate());
+    cfg = base;
+    cfg.max_cluster_buckets = 1000;
+    EXPECT_TRUE(cfg.Validate());
+    EXPECT_TRUE(cfg.HasGcCapacityConfig());
+    EXPECT_EQ(cfg.GcHighWatermarkBuckets(), 850u);
+    EXPECT_EQ(cfg.GcRoundEvictionBuckets(), 100u);
+    cfg.max_cluster_buckets = 1;
+    EXPECT_EQ(cfg.GcHighWatermarkBuckets(), 0u);
+    EXPECT_EQ(cfg.GcRoundEvictionBuckets(), 1u);
+    cfg.max_cluster_buckets = 0;
+    EXPECT_TRUE(cfg.Validate());
+    EXPECT_EQ(cfg.GcHighWatermarkBuckets(), 0u);
+    EXPECT_EQ(cfg.GcRoundEvictionBuckets(), 0u);
+    cfg = base;
+    cfg.gc_high_watermark_pct = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.gc_high_watermark_pct = 101;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.gc_eviction_ratio_pct = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.gc_eviction_ratio_pct = 101;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
     cfg.group_size = 0;
     EXPECT_FALSE(cfg.Validate());
     cfg = base;
     cfg.max_snapshot_age_ms = 0;
+    EXPECT_FALSE(cfg.Validate());
+
+    EXPECT_EQ(base.gc_push_threads, 4u);
+    EXPECT_EQ(base.gc_push_queue_size, 32u);
+    EXPECT_EQ(base.gc_peer_timeout_ms, 2000u);
+    cfg = base;
+    cfg.gc_push_threads = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.gc_push_queue_size = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.gc_peer_timeout_ms = 0;
     EXPECT_FALSE(cfg.Validate());
 
     // GC cleaning retry and reconcile bounds.
@@ -284,7 +379,10 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     cfg.worker_reclaim_concurrency = 0;
     EXPECT_FALSE(cfg.Validate());
     cfg = base;
-    cfg.online_reconcile_max_actions_per_round = 0;
+    cfg.online_reconcile_interval_ms = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.online_reconcile_orphan_cooldown_ms = 0;
     EXPECT_FALSE(cfg.Validate());
 }
 
@@ -448,7 +546,6 @@ struct Report {
     uint32_t precreated;
     uint32_t retiring;
     uint32_t cleaning;
-    uint32_t low;
     uint32_t ordinary;
     std::vector<uint32_t> offsets;
 
@@ -476,7 +573,6 @@ struct Policy {
     Epoch recipient;
     uint64_t sequence;
     uint32_t age_limit;
-    bool select_low;
     uint8_t mode;
     std::optional<Cutoff> boundary;
 
@@ -517,7 +613,7 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
                       owner, 42,     kTimestamp,
                       16,    1,      50,
                       2,     3,      4,
-                      5,     36,     {UINT32_MAX, 300, 0}};
+                      36,    {UINT32_MAX, 300, 0}};
     auto request = peer::Exchange<ReportBucketSummaryRequest>(wire);
     ASSERT_TRUE(request);
     EXPECT_EQ(request->leader_term, wire.term);
@@ -532,7 +628,6 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
     EXPECT_EQ(request->precreated_count, wire.precreated);
     EXPECT_EQ(request->retiring_count, wire.retiring);
     EXPECT_EQ(request->cleaning_count, wire.cleaning);
-    EXPECT_EQ(request->low_utilization_count, wire.low);
     EXPECT_EQ(request->eligible_count, wire.ordinary);
     EXPECT_EQ(request->heat_samples, wire.offsets);
 
@@ -553,8 +648,9 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
 TEST(MoonIndexRpc, EvictionPolicyMatchesIndependentPeerLayout) {
     auto other = kEpoch;
     ++other[15];
-    peer::Policy wire{7,     91,   kEpoch, 42,
-                      15000, true, 1,      peer::Cutoff{kTimestamp, other, 8}};
+    peer::Policy wire{7,     91, kEpoch,
+                      42,    15000, 1,
+                      peer::Cutoff{kTimestamp, other, 8}};
     auto request = peer::Exchange<ApplyEvictionPolicyRequest>(wire);
     ASSERT_TRUE(request);
     EXPECT_EQ(request->leader_term, wire.term);
@@ -562,7 +658,6 @@ TEST(MoonIndexRpc, EvictionPolicyMatchesIndependentPeerLayout) {
     EXPECT_EQ(request->target_epoch, wire.recipient);
     EXPECT_EQ(request->report_seq, wire.sequence);
     EXPECT_EQ(request->max_snapshot_age_ms, wire.age_limit);
-    EXPECT_TRUE(request->evict_low_utilization);
     EXPECT_EQ(request->mode, OrdinaryMode::CUTOFF);
     ASSERT_TRUE(request->cutoff);
     EXPECT_EQ(request->cutoff->last_hit_sec, kTimestamp);

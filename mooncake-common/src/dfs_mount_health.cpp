@@ -92,6 +92,10 @@ DfsMountCheckResult CheckVendorSource(const std::string& expected_source,
 }
 }  // namespace
 
+bool IsVendorDfsType(const std::string& fs_type) {
+    return kVendorTypes.count(fs_type) != 0;
+}
+
 DfsMountCheckResult CheckDfsMount(const std::string& root, int root_fd,
                                   const std::string& mounts_path,
                                   const std::string& storage_path) {
@@ -160,7 +164,7 @@ DfsMountCheckResult CheckDfsMount(const std::string& root, int root_fd,
             if (Trim(type, " \t\r\n") == actual) {
                 // The allowlist applies to every filesystem. Vendor source
                 // evidence is an additional check, never an admission bypass.
-                if (kVendorTypes.count(actual))
+                if (IsVendorDfsType(actual))
                     return CheckVendorSource(selected.source, storage_path);
                 return {DfsMountStatus::kPresent, "fstype=" + actual};
             }

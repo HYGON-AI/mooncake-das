@@ -52,13 +52,31 @@ ErrorCode HeatReportCache::Accept(HeatSummary report,
     entry.report = std::make_shared<const HeatSummary>(std::move(report));
     entry.received_at = received_at;
     entry.used = false;
+    entry.received_once = true;
     last = entry.report->report_seq;
     return ErrorCode::OK;
 }
 
+ReportCoverage HeatReportCache::Coverage(Clock::time_point now,
+                                         uint32_t max_age_ms) const {
+    ReportCoverage result{.online = online_.size()};
+    const auto limit = std::chrono::milliseconds(max_age_ms);
+    const auto first = Clock::time_point::min();
+    const auto oldest = now < first + limit ? first : now - limit;
+    for (const auto& [id, entry] : online_) {
+        if (!entry.received_once) {
+            ++result.missing;
+        } else if (!entry.report || now < entry.received_at ||
+                   entry.received_at < oldest) {
+            ++result.expired;
+        }
+    }
+    return result;
+}
+
 ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
                                         uint32_t max_age_ms,
-                                        uint64_t high_watermark_buckets,
+                                        const EvictionBudget& budget,
                                         HeatReportRound& out) {
     if (context_.leader_term == 0 || max_age_ms == 0) {
         return ErrorCode::INVALID_PARAMS;
@@ -76,6 +94,7 @@ ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
             round.missing.push_back(id);
         } else {
             round.reports.push_back(entry.report);
+            round.received.emplace(entry.epoch, entry.received_at);
             if (entry.used) round.reused.push_back(id);
         }
     }
@@ -87,11 +106,12 @@ ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
         for (const auto& report : round.reports) {
             inputs.push_back(report.get());
         }
-        const auto status = ComputeEvictionPolicy(
-            inputs, context_, high_watermark_buckets, round.policy);
+        const auto status =
+            ComputeEvictionPolicy(inputs, context_, budget, round.policy);
         if (status != ErrorCode::OK) return status;
     } else {
         round.reports.clear();
+        round.received.clear();
     }
 
     ready_ = round.ready;
@@ -101,6 +121,15 @@ ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
     }
     out = std::move(round);
     return ErrorCode::OK;
+}
+
+ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
+                                        uint32_t max_age_ms,
+                                        uint64_t high_watermark_buckets,
+                                        HeatReportRound& out) {
+    return ComputeRound(
+        now, max_age_ms,
+        EvictionBudget{.high_watermark_buckets = high_watermark_buckets}, out);
 }
 
 }  // namespace mooncake::moonindex

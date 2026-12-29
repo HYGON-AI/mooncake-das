@@ -1,6 +1,7 @@
 #include "moonindex/router.h"
 
 #include <algorithm>
+#include <atomic>
 #include <latch>
 #include <stdexcept>
 #include <glog/logging.h>
@@ -10,6 +11,42 @@
 #include "thread_pool.h"
 
 namespace mooncake::moonindex {
+namespace {
+
+thread_local const ServerRouter* completing = nullptr;
+
+// Keep the selected process and the drain ticket through completion even
+// if the handle is retired. A channel can complete inline or keep a copy
+// of the callback after returning a result.
+template <class Result>
+struct PendingCall {
+    std::optional<RpcDrainGuard::ScopedCall> ticket;
+    ServerRouter::Handle target;
+    std::function<void(Result)> done;
+    std::atomic<bool> finished{false};
+    const ServerRouter* router;
+
+    PendingCall(RpcDrainGuard& drain, const ServerRouter* owner)
+        : ticket(std::in_place, drain), router(owner) {}
+
+    void Finish(Result reply) noexcept {
+        if (finished.exchange(true)) return;
+        auto callback = std::move(done);
+        const auto* previous = std::exchange(completing, router);
+        try {
+            callback(std::move(reply));
+        } catch (...) {
+            LOG(WARNING) << "MoonIndex completion callback threw";
+        }
+        completing = previous;
+        // Release the ticket before the callback's captures, which can
+        // include the last reference to the router.
+        ticket.reset();
+        target.reset();
+    }
+};
+
+}  // namespace
 
 ServerRouter::ServerRouter(Factory factory, Clock now)
     : ServerRouter(std::move(factory), std::move(now),
@@ -30,6 +67,8 @@ ServerRouter::ServerRouter(Factory factory, Clock now,
 ServerRouter::~ServerRouter() { (void)Shutdown(); }
 
 bool ServerRouter::Shutdown(std::chrono::milliseconds timeout) {
+    // Close admission, but never block an I/O callback on its own ticket.
+    if (completing == this) timeout = std::chrono::milliseconds::zero();
     const auto end = std::chrono::steady_clock::now() + timeout;
     std::shared_ptr<ServiceDiscovery> discovery;
     {
@@ -102,7 +141,6 @@ bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
     }
     std::vector<Handle> next;
     std::vector<std::pair<Handle, Handle>> replacements;
-    std::vector<std::pair<Handle, uint32_t>> weights;
     for (const auto& member : members) {
         if (!member.weight) return false;
         if (member.state == Member::STARTING) continue;
@@ -118,7 +156,9 @@ bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
             continue;
         }
         const auto& existing = *it;
-        if (member.state != existing->member.state || !existing->channel) {
+        // Published identities stay immutable even across reweights.
+        if (member.state != existing->member.state ||
+            member.weight != existing->member.weight || !existing->channel) {
             auto channel = existing->channel;
             if (!channel) channel = factory_(member);
             next.push_back(std::make_shared<Target>(
@@ -126,16 +166,12 @@ bool ServerRouter::UpdateMembers(const std::vector<Member>& members,
             replacements.emplace_back(existing, next.back());
         } else {
             next.push_back(existing);
-            weights.emplace_back(existing, member.weight);
         }
     }
     std::lock_guard lock(mutex_);
     if (stopping_) return false;
     for (const auto& [old, replacement] : replacements) {
         replacement->observed = old->observed;
-    }
-    for (const auto& [target, weight] : weights) {
-        target->member.weight = weight;
     }
     etcd_revision_ = revision;
     targets_.swap(next);
@@ -319,6 +355,159 @@ ServerRouter::Handle ServerRouter::FindOwner(const UUID& epoch, bool report) {
     if (!owner) return {};
     auto it = origins_.try_emplace(epoch, owner->member.address).first;
     return it->second == owner->member.address ? owner : nullptr;
+}
+
+bool ServerRouter::SupportsAsync(const Handle& target) {
+    return target && target->channel && target->channel->Async();
+}
+
+const Member& ServerRouter::Identity(const Handle& target) {
+    return target->member;
+}
+
+UUID ServerRouter::OwnerEpoch(const Handle& target) {
+    std::lock_guard lock(mutex_);
+    if (!target || stopping_) return {};
+    for (const auto& live : targets_) {
+        if (live->member.address != target->member.address) continue;
+        if (live->member.state != Member::READY) return {};
+        const auto& prior = target->observed ? target->observed : target;
+        if (live->member.epoch != target->member.epoch &&
+            live->member.epoch != prior->member.epoch) {
+            return {};
+        }
+        const auto& actual = live->observed ? live->observed : live;
+        return StoreEpoch(actual->member.epoch);
+    }
+    return {};
+}
+
+void ServerRouter::SetUnsentTerminalObserver(UnsentObserver observer) {
+    std::lock_guard lock(mutex_);
+    unsent_terminal_ = std::move(observer);
+}
+
+std::optional<RpcFailure> ServerRouter::CheckTarget(
+    const RpcDrainGuard::ScopedCall& call, const Handle& target,
+    Deadline deadline) {
+    if (!call.ok() || !target || !target->channel) return RpcFailure::NoServer;
+    if (std::chrono::steady_clock::now() >= deadline) {
+        return RpcFailure::Deadline;
+    }
+    return {};
+}
+
+template <auto Method, auto Submit, class T, class R>
+void ServerRouter::SubmitBatch(AsyncRequest<T> request, AsyncDone<R> done) {
+    constexpr bool report = std::is_same_v<R, Verify>;
+    using Result = BatchReply<R>;
+    std::shared_ptr<PendingCall<Result>> call;
+    const auto count = request.items ? request.items->size() : 0;
+    try {
+        call = std::make_shared<PendingCall<Result>>(drain_, this);
+        call->done = std::move(done);
+        auto target = FindOwner(request.epoch, report);
+        auto failure = CheckTarget(*call->ticket, target, request.deadline);
+        auto reason = RpcOutcome::NotSent;
+        if (!failure && (!SupportsAsync(target) || !count)) {
+            failure = RpcFailure::NoServer;
+        }
+        if constexpr (report) {
+            if (!failure) {
+                auto grant = target->network->Begin(now_, true);
+                if (!grant) {
+                    failure = grant.error();
+                    reason = RpcOutcome::Throttled;
+                }
+            }
+        }
+        if (failure) {
+            {
+                RpcBatchScope scope(request.batch_id);
+                Unsent<Method>(target, count, reason);
+            }
+            if constexpr (!report) {
+                UnsentObserver observer;
+                {
+                    std::lock_guard lock(mutex_);
+                    observer = unsent_terminal_;
+                }
+                if (observer && request.items) {
+                    RpcBatchScope scope(request.batch_id);
+                    for (const auto& item : *request.items) {
+                        try {
+                            observer(item.key, *failure);
+                        } catch (...) {
+                            // A broken observer cannot make a rejected
+                            // request ambiguous or skip the next item.
+                        }
+                    }
+                }
+            }
+            call->Finish(tl::unexpected(*failure));
+            return;
+        }
+        call->target = target;
+        auto complete = [call, count](Result reply) {
+            if (reply && reply->size() != count) {
+                reply = tl::unexpected(RpcFailure::InvalidResponse);
+            }
+            call->Finish(std::move(reply));
+        };
+        std::invoke(Submit, *target->channel->Async(), std::move(request),
+                    std::move(complete));
+    } catch (...) {
+        if (call) {
+            call->Finish(tl::unexpected(RpcFailure::InvalidResponse));
+        } else {
+            done(tl::unexpected(RpcFailure::NoServer));
+        }
+    }
+}
+
+void ServerRouter::SubmitEnd(AsyncRequest<ObjectMetaV2> request,
+                             AsyncDone<void> done) {
+    SubmitBatch<&Channel::BatchPutEndV2, &AsyncChannel::SubmitEnd>(
+        std::move(request), std::move(done));
+}
+
+void ServerRouter::SubmitRevoke(AsyncRequest<RevokeObjectMetaV2> request,
+                                AsyncDone<void> done) {
+    SubmitBatch<&Channel::BatchPutRevokeV2, &AsyncChannel::SubmitRevoke>(
+        std::move(request), std::move(done));
+}
+
+void ServerRouter::SubmitMissing(AsyncRequest<Reports::value_type> request,
+                                 AsyncDone<Verify> done) {
+    SubmitBatch<&Channel::BatchInvalidateDfsBucketsV2,
+                &AsyncChannel::SubmitMissing>(std::move(request),
+                                              std::move(done));
+}
+
+void ServerRouter::SubmitPing(Deadline deadline, ChannelContext client,
+                              UUID epoch, std::function<void(bool)> done) {
+    std::shared_ptr<PendingCall<bool>> call;
+    try {
+        call = std::make_shared<PendingCall<bool>>(drain_, this);
+        call->done = std::move(done);
+        // Recovery probes have their own write gate. Never take the
+        // shared data probe slot or change the data failure state here.
+        auto target = FindOwner(epoch, true);
+        if (CheckTarget(*call->ticket, target, deadline) ||
+            !SupportsAsync(target)) {
+            call->Finish(false);
+            return;
+        }
+        call->target = target;
+        target->channel->Async()->SubmitPing(
+            deadline, client, epoch, [call](bool ok) { call->Finish(ok); });
+    } catch (...) {
+        if (call) {
+            call->Finish(false);
+        } else {
+            done(false);
+        }
+    }
 }
 
 }  // namespace mooncake::moonindex

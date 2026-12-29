@@ -1,12 +1,17 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "moonindex/bucket_arena.h"
 #include "moonindex/config.h"
@@ -75,15 +80,19 @@ struct IndexMetrics {
 class ObjectIndex {
    public:
     // The optional metrics sink must outlive the index.
+    // Throws std::invalid_argument on invalid initial_slots_per_shard or
+    // std::bad_alloc if pre-reservation allocation fails.
     explicit ObjectIndex(LocalBucketTable& bucket_table,
                          size_t shard_count = kDefaultObjectIndexShards,
-                         IndexMetrics* metrics = nullptr);
+                         IndexMetrics* metrics = nullptr,
+                         size_t initial_slots_per_shard = 0);
     ~ObjectIndex() = default;
 
     ObjectIndex(const ObjectIndex&) = delete;
     ObjectIndex& operator=(const ObjectIndex&) = delete;
 
     static bool IsValidShardCount(size_t shard_count);
+    static bool IsValidInitialSlotsPerShard(size_t slots_per_shard);
     static uint64_t HashKey64(std::string_view key);
 
     size_t ShardCount() const { return shard_count_; }
@@ -119,6 +128,21 @@ class ObjectIndex {
     // updates bucket heat.
     bool Exists(std::string_view key) const;
 
+    // Batch read that validates and deduplicates keys, stages COMMITTED value
+    // snapshots under shard shared locks without retaining pointers, then
+    // reuses per-bucket admission decisions within the batch. Never exposes an
+    // unadmitted snapshot. When now_s is set (Get semantics), fetches full
+    // metadata and refreshes bucket last_hit_sec on admitted hits; when
+    // std::nullopt (Exist semantics), checks existence without touching heat.
+    // Preserves per-key lookup semantics (no whole-batch atomic snapshot).
+    template <typename Item, typename Consume>
+    ErrorCode ReadBatch(const std::vector<ObjectKey>& keys,
+                        std::optional<uint64_t> now_s,
+                        std::vector<Item>& out, Consume&& consume) const {
+        return ReadBatchImpl(keys, now_s, out, std::forward<Consume>(consume),
+                             [] {});
+    }
+
     // Path A cleanup for a drained RETIRING/CLEANING bucket. Holds no bucket
     // lock; removes only pointers still referencing slots in bucket's Arena.
     // Callers may invoke bucket.Arena().ReleaseAll() once this returns with
@@ -126,13 +150,153 @@ class ObjectIndex {
     BucketCleanupStats CleanupRetiredBucket(const LocalBucket& bucket);
 
    private:
+    friend class ObjectIndexTestPeer;
+
+    // Copies COMMITTED value fields under the shard shared lock without
+    // retaining pointers or locks. Zero bucket_id denotes miss. Never expose
+    // staged snapshots before AdmitRead succeeds for their bucket_id.
+    ObjectValueSnapshot StageRead(std::string_view key, uint64_t hash64,
+                                  bool fetch_value) const;
+    bool AdmitRead(uint32_t bucket_id, std::optional<uint64_t> now_s) const;
+
+    template <typename Item, typename Consume, typename AfterStage>
+    ErrorCode ReadBatchImpl(const std::vector<ObjectKey>& keys,
+                            std::optional<uint64_t> now_s,
+                            std::vector<Item>& out, Consume&& consume,
+                            AfterStage&& after_stage) const {
+        const size_t n = keys.size();
+        if (n == 0) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        // Gather immutable committed values before any admission. Within one
+        // server epoch bucket IDs are never reused, and committed records
+        // cannot be modified or independently deleted before bucket retirement.
+        constexpr size_t kInlineRows = 128;
+        constexpr size_t kInlineDedupMaxKeys = 512;
+        constexpr size_t kInlineDedupSlots = 1024;
+        struct StagedRow {
+            ObjectValueSnapshot value;
+            size_t first = 0;
+        };
+        StagedRow local_rows[kInlineRows];
+        std::unique_ptr<StagedRow[]> heap_rows;
+        StagedRow* rows = local_rows;
+        if (n > kInlineRows) {
+            heap_rows.reset(new (std::nothrow) StagedRow[n]);
+            if (!heap_rows) {
+                return ErrorCode::INTERNAL_ERROR;
+            }
+            rows = heap_rows.get();
+        }
+
+        const bool fetch_value = now_s.has_value();
+        if (n <= kInlineDedupMaxKeys) {
+            std::array<uint16_t, kInlineDedupSlots> positions{};
+            for (size_t i = 0; i < n; ++i) {
+                const auto& key = keys[i];
+                if (key.empty() || key.size() > kMaxObjectKeyLength) {
+                    return ErrorCode::INVALID_PARAMS;
+                }
+                const uint64_t h64 = HashKey64(key);
+                size_t pos = static_cast<size_t>(h64) & (kInlineDedupSlots - 1);
+                while (positions[pos] != 0 && keys[positions[pos] - 1] != key) {
+                    pos = (pos + 1) & (kInlineDedupSlots - 1);
+                }
+                if (positions[pos] != 0) {
+                    rows[i].first = positions[pos] - 1;
+                    continue;
+                }
+                positions[pos] = static_cast<uint16_t>(i + 1);
+                rows[i].first = i;
+                rows[i].value = StageRead(key, h64, fetch_value);
+            }
+        } else {
+            std::unordered_map<std::string_view, size_t> first;
+            first.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& key = keys[i];
+                if (key.empty() || key.size() > kMaxObjectKeyLength) {
+                    return ErrorCode::INVALID_PARAMS;
+                }
+                const auto [it, inserted] = first.try_emplace(key, i);
+                rows[i].first = it->second;
+                if (inserted) {
+                    rows[i].value = StageRead(key, HashKey64(key), fetch_value);
+                }
+            }
+        }
+
+        after_stage();
+
+        // Cache bucket admission strictly for this completed gather. Bounded
+        // space; slot collisions trigger a fresh AdmitRead and overwrite,
+        // never producing a false hit.
+        constexpr size_t kDecisionSlots = 8;
+        struct Decision {
+            uint32_t bucket_id = 0;
+            bool admitted = false;
+        };
+        Decision decisions[kDecisionSlots]{};
+
+        const size_t base = out.size();
+        out.reserve(base + n);
+        for (size_t i = 0; i < n; ++i) {
+            const StagedRow& row = rows[i];
+            if (row.first != i) {
+                out.push_back(out[base + row.first]);
+                continue;
+            }
+            const uint32_t bucket_id = row.value.bucket_id;
+            bool hit = false;
+            if (bucket_id != 0) {
+                Decision& slot = decisions[bucket_id & (kDecisionSlots - 1)];
+                if (slot.bucket_id != bucket_id) {
+                    slot.bucket_id = bucket_id;
+                    slot.admitted = AdmitRead(bucket_id, now_s);
+                }
+                hit = slot.admitted;
+            }
+            const ErrorCode status =
+                consume(hit ? &row.value : nullptr, out.emplace_back());
+            if (status != ErrorCode::OK) {
+                return status;
+            }
+        }
+        return ErrorCode::OK;
+    }
+
+    static constexpr size_t kDefaultCleanupMaxOpsPerShardLock = 64;
+
+    struct CleanupOptions {
+        size_t max_workspace_bytes = 0;  // 0 uses allocator limit.
+        size_t max_ops_per_lock = kDefaultCleanupMaxOpsPerShardLock;
+    };
+
+    struct CleanupCounters {
+        bool used_fallback = false;
+        size_t shards_visited = 0;
+        size_t shard_lock_acquisitions = 0;
+    };
+
+    BucketCleanupStats CleanupRetiredBucketImpl(
+        const LocalBucket& bucket, const CleanupOptions& options,
+        CleanupCounters* counters = nullptr);
+    void CleanupRetiredBucketPerRecord(const LocalBucket& bucket,
+                                       BucketCleanupStats& stats,
+                                       CleanupCounters* counters);
+
     // Compact open-addressing hash table storing only 8 B pointers plus 1 B
     // non-zero pre-filter tags (9 B/slot) with backward-shift deletion.
     class FlatSlotTable {
        public:
-        static constexpr size_t kMinCapacity = 16;
-        static constexpr size_t kMaxCapacity = size_t{1} << 30;
+        static constexpr size_t kMinCapacity =
+            kMinObjectIndexInitialSlotsPerShard;
+        static constexpr size_t kMaxCapacity =
+            kMaxObjectIndexInitialSlotsPerShard;
+        static_assert(sizeof(BucketRecordHeader*) + sizeof(uint8_t) ==
+                      kObjectIndexSlotBytes);
 
+        bool InitSize(size_t initial_capacity, int64_t* delta_bytes_out);
         BucketRecordHeader* Find(uint32_t hash_tag, std::string_view key) const;
         bool EnsureInsertCapacity(int64_t* delta_bytes_out);
         bool UpsertNoThrow(uint32_t hash_tag, std::string_view key,
@@ -154,6 +318,7 @@ class ObjectIndex {
 
         std::unique_ptr<BucketRecordHeader*[]> slots_;
         std::unique_ptr<uint8_t[]> tags_;
+        size_t min_capacity_ = kMinCapacity;
         size_t capacity_ = 0;
         size_t size_ = 0;
     };

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -56,7 +57,8 @@ ServerConfig MakeTestConfig() {
     config.local_mem_evict_watermark_pct = 85;
     config.local_mem_hard_reject_watermark_pct = 95;
     config.local_mem_self_evict_batch_size = 2;
-    config.low_utilization_threshold_pct = 50;
+    config.low_utilization_threshold_pct = 5;
+    config.low_utilization_evict_batch_size = 2;
     config.worker_reclaim_concurrency = 1;
     return config;
 }
@@ -85,6 +87,101 @@ auto CallRpc(uint16_t port, const Req& req) {
         client.connect("127.0.0.1", std::to_string(port)));
     EXPECT_EQ(ec, coro_rpc::errc::ok);
     return async_simple::coro::syncAwait(client.call<Method>(req));
+}
+
+TEST(LocalMemoryGuardTest, LiveIntervalShortensOutstandingWait) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    auto config = MakeTestConfig();
+    config.local_mem_check_interval_ms = 1800000;
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    LocalReclaimExecutor reclaim(config, kLocalEpoch, table, index, {});
+    std::promise<void> first, second;
+    int round = 0;
+    LocalMemoryGuard guard(config, slabs, table, index, reclaim,
+                           {.read_rss_bytes =
+                                [&] {
+                                    if (++round == 1) first.set_value();
+                                    if (round == 2) second.set_value();
+                                    return 0;
+                                },
+                            .read_logical_bytes = [] { return 0; }});
+    ASSERT_EQ(guard.Start(), ErrorCode::OK);
+    ASSERT_EQ(first.get_future().wait_for(3s), std::future_status::ready);
+    auto next = config.Current();
+    next.local_mem_check_interval_ms = kMinLocalMemCheckIntervalMs;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_EQ(second.get_future().wait_for(3s), std::future_status::ready);
+    guard.Stop();
+}
+
+TEST(LocalMemoryGuardTest, LiveWatermarksStayConsistentDuringEvaluation) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    auto config = MakeTestConfig();
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    LocalReclaimExecutor reclaim(config, kLocalEpoch, table, index, {});
+    auto next = config.Current();
+    next.memory_budget_bytes = 900;
+    next.local_mem_hard_reject_watermark_pct = 90;
+    LocalMemoryGuard guard(
+        config, slabs, table, index, reclaim,
+        {.read_rss_bytes =
+             [&] {
+                 config.runtime->Publish(
+                     std::make_shared<const ServerConfig>(next));
+                 return 820;
+             },
+         .read_logical_bytes = [] { return 0; }});
+    guard.EvaluateOnce();
+    EXPECT_FALSE(guard.HardMemoryRejected());
+    guard.EvaluateOnce();
+    EXPECT_TRUE(guard.HardMemoryRejected());
+    EXPECT_EQ(guard.Snapshot().budget_bytes, 900u);
+}
+
+TEST(LocalMemoryGuardTest, LiveLowUtilizationIntervalAndBatch) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    auto config = MakeTestConfig();
+    config.low_utilization_threshold_pct = 0;
+    config.runtime = std::make_shared<RuntimeConfig>(config);
+    LocalReclaimExecutor reclaim(
+        config, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+    for (uint32_t id = 1; id <= 3; ++id) {
+        ASSERT_TRUE(table.RegisterActive(id, kBucketCapacity, 100));
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now(), false));
+    }
+    clock.Advance(33s);
+    LocalMemoryGuard guard(config, slabs, table, index, reclaim,
+                           {.read_rss_bytes = [] { return 100u; },
+                            .read_logical_bytes = [] { return 100u; },
+                            .now_mono = [&] { return clock.Now(); }});
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    auto next = config.Current();
+    next.low_utilization_threshold_pct = 5;
+    next.low_utilization_evict_batch_size = 1;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_EQ(guard.EvaluateOnce(), 1u);
+    clock.Advance(999ms);
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    next.low_utilization_evict_batch_size = 2;
+    next.low_utilization_check_interval_ms = 1000;
+    config.runtime->Publish(std::make_shared<const ServerConfig>(next));
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    clock.Advance(1ms);
+    EXPECT_EQ(guard.EvaluateOnce(), 2u);
+    EXPECT_EQ(guard.Snapshot().low_util_retired_total, 3u);
+    EXPECT_FALSE(guard.SelfEvictActive());
+    reclaim.Stop();
 }
 
 TEST(LocalMemoryGuardTest, LowUtilizationClassificationAndRefresh) {
@@ -134,12 +231,13 @@ TEST(LocalMemoryGuardTest, Hysteresis85Start75StopAnd33sProtection) {
          .now_mono = [&] { return clock.Now(); }});
     ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
 
-    // Register 5 buckets:
+    // Register 5 buckets (all >= 5% utilization so memory hysteresis alone is
+    // exercised here; proactive local <5% eviction is tested separately):
     // 1: ACTIVE (must never be self-evicted)
     // 2: SEALED < 33s (must never be self-evicted)
-    // 3: SEALED >= 33s, low util (valid=4096), hit=300 (priority #1)
-    // 4: SEALED >= 33s, normal util (valid=40000), hit=100 (priority #2)
-    // 5: SEALED >= 33s, normal util (valid=40000), hit=200 (priority #3)
+    // 3: SEALED >= 33s, coldest LRU (valid=4096 = 6.25%, hit=50) -> #1
+    // 4: SEALED >= 33s, normal (valid=40000, hit=100) -> #2
+    // 5: SEALED >= 33s, normal (valid=40000, hit=200) -> #3
     auto b1 = table.RegisterActive(1, kBucketCapacity, 100);
     auto b2 = table.RegisterActive(2, kBucketCapacity, 100);
     auto b3 = table.RegisterActive(3, kBucketCapacity, 100);
@@ -147,7 +245,7 @@ TEST(LocalMemoryGuardTest, Hysteresis85Start75StopAnd33sProtection) {
     auto b5 = table.RegisterActive(5, kBucketCapacity, 100);
     ASSERT_NE(b1, nullptr);
     b3->AddValidBytes(4096);
-    b3->TouchHit(300);
+    b3->TouchHit(50);
     b4->AddValidBytes(40000);
     b4->TouchHit(100);
     b5->AddValidBytes(40000);
@@ -204,6 +302,155 @@ TEST(LocalMemoryGuardTest, Hysteresis85Start75StopAnd33sProtection) {
     const auto snap = guard.Snapshot();
     EXPECT_EQ(snap.effective_bytes, 750u);
     EXPECT_EQ(snap.self_evict_retired_total, 3u);
+    EXPECT_EQ(snap.low_util_retired_total, 0u);
+
+    reclaim.Stop();
+}
+
+TEST(LocalMemoryGuardTest,
+     ProactivelyEvictsLowUtilizationBucketsBelow5PctWithoutWatermarkOrLeader) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    auto config = MakeTestConfig();
+    // 5% of 64 KiB = 3276.8 bytes -> valid_bytes <= 3276 is low-utilization.
+    ASSERT_EQ(config.low_utilization_threshold_pct, 5u);
+    config.low_utilization_evict_batch_size = 2;
+
+    LocalReclaimExecutor reclaim(
+        config, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    // 1: ACTIVE with 0 valid bytes (must NEVER be evicted).
+    // 2: SEALED < 33s with 0 valid bytes (protected, must not be evicted yet).
+    // 3: SEALED >= 33s, valid=4096 (6.25% >= 5%, must NOT be evicted).
+    // 4, 5, 6: SEALED >= 33s, valid=1024 (1.56% < 5%), hits 100/200/300.
+    auto b1 = table.RegisterActive(1, kBucketCapacity, 100);
+    auto b2 = table.RegisterActive(2, kBucketCapacity, 100);
+    auto b3 = table.RegisterActive(3, kBucketCapacity, 100);
+    auto b4 = table.RegisterActive(4, kBucketCapacity, 100);
+    auto b5 = table.RegisterActive(5, kBucketCapacity, 100);
+    auto b6 = table.RegisterActive(6, kBucketCapacity, 100);
+    ASSERT_NE(b1, nullptr);
+    b3->AddValidBytes(4096);
+    b4->AddValidBytes(1024);
+    b4->TouchHit(100);
+    b5->AddValidBytes(1024);
+    b5->TouchHit(200);
+    b6->AddValidBytes(1024);
+    b6->TouchHit(300);
+    ASSERT_TRUE(table.Seal(3, 101, clock.Now(), false));
+    ASSERT_TRUE(table.Seal(4, 101, clock.Now(), false));
+    ASSERT_TRUE(table.Seal(5, 101, clock.Now(), false));
+    ASSERT_TRUE(table.Seal(6, 101, clock.Now(), false));
+    clock.Advance(32000ms);
+    ASSERT_TRUE(table.Seal(2, 133, clock.Now(), false));
+    clock.Advance(1000ms);  // b3..b6 at 33s, b2 at 1s.
+
+    // Memory usage is 10% (far below 85% watermark) and there is no GC Leader.
+    LocalMemoryGuard guard(
+        config, slabs, table, index, reclaim,
+        {.read_rss_bytes = [] { return 100u; },
+         .read_logical_bytes = [] { return 100u; },
+         .now_mono = [&] { return clock.Now(); }});
+
+    // Tick 1: retires batch_size=2 coldest low-util buckets (4 and 5).
+    EXPECT_EQ(guard.EvaluateOnce(), 2u);
+    EXPECT_FALSE(guard.SelfEvictActive());
+    EXPECT_EQ(table.Find(4)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(5)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(6)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(3)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(2)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::ACTIVE);
+
+    // Within throttle interval (30s): skips low-util scan when memory is low.
+    clock.Advance(29000ms);
+    EXPECT_EQ(guard.EvaluateOnce(), 0u);
+    EXPECT_EQ(table.Find(6)->State(), LocalBucketState::SEALED);
+
+    // Tick 2 (at +30s): retires remaining low-util bucket (6), leaves
+    // ACTIVE/protected/6.25%.
+    clock.Advance(1000ms);
+    EXPECT_EQ(guard.EvaluateOnce(), 1u);
+    EXPECT_EQ(table.Find(6)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(3)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(2)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(1)->State(), LocalBucketState::ACTIVE);
+
+    const auto snap = guard.Snapshot();
+    EXPECT_EQ(snap.low_util_retired_total, 3u);
+    EXPECT_EQ(snap.self_evict_retired_total, 0u);
+    EXPECT_EQ(reclaim.MetricsSnapshot().retired_low_util_total, 3u);
+    EXPECT_EQ(reclaim.MetricsSnapshot().retired_self_evict_total, 0u);
+
+    reclaim.Stop();
+}
+
+TEST(LocalMemoryGuardTest,
+     CombinedLowUtilAndSelfEvictReusesSingleCandidateHeapInExactOrder) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    auto config = MakeTestConfig();
+    config.low_utilization_evict_batch_size = 2;
+    config.local_mem_self_evict_batch_size = 2;
+
+    LocalReclaimExecutor reclaim(
+        config, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    // 3 low-util buckets (10, 11, 12 with hits 300, 100, 200) and
+    // 3 normal buckets (20, 21, 22 with hits 50, 80, 60).
+    auto add_sealed = [&](uint32_t id, uint64_t valid, uint64_t hit) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        b->AddValidBytes(valid);
+        b->TouchHit(hit);
+        ASSERT_TRUE(table.Seal(id, 101, clock.Now(), false));
+    };
+    add_sealed(10, 1024, 300);
+    add_sealed(11, 1024, 100);
+    add_sealed(12, 1024, 200);
+    add_sealed(20, 40000, 50);
+    add_sealed(21, 40000, 80);
+    add_sealed(22, 40000, 60);
+    clock.Advance(34000ms);
+
+    // Memory at 85% triggers both low-util proactive eviction (batch 2) and
+    // local memory self-eviction (batch 2) in one EvaluateOnce call.
+    // Expected order:
+    //   kLowUtilization: 11 (low, hit 100), 12 (low, hit 200)
+    //   kLocalSelfEvict: 10 (remaining low, hit 300), 20 (coldest normal, 50)
+    // Remaining SEALED: 21 (hit 80), 22 (hit 60).
+    LocalMemoryGuard guard(
+        config, slabs, table, index, reclaim,
+        {.read_rss_bytes = [] { return 850u; },
+         .read_logical_bytes = [] { return 850u; },
+         .now_mono = [&] { return clock.Now(); }});
+
+    EXPECT_EQ(guard.EvaluateOnce(), 4u);
+    EXPECT_TRUE(guard.SelfEvictActive());
+    EXPECT_EQ(table.Find(11)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(12)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(10)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(20)->State(), LocalBucketState::RETIRING);
+    EXPECT_EQ(table.Find(22)->State(), LocalBucketState::SEALED);
+    EXPECT_EQ(table.Find(21)->State(), LocalBucketState::SEALED);
+
+    const auto snap = guard.Snapshot();
+    EXPECT_EQ(snap.low_util_retired_total, 2u);
+    EXPECT_EQ(snap.self_evict_retired_total, 2u);
+    EXPECT_EQ(reclaim.MetricsSnapshot().retired_low_util_total, 2u);
+    EXPECT_EQ(reclaim.MetricsSnapshot().retired_self_evict_total, 2u);
 
     reclaim.Stop();
 }

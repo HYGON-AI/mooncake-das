@@ -44,6 +44,8 @@ struct RpcRuntimeHooks {
     std::function<bool()> lease_valid;
     // Nonblocking dual-metric 95% hard memory reject check (PutStart only).
     std::function<bool()> hard_memory_rejected;
+    // Fence new requests while DRAINING is being published.
+    std::function<bool()> stop_requested = {};
 };
 
 struct RpcServiceHandlers {

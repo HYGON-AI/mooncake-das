@@ -1,17 +1,20 @@
 #include "moonindex/client.h"
 #include "moonindex/route_plan.h"
 #include "moonindex/setup.h"
+#include "moonindex/write_gate.h"
 
 #include <algorithm>
 #include <latch>
 #include <map>
 #include <semaphore>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "read_through.h"
 #include "store_metadata.h"
 #include "crc32c.h"
 #include "device/accelerator_registry.h"
+#include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/distributed_storage_backend.h"
 
 namespace mooncake {
@@ -35,13 +38,58 @@ std::optional<uint32_t> Checksum(const Request& request) {
     return crc.Final();
 }
 
+// Keep optional trace output off the RPC executor. Batch diagnostic lines
+// on the existing write pool, never wait on that pool in an RPC callback.
+class WriteTrace : public std::enable_shared_from_this<WriteTrace> {
+   public:
+    explicit WriteTrace(ThreadPool& workers) : workers_(&workers) {}
+
+    void Post(std::function<void()> line) {
+        std::lock_guard lock(mutex_);
+        if (!workers_) return;
+        if (lines_.size() == 1024) {
+            ++dropped_;
+            return;
+        }
+        lines_.push_back(std::move(line));
+        if (lines_.size() != 1) return;
+        try {
+            workers_->enqueue([self = shared_from_this()] { self->Flush(); });
+        } catch (const std::runtime_error&) {
+            // The pool stops before pending terminal replies are drained.
+            // The closing thread flushes any lines queued during teardown.
+        }
+    }
+
+    void Flush(bool close = false) {
+        std::vector<std::function<void()>> lines;
+        size_t dropped;
+        {
+            std::lock_guard lock(mutex_);
+            if (close) workers_ = nullptr;
+            lines.swap(lines_);
+            dropped = std::exchange(dropped_, 0);
+        }
+        for (auto& line : lines) line();
+        if (dropped) LOG(WARNING) << "Dropped DFS timing lines: " << dropped;
+    }
+
+   private:
+    std::mutex mutex_;
+    ThreadPool* workers_;
+    std::vector<std::function<void()>> lines_;
+    size_t dropped_ = 0;
+};
+
 }  // namespace
 
 class MoonIndexMetadataClient final : public StoreMetadataClient {
    public:
     MoonIndexMetadataClient(Client& client,
                             std::shared_ptr<MoonIndexClient> index)
-        : StoreMetadataClient(client), index_(std::move(index)) {
+        : StoreMetadataClient(client),
+          index_(std::move(index)),
+          trace_(std::make_shared<WriteTrace>(Workers())) {
         policy_.master_managed = false;
         policy_.retry_stale_reads = false;
         policy_.split_writes = false;
@@ -125,7 +173,7 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
         const ReplicateConfig& config,
         const BatchRouteContext& route) override {
         return index_->StartOnSnapshot(keys, lengths, config, route.hints,
-                                       route.snapshot);
+                                       route.snapshot, route.write);
     }
 
     ReadPlan PlanRead(const std::vector<QueryResult>& queries, bool same_node,
@@ -193,7 +241,9 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
         if (l4_only && explicit_policy && config.replica_num) {
             return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
         }
-        const BatchRouteContext route{hints, index_->router_->Snapshot()};
+        const BatchRouteContext route{
+            hints, index_->router_->Snapshot(),
+            std::make_shared<moonindex::WriteBatch>(index_->write_gate_)};
         // Both paths make their own operation descriptors. Only the L3
         // path calls the remote-transfer stager or changes staged slices.
         auto memory = [&](const ReplicateConfig& tier) {
@@ -211,6 +261,21 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
     }
 
     void StopMissingReports() override { index_->StopMissingReports(); }
+
+    bool AllowWrite(const WritePlan& write, const UUID& epoch) const override {
+        return !write || write->Allowed(epoch);
+    }
+
+    void DrainBackground() override {
+        // All staged writes have handed their actions to the router. A
+        // different Client may still be using that same router.
+        index_->write_gate_->Stop();
+        if (!index_->background_->drain_for(std::chrono::seconds(30))) {
+            LOG(WARNING) << "MoonIndex background callbacks still in flight";
+        }
+        index_->write_gate_->Drain();
+        trace_->Flush(true);
+    }
 
     void ReportMissing(const std::vector<DfsReadRequest>& requests,
                        const Results<void>& results) override {
@@ -242,8 +307,14 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
 
     std::unique_ptr<Completion> BeginCompletion(
         const Keys& keys, const Locations& locations) override {
-        return std::make_unique<IndexCompletion>(*index_, keys, locations,
-                                                 client_.GetDfsMetricPtr());
+        return BeginCompletion(keys, locations, {});
+    }
+
+    std::unique_ptr<Completion> BeginCompletion(
+        const Keys& keys, const Locations& locations,
+        const WritePlan& write) override {
+        return std::make_unique<IndexCompletion>(
+            *index_, keys, locations, SharedDfsMetric(), write, trace_);
     }
 
    private:
@@ -262,38 +333,110 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
     class IndexCompletion final : public Completion {
        public:
         IndexCompletion(MoonIndexClient& index, const Keys& keys,
-                        const Locations& locations, DfsMetric* metric)
-            : batch_(index, keys, locations), metric_(metric) {}
+                        const Locations& locations,
+                        std::shared_ptr<DfsMetric> metric, WritePlan write,
+                        std::shared_ptr<WriteTrace> trace)
+            : batch_(index, keys, locations),
+              metric_(std::move(metric)),
+              write_(std::move(write)),
+              background_(index.background_),
+              trace_(std::move(trace)) {}
 
         std::optional<Results<void>> BatchPutEndV2(
             const std::vector<ObjectMetaV2>& metas, ReplicaType type,
             const UUID& epoch) override {
             batch_.BatchPutEndV2(metas, type, epoch);
+            end_count_ += metas.size();
             return std::nullopt;
         }
         std::optional<Results<void>> BatchPutRevokeV2(
             const std::vector<RevokeObjectMetaV2>& metas, ReplicaType type,
             const UUID& epoch) override {
             batch_.BatchPutRevokeV2(metas, type, epoch);
+            revoke_count_ += metas.size();
             return std::nullopt;
         }
         void Finish(size_t& end_ok, size_t& revoke_ok, size_t& end_failed,
                     size_t& revoke_failed) override {
             batch_.Finish(end_ok, revoke_ok, end_failed, revoke_failed);
-            batch_.Observe(metric_);
+            batch_.Observe(metric_.get());
+        }
+
+        bool FinishAsync(OnFinish done) override {
+            if (!write_) return false;
+            auto ticket =
+                std::make_shared<RpcDrainGuard::ScopedCall>(*background_);
+            if (!ticket->ok()) {
+                batch_.Observe(metric_.get());
+                if (done) {
+                    done(std::chrono::steady_clock::now(), 0, 0, end_count_,
+                         revoke_count_);
+                }
+                return true;
+            }
+            auto finish = [ticket, trace = trace_,
+                           done = std::move(done)](auto... counts) {
+                if (!done) return;
+                const auto finished = std::chrono::steady_clock::now();
+                trace->Post([=] { done(finished, counts...); });
+            };
+            batch_.FinishAsync(std::move(write_), std::move(metric_),
+                               std::move(finish));
+            return true;
         }
 
        private:
         MoonIndexClient::PutCompletion batch_;
-        DfsMetric* metric_;
+        size_t end_count_ = 0, revoke_count_ = 0;
+        std::shared_ptr<DfsMetric> metric_;
+        WritePlan write_;
+        std::shared_ptr<RpcDrainGuard> background_;
+        std::shared_ptr<WriteTrace> trace_;
     };
 
     void Revoke(Keys keys, Locations locations) override {
-        index_->Revoke(std::move(keys), std::move(locations), Workers(),
-                       client_.GetDfsMetricPtr());
+        Revoke(std::move(keys), std::move(locations), {});
+    }
+
+    void Revoke(Keys keys, Locations locations,
+                const WritePlan& write) override {
+        if (keys.size() != locations.size()) return;
+        // A synchronous custom Channel may block on its reply. Keep it
+        // off the caller's thread just as before.
+        const bool legacy =
+            !write || std::any_of(locations.begin(), locations.end(),
+                                  [&](const auto& loc) {
+                                      return !write->Find(loc.MasterEpoch());
+                                  });
+        auto undo = [index = index_, trace = trace_, keys = std::move(keys),
+                     locations = std::move(locations), write,
+                     metric = SharedDfsMetric()] {
+            IndexCompletion batch(*index, keys, locations, metric, write,
+                                  trace);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto& desc = locations[i];
+                const auto gen = desc.AllocationGeneration();
+                batch.BatchPutRevokeV2({{keys[i], gen}}, ReplicaType::DFS,
+                                       desc.MasterEpoch());
+            }
+            if (!batch.FinishAsync({})) {
+                size_t ok = 0, revoked = 0, failed = 0, rejected = 0;
+                batch.Finish(ok, revoked, failed, rejected);
+            }
+        };
+        try {
+            if (legacy) {
+                Workers().enqueue(std::move(undo));
+            } else {
+                undo();
+            }
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "MoonIndex revoke failed: " << e.what();
+        }
     }
 
     std::shared_ptr<MoonIndexClient> index_;
+    std::shared_ptr<WriteTrace> trace_;
 };
 
 std::unique_ptr<StoreMetadataClient> StoreMetadataClient::MakeMoonIndex(
@@ -523,60 +666,132 @@ auto MoonIndexClient::BatchPut(ReplicateConfig config, size_t count,
     return result;
 }
 
-void MoonIndexClient::Revoke(Keys keys,
-                             std::vector<DistributedFSDescriptor> locations,
-                             ThreadPool& pool, DfsMetric* metric) {
-    try {
-        pool.enqueue([self = shared_from_this(), keys = std::move(keys),
-                      locations = std::move(locations), metric] {
-            try {
-                PutCompletion completion(*self, keys, locations);
-                if (keys.size() != locations.size()) return;
-                for (size_t i = 0; i < keys.size(); ++i) {
-                    const auto& desc = locations[i];
-                    completion.BatchPutRevokeV2(
-                        {{keys[i], desc.AllocationGeneration()}},
-                        ReplicaType::DFS, desc.MasterEpoch());
-                }
-                auto status = completion.Flush();
-                completion.Observe(metric);
-                if (status != ErrorCode::OK) {
-                    LOG(WARNING) << "MoonIndex revoke failed: " << status;
-                }
-            } catch (const std::exception& e) {
-                LOG(WARNING) << "MoonIndex revoke failed: " << e.what();
-            }
-        });
-    } catch (const std::exception& e) {
-        LOG(WARNING) << "MoonIndex revoke queue unavailable: " << e.what();
-    }
-}
-
 void MoonIndexClient::FinishReports() {
     // Completion must never reopen admission after StopMissingReports.
     auto expected = ReportState::Pending;
     reports_.compare_exchange_strong(expected, ReportState::Idle);
 }
 
-void MoonIndexClient::ReportMissing(
-    const std::vector<DfsReadRequest>& requests, const Results<void>& results,
-    ThreadPool& pool) {
-    if (results.size() != requests.size() || reports_ != ReportState::Idle) {
+namespace {
+
+// Missing-file hints are disposable. Never compete with a reserved End
+// or Revoke, even when many Clients share the network thread pool.
+constexpr size_t kReportBuckets = 4096;
+constexpr size_t kReportsPerAddress = 4;
+std::counting_semaphore<64> report_slots{64};
+std::mutex report_mutex;
+std::map<std::string, size_t> active_reports;
+
+}  // namespace
+
+struct MoonIndexClient::MissingBatch
+    : std::enable_shared_from_this<MissingBatch> {
+    using Groups = std::map<UUID, moonindex::Reports>;
+    using Router = moonindex::ServerRouter;
+    std::shared_ptr<MoonIndexClient> client;
+    RpcDrainGuard::ScopedCall ticket;
+    Groups groups;
+    Router::Handle active;
+    bool admitted = false;
+    std::atomic<unsigned> advances{0};
+
+    MissingBatch(std::shared_ptr<MoonIndexClient> owner, Groups reports)
+        : client(std::move(owner)),
+          ticket(*client->background_),
+          groups(std::move(reports)) {}
+
+    ~MissingBatch() {
+        ReleaseOwner();
+        if (admitted) report_slots.release();
+        client->FinishReports();
+    }
+
+    bool AcquireOwner(const UUID& epoch) {
+        auto target = client->router_->FindOwner(epoch, true);
+        if (!Router::SupportsAsync(target)) return false;
+        std::lock_guard lock(report_mutex);
+        auto& pending = active_reports[Router::Identity(target).address];
+        if (pending >= kReportsPerAddress) return false;
+        ++pending;
+        active = std::move(target);
+        return true;
+    }
+
+    void ReleaseOwner() {
+        if (!active) return;
+        auto target = std::move(active);
+        std::lock_guard lock(report_mutex);
+        auto it = active_reports.find(Router::Identity(target).address);
+        if (!--it->second) active_reports.erase(it);
+    }
+
+    // At most one outstanding owner. Inline failures and fast callbacks
+    // request another loop iteration instead of recursing into Submit.
+    void Advance() noexcept {
+        if (advances.fetch_add(1)) return;
+        do {
+            ReleaseOwner();
+            try {
+                while (!groups.empty()) {
+                    auto group = groups.extract(groups.begin());
+                    if (!AcquireOwner(group.key())) continue;
+                    auto items = std::make_shared<moonindex::Reports>(
+                        std::move(group.mapped()));
+                    if (client->reports_ == ReportState::Stopped) return;
+                    const auto budget =
+                        std::chrono::milliseconds(client->timeout_ms_);
+                    const auto until =
+                        std::chrono::steady_clock::now() + budget;
+                    auto next = [self = shared_from_this()](auto) {
+                        self->Advance();
+                    };
+                    client->router_->SubmitMissing(
+                        {until, client->context_, group.key(),
+                         std::move(items)},
+                        std::move(next));
+                    break;
+                }
+            } catch (...) {
+                // A failed submission cannot change the foreground read.
+                return;
+            }
+        } while (advances.fetch_sub(1) != 1);
+    }
+};
+
+void MoonIndexClient::ReportMissing(const std::vector<DfsReadRequest>& reads,
+                                    const Results<void>& results,
+                                    ThreadPool& pool) {
+    if (results.size() != reads.size() || reports_ != ReportState::Idle) {
         return;
     }
-    std::map<UUID, moonindex::Reports> reports;
-    for (size_t i = 0; i < results.size(); ++i) {
-        // A stale root binding is not evidence that a bucket disappeared.
-        // The POSIX bucket reader maps file-level ESTALE to FILE_NOT_FOUND.
-        if (results[i] || results[i].error() != ErrorCode::FILE_NOT_FOUND) {
-            continue;
+    MissingBatch::Groups reports;
+    bool legacy = false;
+    try {
+        size_t count = 0;
+        std::map<UUID, std::unordered_set<int64_t>> seen;
+        for (size_t i = 0; i < results.size(); ++i) {
+            // Only a missing bucket file, never a stale root binding.
+            const auto& item = results[i];
+            if (item || item.error() != ErrorCode::FILE_NOT_FOUND) continue;
+            const auto& desc = reads[i].descriptor;
+            auto epoch = moonindex::ParseServerEpoch(desc.file_path);
+            const int64_t id = desc.shard_idx;
+            if (!epoch || id <= 0 || id > kMaxBucketId) continue;
+            auto owner = moonindex::StoreEpoch(*epoch);
+            auto [it, first] = seen.try_emplace(owner);
+            if (first) {
+                auto handle = router_->FindOwner(owner, true);
+                if (handle && !MissingBatch::Router::SupportsAsync(handle)) {
+                    legacy = true;
+                }
+            }
+            if (!it->second.insert(id).second) continue;
+            reports[owner].push_back({id});
+            if (!legacy && ++count == kReportBuckets) break;
         }
-        const auto& desc = requests[i].descriptor;
-        auto epoch = moonindex::ParseServerEpoch(desc.file_path);
-        if (epoch && desc.shard_idx > 0) {
-            auto& batch = reports[moonindex::StoreEpoch(*epoch)];
-            batch.push_back({desc.shard_idx});
-        }
+    } catch (...) {
+        return;
     }
     // Best effort, at most one pending report per client.
     auto idle = ReportState::Idle;
@@ -585,6 +800,16 @@ void MoonIndexClient::ReportMissing(
         return;
     }
     try {
+        if (!legacy) {
+            auto batch = std::make_shared<MissingBatch>(shared_from_this(),
+                                                        std::move(reports));
+            if (batch->ticket.ok() && report_slots.try_acquire()) {
+                batch->admitted = true;
+                batch->Advance();
+            }
+            return;
+        }
+        // Only synchronous injected channels need the old queue.
         pool.enqueue([self = shared_from_this(), groups = std::move(reports)] {
             struct OnExit {
                 MoonIndexClient& client;
@@ -595,7 +820,7 @@ void MoonIndexClient::ReportMissing(
                 // finishes normally, even if close starts during its RPC.
                 if (self->reports_ == ReportState::Stopped) break;
                 try {
-                    // V2 deduplicates bucket IDs and verifies the owner.
+                    // Recheck the owner and network after the queue wait.
                     auto replies =
                         self->BatchInvalidateDfsBucketsV2(buckets, owner);
                     for (const auto& item : replies) {

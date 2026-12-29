@@ -68,13 +68,13 @@ void LocalReclaimExecutor::EmitEvent(const ReclaimEvent& event) {
 
 void LocalReclaimExecutor::FinishBucketRemoval(uint32_t bucket_id,
                                                ReclaimTrigger trigger,
-                                               uint64_t round_id) {
+                                               GcRoundContext round) {
     if (bucket_table_.Remove(bucket_id)) {
         buckets_removed_total_.fetch_add(1, std::memory_order_relaxed);
         EmitEvent(ReclaimEvent{
             .bucket_id = bucket_id,
             .trigger = trigger,
-            .round_id = round_id,
+            .round = round,
             .stage = ReclaimEventStage::kBucketRemoved,
         });
     }
@@ -102,7 +102,10 @@ ErrorCode LocalReclaimExecutor::Start() {
     } catch (const std::system_error& e) {
         LOG(ERROR) << "Failed to start LocalReclaimExecutor threads: "
                    << e.what();
-        stopping_ = true;
+        {
+            std::scoped_lock workers(arena_mutex_, disk_mutex_);
+            stopping_ = true;
+        }
         arena_cv_.notify_all();
         disk_cv_.notify_all();
         if (arena_worker_.joinable()) {
@@ -151,7 +154,7 @@ void LocalReclaimExecutor::Stop() {
 
 RetireResult LocalReclaimExecutor::RetireAndReclaim(
     uint32_t bucket_id, const RetireRequest& request, ReclaimTrigger trigger,
-    uint64_t round_id, bool skip_disk_unlink) {
+    GcRoundContext round, bool skip_disk_unlink) {
     if (!valid_init_ || !LeaseValid()) {
         return RetireResult::kNotEligible;
     }
@@ -161,7 +164,7 @@ RetireResult LocalReclaimExecutor::RetireAndReclaim(
     if (rr == RetireResult::kRetired) {
         const auto effective_retired_at =
             hooks_.now_mono ? NowMono() : retired_at;
-        SubmitAlreadyRetired(bucket_id, effective_retired_at, trigger, round_id,
+        SubmitAlreadyRetired(bucket_id, effective_retired_at, trigger, round,
                              skip_disk_unlink);
     }
     return rr;
@@ -170,7 +173,7 @@ RetireResult LocalReclaimExecutor::RetireAndReclaim(
 bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
                                                 Clock::time_point retired_at,
                                                 ReclaimTrigger trigger,
-                                                uint64_t round_id,
+                                                GcRoundContext round,
                                                 bool skip_disk_unlink) {
     if (!valid_init_ || !IsValidBucketId(bucket_id)) {
         return false;
@@ -184,6 +187,10 @@ bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
         state != LocalBucketState::CLEANING) {
         return false;
     }
+    auto rollback_submitted = [&] {
+        std::lock_guard<std::mutex> lock(submit_mutex_);
+        submitted_buckets_.erase(bucket_id);
+    };
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
         if (!submitted_buckets_.insert(bucket_id).second) {
@@ -191,56 +198,78 @@ bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
         }
     }
 
+    // Reject late submissions once Stop() has closed the cleanup queue.
+    bool is_stopping = false;
+    {
+        std::lock_guard<std::mutex> lock(arena_mutex_);
+        is_stopping = stopping_;
+    }
+    if (is_stopping) {
+        rollback_submitted();
+        return false;
+    }
+
     RecordTrigger(trigger);
     EmitEvent(ReclaimEvent{
         .bucket_id = bucket_id,
         .trigger = trigger,
-        .round_id = round_id,
+        .round = round,
         .stage = ReclaimEventStage::kRetired,
     });
-    if (hooks_.on_bucket_retired) {
+    if (hooks_.on_bucket_retired && bucket->RetiredFromActive()) {
         hooks_.on_bucket_retired(bucket_id);
     }
 
-    // Path A: enqueue asynchronous Arena cleanup (never holds bucket lock).
+    // Path A: enqueue shared_ptr<LocalBucket> so the background worker cleans
+    // ObjectIndex, releases slabs, and marks arena_cleaned off the caller loop.
+    bool enqueued = false;
     {
         std::lock_guard<std::mutex> lock(arena_mutex_);
-        arena_queue_.push(ArenaTask{bucket_id, trigger, round_id});
-        arena_backlog_.store(arena_queue_.size(), std::memory_order_relaxed);
+        if (!stopping_) {
+            arena_queue_.push_back(ArenaTask{bucket, trigger, round});
+            arena_backlog_.store(arena_queue_.size(),
+                                 std::memory_order_relaxed);
+            enqueued = true;
+        }
+    }
+    if (!enqueued) {
+        rollback_submitted();
+        return false;
     }
     arena_cv_.notify_one();
 
     // Path B: either mark disk already unlinked (confirmed ENOENT) or enqueue
     // 30s delayed unlink on the local monotonic clock.
     if (skip_disk_unlink) {
-        disk_unlinked_total_.fetch_add(1, std::memory_order_relaxed);
+        ++already_missing_total_;
         EmitEvent(ReclaimEvent{
             .bucket_id = bucket_id,
             .trigger = trigger,
-            .round_id = round_id,
-            .stage = ReclaimEventStage::kDiskUnlinked,
+            .round = round,
+            .stage = ReclaimEventStage::kAlreadyMissing,
         });
         if (bucket->MarkDiskUnlinked()) {
-            FinishBucketRemoval(bucket_id, trigger, round_id);
+            FinishBucketRemoval(bucket_id, trigger, round);
         }
         return true;
     }
 
-    const auto due_at =
-        retired_at +
-        std::chrono::milliseconds(config_.gc_retire_grace_period_ms);
     {
+        const auto due_at =
+            retired_at +
+            std::chrono::milliseconds(config_.gc_retire_grace_period_ms);
         std::lock_guard<std::mutex> lock(disk_mutex_);
-        delay_heap_.push(DiskTask{
-            .due_at = due_at,
-            .bucket_id = bucket_id,
-            .retry_delay_ms = config_.cleaning_retry_min_ms,
-            .trigger = trigger,
-            .round_id = round_id,
-            .in_cleaning = false,
-        });
-        disk_pending_backlog_.store(delay_heap_.size(),
-                                    std::memory_order_relaxed);
+        if (!stopping_) {
+            delay_heap_.push(DiskTask{
+                .due_at = due_at,
+                .bucket_id = bucket_id,
+                .retry_delay_ms = config_.Current().cleaning_retry_min_ms,
+                .trigger = trigger,
+                .round = round,
+                .in_cleaning = false,
+            });
+            ++disk_pending_backlog_;
+        }
     }
     disk_cv_.notify_all();
     return true;
@@ -263,25 +292,29 @@ void LocalReclaimExecutor::ArenaWorkerLoop() {
             if (stopping_ && arena_queue_.empty()) {
                 return;
             }
-            task = arena_queue_.front();
-            arena_queue_.pop();
+            task = std::move(arena_queue_.front());
+            arena_queue_.pop_front();
             arena_backlog_.store(arena_queue_.size(),
                                  std::memory_order_relaxed);
         }
 
-        auto bucket = bucket_table_.Find(task.bucket_id);
-        if (!bucket) {
-            std::lock_guard<std::mutex> lock(submit_mutex_);
-            submitted_buckets_.erase(task.bucket_id);
+        if (!task.bucket) {
             continue;
         }
-
+        const uint32_t bucket_id = task.bucket->BucketId();
         const BucketCleanupStats stats =
-            object_index_.CleanupRetiredBucket(*bucket);
+            object_index_.CleanupRetiredBucket(*task.bucket);
         if (!stats.valid_state) {
             continue;
         }
-        const uint64_t freed_bytes = bucket->Arena().ReleaseAll();
+        if (stats.scanned != stats.removed + stats.skipped_superseded) {
+            LOG(ERROR) << "CleanupRetiredBucket accounting mismatch, "
+                          "bucket_id="
+                       << bucket_id << " scanned=" << stats.scanned
+                       << " removed=" << stats.removed
+                       << " skipped=" << stats.skipped_superseded;
+        }
+        const uint64_t freed_bytes = task.bucket->Arena().ReleaseAll();
         arena_cleaned_total_.fetch_add(1, std::memory_order_relaxed);
         entries_removed_total_.fetch_add(stats.removed,
                                          std::memory_order_relaxed);
@@ -290,16 +323,16 @@ void LocalReclaimExecutor::ArenaWorkerLoop() {
         slab_reclaimed_bytes_total_.fetch_add(freed_bytes,
                                               std::memory_order_relaxed);
         EmitEvent(ReclaimEvent{
-            .bucket_id = task.bucket_id,
+            .bucket_id = bucket_id,
             .trigger = task.trigger,
-            .round_id = task.round_id,
+            .round = task.round,
             .stage = ReclaimEventStage::kArenaCleaned,
             .removed_entries = stats.removed,
             .skipped_superseded = stats.skipped_superseded,
             .slab_reclaimed_bytes = freed_bytes,
         });
-        if (bucket->MarkArenaCleaned()) {
-            FinishBucketRemoval(task.bucket_id, task.trigger, task.round_id);
+        if (task.bucket->MarkArenaCleaned()) {
+            FinishBucketRemoval(bucket_id, task.trigger, task.round);
         }
     }
 }
@@ -322,8 +355,7 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
                 if (now >= due) {
                     task = delay_heap_.top();
                     delay_heap_.pop();
-                    disk_pending_backlog_.store(delay_heap_.size(),
-                                                std::memory_order_relaxed);
+                    if (!task.in_cleaning) --disk_pending_backlog_;
                     break;
                 }
                 if (hooks_.now_mono) {
@@ -355,20 +387,25 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
 
         const BucketUnlinkResult res =
             hooks_.unlink_bucket_file(BucketKey{local_epoch_, task.bucket_id});
-        if (res == BucketUnlinkResult::kUnlinked) {
+        const bool absent = res == BucketUnlinkResult::kAlreadyMissing;
+        if (absent || res == BucketUnlinkResult::kUnlinked) {
             if (task.in_cleaning) {
                 cleaning_backlog_.fetch_sub(1, std::memory_order_relaxed);
             }
-            disk_unlinked_total_.fetch_add(1, std::memory_order_relaxed);
+            if (absent) {
+                ++already_missing_total_;
+            } else {
+                ++disk_unlinked_total_;
+            }
             EmitEvent(ReclaimEvent{
                 .bucket_id = task.bucket_id,
                 .trigger = task.trigger,
-                .round_id = task.round_id,
-                .stage = ReclaimEventStage::kDiskUnlinked,
+                .round = task.round,
+                .stage = absent ? ReclaimEventStage::kAlreadyMissing
+                                : ReclaimEventStage::kDiskUnlinked,
             });
             if (bucket->MarkDiskUnlinked()) {
-                FinishBucketRemoval(task.bucket_id, task.trigger,
-                                    task.round_id);
+                FinishBucketRemoval(task.bucket_id, task.trigger, task.round);
             }
             continue;
         }
@@ -379,10 +416,13 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
             cleaning_backlog_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        const uint32_t delay_ms = task.retry_delay_ms;
+        const auto tuning = config_.Current();
+        const auto delay_ms =
+            std::clamp(task.retry_delay_ms, tuning.cleaning_retry_min_ms,
+                       tuning.cleaning_retry_max_ms);
         const uint64_t doubled = uint64_t{delay_ms} * 2;
         task.retry_delay_ms = static_cast<uint32_t>(
-            std::min<uint64_t>(doubled, config_.cleaning_retry_max_ms));
+            std::min<uint64_t>(doubled, tuning.cleaning_retry_max_ms));
         task.due_at = NowMono() + std::chrono::milliseconds(delay_ms);
 
         {
@@ -392,8 +432,6 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
                 return;
             }
             delay_heap_.push(task);
-            disk_pending_backlog_.store(delay_heap_.size(),
-                                        std::memory_order_relaxed);
         }
         if (res == BucketUnlinkResult::kMountUnhealthy) {
             unlink_failures_mount_total_.fetch_add(1,
@@ -404,7 +442,7 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
         EmitEvent(ReclaimEvent{
             .bucket_id = task.bucket_id,
             .trigger = task.trigger,
-            .round_id = task.round_id,
+            .round = task.round,
             .stage = ReclaimEventStage::kUnlinkFailed,
         });
         LOG(WARNING) << "Bucket unlink failed, scheduling CLEANING retry, "
@@ -438,6 +476,7 @@ LocalReclaimMetrics LocalReclaimExecutor::MetricsSnapshot() const {
             slab_reclaimed_bytes_total_.load(std::memory_order_relaxed),
         .disk_unlinked_total =
             disk_unlinked_total_.load(std::memory_order_relaxed),
+        .already_missing_total = already_missing_total_.load(),
         .unlink_failures_mount_total =
             unlink_failures_mount_total_.load(std::memory_order_relaxed),
         .unlink_failures_io_total =

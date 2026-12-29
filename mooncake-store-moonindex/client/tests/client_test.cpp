@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "client_metric.h"
 #include "crc32c.h"
 #include "test_location.h"
 
@@ -26,6 +27,8 @@ void Check(bool ok, const char* message) {
 
 class Fake final : public mi::Channel {
    public:
+    mi::AsyncChannel* background = nullptr;
+    mi::AsyncChannel* Async() noexcept override { return background; }
     mi::Batch<mi::Replicas> start;
     std::vector<ObjectMetaV2> ends;
     std::vector<RevokeObjectMetaV2> revokes;
@@ -226,6 +229,91 @@ void ShutdownDuringRange() {
     std::cout << "Fake: blocked Range drained, late snapshot ignored\n";
 }
 
+// A synchronous callback during dispatch, an unknown result after return
+// and a retired owner all belong to one allocation batch.
+struct Deferred final : mi::AsyncChannel {
+    mi::AsyncDone<void> end;
+    std::shared_ptr<const std::vector<ObjectMetaV2>> items;
+    int calls = 0;
+    void SubmitEnd(mi::AsyncRequest<ObjectMetaV2> req,
+                   mi::AsyncDone<void> done) override {
+        ++calls;
+        items = std::move(req.items);
+        end = std::move(done);
+    }
+    void SubmitRevoke(mi::AsyncRequest<RevokeObjectMetaV2> req,
+                      mi::AsyncDone<void> done) override {
+        ++calls;
+        done(mi::Batch<void>(req.items->size()));
+    }
+    void SubmitMissing(mi::AsyncRequest<mi::Reports::value_type>,
+                       mi::AsyncDone<mi::Verify>) override {}
+    void SubmitPing(mi::Deadline, mi::ChannelContext, UUID,
+                    std::function<void(bool)>) override {}
+};
+
+void DetachedCompletion() {
+    Deferred background;
+    auto peer = std::make_shared<Fake>();
+    peer->background = &background;
+    auto router =
+        std::make_shared<mi::ServerRouter>([&](const auto&) { return peer; });
+    const auto epoch = mi::ParseServerEpoch(kEpoch).value();
+    router->Update({{"127.0.0.1:1", epoch, mi::Member::READY}});
+    MoonIndexClient client(router, {11, 22}, 8192, 4096, 500);
+    auto metrics = std::make_shared<mooncake::DfsMetric>();
+    auto location = [](const char* id) {
+        return mi::test::Location(id, 1, 0, 1,
+                                  mooncake::ReplicaStatus::PROCESSING)
+            .at(0)
+            .get_dfs_descriptor();
+    };
+    const auto local = location(kEpoch);
+    const auto removed = location(kOther);
+    size_t called = 0;
+    bool correct = false;
+    {
+        constexpr auto dfs = ReplicaType::DFS;
+        mi::Keys keys{"end", "undo", "gone", "bad"};
+        std::vector<mooncake::DistributedFSDescriptor> locations{
+            local, local, removed, local};
+        std::vector<ObjectMetaV2> chunk;
+        for (size_t i = 0; i < 128; ++i) {
+            keys.push_back(std::to_string(i));
+            locations.push_back(local);
+            chunk.push_back({keys.back(), i, 1});
+        }
+        MoonIndexClient::PutCompletion pending(client, keys, locations);
+        pending.BatchPutRevokeV2({{"undo", 1}}, dfs, local.MasterEpoch());
+        pending.BatchPutEndV2({{"gone", {}, 1}}, dfs, removed.MasterEpoch());
+        pending.BatchPutEndV2(chunk, dfs, local.MasterEpoch());
+        pending.BatchPutEndV2({{"bad", {}, 2}, {"end", {}, 1}}, dfs,
+                              local.MasterEpoch());
+        pending.FinishAsync(
+            {}, metrics,
+            [&](auto ok, auto undo, auto failed, auto revoke_failed) {
+                ++called;
+                correct = !ok && undo == 1 && failed == 131 && !revoke_failed;
+            });
+        Check(!called && background.calls == 2 && background.end,
+              "premature completion or lost terminal");
+        Check(pending.Flush() == ErrorCode::INVALID_PARAMS,
+              "second dispatch after async submission");
+    }
+    Check(background.items && background.items->size() == 129 &&
+              background.items->front().key == "end" &&
+              background.items->back().object_checksum == 127,
+          "detached End lost allocation order or split a single owner");
+    background.end(tl::unexpected(mi::RpcFailure::Timeout));
+    background.end(mi::Batch<void>(129));
+    auto& counts = metrics->moonindex_write_keys;
+    Check(called == 1 && correct && counts.value({"revoked"}) == 1 &&
+              counts.value({"end_unknown"}) == 129 &&
+              counts.value({"end_failed"}) == 2 &&
+              !counts.value({"published"}) && !peer->completions,
+          "detached completion failed or counted twice");
+}
+
 void Protocol() {
     auto a = std::make_shared<Fake>();
     auto b = std::make_shared<Fake>();
@@ -349,6 +437,7 @@ void Protocol() {
 }  // namespace
 
 int main() {
+    DetachedCompletion();
     DiscoveryAndRouting();
     ShutdownDuringRecovery();
     ShutdownDuringRange();

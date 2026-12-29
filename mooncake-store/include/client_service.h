@@ -39,6 +39,10 @@ namespace test {
 class DfsBucketClientTest;
 }
 
+namespace moonindex {
+class WriteBatch;
+}
+
 class StoreMetadataClient;
 struct BatchRouteContext;
 class PutOperation;
@@ -1433,6 +1437,8 @@ class Client {
     void WaitForTransfers(std::vector<PutOperation>& ops,
                           bool drain_sources = false);
 
+    using DfsWritePlan = std::shared_ptr<moonindex::WriteBatch>;
+
     /**
      * @brief Perform the DFS writes for a batch.
      *
@@ -1449,7 +1455,8 @@ class Client {
      *        ReplicaType::ALL and would collide with a deferred completion.
      */
     void SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert = false,
-                         bool allow_async = true);
+                         bool allow_async = true,
+                         const DfsWritePlan& write = {});
     void SubmitDfsWriteChunk(std::vector<PutOperation>& ops,
                              const std::vector<size_t>& op_indices,
                              bool is_upsert, bool allow_async,
@@ -1457,7 +1464,7 @@ class Client {
                              bool* staging_timed_out,
                              bool* staging_exceeds_limit,
                              std::chrono::steady_clock::time_point dfs_started,
-                             uint64_t timeout_ms);
+                             uint64_t timeout_ms, const DfsWritePlan& write);
     void FinalizeBatchPut(std::vector<PutOperation>& ops,
                           bool allow_memory_only_fallback);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
@@ -1498,6 +1505,7 @@ class Client {
 
         std::vector<std::string> keys;
         std::vector<DistributedFSDescriptor> descriptors;
+        DfsWritePlan write;
         std::shared_ptr<ClientBufferAllocator> unified_buffer_allocator;
         std::optional<BufferHandle> staging_buffer;
         std::vector<std::vector<Slice>> slices;

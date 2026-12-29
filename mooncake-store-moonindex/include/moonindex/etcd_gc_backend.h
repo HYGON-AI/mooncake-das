@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -25,9 +27,9 @@ class EtcdGcBackend {
     EtcdGcBackend& operator=(const EtcdGcBackend&) = delete;
 
     std::optional<GcLeaderInfo> GetLeader() const;
-    std::optional<uint64_t> TryAcquireLeader(const std::string& server_id,
-                                             const ServerEpoch& epoch);
-    bool RenewLeader(uint64_t term);
+    std::optional<GcLeaderLease> TryAcquireLeader(const std::string& server_id,
+                                                  const ServerEpoch& epoch);
+    std::optional<GcLeaderLease> RenewLeader(uint64_t term);
     void ReleaseLeader();
 
     bool ListOnlineMembers(std::vector<GcOnlineMember>& out) const;
@@ -36,18 +38,20 @@ class EtcdGcBackend {
     // to true iff epochs/{uuid} currently exists.
     bool CheckEpochExists(const ServerEpoch& epoch, bool& exists_out) const;
 
-    static ReportBucketSummaryResponse SendReportRpc(
+    ReportBucketSummaryResponse SendReportRpc(
         const std::string& target_server_id,
         const ReportBucketSummaryRequest& request);
-    static ApplyEvictionPolicyResponse SendPolicyRpc(
+    ApplyEvictionPolicyResponse SendPolicyRpc(
         const std::string& target_server_id,
-        const ApplyEvictionPolicyRequest& request);
+        const ApplyEvictionPolicyRequest& request,
+        const std::function<bool()>& can_send);
 
     // Populates the cluster & peer RPC hooks on a GcCoordinator::Hooks struct.
     void BindCoordinatorHooks(GcCoordinator::Hooks& hooks);
 
    private:
     const int64_t ttl_s_;
+    const ServerConfig config_;
     const std::string leader_key_;
     const std::string servers_prefix_;
     const std::string epochs_prefix_;

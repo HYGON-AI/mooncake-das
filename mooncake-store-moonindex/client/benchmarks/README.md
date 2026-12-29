@@ -76,8 +76,9 @@ python3 "$B/benchmark_report.py" run-B --baseline run-A --json diff.json
 - 前台接收按 Store 返回统计，后台成功以确认 End 为准。批次总耗时包含驱动的
   数据构造、校验和等待。每线程等待当前批完成再执行下一批。读回核对内容及 CRC。
   文件观察器记录适配器请求字节与调用次数，物理 IOPS 须另做系统调用跟踪。
-- `server.jsonl` 由 `--rpc_metrics_file` 启用，默认关闭，目标文件必须不存在。
-  `--rpc_metrics_interval_ms` 默认 1000，编排参数为 `--metrics-interval-ms`。
+- Server 只提供 Prometheus HTTP 接口。编排端按 `--metrics-interval-ms`（默认 1000）
+  抓取 `/metrics`，将测试样本保存在报告目录的 `server.jsonl` 供离线分析。
+  Server 不创建或追加指标文件。
   队列深度为采样值，计数和分布为累计值。报告取差分并给出覆盖时间，
   服务端直方图只提供分位上界。Dispatcher 耗时不含网络、外层解码和回包。
 - 只有确认队满的时间段才统计对侧成功回复与在途 End。采样间隔过粗时只能判断

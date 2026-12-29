@@ -122,6 +122,12 @@ bool StoreMetadataClient::WriteReady() const {
     return client_.DfsWriteAllowed() && client_.unified_buffer_allocator_;
 }
 
+std::shared_ptr<DfsMetric> StoreMetadataClient::SharedDfsMetric() const {
+    const auto& metrics = client_.metrics_;
+    if (!metrics) return {};
+    return {metrics, &metrics->dfs_metric};
+}
+
 bool StoreMetadataClient::ChecksumEnabled() const {
     return client_.object_checksum_enabled_;
 }

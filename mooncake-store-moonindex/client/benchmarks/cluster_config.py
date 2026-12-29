@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 import re
 import shutil
-import time
 import uuid
 
 from cluster_process import validate_host
+from prometheus_scrape import endpoint as metrics_endpoint
 from queue_metrics import parse_write_queue
 
 MAX_SKEW_NS = 100_000_000
@@ -67,7 +67,7 @@ def _configure(record, spec, usable):
     for node in servers:
         epoch = uuid.UUID(node["epoch"])
         _check(epoch.version == 4 and str(epoch) == node["epoch"], "epoch")
-        _check(Path(node["metrics"]).is_absolute(), "metrics")
+        metrics_endpoint(node["metrics"])
     lanes = spec.get("write_lanes", 8)
     threads = spec.get("dfs_write_threads", 1)
     gc = spec.get("gc_enabled", False)
@@ -158,31 +158,16 @@ def check_members(run, post, encode):
 
 
 def capture(output, run):
-    """Copy complete rows through the first post-run snapshot per server."""
-    cutoff = time.time_ns()
-    period = run["server_config"]["rpc_metrics_interval_ms"] / 1000
-    deadline = time.monotonic() + 3 * period + 3
+    """Validate the controller's scrape results before reporting."""
     counts = []
     model = None
     for i, server in enumerate(run["servers"]):
-        source = Path(server["metrics"])
-        dest = output / f"server-{i}.jsonl"
-        with source.open("rb") as src, dest.open("xb") as out:
-            count = 0
-            while True:
-                pos = src.tell()
-                raw = src.readline()
-                if not raw.endswith(b"\n"):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"missing final snapshot: {source}")
-                    src.seek(pos)
-                    time.sleep(0.05)
-                    continue
-                row = json.loads(raw)
+        count = 0
+        with (output / f"server-{i}.jsonl").open() as stream:
+            for line in stream:
+                row = json.loads(line)
                 if row["epoch"] != server["epoch"]:
                     raise ValueError("unexpected snapshot epoch")
-                if row["wall_ns"] < run["started_ns"]:
-                    continue
                 queue = parse_write_queue(row.get("queues"))
                 _check(queue is not None, "missing write queue metrics")
                 _check(
@@ -192,9 +177,7 @@ def capture(output, run):
                 if model is None:
                     model = queue.queue_model
                 _check(model == queue.queue_model, "mixed write queue models")
-                out.write(raw)
                 count += 1
-                if row["wall_ns"] >= cutoff:
-                    break
-            counts.append(count)
+        _check(count > 0, "missing snapshots")
+        counts.append(count)
     run["server_snapshots"] = counts

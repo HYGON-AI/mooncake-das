@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -17,6 +18,8 @@ namespace {
 
 using Service = MoonIndexRpcContract;
 using StoreError = mooncake::ErrorCode;
+using async_simple::coro::Lazy;
+using async_simple::coro::syncAwait;
 
 template <class T>
 Batch<T> Errors(size_t count, ErrorCode code) {
@@ -108,13 +111,14 @@ RpcFailure Failure(const coro_rpc::rpc_error& error) {
     return RpcFailure::InvalidResponse;
 }
 
-// Time only SendRpcOnce, then classify the validated response. A malformed
+// Time the wire call, then classify the validated response. A malformed
 // response can exit any decoder early, so publish once at scope exit.
 class Observation {
    public:
     void Begin(RpcObserver* observer, ClientRpcMethod method,
                const Member& target, size_t count,
-               RpcOutcome outcome = RpcOutcome::InvalidResponse) noexcept {
+               RpcOutcome outcome = RpcOutcome::InvalidResponse,
+               RpcBatchScope::Id id = RpcBatchScope::Current()) noexcept {
         if (!observer) return;
         try {
             sample_.emplace(RpcSample{method, target.address, count, {}});
@@ -122,7 +126,7 @@ class Observation {
             sample_->epoch = target.epoch;
             sample_->outcome = outcome;
             if (method != ClientRpcMethod::BatchInvalidateDfsBuckets) {
-                sample_->batch_id = RpcBatchScope::Current();
+                sample_->batch_id = id;
             }
             sample_->start = std::chrono::steady_clock::now();
         } catch (...) {
@@ -200,7 +204,9 @@ class Observation {
     std::optional<RpcSample> sample_;
 };
 
-class RpcChannel final : public Channel {
+class RpcChannel final : public Channel,
+                         public AsyncChannel,
+                         public std::enable_shared_from_this<RpcChannel> {
    public:
     RpcChannel(const Member& target, std::shared_ptr<const RpcPoolLease> lease,
                std::shared_ptr<RpcObserver> observer)
@@ -336,7 +342,7 @@ class RpcChannel final : public Channel {
                                    const std::vector<ObjectMetaV2>& items,
                                    ReplicaType type, const std::string& tenant,
                                    const UUID& epoch) override {
-        return Complete<&Service::BatchPutEndV2, BatchPutEndV2Request>(
+        return Terminal<&Service::BatchPutEndV2, BatchPutEndV2Request>(
             deadline, client, items, type, tenant, epoch);
     }
 
@@ -344,7 +350,7 @@ class RpcChannel final : public Channel {
         Deadline deadline, const ChannelContext& client,
         const std::vector<RevokeObjectMetaV2>& items, ReplicaType type,
         const std::string& tenant, const UUID& epoch) override {
-        return Complete<&Service::BatchPutRevokeV2, BatchPutRevokeV2Request>(
+        return Terminal<&Service::BatchPutRevokeV2, BatchPutRevokeV2Request>(
             deadline, client, items, type, tenant, epoch);
     }
 
@@ -354,9 +360,119 @@ class RpcChannel final : public Channel {
                                             const Reports& reports,
                                             const std::string& tenant,
                                             const UUID& epoch) override {
+        if (tenant != "default") {
+            return Errors<Verify>(reports.size(), ErrorCode::INVALID_PARAMS);
+        }
+        RpcDrainGuard::ScopedCall call(drain_);
+        if (!call.ok()) return tl::unexpected(RpcFailure::NoServer);
+        return syncAwait(Feedback(deadline, client, &reports, epoch));
+    }
+
+    AsyncChannel* Async() noexcept override { return this; }
+
+    void SubmitEnd(AsyncRequest<ObjectMetaV2> req,
+                   AsyncDone<void> done) override {
+        Submit(std::move(done), [&] {
+            return Complete<&Service::BatchPutEndV2, BatchPutEndV2Request>(
+                req.deadline, req.client, std::move(req.items), req.epoch,
+                req.batch_id);
+        });
+    }
+
+    void SubmitRevoke(AsyncRequest<RevokeObjectMetaV2> req,
+                      AsyncDone<void> done) override {
+        Submit(std::move(done), [&] {
+            return Complete<&Service::BatchPutRevokeV2,
+                            BatchPutRevokeV2Request>(req.deadline, req.client,
+                                                     std::move(req.items),
+                                                     req.epoch, req.batch_id);
+        });
+    }
+
+    void SubmitMissing(AsyncRequest<Reports::value_type> req,
+                       AsyncDone<Verify> done) override {
+        Submit(std::move(done), [&] {
+            return Feedback(req.deadline, req.client, std::move(req.items),
+                            req.epoch);
+        });
+    }
+
+    void SubmitPing(Deadline until, ChannelContext client, UUID epoch,
+                    std::function<void(bool)> done) override {
+        Submit(std::move(done), [&] { return Ping(until, client, epoch); });
+    }
+
+   private:
+    // The guard must leave before the last reference can destroy the
+    // channel. Holding the channel also keeps the lease and observer alive.
+    struct Pending {
+        explicit Pending(std::shared_ptr<RpcChannel> channel)
+            : owner(std::move(channel)), call(owner->drain_) {}
+        std::shared_ptr<RpcChannel> owner;
+        RpcDrainGuard::ScopedCall call;
+    };
+
+    template <class Result>
+    static Result Failed(RpcFailure error) {
+        if constexpr (std::is_same_v<Result, bool>) {
+            return false;
+        } else {
+            return tl::unexpected(error);
+        }
+    }
+
+    // Build the named coroutine inline. Only values stored in its frame and
+    // in the completion callback may outlive this function.
+    template <class Result, class Build>
+    void Submit(std::function<void(Result)> done, Build build) {
+        try {
+            auto pending = std::make_shared<Pending>(shared_from_this());
+            if (pending->call.ok()) {
+                auto* io = GetStoreRpcClientIoContextPool().get_executor();
+                auto finish = [pending, done](async_simple::Try<Result> res) {
+                    try {
+                        if (res.hasError()) {
+                            done(Failed<Result>(RpcFailure::InvalidResponse));
+                        } else {
+                            done(std::move(res).value());
+                        }
+                    } catch (...) {
+                        LOG(ERROR) << "MoonIndex completion callback failed";
+                    }
+                };
+                build().via(io).start(std::move(finish));
+                return;
+            }
+        } catch (...) {
+            // No synchronous fallback. Never replay a submitted terminal.
+            LOG(ERROR) << "MoonIndex async RPC submission failed";
+        }
+        done(Failed<Result>(RpcFailure::NoServer));
+    }
+
+    Lazy<bool> Ping(Deadline until, ChannelContext client, UUID epoch) {
+        if (epoch == UUID{} || client.client_id == UUID{} ||
+            target_.epoch != ServerEpochBytes(epoch)) {
+            co_return false;
+        }
+        PingRequest request{UuidToString(client.client_id)};
+        auto reply =
+            co_await detail::SendRpcOnceAsync<&Service::Ping, PingResponse>(
+                lease_->pool(), until, [] {}, std::move(request));
+        co_return reply && reply->status == ErrorCode::OK &&
+            reply->server_epoch == target_.epoch;
+    }
+
+    // Direct callers borrow a vector until syncAwait returns. Background
+    // calls move a shared_ptr into the coroutine frame instead.
+    template <class Source>
+    Lazy<VerifyReply> Feedback(Deadline deadline, ChannelContext client,
+                               Source source, UUID epoch) {
+        if (!source) co_return Malformed();
+        const auto& reports = *source;
         auto results =
             Errors<Verify>(reports.size(), ErrorCode::INVALID_PARAMS);
-        if (epoch == UUID{} || tenant != "default") return results;
+        if (epoch == UUID{}) co_return results;
         BatchInvalidateDfsBucketsRequest request;
         request.client_id = UuidToString(client.client_id);
         request.reason = "dfs_read_missing";
@@ -368,16 +484,16 @@ class RpcChannel final : public Channel {
             indices.push_back(i);
             request.reports.push_back({owner, static_cast<uint32_t>(id)});
         }
-        if (indices.empty()) return results;
+        if (indices.empty()) co_return results;
         Observation trace;
-        auto reply = Send<&Service::BatchInvalidateDfsBuckets>(
-            deadline, request, indices.size(), trace);
-        if (!reply) return tl::unexpected(reply.error());
+        auto reply = co_await SendAsync<&Service::BatchInvalidateDfsBuckets>(
+            deadline, request, indices.size(), trace, {});
+        if (!reply) co_return tl::unexpected(reply.error());
         const auto& codes = reply->key_status;
         if (reply->status == ErrorCode::OK &&
             (reply->results.size() != indices.size() ||
              (codes && codes->size() != indices.size()))) {
-            return Malformed();
+            co_return Malformed();
         }
         for (size_t i = 0; i < indices.size(); ++i) {
             auto status = reply->status;
@@ -387,24 +503,37 @@ class RpcChannel final : public Channel {
                     tl::unexpected(static_cast<StoreError>(status));
             } else {
                 if (reply->results[i] > Verify::VERIFY_UNAVAILABLE) {
-                    return Malformed();
+                    co_return Malformed();
                 }
                 results[indices[i]] = reply->results[i];
             }
         }
         trace.Items(results, indices);
-        return results;
+        co_return results;
     }
 
-   private:
     template <auto Method, class Request, class Meta>
-    BatchReply<void> Complete(Deadline deadline, const ChannelContext& client,
+    BatchReply<void> Terminal(Deadline deadline, const ChannelContext& client,
                               const std::vector<Meta>& items, ReplicaType type,
                               const std::string& tenant, const UUID& epoch) {
+        if (type != ReplicaType::DFS || tenant != "default") {
+            return Errors<void>(items.size(), ErrorCode::INVALID_PARAMS);
+        }
+        RpcDrainGuard::ScopedCall call(drain_);
+        if (!call.ok()) return tl::unexpected(RpcFailure::NoServer);
+        return syncAwait(Complete<Method, Request>(
+            deadline, client, &items, epoch, RpcBatchScope::Current()));
+    }
+
+    template <auto Method, class Request, class Source>
+    Lazy<BatchReply<void>> Complete(Deadline deadline, ChannelContext client,
+                                    Source source, UUID epoch,
+                                    RpcBatchScope::Id id) {
+        if (!source) co_return Malformed();
+        const auto& items = *source;
         auto results = Errors<void>(items.size(), ErrorCode::INVALID_PARAMS);
-        if (type != ReplicaType::DFS || epoch == UUID{} ||
-            client.client_id == UUID{} || tenant != "default") {
-            return results;
+        if (epoch == UUID{} || client.client_id == UUID{}) {
+            co_return results;
         }
         Request request{
             UuidToString(client.client_id), ServerEpochBytes(epoch), {}};
@@ -420,7 +549,7 @@ class RpcChannel final : public Channel {
                 continue;
             }
             indices.push_back(i);
-            if constexpr (std::is_same_v<Meta, ObjectMetaV2>) {
+            if constexpr (std::is_same_v<Request, BatchPutEndV2Request>) {
                 request.items.push_back({item.key, pos->bucket_id, pos->offset,
                                          item.object_checksum});
             } else {
@@ -428,13 +557,14 @@ class RpcChannel final : public Channel {
                     {item.key, pos->bucket_id, pos->offset});
             }
         }
-        if (indices.empty()) return results;
+        if (indices.empty()) co_return results;
         Observation trace;
-        auto reply = Send<Method>(deadline, request, indices.size(), trace);
-        if (!reply) return tl::unexpected(reply.error());
+        auto reply = co_await SendAsync<Method>(deadline, request,
+                                                indices.size(), trace, id);
+        if (!reply) co_return tl::unexpected(reply.error());
         if (reply->status == ErrorCode::OK &&
             reply->key_status.size() != indices.size()) {
-            return Malformed();
+            co_return Malformed();
         }
         for (size_t i = 0; i < indices.size(); ++i) {
             const auto code = reply->status == ErrorCode::OK
@@ -448,33 +578,47 @@ class RpcChannel final : public Channel {
             }
         }
         trace.Items(results, indices);
-        return results;
+        co_return results;
     }
 
     template <auto Method, class Request>
+    using WireReply =
+        std::invoke_result_t<decltype(Method), Service&, const Request&>;
+
+    template <auto Method, class Request>
     auto Send(Deadline deadline, const Request& request, size_t count,
-              Observation& trace)
-        -> Reply<
-            std::invoke_result_t<decltype(Method), Service&, const Request&>> {
-        using Response =
-            std::invoke_result_t<decltype(Method), Service&, const Request&>;
+              Observation& trace) -> Reply<WireReply<Method, Request>> {
         RpcDrainGuard::ScopedCall call(drain_);
-        trace.Begin(observer_.get(), ClientMethod<Service, Method>(), target_,
-                    count);
         if (!call.ok()) {
-            trace.Failed(RpcFailure::NoServer);
+            constexpr auto method = ClientMethod<Service, Method>();
+            Unsent(method, count, RpcOutcome::NotSent);
             return tl::unexpected(RpcFailure::NoServer);
         }
-        auto result = detail::SendRpcOnce<Method, Response>(
-            lease_->pool(), deadline, [] {}, request);
+        return syncAwait(SendAsync<Method>(deadline, request, count, trace,
+                                           RpcBatchScope::Current()));
+    }
+
+    // Request and observation live in the enclosing frame, which awaits
+    // both the connection and response before it starts decoding.
+    template <auto Method, class Request>
+    auto SendAsync(Deadline deadline, const Request& request, size_t count,
+                   Observation& trace, RpcBatchScope::Id id)
+        -> Lazy<Reply<WireReply<Method, Request>>> {
+        using Response = WireReply<Method, Request>;
+        trace.Begin(observer_.get(), ClientMethod<Service, Method>(), target_,
+                    count, RpcOutcome::InvalidResponse, id);
+        auto received = [] {};
+        auto result = co_await detail::SendRpcOnceAsync<
+            Method, Response, decltype(received), const Request&>(
+            lease_->pool(), deadline, received, request);
         trace.Stop();
         if (!result) {
             const auto failure = Failure(result.error());
             trace.Failed(failure);
-            return tl::unexpected(failure);
+            co_return tl::unexpected(failure);
         }
         trace.Status(result->status);
-        return std::move(*result);
+        co_return std::move(*result);
     }
 
     const Member target_;
@@ -526,7 +670,7 @@ RpcPoolLease::~RpcPoolLease() {
     const auto it = entries.find(key_);
     // Another borrower may already have replaced our expired entry.
     if (it != entries.end() && it->second.expired()) entries.erase(it);
-    // pool_ is released after unlocking. SendRpcOnce holds its own
+    // pool_ is released after unlocking. SendRpcOnceAsync holds its own
     // reference through both the send and response coroutines.
 }
 
