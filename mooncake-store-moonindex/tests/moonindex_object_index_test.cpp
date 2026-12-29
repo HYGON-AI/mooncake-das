@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -79,6 +80,83 @@ TEST(ObjectIndexTest, ShardCountNormalizationAndBounds) {
 
     ObjectIndex clamped_idx(table, 262144);
     EXPECT_EQ(clamped_idx.ShardCount(), kMaxObjectIndexShards);
+}
+
+TEST(ObjectIndexTest, InitialSlotsPerShardReservationValidationAndGrowth) {
+    for (size_t valid :
+         {size_t{0}, size_t{16}, size_t{64}, size_t{131072}, size_t{1} << 30}) {
+        EXPECT_TRUE(ObjectIndex::IsValidInitialSlotsPerShard(valid)) << valid;
+    }
+    for (size_t invalid : {size_t{1}, size_t{8}, size_t{15}, size_t{24},
+                           size_t{33}, (size_t{1} << 30) + 1,
+                           size_t{1} << 31}) {
+        EXPECT_FALSE(ObjectIndex::IsValidInitialSlotsPerShard(invalid))
+            << invalid;
+    }
+
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 4);
+
+    for (size_t invalid :
+         {size_t{1}, size_t{8}, size_t{15}, size_t{24}, size_t{1} << 31}) {
+        EXPECT_THROW(ObjectIndex(table, 4, nullptr, invalid),
+                     std::invalid_argument)
+            << invalid;
+    }
+
+    // Multi-shard pre-reservation accounts exact slot bytes in DirectoryBytes.
+    ObjectIndex on_demand(table, 8, nullptr, 0);
+    ObjectIndex prealloc(table, 8, nullptr, 64);
+    EXPECT_EQ(prealloc.EntryCount(), 0u);
+    EXPECT_EQ(prealloc.DirectoryBytes(),
+              on_demand.DirectoryBytes() + 8u * 64u * kObjectIndexSlotBytes);
+
+    // Single-shard pre-reservation avoids rehashing until > 75% load, then
+    // grows and shrinks through the standard paths without accounting drift.
+    ObjectIndex single_base(table, 1, nullptr, 0);
+    ObjectIndex single(table, 1, nullptr, 64);
+    const uint64_t base_bytes = single_base.DirectoryBytes();
+    const uint64_t reserved_bytes = base_bytes + 64u * kObjectIndexSlotBytes;
+    ASSERT_EQ(single.DirectoryBytes(), reserved_bytes);
+
+    auto b1 = table.RegisterActive(1, kBucketCap, 100);
+    ASSERT_NE(b1, nullptr);
+    for (int i = 0; i < 48; ++i) {
+        const auto res = single.ReservePending("pre-" + std::to_string(i), 512,
+                                               kAlign, 101, kPendingTtlMs, b1);
+        ASSERT_EQ(res.status, ReserveStatus::kOk) << i;
+        ASSERT_EQ(single.CompletePending(
+                      MakeEndItem("pre-" + std::to_string(i), 1, res.offset)),
+                  ErrorCode::OK);
+    }
+    EXPECT_EQ(single.EntryCount(), 48u);
+    EXPECT_EQ(single.DirectoryBytes(), reserved_bytes);
+
+    // 49th entry exceeds 75% of 64 slots -> doubles to 128 slots.
+    const auto res49 =
+        single.ReservePending("pre-48", 512, kAlign, 101, kPendingTtlMs, b1);
+    ASSERT_EQ(res49.status, ReserveStatus::kOk);
+    ASSERT_EQ(single.CompletePending(MakeEndItem("pre-48", 1, res49.offset)),
+              ErrorCode::OK);
+    EXPECT_EQ(single.EntryCount(), 49u);
+    EXPECT_EQ(single.DirectoryBytes(),
+              base_bytes + 128u * kObjectIndexSlotBytes);
+
+    for (int i = 0; i < 49; ++i) {
+        EXPECT_TRUE(single.Exists("pre-" + std::to_string(i))) << i;
+    }
+
+    RetireRequest retire_req;
+    retire_req.allow_active = true;
+    retire_req.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(1, retire_req), RetireResult::kRetired);
+    const auto stats = single.CleanupRetiredBucket(*b1);
+    EXPECT_TRUE(stats.valid_state);
+    EXPECT_EQ(stats.removed, 49u);
+    EXPECT_EQ(single.EntryCount(), 0u);
+    EXPECT_EQ(single.DirectoryBytes(),
+              base_bytes + 16u * kObjectIndexSlotBytes);
 }
 
 TEST(ObjectIndexTest, LifecyclePendingCommitLookupExistAndHeat) {

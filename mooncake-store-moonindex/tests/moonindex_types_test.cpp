@@ -214,6 +214,27 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
         err.object_index_shards = invalid;
         EXPECT_FALSE(err.Validate()) << invalid;
     }
+
+    EXPECT_EQ(config.object_index_initial_slots_per_shard, 0u);
+    for (uint32_t valid : {0u, 16u, 64u, 131072u}) {
+        auto ok = config;
+        ok.object_index_initial_slots_per_shard = valid;
+        EXPECT_TRUE(ok.Validate()) << valid;
+    }
+    for (uint32_t invalid :
+         {1u, 8u, 15u, 24u, 31u, (uint32_t{1} << 30) + 1, uint32_t{1} << 31}) {
+        auto err = config;
+        err.object_index_initial_slots_per_shard = invalid;
+        EXPECT_FALSE(err.Validate()) << invalid;
+    }
+    // Reject pre-reservation whose directory bytes exceed memory_budget_bytes.
+    auto budget_cfg = config;
+    budget_cfg.object_index_shards = 16;
+    budget_cfg.memory_budget_bytes = 10000;
+    budget_cfg.object_index_initial_slots_per_shard = 64;  // 9216 B <= 10000 B
+    EXPECT_TRUE(budget_cfg.Validate());
+    budget_cfg.object_index_initial_slots_per_shard = 128;  // 18432 B > 10000 B
+    EXPECT_FALSE(budget_cfg.Validate());
 }
 
 TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {

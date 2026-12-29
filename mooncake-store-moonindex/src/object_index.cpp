@@ -6,11 +6,22 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <utility>
 
 #include "moonindex/bucket_entry_layout.h"
 
 namespace mooncake::moonindex {
+
+bool ObjectIndex::FlatSlotTable::InitSize(size_t initial_capacity,
+                                          int64_t* delta_bytes_out) {
+    if (capacity_ != 0 || size_ != 0 || initial_capacity < kMinCapacity ||
+        initial_capacity > kMaxCapacity ||
+        !std::has_single_bit(initial_capacity)) {
+        return false;
+    }
+    return Rehash(initial_capacity, delta_bytes_out);
+}
 
 BucketRecordHeader* ObjectIndex::FlatSlotTable::Find(
     uint32_t hash_tag, std::string_view key) const {
@@ -34,6 +45,11 @@ BucketRecordHeader* ObjectIndex::FlatSlotTable::Find(
 
 bool ObjectIndex::FlatSlotTable::Rehash(size_t new_capacity,
                                         int64_t* delta_bytes_out) {
+    if (new_capacity == 0 ||
+        new_capacity > std::numeric_limits<size_t>::max() /
+                           sizeof(BucketRecordHeader*)) {
+        return false;
+    }
     std::unique_ptr<BucketRecordHeader*[]> new_slots(
         new (std::nothrow) BucketRecordHeader*[new_capacity]());
     std::unique_ptr<uint8_t[]> new_tags(new (std::nothrow)
@@ -154,6 +170,13 @@ bool ObjectIndex::IsValidShardCount(size_t shard_count) {
            std::has_single_bit(shard_count);
 }
 
+bool ObjectIndex::IsValidInitialSlotsPerShard(size_t slots_per_shard) {
+    return slots_per_shard == 0 ||
+           (slots_per_shard >= FlatSlotTable::kMinCapacity &&
+            slots_per_shard <= FlatSlotTable::kMaxCapacity &&
+            std::has_single_bit(slots_per_shard));
+}
+
 size_t ObjectIndex::NormalizeShardCount(size_t requested) {
     if (requested == 0) {
         return kDefaultObjectIndexShards;
@@ -217,12 +240,27 @@ uint64_t ObjectIndex::HashKey64(std::string_view key) {
 }
 
 ObjectIndex::ObjectIndex(LocalBucketTable& bucket_table, size_t shard_count,
-                         IndexMetrics* metrics)
+                         IndexMetrics* metrics, size_t initial_slots_per_shard)
     : bucket_table_(bucket_table),
       metrics_(metrics),
       shard_count_(NormalizeShardCount(shard_count)),
       shard_mask_(shard_count_ - 1),
-      shards_(std::make_unique<Shard[]>(shard_count_)) {}
+      shards_(std::make_unique<Shard[]>(shard_count_)) {
+    if (initial_slots_per_shard == 0) {
+        return;
+    }
+    if (!IsValidInitialSlotsPerShard(initial_slots_per_shard)) {
+        throw std::invalid_argument(
+            "Invalid ObjectIndex initial_slots_per_shard");
+    }
+    for (size_t i = 0; i < shard_count_; ++i) {
+        int64_t delta_bytes = 0;
+        if (!shards_[i].table.InitSize(initial_slots_per_shard, &delta_bytes)) {
+            throw std::bad_alloc();
+        }
+        AdjustDirectoryBytes(delta_bytes);
+    }
+}
 
 void ObjectIndex::AdjustDirectoryBytes(int64_t delta) {
     if (delta > 0) {

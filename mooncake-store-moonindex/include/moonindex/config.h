@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -9,6 +10,9 @@ namespace mooncake::moonindex {
 
 constexpr uint32_t kDefaultObjectIndexShards = 16384;
 constexpr uint32_t kMaxObjectIndexShards = 131072;
+constexpr uint32_t kMinObjectIndexInitialSlotsPerShard = 16;
+constexpr uint32_t kMaxObjectIndexInitialSlotsPerShard = uint32_t{1} << 30;
+constexpr size_t kObjectIndexSlotBytes = sizeof(void*) + sizeof(uint8_t);
 constexpr uint32_t kDefaultRpcIoThreads = 8;
 constexpr uint32_t kMinSubmissionProtectionMs = 33000;
 
@@ -22,6 +26,9 @@ struct ServerConfig {
     // Fixed-at-startup sharded ObjectIndex stripe count (power of two in
     // [1, 131072]).
     uint32_t object_index_shards = kDefaultObjectIndexShards;
+    // Optional initial FlatSlotTable slots per shard (0 for on-demand growth,
+    // or power of two in [16, 2^30] within memory_budget_bytes).
+    uint32_t object_index_initial_slots_per_shard = 0;
 
     // RPC threads and bounded queues.
     uint32_t rpc_io_threads = kDefaultRpcIoThreads;

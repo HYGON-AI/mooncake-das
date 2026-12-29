@@ -59,6 +59,10 @@ DEFINE_uint32(write_lanes, 8, "Number of write allocation lanes per server");
 DEFINE_uint32(object_index_shards,
               mooncake::moonindex::kDefaultObjectIndexShards,
               "Number of ObjectIndex shards (power of two in [1, 131072])");
+DEFINE_uint32(
+    object_index_initial_slots_per_shard, 0,
+    "Initial ObjectIndex slots per shard (0 for on-demand, or power of two "
+    "in [16, 1073741824])");
 DEFINE_uint32(write_lane_queue_size, 2048,
               "Shared BatchPutStart write queue capacity");
 DEFINE_uint32(write_end_pool_threads, 4, "Number of BatchPutEnd pool threads");
@@ -89,6 +93,8 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.read_pool_queue_size = FLAGS_read_pool_queue_size;
     config.write_lanes_per_server = FLAGS_write_lanes;
     config.object_index_shards = FLAGS_object_index_shards;
+    config.object_index_initial_slots_per_shard =
+        FLAGS_object_index_initial_slots_per_shard;
     config.write_lane_queue_size = FLAGS_write_lane_queue_size;
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;
@@ -180,7 +186,8 @@ int Serve(const ServerConfig& config, const std::string& address,
     LocalBucketTable table(slabs);
     IndexMetrics activity;
     ObjectIndex index(table, config.object_index_shards,
-                      FLAGS_enable_metrics ? &activity : nullptr);
+                      FLAGS_enable_metrics ? &activity : nullptr,
+                      config.object_index_initial_slots_per_shard);
     std::vector<std::unique_ptr<AllocationLane>> owners;
     std::vector<AllocationLane*> lanes;
     for (uint32_t i = 0; i < config.write_lanes_per_server; ++i) {

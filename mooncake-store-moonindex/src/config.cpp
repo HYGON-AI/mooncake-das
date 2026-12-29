@@ -20,6 +20,21 @@ bool ServerConfig::Validate() const {
         !std::has_single_bit(object_index_shards)) {
         return false;
     }
+    if (object_index_initial_slots_per_shard != 0) {
+        if (object_index_initial_slots_per_shard <
+                kMinObjectIndexInitialSlotsPerShard ||
+            object_index_initial_slots_per_shard >
+                kMaxObjectIndexInitialSlotsPerShard ||
+            !std::has_single_bit(object_index_initial_slots_per_shard)) {
+            return false;
+        }
+        const uint64_t total_slots =
+            uint64_t{object_index_shards} *
+            uint64_t{object_index_initial_slots_per_shard};
+        if (total_slots > memory_budget_bytes / kObjectIndexSlotBytes) {
+            return false;
+        }
+    }
     if (rpc_io_threads == 0 || read_pool_threads == 0 ||
         read_pool_queue_size == 0 || write_lane_queue_size == 0 ||
         write_end_pool_threads == 0 || write_end_queue_size == 0 ||
