@@ -66,7 +66,7 @@ ServerConfig MakeTestConfig() {
     config.write_end_queue_size = 32;
     config.invalidate_queue_size = 32;
     config.worker_reclaim_concurrency = 1;
-    config.high_watermark_buckets = 0;
+    config.max_cluster_buckets = 0;
     return config;
 }
 

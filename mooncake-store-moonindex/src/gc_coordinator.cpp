@@ -305,7 +305,7 @@ bool GcCoordinator::TickElectionOnce() {
     const auto ttl = std::min(lease->ttl, Ms(config_.server_lease_ttl_ms));
     const auto margin = Ms(config_.lease_safety_margin_ms);
     const auto until = sent + ttl - margin;
-    const bool push = config_.high_watermark_buckets.has_value();
+    const bool push = config_.HasGcCapacityConfig();
     if (push && !term && !senders_started_) {
         senders_started_ = senders_.Start();
     }
@@ -492,10 +492,13 @@ bool GcCoordinator::RunLeaderDecisionOnce() {
         auto guard = LockLeadership(term);
         if (!guard) return false;
         last_decision_.reset();
-        if (!config_.high_watermark_buckets) return true;
-        const auto rc =
-            report_cache_.ComputeRound(NowMono(), config_.max_snapshot_age_ms,
-                                       *config_.high_watermark_buckets, round);
+        if (!config_.HasGcCapacityConfig()) return true;
+        const EvictionBudget budget{
+            .high_watermark_buckets = config_.GcHighWatermarkBuckets(),
+            .round_eviction_buckets = config_.GcRoundEvictionBuckets(),
+        };
+        const auto rc = report_cache_.ComputeRound(
+            NowMono(), config_.max_snapshot_age_ms, budget, round);
         if (rc != ErrorCode::OK) return false;
         if (!round.ready) {
             ++rounds_skipped_not_ready_total_;
@@ -626,7 +629,10 @@ GcCoordinatorMetrics GcCoordinator::MetricsSnapshot() const {
              : ReportCoverage{};
     return GcCoordinatorMetrics{
         .coverage = coverage,
-        .high_watermark = config_.high_watermark_buckets,
+        .high_watermark = config_.HasGcCapacityConfig()
+                              ? std::optional<uint64_t>(
+                                    config_.GcHighWatermarkBuckets())
+                              : std::nullopt,
         .decision = term ? last_decision_ : std::nullopt,
         .is_leader = term != 0,
         .current_term = term,

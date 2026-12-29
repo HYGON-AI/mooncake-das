@@ -298,6 +298,66 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
     EXPECT_FALSE(policy.cutoff);
 }
 
+TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
+    using enum OrdinaryMode;
+    // max_cluster_buckets = 1000, high = 850 (85%), round = 100 (10%).
+    const EvictionBudget budget{
+        .high_watermark_buckets = 850,
+        .round_eviction_buckets = 100,
+    };
+    struct Example {
+        uint64_t total;
+        uint32_t low;
+        uint32_t ordinary;
+        uint64_t deficit;
+        uint64_t target;
+        uint64_t shortfall;
+        OrdinaryMode mode;
+        bool send;
+    };
+    const Example examples[] = {
+        // Below high watermark: no ordinary eviction.
+        {849, 0, 500, 0, 0, 0, NONE, false},
+        // Exactly at high watermark: evict full fixed batch (100), not 0.
+        {850, 0, 500, 100, 100, 0, CUTOFF, true},
+        // Slightly above high watermark: evict fixed batch (100), not 5.
+        {855, 0, 500, 100, 100, 0, CUTOFF, true},
+        // Far above high watermark: still evict fixed batch (100) per round.
+        {980, 0, 500, 100, 100, 0, CUTOFF, true},
+        // Low-util buckets reduce after_low below high watermark -> low only.
+        {860, 30, 500, 0, 0, 0, NONE, true},
+        // Still at/above high watermark after low-util -> evict fixed batch.
+        {880, 30, 500, 100, 100, 0, CUTOFF, true},
+        // Eligible fewer than fixed batch -> ALL with shortfall.
+        {850, 0, 40, 100, 40, 60, ALL, true},
+    };
+
+    EvictionPolicy policy;
+    for (const auto& test : examples) {
+        SCOPED_TRACE(test.total);
+        auto a = OwnerReport(1, test.ordinary);
+        a.low_utilization_count = test.low;
+        a.sealed_count += test.low;
+        a.active_count = static_cast<uint32_t>(test.total - a.sealed_count);
+        const HeatSummary* reports[]{&a};
+        ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
+                  ErrorCode::OK);
+        EXPECT_EQ(policy.total_count, test.total);
+        EXPECT_EQ(policy.deficit, test.deficit);
+        EXPECT_EQ(policy.ordinary_target, test.target);
+        EXPECT_EQ(policy.shortfall, test.shortfall);
+        EXPECT_EQ(policy.mode, test.mode);
+        EXPECT_EQ(policy.evict_low_utilization, test.low > 0);
+        EXPECT_EQ(policy.ShouldSend(), test.send);
+    }
+
+    // Zero high watermark with non-zero round batch does not trigger on empty.
+    ASSERT_EQ(ComputeEvictionPolicy({}, kLeader, EvictionBudget{0, 1}, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.deficit, 0u);
+    EXPECT_FALSE(policy.ShouldSend());
+}
+
 TEST(EvictionPolicyTest, CountsProtectedSealedAndNeverFillsFromThem) {
     auto a = OwnerReport(1, 1);
     a.active_count = 1;

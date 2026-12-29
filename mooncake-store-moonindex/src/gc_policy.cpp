@@ -205,7 +205,7 @@ ErrorCode ValidateHeatSummary(const HeatSummary& report,
 
 ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
                                 const HeatReportContext& context,
-                                uint64_t high_watermark_buckets,
+                                const EvictionBudget& budget,
                                 EvictionPolicy& policy) {
     if (!ValidContext(context)) return ErrorCode::INVALID_PARAMS;
 
@@ -231,8 +231,12 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
 
     next.evict_low_utilization = next.low_utilization_count > 0;
     const auto after_low = next.total_count - next.low_utilization_count;
-    if (after_low > high_watermark_buckets) {
-        next.deficit = after_low - high_watermark_buckets;
+    if (budget.round_eviction_buckets > 0) {
+        if (after_low > 0 && after_low >= budget.high_watermark_buckets) {
+            next.deficit = budget.round_eviction_buckets;
+        }
+    } else if (after_low > budget.high_watermark_buckets) {
+        next.deficit = after_low - budget.high_watermark_buckets;
     }
     next.ordinary_target = std::min(next.deficit, next.eligible_count);
     next.shortfall = next.deficit - next.ordinary_target;
@@ -248,6 +252,16 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
 
     policy = next;
     return ErrorCode::OK;
+}
+
+ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
+                                const HeatReportContext& context,
+                                uint64_t high_watermark_buckets,
+                                EvictionPolicy& policy) {
+    return ComputeEvictionPolicy(
+        reports, context,
+        EvictionBudget{.high_watermark_buckets = high_watermark_buckets},
+        policy);
 }
 
 }  // namespace mooncake::moonindex

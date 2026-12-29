@@ -78,7 +78,13 @@ DEFINE_uint32(gc_peer_timeout_ms, 2000, "GC peer connect + call budget (ms)");
 DEFINE_uint32(group_size, mooncake::moonindex::kDefaultHeatGroupSize,
               "Ordinary candidates represented by one GC sample");
 DEFINE_uint32(max_snapshot_age_ms, 15000, "Maximum GC snapshot age (ms)");
-DEFINE_uint64(high_watermark_buckets, 0, "Optional GC quota in buckets");
+DEFINE_uint64(max_cluster_buckets, 0,
+              "Cluster-wide max bucket capacity baseline for GC");
+DEFINE_uint32(gc_high_watermark_pct, 85,
+              "GC high watermark percentage of max_cluster_buckets (1-100)");
+DEFINE_uint32(gc_eviction_ratio_pct, 10,
+              "GC fixed eviction percentage per round once high watermark is "
+              "reached (1-100)");
 DEFINE_uint32(summary_report_interval_ms, 5000, "GC report interval (ms)");
 DEFINE_uint32(eviction_check_interval_ms, 30000, "GC decision interval (ms)");
 
@@ -107,10 +113,18 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.max_snapshot_age_ms = FLAGS_max_snapshot_age_ms;
     config.summary_report_interval_ms = FLAGS_summary_report_interval_ms;
     config.eviction_check_interval_ms = FLAGS_eviction_check_interval_ms;
-    if (!gflags::GetCommandLineFlagInfoOrDie("high_watermark_buckets")
+    if (!gflags::GetCommandLineFlagInfoOrDie("max_cluster_buckets")
              .is_default) {
-        config.high_watermark_buckets = FLAGS_high_watermark_buckets;
+        config.max_cluster_buckets = FLAGS_max_cluster_buckets;
     }
+    config.gc_high_watermark_pct =
+        FLAGS_gc_high_watermark_pct <= 100
+            ? static_cast<uint8_t>(FLAGS_gc_high_watermark_pct)
+            : 0;
+    config.gc_eviction_ratio_pct =
+        FLAGS_gc_eviction_ratio_pct <= 100
+            ? static_cast<uint8_t>(FLAGS_gc_eviction_ratio_pct)
+            : 0;
     if (FLAGS_max_read_batch_keys != 0) {
         LOG(WARNING) << "--max_read_batch_keys is deprecated and ignored";
     }

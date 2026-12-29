@@ -74,8 +74,12 @@ struct ServerConfig {
     uint32_t eviction_check_interval_ms = 30000;
     uint32_t group_size = kDefaultHeatGroupSize;
     uint32_t max_snapshot_age_ms = 15000;
-    // Missing quota disables scheduling. An explicit zero is a valid target.
-    std::optional<uint64_t> high_watermark_buckets = std::nullopt;
+    // Cluster-wide max bucket capacity as the baseline for GC capacity
+    // management. When set, eviction triggers at gc_high_watermark_pct% and
+    // evicts gc_eviction_ratio_pct% per round.
+    std::optional<uint64_t> max_cluster_buckets = std::nullopt;
+    uint8_t gc_high_watermark_pct = 85;
+    uint8_t gc_eviction_ratio_pct = 10;
     uint32_t gc_push_threads = 4;
     uint32_t gc_push_queue_size = 32;
     uint32_t gc_peer_timeout_ms = 2000;
@@ -87,6 +91,11 @@ struct ServerConfig {
     uint32_t server_missing_bucket_cooldown_ms = 10000;
 
     uint64_t ReadyBucketTarget() const { return 2ULL * write_lanes_per_server; }
+    bool HasGcCapacityConfig() const {
+        return max_cluster_buckets.has_value();
+    }
+    uint64_t GcHighWatermarkBuckets() const;
+    uint64_t GcRoundEvictionBuckets() const;
     bool Validate() const;
 };
 
