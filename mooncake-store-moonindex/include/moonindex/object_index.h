@@ -40,6 +40,16 @@ enum class ReserveStatus : uint8_t {
     kArenaAllocFailed = 4,
 };
 
+struct BatchPlacement {
+    uint64_t offset = 0;
+    uint64_t alignment = 0;  // Zero keeps compact placement.
+    bool fits = false;
+};
+
+// Pure geometry under the key stripe lock, after checking for duplicates.
+using BatchPlacementFn = BatchPlacement (*)(uint64_t tail, uint64_t capacity,
+                                            uint64_t aligned_size);
+
 struct ReservePendingResult {
     ReserveStatus status = ReserveStatus::kInvalidParams;
     uint32_t bucket_id = 0;
@@ -112,7 +122,8 @@ class ObjectIndex {
     ReservePendingResult ReservePending(
         std::string_view key, uint64_t object_size, uint64_t alignment,
         uint64_t now_s, uint32_t pending_ttl_ms,
-        const std::shared_ptr<LocalBucket>& active_bucket);
+        const std::shared_ptr<LocalBucket>& active_bucket,
+        BatchPlacementFn place_batch = nullptr);
 
     // Executes V2 END or REVOKE under the key stripe lock after verifying
     // PENDING state, exact (bucket_id, offset), and non-RETIRING bucket state.

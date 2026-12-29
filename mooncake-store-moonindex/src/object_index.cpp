@@ -351,7 +351,8 @@ void ObjectIndex::AdjustDirectoryBytes(int64_t delta) {
 ReservePendingResult ObjectIndex::ReservePending(
     std::string_view key, uint64_t object_size, uint64_t alignment,
     uint64_t now_s, uint32_t pending_ttl_ms,
-    const std::shared_ptr<LocalBucket>& active_bucket) {
+    const std::shared_ptr<LocalBucket>& active_bucket,
+    BatchPlacementFn place_batch) {
     if (key.empty() || key.size() > kMaxObjectKeyLength || object_size == 0 ||
         object_size > kMaxObjectSize || !IsValidBucketAlignment(alignment)) {
         return ReservePendingResult{.status = ReserveStatus::kInvalidParams};
@@ -403,10 +404,28 @@ ReservePendingResult ObjectIndex::ReservePending(
     if (!active_guard) {
         return ReservePendingResult{.status = ReserveStatus::kNeedBucket};
     }
-    const auto layout = ComputeBucketEntryLayout(active_bucket->AppendTail(),
-                                                 object_size, alignment);
-    if (!layout || !FitsInBucket(*layout, active_bucket->Capacity())) {
+    const auto tail = active_bucket->AppendTail();
+    const auto capacity = active_bucket->Capacity();
+    auto layout = ComputeBucketEntryLayout(tail, object_size, alignment);
+    if (!layout || !FitsInBucket(*layout, capacity)) {
         return ReservePendingResult{.status = ReserveStatus::kNeedBucket};
+    }
+    if (place_batch) {
+        const auto hint = place_batch(tail, capacity, layout->aligned_size);
+        if (IsValidBucketAlignment(hint.alignment) &&
+            hint.alignment >= alignment && hint.alignment <= capacity &&
+            capacity % hint.alignment == 0) {
+            // A fresh bucket already fits at zero. Ignore a contradictory
+            // no-space response instead of repeatedly rolling it over.
+            if (!hint.fits && tail != 0) {
+                return {.status = ReserveStatus::kNeedBucket};
+            }
+            if (hint.fits && hint.offset >= tail &&
+                hint.offset % alignment == 0 &&
+                hint.offset <= capacity - layout->aligned_size) {
+                layout->offset = hint.offset;
+            }
+        }
     }
 
     // Grow directory before mutating BucketArena or append_tail so OOM leaves

@@ -38,7 +38,7 @@
 | 参数 | 类型 | 默认值 | 单位 | 可动态修改 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `--bucket_capacity` | uint64 | `0` | 字节 | 否 | 单桶容量。必须显式设置并与 Client 一致 |
-| `--alignment` | uint64 | `4096` | 字节 | 否 | 桶内对象起始位置的对齐粒度 |
+| `--alignment` | uint64 | `4096` | 字节 | 否 | 单个对象起点和长度的对齐粒度。[DFE 批首对齐](server-environment.md)单独生效 |
 | `--write_lanes` | uint32 | `8` | 个 | 否 | 每台 Server 的写入通道数，每条通道持有一个活跃桶 |
 | `--ready_buckets_per_lane` | uint32 | `2` | 个 | 否 | 每条通道对应的预建桶数，按通道总数计算共享池目标 |
 | `--bucket_create_concurrency` | uint32 | `2` | 个 | 否 | 预建桶工作线程数 |

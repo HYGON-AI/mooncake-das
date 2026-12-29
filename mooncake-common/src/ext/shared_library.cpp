@@ -28,7 +28,7 @@ bool SharedLibrary::Open(const std::string& path) {
 #else
     void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL
 #ifdef RTLD_NODELETE
-                                              | RTLD_NODELETE
+                                            | RTLD_NODELETE
 #endif
     );
     if (handle == nullptr) {

@@ -6,11 +6,23 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ext/dfe_loader.h"
 #include "moonindex/bucket_entry_layout.h"
 #include "moonindex/bucket_pool.h"
 
 namespace mooncake::moonindex {
 namespace {
+
+BatchPlacement PlaceDfeBatch(uint64_t tail, uint64_t capacity,
+                             uint64_t aligned_size) {
+    BatchPlacement result;
+    if (!ext::DfeProvider::Instance().AlignBatchOffset(
+            tail, capacity, aligned_size, &result.offset, &result.alignment,
+            &result.fits)) {
+        return {};
+    }
+    return result;
+}
 
 uint64_t SystemUnixSeconds() {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -39,6 +51,10 @@ AllocationLane::AllocationLane(BucketPool& pool, LocalBucketTable& table,
                 .lease_valid =
                     [&pool] { return pool.LeaseValidForAllocation(); }}) {
     pool_ = &pool;
+    // Load the optional provider before taking any lane or index locks.
+    if (ext::DfeProvider::Instance().available()) {
+        hooks_.place_batch = PlaceDfeBatch;
+    }
 }
 
 AllocationLane::AllocationLane(const ServerConfig& config,
@@ -176,6 +192,8 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
         }
     };
 
+    // Only a successful reservation consumes this bucket's batch start.
+    auto place_batch = hooks_.place_batch;
     for (size_t i = 0; i < count; ++i) {
         const auto& item = request.items[i];
         if (item.key.empty()) {
@@ -200,7 +218,7 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
 
         ReservePendingResult res = object_index_.ReservePending(
             item.key, item.object_size, config_.alignment, now_s,
-            config_.pending_ttl_ms, active_bucket_);
+            config_.pending_ttl_ms, active_bucket_, place_batch);
 
         if (res.status == ReserveStatus::kNeedBucket) {
             const bool had_bucket = (active_bucket_ != nullptr);
@@ -218,13 +236,15 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
             if (had_bucket) {
                 rollover_count_.fetch_add(1, std::memory_order_relaxed);
             }
+            place_batch = hooks_.place_batch;
             res = object_index_.ReservePending(
                 item.key, item.object_size, config_.alignment, now_s,
-                config_.pending_ttl_ms, active_bucket_);
+                config_.pending_ttl_ms, active_bucket_, place_batch);
         }
 
         switch (res.status) {
             case ReserveStatus::kOk:
+                place_batch = nullptr;
                 response.key_status[i] = ErrorCode::OK;
                 response.allocated_items.push_back(BatchPutStartResult{
                     .input_index = static_cast<uint32_t>(i),

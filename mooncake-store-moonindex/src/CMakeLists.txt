@@ -9,12 +9,15 @@ target_link_libraries(
   PUBLIC moonindex_types Threads::Threads
   PRIVATE glog::glog)
 
-add_library(moonindex_index STATIC bucket_arena.cpp local_bucket_table.cpp
-                                   object_index.cpp allocation_lane.cpp)
+add_library(
+  moonindex_index STATIC
+  bucket_arena.cpp local_bucket_table.cpp object_index.cpp allocation_lane.cpp
+  ../../mooncake-common/src/ext/dfe_loader.cpp
+  ../../mooncake-common/src/ext/shared_library.cpp)
 target_link_libraries(
   moonindex_index
   PUBLIC moonindex_types yalantinglibs::yalantinglibs Threads::Threads
-  PRIVATE moonindex_bucket_pool glog::glog)
+  PRIVATE moonindex_bucket_pool glog::glog ${CMAKE_DL_LIBS})
 
 add_library(moonindex_gc_policy STATIC gc_policy.cpp gc_reports.cpp
                                        gc_selection.cpp)
