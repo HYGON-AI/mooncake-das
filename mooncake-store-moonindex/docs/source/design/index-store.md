@@ -44,9 +44,9 @@ flowchart LR
 
 ### 2.1 完整 Key、本进程代际与本地桶号
 
-- **`ObjectKey`**：使用 Client 传入的完整字节串（保留命名空间、模型、租户、布局、Rank 及 K/V 后缀），不可截断，也不以短哈希替代相等判断。单条 key 字节长度受紧凑头 `uint16_t key_len` 约束（上限 65,535 B，可按需配置更小上限），超限返回 `INVALID_PARAMS`。窗口路由 key 仅用于前端选址，不参与本机索引判等。
+- **`ObjectKey`**：使用 Client 传入的完整字节串（保留命名空间、模型、租户、布局、Rank 及 K/V 后缀），不可截断，也不以短哈希替代相等判断。单条 key 字节长度受紧凑头 `uint16_t key_len` 约束（上限 65,535 B），超限返回 `INVALID_PARAMS`。窗口路由 key 仅用于前端选址，不参与本机索引判等。
 - **`server_epoch`**：创建桶的进程启动时生成的规范 UUID v4（16 B 二进制 / 36 字符小写带连字符文本）。因本机内存只服务本进程自己创建的桶，`server_epoch` 只需作为进程级常量 `local_epoch` 保存一份，**不再逐条存入 `BucketArena` 记录头**。
-- **`bucket_id`**：本进程内由各 Lane 与预建线程共享原子递增的 `uint32_t` 序号，受现有有符号 `shard_idx` 约束，有效范围为 `1..INT32_MAX`；耗尽时停止取号并返回 `NO_AVAILABLE_HANDLE`，严禁截断或回绕。
+- **`bucket_id`**：由本进程预建线程在池锁内分配的递增 `uint32_t` 序号，失败也消耗桶号，受现有有符号 `shard_idx` 约束，有效范围为 `1..INT32_MAX`；耗尽时停止取号并返回 `NO_AVAILABLE_HANDLE`，严禁截断或回绕。
 
 ### 2.2 副本返回字段与分层路径规则
 
@@ -139,12 +139,12 @@ Start 和 Get 返回实际位置。RpcChannel 在客户端计算代号并填入 
 
 | 操作 | `ObjectIndex`（正向目录） | `BucketArena`（桶内记录） | `local_buckets`（本机桶表） |
 | --- | --- | --- | --- |
-| `BatchPutStart` | 条带锁内判重：缺失、满 30 秒 `PENDING` 或旧桶已 `RETIRING` 时，将指针指向新槽位 | 在当前 Lane `ACTIVE` 桶追加一条 `PENDING` 记录（含 `put_start_time_s`） | 推进该 Lane `ACTIVE` 桶 64 位 `append_tail` |
-| `BatchPutEndV2` | 锁内核对完整 key、PENDING、桶号和偏移 | 原地翻转为 `COMMITTED`，写入可选 `crc32c` 与 `has_checksum` | 确认桶非 `RETIRING`；累加该桶 `valid_bytes += object_size` |
-| `BatchPutRevokeV2` | 同样核对位置与 PENDING 后摘除正向映射 | 原槽位留在 Arena 中随整桶清表释放（物理偏移不回退） | 确认桶非 `RETIRING` |
-| `BatchGetReplicaList` | 条带锁内匹配完整 key 与 `COMMITTED` | 锁内读取槽位并拷出位置、长度与可选校验值 | 核验桶为 `ACTIVE`/`SEALED`；原子刷新 `last_hit_sec = max(last_hit_sec, now_s)` |
-| `BatchExistKey` | 条带锁内匹配完整 key 与 `COMMITTED` | 仅判存在，不拷位置 | 核验桶为 `ACTIVE`/`SEALED`；**不更新热度** |
-| 后台清表（路径 A） | 逐条拿 key 条带锁，**仅当正向指针仍指向当前旧槽位指针**时摘除 | 顺序遍历全部 Slab，遍历结束整块归还内存池 | 清表前已置不可逆 `RETIRING`，清表期间不持桶锁 |
+| `BatchPutStart` | 条带锁内判重：缺失、满 30 秒 `PENDING` 或旧桶处于 `RETIRING` / `CLEANING` 时，将指针指向新槽位 | 在当前 Lane `ACTIVE` 桶追加一条 `PENDING` 记录（含 `put_start_time_s`） | 推进该 Lane `ACTIVE` 桶 64 位 `append_tail` |
+| `BatchPutEndV2` | 锁内核对完整 key、PENDING、桶号和偏移 | 原地翻转为 `COMMITTED`，写入可选 `crc32c` 与 `has_checksum` | 取得 ACTIVE 或 SEALED 准入后累加该桶 `valid_bytes += object_size` |
+| `BatchPutRevokeV2` | 同样核对位置与 PENDING 后摘除正向映射 | 原槽位留在 Arena 中随整桶清表释放（物理偏移不回退） | 取得 ACTIVE 或 SEALED 准入后才能摘除 |
+| `BatchGetReplicaList` | 按完整 key 去重，分片读锁内查 COMMITTED | 拷出桶号、偏移、长度、校验值 | 收集完成后按桶准入，Get 获准时原子取最大命中秒 |
+| `BatchExistKey` | 同一读路径 | 只拷出桶号 | 按桶准入，不计热 |
+| 后台清表（路径 A） | 按分片分组，持写锁核对旧槽位指针 | 扫描全部记录，清理后归还 Slab | 已退役且排空，不持桶状态锁清表 |
 
 **同名 Key 覆盖与保护示例**：对象 `K3` 原位于本机桶 9 偏移 0。桶 9 进入 `RETIRING` 后，新一次 `BatchPutStart` 将 `K3` 分配并发布到新桶 15 偏移 4096，`ObjectIndex[K3]` 指向桶 15 的新槽位。随后后台清表扫描桶 9 的 `BucketArena` 遇到旧 `K3` 槽位，在条带锁内发现正向目录已指向桶 15，安全跳过不摘除，确保新写入零误删。
 
@@ -156,7 +156,7 @@ Start 和 Get 返回实际位置。RpcChannel 在客户端计算代号并填入 
 `TryRetire` 排空及两条回收路径的完成标记。
 [对象索引](../../../include/moonindex/object_index.h)已提供
 `CleanupRetiredBucket` 清表接口。当前生产读写会推进到 SEALED。
-封存保护期结束后，摘要采集和内存自保按有效字节占比更新利用率类别。
+封存保护期结束后，本机扫描按有效字节占比更新利用率类别。全局摘要不再区分类别。
 全局策略、本机自保与确认缺桶共用退役和清表路径。缺桶已确认时跳过删盘。
 
 ```mermaid
@@ -167,8 +167,8 @@ stateDiagram-v2
     SEALED --> RETIRING : 全局或本机回收且封存满 33 秒，或确认文件缺失
     ACTIVE --> RETIRING : 缺失桶复核确认 ENOENT
     RETIRING --> CLEANING : 路径 B 等满 30s unlink 失败转入本机退避队列
-    RETIRING --> [*] : 路径 A 清表释 Arena 且路径 B 删盘成功
-    CLEANING --> [*] : 后台退避重试 unlink 成功
+    RETIRING --> [*] : 清表和文件侧均完成
+    CLEANING --> [*] : 重试后文件侧与清表均完成
 ```
 
 | 桶状态 | 新分配 | 读已发布 | 在途终态 | 5 秒等深摘要 |
@@ -179,7 +179,9 @@ stateDiagram-v2
 | `RETIRING` | 否 | 否 | 否 | 未删盘时计入水位，排除已转入 CLEANING 的桶 |
 | `CLEANING` | 否 | 否 | 否 | 未删盘时计入水位，不与退役积压重复 |
 
-**属主保留排名与桶号的映射。** 按本代报告序号冻结合格候选的值拷贝。
+**属主保留排名与桶号的映射。** [SnapshotAll](../../../src/local_bucket_table.cpp)
+在每片桶表读锁内复制桶引用，随后在各桶的状态锁内读取元数据。
+该过程不持有前台桶准入。属主按本代报告序号冻结合格候选的值拷贝。
 低利用率回收由本机独立执行。全局候选按 `(last_hit_sec, sealed_at_s, bucket_id)` 升序，
 本机排名从 1 开始。每 16 桶上报一个代表的时间偏移，桶 ID 和列表只留在本地。
 收到策略后按指定快照找回桶号，再检查当前桶表。快照不能延长桶或 Arena 的寿命，
@@ -190,27 +192,39 @@ stateDiagram-v2
 `ObjectIndex` 按完整 key 哈希分片，启动参数 `--object_index_shards`
 默认 16,384，必须为 1 到 131,072 之间的 2 的幂。启动后分片数固定，
 启动时可用 `--object_index_initial_slots_per_shard` 预留每片槽位，默认 0 表示按需分配。
-每片使用独立读写锁，片内目录按需扩缩。桶使用原子状态和在途计数控制准入。
+每片使用独立读写锁。`FlatSlotTable` 在新项可能超过 75% 占用时扩容，
+删除后占用严格低于 1/8 才尝试缩容。按需分配从 16 槽起步，
+显式预留的槽数同时是该片的缩容下限。桶使用原子状态和在途计数控制准入。
 
-1. **条带锁内值拷贝，`BucketArena` 指针绝不逃逸。**
+1. **前台只在条带锁内解引用槽位。**
    - Get、Exist、Start 与两个 V2 终态持有对应 key 的条带锁才能读写槽位。
      所需位置、大小及校验值按值拷贝，禁止把原始槽位指针带出临界区。
-   - 因此，只要后台清表线程（路径 A）顺序扫完该桶 `BucketArena` 中的全部记录、并在各自 `key 条带锁` 内摘除所有仍指向该 Arena 的正向指针，就从结构上保证全进程已无任何线程持有该 Arena 的引用，**扫完即可直接整块归还 Slab 内存池**，无需引入复杂的 Epoch-Based Reclamation（EBR）或无锁 RCU 延迟回收。
+   - 后台任务持有桶的 `shared_ptr`。排空后 Arena 不再追加。
+     清表可以暂存旧槽位指针分组，按片加锁摘除，所有组完成后才归还 Slab。
+     读批暂存的是值，离开分片锁后无需访问旧槽位。
 
-2. **不可逆 `RETIRING` 排空 + 单向锁序，结构上杜绝死锁。**
-   - **前台路径**。Get、Exist 和两个 V2 终态先取得 key 条带锁，
-     再通过 `BucketAdmissionGuard` 原子检查桶状态并增加在途计数。
-     锁内拷贝位置或处理终态，Get 命中更新热度。离开前释放准入和条带锁。
+2. **写入、读批与退役的锁顺序。**
+   - **写路径**。Start 在 Lane 互斥锁内逐项申请 key 分片写锁。
+     先释放旧桶准入再申请目标桶准入。两个 V2 终态也持分片写锁核对原位置，
+     再申请 ACTIVE 或 SEALED 桶准入。一次至多持有一个桶的准入。
+   - **批量读**。生产 Get 和 Exist 先按 key 在分片读锁内拷值。
+     全批完成收集后才用 8 槽表复用准入判定，不同时持有分片锁和桶准入。
+     单键辅助函数 `Lookup`、`Exists` 与生产批量入口的锁范围不同，
+     详见[读流程](read-path.md)。
    - **退役入口**。`TryRetire` 持有桶状态锁，不持 key 条带锁。
      按调用参数检查是否允许退役 ACTIVE 桶、是否检查封存保护期及热度上限。
      进入 RETIRING 后不再接受新准入，等待在途计数归零并记录单调时间。
-     全局策略在锁内复核任期和快照时效。全局淘汰和本机自保只在无在途准入时
-     短暂设置最终检查位，复查热度和有效字节类别。此时新准入等检查完成后重判；
+     全局策略在锁内复核任期和快照时效。全局淘汰、本机低利用率回收和自保只在无在途准入时
+     短暂设置最终检查位。全局策略复查热度，本机低利用率回收复查类别，
+     内存自保同时复查热度和类别。此时新准入等检查完成后重判，
      桶被跳过时恢复准入，不会因为检查本身产生未命中。只有从 ACTIVE 退役才清除 Lane 引用。
    - **双路回收**。以排空后的 `retired_at` 为起点。
-     - **路径 A（异步清表）**：后台清表线程顺序遍历该桶 `BucketArena`，逐条（或按条带分组）获取 `key 条带锁` 核对指针匹配并摘除，**全程不再持有桶锁**；遍历结束立即归还全部 Arena Slab。
+     - **路径 A**。按分片分组清表，每次持写锁最多处理 64 条旧记录。
+       工作区分配失败时退回逐条清表，两条路径均按旧指针精确删除。
      - **路径 B（30 秒延迟删盘）**：将 `(bucket_id, retired_at + 30s)` 投入定时器队列（不占用清表线程），到期复核挂载健康后直接 `unlink` `{root}/epoch_{local_epoch}/bucket_{bucket_id:06d}.data`，失败转入 `CLEANING` 退避队列。
-   - **死锁免疫证明**：前台仅按 `key 条带锁 → 桶共享准入` 方向嵌套；退役关门仅持桶独占锁、不拿任何条带锁；清表仅拿单条 `key 条带锁`、不拿任何桶锁。三者之间不存在环路等待，死锁在结构上不可能发生。
+   - **避免反向等待**。桶表分片锁只保护查找和增删，取出桶引用后再进状态锁。
+     等待准入排空时释放状态锁，退役线程不持 key 锁。清除 Lane 引用和分组清表都在
+     `TryRetire` 返回后进行。详见[实现详设](implementation.md)。
 
 ### 4.3 单机内存计量与两档防线
 
@@ -221,12 +235,15 @@ stateDiagram-v2
 
 ```text
 effective_mem = max(
-    process_active_memory_rss,                  // /proc/self/statm 或 allocator 活跃内存
-    arena_slab_bytes + index_dir_bytes + base_overhead_bytes
+    rss_bytes,  // Linux 读取 /proc/self/statm，读取失败时为 0
+    active_slab_bytes + cached_slab_bytes
+    + index_dir_bytes + base_overhead_bytes
 )
 ```
 
-- **第一档（默认高水位 85% / 170 GB）**：触发本机异步 LRU 自保淘汰，按本机 `local_buckets` 中 `SEALED ≥ 33 s` 桶的 `last_hit_sec` 升序置 `RETIRING`，直接复用上述双路回收执行器释放内存与磁盘。
+- **第一档（默认 85% / 170 GB）**。优先处理低利用率桶，同类按命中秒、
+  封存秒和桶号升序。达到自保水位后清理空闲 Slab 缓存，并从本轮剩余候选中
+  最多再退役 8 个桶。回落到 75% 或以下停止自保。
 - **第二档（默认硬上限 95% / 190 GB）**。新 Start 返回 `NO_AVAILABLE_HANDLE`。
   在途终态、读查询与后台清表继续，内存回落后恢复新写入。
 

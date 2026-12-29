@@ -30,7 +30,7 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 - 只支持 default 租户和单份 DFS。上层检查配置和逐项提示长度。
   Store 的 group_ids、session_ids、HCA、驻留偏好等字段不进入本机单副本分配协议。
 - L3 分流仍在客户端完成。到达 L4 的 DEFAULT 和 DFS_ONLY 使用同一网络方法。
-  MEMORY_ONLY 不发往 MoonIndex。窗口三元组只供 Client 选址和拆批，
+  MEMORY_ONLY 不发往 MoonIndex。逐项路由键和窗口三元组只供 Client 选址和拆批，
   网络请求不传窗口首、区间或权重。
 - Start 和读请求组包时填入剩余毫秒预算，服务端沿用出队剪枝。
   公共发送函数在建连及实际发送前检查绝对截止点。传输超时不能取消已执行的操作。
@@ -70,15 +70,18 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
   [RpcDispatcher](../../../src/rpc_dispatcher.cpp)。旧的混合 BatchPutEnd
   没有注册。各动作每个原进程至多一次，结果未知不重发、不反向补发。
 - 在租约有效、终态入口仍开放的 READY 或 DRAINING 状态下接收同代终态。
-  跨代返回 INVALID_WRITE（-700），不进入处理器。非法 key、桶号、偏移或编码返回 INVALID_PARAMS
-  （-600），其他合法项保序处理。
+  对身份格式有效的非空请求，代际不匹配时 [Server](../../../src/rpc_dispatcher.cpp)
+  返回 `status=INVALID_WRITE`（-700）和空 `key_status`，不会入队。
+  [RpcChannel](../../../client/src/rpc_channel.cpp)把批错误回填到每个实际发送的下标。
+  同代请求中的非法 key、桶号或偏移按项返回 INVALID_PARAMS（-600），
+  其他合法项保序处理。非法位置编码在 Client 侧拦截。
 - 处理器拿到原有的 key、server_epoch、bucket_id、offset 和 action。
   持有完整 key 的条带锁时调用 item.CheckPending，匹配 PENDING、
   当前桶号与偏移后继续检查桶准入。保持锁直到发布或撤销完成。
   原 PENDING 仍匹配且桶可用时允许迟到提交。
   位置被覆盖、已经提交或已撤销时返回 -700，不修改新占位。
 - 批级失败按项返回批错误。成功回包必须提供等长 key_status，缺项不能视为成功。
-  原终态队列和指标合计两个方法。仅实现旧混合终态的服务端需先升级这两个入口。
+  两个方法共用终态队列，Prometheus 的 RPC 计数和延迟按方法分别导出。仅实现旧混合终态的服务端需先升级这两个入口。
 
 ## 4　缺桶与联调边界
 
@@ -93,7 +96,8 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 工作线程从共享队列取出整个 Start 子批，按线程编号设置 `lane_index`。
 [业务处理器](../../../src/data_handlers.cpp) 将子批和原始截止时间交给对应的 Lane。
 Lane 编号只在 Server 内部使用。两个 V2 终态使用同一份本机索引。Get 和 Exist
-分别按完整 key 去重查表，在原位置展开结果。只有 Get 命中更新热度。
+分别按完整 key 去重，在读锁内拷值。收集完成后按桶判定准入，在原位置展开结果。
+只有 Get 在实际获得准入时更新热度。详见[读流程](read-path.md)。
 查询失败保留批错误，不能解释成未命中。
 
 [生产入口](../../../src/server.cpp)通过 `MakeDataHandlers` 接入上述四个回调。
