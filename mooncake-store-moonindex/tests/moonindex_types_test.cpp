@@ -149,6 +149,7 @@ TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     EXPECT_TRUE(config.Validate());
     EXPECT_EQ(config.write_lanes_per_server, 8u);
     EXPECT_EQ(config.ReadyBucketTarget(), 16u);
+    EXPECT_EQ(config.rpc_io_threads, 8u);
     EXPECT_EQ(config.read_pool_queue_size, 2048u);
     EXPECT_EQ(config.write_lane_queue_size, 2048u);
     EXPECT_EQ(config.write_end_queue_size, 2048u);

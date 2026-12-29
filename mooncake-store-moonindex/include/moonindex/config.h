@@ -9,6 +9,7 @@ namespace mooncake::moonindex {
 
 constexpr uint32_t kDefaultObjectIndexShards = 16384;
 constexpr uint32_t kMaxObjectIndexShards = 131072;
+constexpr uint32_t kDefaultRpcIoThreads = 8;
 constexpr uint32_t kMinSubmissionProtectionMs = 33000;
 
 struct ServerConfig {
@@ -23,7 +24,7 @@ struct ServerConfig {
     uint32_t object_index_shards = kDefaultObjectIndexShards;
 
     // RPC threads and bounded queues.
-    uint32_t rpc_io_threads = 4;
+    uint32_t rpc_io_threads = kDefaultRpcIoThreads;
     uint32_t read_pool_threads = 32;
     uint32_t read_pool_queue_size = 2048;
     // Shared bounded BatchPutStart queue capacity.

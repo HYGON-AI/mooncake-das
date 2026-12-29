@@ -48,7 +48,8 @@ DEFINE_uint32(terminal_grace_ms, 30000,
 DEFINE_uint64(bucket_capacity, 0,
               "Cluster-wide bucket capacity in bytes (required to start)");
 DEFINE_uint64(alignment, 4096, "Cluster-wide bucket alignment in bytes");
-DEFINE_uint32(rpc_io_threads, 4, "Number of coro_rpc IO threads");
+DEFINE_uint32(rpc_io_threads, mooncake::moonindex::kDefaultRpcIoThreads,
+              "Number of coro_rpc IO threads");
 DEFINE_bool(enable_metrics, true, "Expose HTTP metrics and health checks");
 DEFINE_string(metrics_host, "0.0.0.0", "HTTP metrics listen address");
 DEFINE_int32(metrics_port, 9004, "HTTP metrics port (0 for ephemeral port)");
