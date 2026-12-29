@@ -2,6 +2,10 @@
 
 ## 单副本方案（当前主线）
 
+**从代码读设计**　[单副本实现详设](source/design/implementation.md)
+从 L4 差异开始，沿一次请求解释 Server 池、分片锁、桶准入、读写、淘汰和对账。
+分模块参数和故障验证见下方各专题。
+
 Client 按引擎提供的窗口首选址，未提供的区间按完整 key 选址。
 Python 辅助函数每 128 项划窗。Client 按 etcd 成员快照计算 WRH，
 内置 Server 注册的成员默认等权。
@@ -21,7 +25,7 @@ Python 辅助函数每 128 项划窗。Client 按 etcd 成员快照计算 WRH，
 | 空间回收 | Leader 主动下发，属主退役、清表、延迟删盘和自保。各 Server 独立核对本代在线目录 |
 
 [生产入口](../src/server.cpp)和[协议说明](source/design/rpc-protocol.md)
-列出了已接入的处理器。[淘汰与 GC](source/design/eviction.md)保留目标设计。
+列出了已接入的处理器。[淘汰与 GC](source/design/eviction.md)说明当前策略及验收要求。
 真实共享 DFS 上的跨机可见性、合并效果和故障表现需要单独验收。
 
 ### 参数与环境变量

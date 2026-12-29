@@ -213,8 +213,8 @@ with ExitStack() as cleanup:
 | `batch_get_session_start_with_policy` | 状态码和来源 | 支持 |
 
 `route_keys` 必须是和物理 `keys` 等长、同序的列表。每项传原始窗口
-首字符串，或用 `None` 让该项按完整物理 key 选址。省略参数或传
-`route_keys=None` 时整批按完整 key 选址。传入列表即要求实例启用
+首字符串，或用 `None` 让该项按完整物理 key 选址。省略两种路由参数或都传
+`None` 时整批按完整 key 选址。传入列表即要求实例启用
 MoonIndex，即使列表每一项都是 `None`。
 
 窗口首可以不在本批内。例如 `K3_k、K3_v、K4_k、K4_v、K5_k、K5_v`
