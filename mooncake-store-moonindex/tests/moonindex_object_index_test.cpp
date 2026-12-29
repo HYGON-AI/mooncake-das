@@ -15,6 +15,22 @@
 #include "moonindex/object_index.h"
 
 namespace mooncake::moonindex {
+
+class ObjectIndexTestPeer {
+   public:
+    template <typename Item, typename Consume, typename AfterStage>
+    static ErrorCode ReadBatchWithHook(const ObjectIndex& index,
+                                       const std::vector<ObjectKey>& keys,
+                                       std::optional<uint64_t> now_s,
+                                       std::vector<Item>& out,
+                                       Consume&& consume,
+                                       AfterStage&& after_stage) {
+        return index.ReadBatchImpl(keys, now_s, out,
+                                   std::forward<Consume>(consume),
+                                   std::forward<AfterStage>(after_stage));
+    }
+};
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -867,6 +883,224 @@ TEST(ObjectIndexTest, ConcurrentReadWriteRetireCleanupZeroDanglingPointers) {
     EXPECT_EQ(index.EntryCount(), 0u);
     EXPECT_EQ(table.Size(), 0u);
     EXPECT_EQ(pool.ActiveSlabBytes(), 0u);
+}
+
+TEST(ObjectIndexTest,
+     ReadBatchCoversValidationDedupCrossBucketSlotCollisionChecksumAndHeat) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 8);
+    ObjectIndex index(table, 16);
+
+    // Buckets 1, 9, 17 all map to decision slot (id & 7) == 1 to force
+    // collisions; bucket 2 occupies slot 2.
+    auto b1 = table.RegisterActive(1, kBucketCap, 100);
+    auto b2 = table.RegisterActive(2, kBucketCap, 100);
+    auto b9 = table.RegisterActive(9, kBucketCap, 100);
+    auto b17 = table.RegisterActive(17, kBucketCap, 100);
+    ASSERT_TRUE(b1 && b2 && b9 && b17);
+
+    auto commit = [&](const std::shared_ptr<LocalBucket>& bucket,
+                      const std::string& key, uint32_t size,
+                      std::optional<uint64_t> crc) {
+        const auto res = index.ReservePending(key, size, kAlign, 101,
+                                              kPendingTtlMs, bucket);
+        ASSERT_EQ(res.status, ReserveStatus::kOk) << key;
+        ASSERT_EQ(index.CompletePending(
+                      MakeEndItem(key, bucket->BucketId(), res.offset, crc)),
+                  ErrorCode::OK)
+            << key;
+    };
+
+    const std::string bin_key("bin\0key", 7);
+    commit(b1, "k_zero_crc", 111, 0ULL);
+    commit(b1, bin_key, 222, std::nullopt);
+    commit(b2, "k_b2", 333, 0x1234ULL);
+    commit(b9, "k_retired", 444, 0x5678ULL);
+    commit(b17, "k_sealed", 555, 0x9abcULL);
+
+    // Pending key must remain invisible.
+    ASSERT_EQ(
+        index.ReservePending("k_pending", 128, kAlign, 101, kPendingTtlMs, b1)
+            .status,
+        ReserveStatus::kOk);
+
+    ASSERT_TRUE(table.Seal(17, 102, LocalBucket::Clock::now(), false));
+    RetireRequest retire_req;
+    retire_req.allow_active = true;
+    retire_req.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(9, retire_req), RetireResult::kRetired);
+
+    auto collect_snaps = [](const ObjectValueSnapshot* hit,
+                            std::optional<ObjectValueSnapshot>& slot) {
+        if (hit != nullptr) {
+            slot = *hit;
+        } else {
+            slot = std::nullopt;
+        }
+        return ErrorCode::OK;
+    };
+    auto collect_exists = [](const ObjectValueSnapshot* hit, uint8_t& slot) {
+        slot = hit != nullptr ? uint8_t{1} : uint8_t{0};
+        return ErrorCode::OK;
+    };
+
+    // Empty and invalid keys fail before heating any bucket.
+    std::vector<std::optional<ObjectValueSnapshot>> snaps;
+    EXPECT_EQ(index.ReadBatch({}, 500, snaps, collect_snaps),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(index.ReadBatch({"k_zero_crc", ""}, 500, snaps, collect_snaps),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(index.ReadBatch({"k_zero_crc",
+                               ObjectKey(kMaxObjectKeyLength + 1, 'x')},
+                              500, snaps, collect_snaps),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(b1->LastHitSec(), 100u);
+
+    // Interleave colliding buckets (1, 9, 17, 1), duplicates, misses, and NUL
+    // binary keys.
+    const std::vector<ObjectKey> batch{
+        "k_zero_crc", "k_retired", "k_sealed",  bin_key,
+        "k_missing",  "k_pending", "k_zero_crc", "k_b2",
+        "k_retired",  "k_missing", "k_sealed",
+    };
+
+    // Exist must not heat any bucket.
+    std::vector<uint8_t> exists;
+    ASSERT_EQ(index.ReadBatch(batch, std::nullopt, exists, collect_exists),
+              ErrorCode::OK);
+    EXPECT_EQ(exists, (std::vector<uint8_t>{1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1}));
+    EXPECT_EQ(b1->LastHitSec(), 100u);
+    EXPECT_EQ(b2->LastHitSec(), 100u);
+    EXPECT_EQ(b9->LastHitSec(), 100u);
+    EXPECT_EQ(b17->LastHitSec(), 100u);
+
+    // Get must populate full snapshots (including 0 checksum) and heat only
+    // admitted ACTIVE/SEALED buckets.
+    snaps.clear();
+    ASSERT_EQ(index.ReadBatch(batch, 500, snaps, collect_snaps), ErrorCode::OK);
+    ASSERT_EQ(snaps.size(), batch.size());
+    ASSERT_TRUE(snaps[0].has_value());
+    EXPECT_EQ(snaps[0]->bucket_id, 1u);
+    EXPECT_EQ(snaps[0]->object_size, 111u);
+    EXPECT_EQ(snaps[0]->checksum, std::optional<uint32_t>{0});
+    EXPECT_FALSE(snaps[1].has_value());
+    ASSERT_TRUE(snaps[2].has_value());
+    EXPECT_EQ(snaps[2]->bucket_id, 17u);
+    EXPECT_EQ(snaps[2]->object_size, 555u);
+    EXPECT_EQ(snaps[2]->checksum, std::optional<uint32_t>{0x9abc});
+    ASSERT_TRUE(snaps[3].has_value());
+    EXPECT_EQ(snaps[3]->bucket_id, 1u);
+    EXPECT_FALSE(snaps[3]->checksum.has_value());
+    EXPECT_FALSE(snaps[4].has_value());
+    EXPECT_FALSE(snaps[5].has_value());
+    EXPECT_EQ(snaps[6], snaps[0]);
+    ASSERT_TRUE(snaps[7].has_value());
+    EXPECT_EQ(snaps[7]->bucket_id, 2u);
+    EXPECT_FALSE(snaps[8].has_value());
+    EXPECT_FALSE(snaps[9].has_value());
+    EXPECT_EQ(snaps[10], snaps[2]);
+    EXPECT_EQ(b1->LastHitSec(), 500u);
+    EXPECT_EQ(b2->LastHitSec(), 500u);
+    EXPECT_EQ(b9->LastHitSec(), 100u);
+    EXPECT_EQ(b17->LastHitSec(), 500u);
+
+    // Exercise both heap StagedRow (>128) and unordered_map dedup (>512).
+    for (int i = 0; i < 140; ++i) {
+        commit(b1, "bulk-" + std::to_string(i), static_cast<uint32_t>(64 + i),
+               static_cast<uint64_t>(i));
+    }
+    for (size_t count : {size_t{129}, size_t{513}}) {
+        std::vector<ObjectKey> large_keys;
+        large_keys.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (i % 5 == 0) {
+                large_keys.push_back("absent-" + std::to_string(i % 19));
+            } else {
+                large_keys.push_back("bulk-" + std::to_string(i % 140));
+            }
+        }
+        std::vector<std::optional<ObjectValueSnapshot>> large_snaps;
+        ASSERT_EQ(index.ReadBatch(large_keys, 600, large_snaps, collect_snaps),
+                  ErrorCode::OK);
+        ASSERT_EQ(large_snaps.size(), count);
+        for (size_t i = 0; i < count; ++i) {
+            if (i % 5 == 0) {
+                EXPECT_FALSE(large_snaps[i].has_value()) << i;
+            } else {
+                ASSERT_TRUE(large_snaps[i].has_value()) << i;
+                EXPECT_EQ(large_snaps[i]->object_size,
+                          static_cast<uint32_t>(64 + (i % 140)))
+                    << i;
+                EXPECT_EQ(large_snaps[i]->checksum,
+                          std::optional<uint32_t>(static_cast<uint32_t>(i % 140)))
+                    << i;
+            }
+        }
+    }
+}
+
+TEST(ObjectIndexTest,
+     ReadBatchRejectsStaleSnapshotAfterRetireReleaseAndRewrite) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 0});
+    ASSERT_TRUE(pool.IsValid());
+    LocalBucketTable table(pool, 4);
+    ObjectIndex index(table, 8);
+
+    auto b1 = table.RegisterActive(1, kBucketCap, 100);
+    auto b2 = table.RegisterActive(2, kBucketCap, 100);
+    ASSERT_TRUE(b1 && b2);
+
+    const auto r1 =
+        index.ReservePending("race-key", 1024, kAlign, 101, kPendingTtlMs, b1);
+    ASSERT_EQ(r1.status, ReserveStatus::kOk);
+    ASSERT_EQ(index.CompletePending(MakeEndItem("race-key", 1, r1.offset, 11U)),
+              ErrorCode::OK);
+
+    // Force bucket 1 retirement, Path A cleanup, immediate slab munmap, and
+    // rewrite of the same key into bucket 2 right between staging and
+    // admission. The in-flight batch must reject the stale snapshot cleanly.
+    std::vector<std::optional<ObjectValueSnapshot>> out;
+    auto consume = [](const ObjectValueSnapshot* hit,
+                      std::optional<ObjectValueSnapshot>& slot) {
+        slot = hit ? std::optional<ObjectValueSnapshot>(*hit) : std::nullopt;
+        return ErrorCode::OK;
+    };
+    const ErrorCode rc = ObjectIndexTestPeer::ReadBatchWithHook(
+        index, {"race-key", "race-key"}, 500, out, consume, [&] {
+            RetireRequest req;
+            req.allow_active = true;
+            req.check_submission_protection = false;
+            ASSERT_EQ(table.TryRetire(1, req), RetireResult::kRetired);
+            const auto stats = index.CleanupRetiredBucket(*b1);
+            ASSERT_TRUE(stats.valid_state);
+            ASSERT_EQ(stats.removed, 1u);
+            ASSERT_GT(b1->Arena().ReleaseAll(), 0u);
+            ASSERT_TRUE(table.Remove(1));
+
+            const auto r2 = index.ReservePending("race-key", 2048, kAlign, 200,
+                                                 kPendingTtlMs, b2);
+            ASSERT_EQ(r2.status, ReserveStatus::kOk);
+            ASSERT_EQ(index.CompletePending(
+                          MakeEndItem("race-key", 2, r2.offset, 22U)),
+                      ErrorCode::OK);
+        });
+    ASSERT_EQ(rc, ErrorCode::OK);
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_FALSE(out[0].has_value());
+    EXPECT_FALSE(out[1].has_value());
+    EXPECT_EQ(b1->LastHitSec(), 100u);
+
+    // Subsequent batch observes the newly committed value in bucket 2.
+    out.clear();
+    ASSERT_EQ(index.ReadBatch({"race-key"}, 600, out, consume), ErrorCode::OK);
+    ASSERT_EQ(out.size(), 1u);
+    ASSERT_TRUE(out[0].has_value());
+    EXPECT_EQ(out[0]->bucket_id, 2u);
+    EXPECT_EQ(out[0]->object_size, 2048u);
+    EXPECT_EQ(out[0]->checksum, std::optional<uint32_t>{22});
+    EXPECT_EQ(b2->LastHitSec(), 600u);
 }
 
 }  // namespace

@@ -415,6 +415,39 @@ ErrorCode ObjectIndex::CompletePending(const BatchPutEndItem& item) {
     return ErrorCode::OK;
 }
 
+ObjectValueSnapshot ObjectIndex::StageRead(std::string_view key,
+                                           uint64_t hash64,
+                                           bool fetch_value) const {
+    const Shard& shard = shards_[ShardIndex(hash64)];
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    const BucketRecordHeader* slot = shard.table.Find(HashTag(hash64), key);
+    if (slot == nullptr || !slot->IsCommitted()) {
+        return {};
+    }
+    if (!fetch_value) {
+        return ObjectValueSnapshot{.bucket_id = slot->bucket_id};
+    }
+    return ObjectValueSnapshot{
+        .bucket_id = slot->bucket_id,
+        .offset = slot->offset,
+        .object_size = slot->object_size,
+        .checksum = slot->Checksum(),
+    };
+}
+
+bool ObjectIndex::AdmitRead(uint32_t bucket_id,
+                            std::optional<uint64_t> now_s) const {
+    BucketAdmissionGuard guard = bucket_table_.AcquireAdmission(
+        bucket_id, BucketAdmissionMode::kActiveOrSealed);
+    if (!guard) {
+        return false;
+    }
+    if (now_s.has_value()) {
+        guard->TouchHit(*now_s);
+    }
+    return true;
+}
+
 std::optional<ObjectValueSnapshot> ObjectIndex::Lookup(std::string_view key,
                                                        uint64_t now_s) const {
     if (key.empty() || key.size() > kMaxObjectKeyLength) {

@@ -1,6 +1,7 @@
 #include "moonindex/data_handlers.h"
 
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -21,11 +22,11 @@ Response Failure(ErrorCode code) {
     return response;
 }
 
-template <typename Item, typename ReadOne>
-ErrorCode ReadBatch(BucketPool& pool, IndexMetrics* metrics,
-                    const RpcCallContext& ctx,
+template <typename Item, typename Consume>
+ErrorCode ReadBatch(BucketPool& pool, ObjectIndex& index,
+                    std::optional<uint64_t> now, const RpcCallContext& ctx,
                     const std::vector<ObjectKey>& keys, std::vector<Item>& out,
-                    ReadOne&& read_one) {
+                    Consume&& consume) {
     if (!pool.LeaseValidForAllocation() || !pool.MountHealthy()) {
         return kUnavailable;
     }
@@ -34,8 +35,9 @@ ErrorCode ReadBatch(BucketPool& pool, IndexMetrics* metrics,
     }
     // Include deduplication and result expansion. Count original keys.
     using Clock = RpcCallContext::Clock;
+    IndexMetrics* const metrics = index.Metrics();
     const auto start = metrics ? Clock::now() : Clock::time_point{};
-    auto status = detail::ReadDistinct(keys, out, read_one);
+    auto status = index.ReadBatch(keys, now, out, consume);
     if (metrics) {
         using namespace std::chrono;
         const auto ns = duration_cast<nanoseconds>(Clock::now() - start);
@@ -97,9 +99,8 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
             const uint64_t now = secs > 0 ? secs : 0;
             const auto& cfg = pool.Config();
             BatchGetReplicaListResponse response;
-            auto lookup = [&](const ObjectKey& key,
+            auto lookup = [&](const ObjectValueSnapshot* hit,
                               GetReplicaListResponse& out) {
-                const auto hit = index.Lookup(key, now);
                 if (!hit) {
                     out.status = ErrorCode::OBJECT_NOT_FOUND;
                     return ErrorCode::OK;
@@ -119,7 +120,7 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
                        hit->checksum};
                 return ErrorCode::OK;
             };
-            response.status = ReadBatch(pool, index.Metrics(), ctx, req.keys,
+            response.status = ReadBatch(pool, index, now, ctx, req.keys,
                                         response.items, lookup);
             if (response.status == ErrorCode::OK) {
                 response.read_protection_window_ms =
@@ -133,11 +134,11 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
                                    const RpcCallContext& ctx,
                                    const BatchExistKeyRequest& req) {
         BatchExistKeyResponse response;
-        auto exists = [&](const ObjectKey& key, uint8_t& out) {
-            out = index.Exists(key);
+        auto exists = [&](const ObjectValueSnapshot* hit, uint8_t& out) {
+            out = hit != nullptr;
             return ErrorCode::OK;
         };
-        response.status = ReadBatch(pool, index.Metrics(), ctx, req.keys,
+        response.status = ReadBatch(pool, index, std::nullopt, ctx, req.keys,
                                     response.exists, exists);
         return response;
     };
