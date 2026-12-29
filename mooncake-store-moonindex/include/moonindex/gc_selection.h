@@ -25,7 +25,6 @@ namespace mooncake::moonindex {
     const ApplyEvictionPolicyRequest& request);
 
 struct LocalEvictionPrefix {
-    std::span<const FrozenBucket> low_utilization;
     std::span<const FrozenBucket> ordinary;
 };
 
@@ -46,10 +45,9 @@ struct LocalEvictionHooks {
     std::function<std::chrono::steady_clock::time_point()> now;
     // Verify registration, leader identity and lease for the current term.
     std::function<bool()> authorized;
-    // Under the bucket lock recheck authority, time, identity, eligibility,
-    // class and heat. Return nullopt to stop all further work on this round.
+    // Under the bucket lock recheck authority, time, identity, eligibility
+    // and heat. Return nullopt to stop all further work on this round.
     std::function<std::optional<RetireResult>(const FrozenBucket& bucket,
-                                              bool low_utilization,
                                               const EvictionCheck& check)>
         try_retire;
 };

@@ -515,7 +515,6 @@ struct Report {
     uint32_t precreated;
     uint32_t retiring;
     uint32_t cleaning;
-    uint32_t low;
     uint32_t ordinary;
     std::vector<uint32_t> offsets;
 
@@ -543,7 +542,6 @@ struct Policy {
     Epoch recipient;
     uint64_t sequence;
     uint32_t age_limit;
-    bool select_low;
     uint8_t mode;
     std::optional<Cutoff> boundary;
 
@@ -584,7 +582,7 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
                       owner, 42,     kTimestamp,
                       16,    1,      50,
                       2,     3,      4,
-                      5,     36,     {UINT32_MAX, 300, 0}};
+                      36,    {UINT32_MAX, 300, 0}};
     auto request = peer::Exchange<ReportBucketSummaryRequest>(wire);
     ASSERT_TRUE(request);
     EXPECT_EQ(request->leader_term, wire.term);
@@ -599,7 +597,6 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
     EXPECT_EQ(request->precreated_count, wire.precreated);
     EXPECT_EQ(request->retiring_count, wire.retiring);
     EXPECT_EQ(request->cleaning_count, wire.cleaning);
-    EXPECT_EQ(request->low_utilization_count, wire.low);
     EXPECT_EQ(request->eligible_count, wire.ordinary);
     EXPECT_EQ(request->heat_samples, wire.offsets);
 
@@ -620,8 +617,9 @@ TEST(MoonIndexRpc, HeatSummaryMatchesIndependentPeerLayout) {
 TEST(MoonIndexRpc, EvictionPolicyMatchesIndependentPeerLayout) {
     auto other = kEpoch;
     ++other[15];
-    peer::Policy wire{7,     91,   kEpoch, 42,
-                      15000, true, 1,      peer::Cutoff{kTimestamp, other, 8}};
+    peer::Policy wire{7,     91, kEpoch,
+                      42,    15000, 1,
+                      peer::Cutoff{kTimestamp, other, 8}};
     auto request = peer::Exchange<ApplyEvictionPolicyRequest>(wire);
     ASSERT_TRUE(request);
     EXPECT_EQ(request->leader_term, wire.term);
@@ -629,7 +627,6 @@ TEST(MoonIndexRpc, EvictionPolicyMatchesIndependentPeerLayout) {
     EXPECT_EQ(request->target_epoch, wire.recipient);
     EXPECT_EQ(request->report_seq, wire.sequence);
     EXPECT_EQ(request->max_snapshot_age_ms, wire.age_limit);
-    EXPECT_TRUE(request->evict_low_utilization);
     EXPECT_EQ(request->mode, OrdinaryMode::CUTOFF);
     ASSERT_TRUE(request->cutoff);
     EXPECT_EQ(request->cutoff->last_hit_sec, kTimestamp);

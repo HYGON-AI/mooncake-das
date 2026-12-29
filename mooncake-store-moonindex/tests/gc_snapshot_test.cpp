@@ -128,8 +128,7 @@ TEST(GcSnapshotTest, RecheckAtRetireSkipsHeatedOrAlreadyRetiredBuckets) {
     LocalEvictionHooks hooks;
     hooks.now = [&] { return retire.now_mono; };
     hooks.authorized = [] { return true; };
-    hooks.try_retire = [&](const FrozenBucket& item, bool,
-                           const EvictionCheck&) {
+    hooks.try_retire = [&](const FrozenBucket& item, const EvictionCheck&) {
         retire.max_last_hit_sec = item.last_hit_sec;
         return table.TryRetire(item.bucket_id, retire);
     };

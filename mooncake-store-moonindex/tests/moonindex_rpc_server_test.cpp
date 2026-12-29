@@ -56,14 +56,12 @@ ApplyEvictionPolicyRequest CutoffPolicy() {
             kLocalEpoch,
             57,
             15000,
-            false,
             OrdinaryMode::CUTOFF,
             EvictionCutoff{100, kOtherEpoch, 8}};
 }
 
-ApplyEvictionPolicyRequest LowOnlyPolicy() {
-    return {7,     9,    kLocalEpoch,        57,
-            15000, true, OrdinaryMode::NONE, std::nullopt};
+ApplyEvictionPolicyRequest AllPolicy() {
+    return {7, 9, kLocalEpoch, 57, 15000, OrdinaryMode::ALL, std::nullopt};
 }
 
 ServerConfig MakeTestConfig() {
@@ -714,8 +712,7 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
     handlers.apply_eviction_policy =
         [&](const RpcCallContext&, const ApplyEvictionPolicyRequest& req) {
             ++apply_calls;
-            EXPECT_EQ(req.mode, OrdinaryMode::NONE);
-            EXPECT_TRUE(req.evict_low_utilization);
+            EXPECT_EQ(req.mode, OrdinaryMode::ALL);
             EXPECT_FALSE(req.cutoff);
             return ApplyEvictionPolicyResponse{ErrorCode::OK, 1, 1, 0};
         };
@@ -740,7 +737,7 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
     empty.target_epoch = kOtherEpoch;
     EXPECT_EQ(CallRpc<kReport>(port, empty)->status, kUnavailable);
     EXPECT_EQ(report_calls.load(), 0);
-    for (auto policy : {CutoffPolicy(), LowOnlyPolicy()}) {
+    for (auto policy : {CutoffPolicy(), AllPolicy()}) {
         policy.target_epoch = kOtherEpoch;
         auto rejected = CallRpc<kApply>(port, policy);
         ASSERT_TRUE(rejected);
@@ -769,15 +766,15 @@ TEST(MoonIndexRpcServer, CrossEpochValidationRejectsMismatchedRequests) {
                   port, BatchInvalidateDfsBucketsRequest{"c1", {}, ""})
                   ->status,
               ErrorCode::OK);
-    // Empty reports replace state and NONE still selects low-use buckets.
+    // Empty reports replace state and ALL selects all eligible buckets.
     empty.target_epoch = kLocalEpoch;
     EXPECT_EQ(CallRpc<kReport>(port, empty)->status, ErrorCode::OK);
     EXPECT_EQ(report_calls.load(), 1);
-    auto low = CallRpc<kApply>(port, LowOnlyPolicy());
-    ASSERT_TRUE(low);
-    EXPECT_EQ(low->status, ErrorCode::OK);
-    EXPECT_EQ(low->selected_count, 1u);
-    EXPECT_EQ(low->retired_count, 1u);
+    auto all = CallRpc<kApply>(port, AllPolicy());
+    ASSERT_TRUE(all);
+    EXPECT_EQ(all->status, ErrorCode::OK);
+    EXPECT_EQ(all->selected_count, 1u);
+    EXPECT_EQ(all->retired_count, 1u);
     EXPECT_EQ(apply_calls.load(), 1);
 
     const auto snap = server.MetricsSnapshot();
@@ -805,7 +802,7 @@ TEST(MoonIndexRpcServer, MissingControlHandlersRejectValidRequests) {
     auto report = CallRpc<kReport>(server.port(), Summary());
     ASSERT_TRUE(report);
     EXPECT_EQ(report->status, kUnavailable);
-    auto policy = CallRpc<kApply>(server.port(), LowOnlyPolicy());
+    auto policy = CallRpc<kApply>(server.port(), AllPolicy());
     ASSERT_TRUE(policy);
     EXPECT_EQ(policy->status, kUnavailable);
     EXPECT_EQ(policy->retired_count, 0u);
@@ -843,7 +840,6 @@ TEST(MoonIndexRpcServer, RejectsMalformedControlMessagesBeforeHandlers) {
     bad_report([](auto& r) { r.heat_samples.pop_back(); });
     bad_report([](auto& r) { r.heat_samples = {10, 20}; });
     bad_report([](auto& r) { r.heat_samples = {121, 10}; });
-    bad_report([](auto& r) { r.low_utilization_count = UINT32_MAX; });
     auto bad_policy = [&](auto mutate) {
         auto policy = CutoffPolicy();
         mutate(policy);
@@ -863,7 +859,7 @@ TEST(MoonIndexRpcServer, RejectsMalformedControlMessagesBeforeHandlers) {
     const auto snap = server.MetricsSnapshot();
     const auto& reports = snap.Method(RpcMethod::kReportBucketSummary);
     const auto& policies = snap.Method(RpcMethod::kApplyEvictionPolicy);
-    EXPECT_EQ(reports.rejected_invalid_params_total, 9u);
+    EXPECT_EQ(reports.rejected_invalid_params_total, 8u);
     EXPECT_EQ(policies.rejected_invalid_params_total, 7u);
 }
 
@@ -897,7 +893,7 @@ TEST(MoonIndexRpcServer, FullControlQueueAndLeaseLossBeforeDequeue) {
     });
     ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
     auto queued = std::async(std::launch::async, [port] {
-        return CallRpc<kApply>(port, LowOnlyPolicy());
+        return CallRpc<kApply>(port, AllPolicy());
     });
     const auto full = [&] {
         return server.MetricsSnapshot().queues.control_queue_depth == 1;

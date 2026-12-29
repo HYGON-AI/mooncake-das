@@ -495,7 +495,7 @@ TEST_F(GcPushTest, NoRetirementAfterStepDownBeforeNextReport) {
     renew = false;
     EXPECT_FALSE(gc->TickElectionOnce());
     const ApplyEvictionPolicyRequest old{
-        1, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        1, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(gc->HandleApplyEvictionPolicy({}, old).status,
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(table.Find(1)->State(), LocalBucketState::SEALED);
@@ -517,7 +517,7 @@ TEST_F(GcPushTest, RecheckRemoteLeaderEvenWithFreshFrozenSnapshot) {
     Create();
     ASSERT_TRUE(gc->ReportSummaryOnce());
     const ApplyEvictionPolicyRequest old{
-        7, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        7, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     leader = std::nullopt;
     EXPECT_NE(gc->HandleApplyEvictionPolicy({}, old).status, ErrorCode::OK);
     leader = GcLeaderInfo{8, "c", kEpochC};
@@ -628,20 +628,20 @@ TEST(GcCoordinatorTest,
 
     // Wrong target epoch -> rejected.
     ApplyEvictionPolicyRequest wrong_epoch{
-        term, 1, kEpochB, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term, 1, kEpochB, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, wrong_epoch).status,
               ErrorCode::INVALID_PARAMS);
 
     // Stale term -> rejected.
     ApplyEvictionPolicyRequest stale_term{
-        term + 9, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term + 9, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, stale_term).status,
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
-    // Valid round 1 selecting low-util (1) + ordinary ALL (2, 3, 4):
+    // Valid round 1 selecting ordinary ALL (1, 2, 3, 4):
     // 1 and 3 retire; 2 skips (heated); 4 skips (already retiring).
     ApplyEvictionPolicyRequest valid_req{
-        term, 1, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term, 1, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     auto resp = coord.HandleApplyEvictionPolicy(ctx, valid_req);
     EXPECT_EQ(resp.status, ErrorCode::OK);
     EXPECT_EQ(resp.selected_count, 4u);
@@ -658,7 +658,7 @@ TEST(GcCoordinatorTest,
     // Expired snapshot (> 15000 ms) -> rejected.
     clock.Advance(16000ms);
     ApplyEvictionPolicyRequest expired_req{
-        term, 2, kEpochA, 1, 15000, true, OrdinaryMode::ALL, std::nullopt};
+        term, 2, kEpochA, 1, 15000, OrdinaryMode::ALL, std::nullopt};
     EXPECT_EQ(coord.HandleApplyEvictionPolicy(ctx, expired_req).status,
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 

@@ -76,7 +76,6 @@ bool CollectBuckets(const std::vector<BucketMetaSnapshot>& buckets,
     const auto extra = options.unregistered_precreated_count;
     if (extra > UINT32_MAX - report.precreated_count) return false;
     report.precreated_count += static_cast<uint32_t>(extra);
-    report.low_utilization_count = 0;
     report.eligible_count = static_cast<uint32_t>(snapshot.ordinary.size());
     return true;
 }
@@ -120,11 +119,9 @@ bool ValidReport(const HeatSummary& report, const HeatReportContext& context) {
         return false;
     }
 
-    const uint64_t candidates =
-        uint64_t{report.low_utilization_count} + report.eligible_count;
     const auto& ages = report.heat_samples;
     // The coldest representative has the largest age.
-    return candidates <= report.sealed_count &&
+    return report.eligible_count <= report.sealed_count &&
            ages.size() ==
                HeatGroupCount(report.eligible_count, report.group_size) &&
            (ages.empty() || ages.front() <= report.report_time_s) &&
@@ -238,7 +235,6 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
 
     // Low-utilization buckets are reclaimed locally by each server; global GC
     // only evaluates total occupied capacity against the high watermark.
-    next.evict_low_utilization = false;
     if (budget.round_eviction_buckets > 0) {
         if (next.total_count > 0 &&
             next.total_count >= budget.high_watermark_buckets) {

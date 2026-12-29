@@ -87,14 +87,12 @@ TEST_F(HeatSummaryTest, CountsStatesBeforeFilteringSealedBuckets) {
     EXPECT_EQ(report.cleaning_count, 3u);
     // Low-utilization buckets are handled locally by each server, not reported
     // separately to the global GC Leader.
-    EXPECT_EQ(report.low_utilization_count, 0u);
     EXPECT_EQ(report.eligible_count, 2u);
     EXPECT_EQ(report.heat_samples, std::vector<uint32_t>{30});
     EXPECT_EQ(snapshot.leader_term, report.leader_term);
     EXPECT_EQ(snapshot.server_epoch, report.server_epoch);
     EXPECT_EQ(snapshot.report_seq, report.report_seq);
     EXPECT_EQ(snapshot.frozen_at_mono, kFrozenAt);
-    EXPECT_TRUE(snapshot.low_utilization.empty());
     ASSERT_EQ(snapshot.ordinary.size(), 2u);
     EXPECT_EQ(snapshot.ordinary[0].bucket_id, 4u);
     EXPECT_EQ(snapshot.ordinary[0].last_hit_sec, 90u);
@@ -273,7 +271,6 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
         SCOPED_TRACE(test.total);
         auto a = OwnerReport(1, test.ordinary);
         auto b = OwnerReport(2, 0);
-        a.low_utilization_count = test.low;
         a.sealed_count += test.low;
         const auto active = test.total - a.sealed_count;
         b.active_count = static_cast<uint32_t>(active / 2);
@@ -283,13 +280,11 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
         ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, test.high, policy),
                   ErrorCode::OK);
         EXPECT_EQ(policy.total_count, test.total);
-        EXPECT_EQ(policy.low_utilization_count, 0u);
         EXPECT_EQ(policy.eligible_count, test.ordinary);
         EXPECT_EQ(policy.deficit, test.deficit);
         EXPECT_EQ(policy.ordinary_target, test.target);
         EXPECT_EQ(policy.shortfall, test.shortfall);
         EXPECT_EQ(policy.mode, test.mode);
-        EXPECT_FALSE(policy.evict_low_utilization);
         EXPECT_EQ(policy.cutoff.has_value(), test.mode == CUTOFF);
         EXPECT_EQ(policy.ShouldSend(), test.send);
     }
@@ -336,7 +331,6 @@ TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
     for (const auto& test : examples) {
         SCOPED_TRACE(test.total);
         auto a = OwnerReport(1, test.ordinary);
-        a.low_utilization_count = test.low;
         a.sealed_count += test.low;
         a.active_count = static_cast<uint32_t>(test.total - a.sealed_count);
         const HeatSummary* reports[]{&a};
@@ -347,7 +341,6 @@ TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
         EXPECT_EQ(policy.ordinary_target, test.target);
         EXPECT_EQ(policy.shortfall, test.shortfall);
         EXPECT_EQ(policy.mode, test.mode);
-        EXPECT_FALSE(policy.evict_low_utilization);
         EXPECT_EQ(policy.ShouldSend(), test.send);
     }
 
@@ -447,7 +440,6 @@ TEST(EvictionPolicyTest, CountsProtectedSealedAndNeverFillsFromThem) {
         ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, high, policy),
                   ErrorCode::OK);
         EXPECT_EQ(policy.total_count, 5u);
-        EXPECT_FALSE(policy.evict_low_utilization);
         EXPECT_EQ(policy.mode,
                   high == 5 ? OrdinaryMode::NONE : OrdinaryMode::ALL);
         EXPECT_EQ(policy.ordinary_target, high == 5 ? 0u : 1u);
@@ -471,7 +463,6 @@ TEST(EvictionPolicyTest, WidensEachAdditionAndMergedWeight) {
     ASSERT_EQ(ComputeEvictionPolicy(reports, context, 5 * n - 1, policy),
               ErrorCode::OK);
     EXPECT_EQ(policy.total_count, 6 * n);
-    EXPECT_EQ(policy.low_utilization_count, 0u);
     EXPECT_EQ(policy.eligible_count, 2 * n);
     EXPECT_EQ(policy.ordinary_target, n + 1);
     ASSERT_TRUE(policy.cutoff);
@@ -627,7 +618,6 @@ TEST(EvictionPolicyTest, RejectsInvalidReportsWithoutChangingPolicy) {
     reject([](auto& r) { r.group_size = 0; });
     reject([](auto& r) { r.group_size = 15; });
     reject([](auto& r) { --r.sealed_count; });
-    reject([](auto& r) { r.low_utilization_count = UINT32_MAX; });
     reject([](auto& r) { r.heat_samples.pop_back(); });
     reject([](auto& r) { r.heat_samples.push_back(0); });
     reject([](auto& r) { r.heat_samples = {20, 21}; });

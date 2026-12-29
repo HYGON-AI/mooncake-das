@@ -217,7 +217,6 @@ void Check(const Sample& sample, std::string_view pattern, uint32_t iteration,
         const auto result = SelectLocalPrefix(snapshot, request, prefix);
         prefix_ns += ElapsedNs(before);
         ASSERT_EQ(result, ErrorCode::OK);
-        ASSERT_TRUE(prefix.low_utilization.empty());
         ASSERT_EQ(prefix.ordinary.size(), expected[i]);
         if (!prefix.ordinary.empty()) {
             ASSERT_EQ(prefix.ordinary.data(), snapshot.ordinary.data());
