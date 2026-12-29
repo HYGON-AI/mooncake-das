@@ -45,10 +45,14 @@ bool CollectBuckets(const std::vector<BucketMetaSnapshot>& buckets,
                 ++report.active_count;
                 continue;
             case LocalBucketState::RETIRING:
-                ++report.retiring_count;
+                if (!bucket.disk_unlinked) {
+                    ++report.retiring_count;
+                }
                 continue;
             case LocalBucketState::CLEANING:
-                ++report.cleaning_count;
+                if (!bucket.disk_unlinked) {
+                    ++report.cleaning_count;
+                }
                 continue;
             case LocalBucketState::SEALED:
                 ++report.sealed_count;
@@ -219,7 +223,8 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
             return ErrorCode::INVALID_PARAMS;
         }
         const uint64_t occupied =
-            uint64_t{report->active_count} + report->sealed_count;
+            uint64_t{report->active_count} + report->sealed_count +
+            report->retiring_count + report->cleaning_count;
         if (occupied > UINT64_MAX - next.total_count) {
             return ErrorCode::INVALID_PARAMS;
         }
@@ -228,6 +233,11 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
         next.low_utilization_count += report->low_utilization_count;
         next.eligible_count += report->eligible_count;
     }
+
+    if (budget.offline_uncleaned_buckets > UINT64_MAX - next.total_count) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    next.total_count += budget.offline_uncleaned_buckets;
 
     next.evict_low_utilization = next.low_utilization_count > 0;
     const auto after_low = next.total_count - next.low_utilization_count;

@@ -76,10 +76,13 @@ struct EvictionBudget {
     // When non-zero, reaching high_watermark_buckets evicts this fixed count
     // per round instead of only the excess above high_watermark_buckets.
     uint64_t round_eviction_buckets = 0;
+    // Uncleaned bucket files belonging to offline epochs (still occupy DFS).
+    uint64_t offline_uncleaned_buckets = 0;
 };
 
 struct EvictionPolicy {
-    uint64_t total_count = 0;  // ACTIVE + SEALED.
+    uint64_t total_count =
+        0;  // ACTIVE + SEALED + RETIRING + CLEANING + offline uncleaned.
     uint64_t low_utilization_count = 0;
     uint64_t eligible_count = 0;
     uint64_t deficit = 0;  // Ordinary eviction target before clamping.

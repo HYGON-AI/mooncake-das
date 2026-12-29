@@ -326,6 +326,12 @@ int Serve(const ServerConfig& config, const std::string& address,
                rpc.GetServingState() == ServingState::READY;
     };
     gc_hooks.unregistered_precreated_count = [&] { return pool.ReadyCount(); };
+    gc_hooks.offline_uncleaned_buckets = [&reconciler_ptr]() -> uint64_t {
+        if (auto* r = reconciler_ptr.load(std::memory_order_acquire)) {
+            return r->OfflineUncleanedBuckets();
+        }
+        return 0;
+    };
     gc_hooks.on_leader_acquired = [&reconciler_ptr](uint64_t) {
         if (auto* r = reconciler_ptr.load(std::memory_order_acquire)) {
             r->ResetOfflineTimers();

@@ -39,6 +39,7 @@ struct DirectoryReconcilerMetrics {
     uint64_t offline_files_unlinked_total = 0;
     uint64_t offline_unlink_failures_total = 0;
     uint64_t offline_scan_failures_total = 0;
+    uint64_t offline_uncleaned_buckets = 0;
     uint64_t online_scans_total = 0;
     uint64_t online_aborts_mount_total = 0;
     uint64_t online_diff_orphans_total = 0;
@@ -130,6 +131,11 @@ class DirectoryReconciler {
     bool RunOfflineSweepOnce();
     bool RunOnlineReconcileOnce();
 
+    // Returns the latest count of uncleaned bucket files across offline epochs.
+    uint64_t OfflineUncleanedBuckets() const noexcept {
+        return offline_uncleaned_buckets_.load(std::memory_order_acquire);
+    }
+
     DirectoryReconcilerMetrics MetricsSnapshot() const;
 
    private:
@@ -142,7 +148,8 @@ class DirectoryReconciler {
     void ChargeDeleteSlot();
     enum class DeleteStatus { Complete, Retry, Abort };
     DeleteStatus DeleteOfflineFiles(const ServerEpoch& ep, uint64_t term,
-                                    const std::vector<uint32_t>& ids);
+                                    const std::vector<uint32_t>& ids,
+                                    uint64_t* remaining_out = nullptr);
 
     const ServerConfig config_;
     const ServerEpoch local_epoch_;
@@ -182,6 +189,7 @@ class DirectoryReconciler {
     std::atomic<uint64_t> offline_files_unlinked_total_{0};
     std::atomic<uint64_t> offline_unlink_failures_total_{0};
     std::atomic<uint64_t> offline_scan_failures_total_{0};
+    std::atomic<uint64_t> offline_uncleaned_buckets_{0};
     std::atomic<uint64_t> online_unlink_failures_total_{0};
     std::atomic<uint64_t> online_scans_total_{0};
     std::atomic<uint64_t> online_aborts_mount_total_{0};

@@ -276,7 +276,7 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
         const auto active = test.total - a.sealed_count;
         b.active_count = static_cast<uint32_t>(active / 2);
         a.active_count = static_cast<uint32_t>(active - b.active_count);
-        b.precreated_count = b.retiring_count = b.cleaning_count = 5;
+        b.precreated_count = 5;
         const HeatSummary* reports[]{&a, &b};
         ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, test.high, policy),
                   ErrorCode::OK);
@@ -356,6 +356,85 @@ TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
               ErrorCode::OK);
     EXPECT_EQ(policy.deficit, 0u);
     EXPECT_FALSE(policy.ShouldSend());
+}
+
+TEST_F(HeatSummaryTest, ExcludesDiskUnlinkedReclaimingBuckets) {
+    BucketMetaSnapshot retiring_pending{
+        .bucket_id = 1,
+        .state = LocalBucketState::RETIRING,
+        .disk_unlinked = false,
+    };
+    BucketMetaSnapshot retiring_unlinked{
+        .bucket_id = 2,
+        .state = LocalBucketState::RETIRING,
+        .disk_unlinked = true,
+    };
+    BucketMetaSnapshot cleaning_failed{
+        .bucket_id = 3,
+        .state = LocalBucketState::CLEANING,
+        .disk_unlinked = false,
+    };
+    BucketMetaSnapshot cleaning_unlinked{
+        .bucket_id = 4,
+        .state = LocalBucketState::CLEANING,
+        .disk_unlinked = true,
+    };
+    ASSERT_EQ(Build({retiring_pending, retiring_unlinked, cleaning_failed,
+                     cleaning_unlinked}),
+              ErrorCode::OK);
+    EXPECT_EQ(report.retiring_count, 1u);
+    EXPECT_EQ(report.cleaning_count, 1u);
+}
+
+TEST(EvictionPolicyTest,
+     CountsRetiringCleaningAndOfflineButExcludesPrecreated) {
+    auto a = OwnerReport(1, 5);
+    a.active_count = 2;
+    a.precreated_count = 100;  // Must not count toward occupied capacity.
+    a.retiring_count = 3;
+    a.cleaning_count = 4;
+    const HeatSummary* reports[]{&a};
+
+    // Occupied = 2 (active) + 5 (sealed) + 3 (retiring) + 4 (cleaning)
+    //          + 6 (offline uncleaned) = 20.
+    // Precreated (100) is excluded.
+    const EvictionBudget budget{
+        .high_watermark_buckets = 18,
+        .round_eviction_buckets = 3,
+        .offline_uncleaned_buckets = 6,
+    };
+    EvictionPolicy policy;
+    ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 20u);
+    EXPECT_EQ(policy.deficit, 3u);
+    EXPECT_EQ(policy.ordinary_target, 3u);
+    EXPECT_EQ(policy.mode, OrdinaryMode::CUTOFF);
+
+    // Once retiring, cleaning, and offline files are unlinked (all 0),
+    // occupied drops to 2 + 5 = 7 < 18 even with 100 precreated buckets.
+    a.retiring_count = 0;
+    a.cleaning_count = 0;
+    const EvictionBudget cleared_budget{
+        .high_watermark_buckets = 18,
+        .round_eviction_buckets = 3,
+        .offline_uncleaned_buckets = 0,
+    };
+    ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, cleared_budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 7u);
+    EXPECT_EQ(policy.deficit, 0u);
+    EXPECT_EQ(policy.ordinary_target, 0u);
+    EXPECT_FALSE(policy.ShouldSend());
+
+    // Overflow guard on offline_uncleaned_buckets addition.
+    const EvictionBudget overflow_budget{
+        .high_watermark_buckets = 18,
+        .round_eviction_buckets = 3,
+        .offline_uncleaned_buckets = UINT64_MAX - 1,
+    };
+    EXPECT_EQ(ComputeEvictionPolicy(reports, kLeader, overflow_budget, policy),
+              ErrorCode::INVALID_PARAMS);
 }
 
 TEST(EvictionPolicyTest, CountsProtectedSealedAndNeverFillsFromThem) {

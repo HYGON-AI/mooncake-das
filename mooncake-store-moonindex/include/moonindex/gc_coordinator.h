@@ -102,6 +102,7 @@ class GcCoordinator {
         std::function<bool()> lease_valid = {};
         std::function<bool()> serving_ready = {};
         std::function<uint64_t()> unregistered_precreated_count = {};
+        std::function<uint64_t()> offline_uncleaned_buckets = {};
 
         // Cluster coordination hooks (implemented by EtcdGcBackend in prod).
         std::function<std::optional<GcLeaderInfo>()> get_leader = {};

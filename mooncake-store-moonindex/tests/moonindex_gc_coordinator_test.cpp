@@ -911,5 +911,96 @@ TEST(GcCoordinatorTest, MaxClusterBucketsEvictsFixedRatioAtHighWatermark) {
     reclaim.Stop();
 }
 
+TEST(GcCoordinatorTest,
+     CountsRetiringCleaningAndOfflineBucketsUntilDiskUnlinkConfirmed) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    FakeCluster cluster;
+    auto config = MakeTestConfig(/*max_buckets=*/10);
+    config.group_size = 1;
+    // max=10, high=80% (8 buckets), round=20% (2 buckets).
+    config.gc_high_watermark_pct = 80;
+    config.gc_eviction_ratio_pct = 20;
+
+    std::atomic<bool> fail_unlink{true};
+    std::atomic<uint64_t> offline_buckets{0};
+    LocalReclaimExecutor reclaim(
+        config, kEpochA, table, index,
+        {.unlink_bucket_file =
+             [&](const BucketKey&) {
+                 return fail_unlink.load() ? BucketUnlinkResult::kIoError
+                                           : BucketUnlinkResult::kUnlinked;
+             },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    // 5 sealed buckets + 1 RETIRING bucket + 1 CLEANING bucket = 7 online.
+    // Precreated bucket 99 must not count toward capacity.
+    ASSERT_NE(table.RegisterPrecreated(99, kBucketCapacity), nullptr);
+    for (uint32_t id = 1; id <= 7; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        b->AddValidBytes(48000);
+        b->TouchHit(100 + id);
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now(), false));
+    }
+    clock.Advance(34000ms);
+
+    RetireRequest retire_req;
+    retire_req.allow_active = false;
+    retire_req.check_submission_protection = true;
+    retire_req.now_mono = clock.Now();
+    ASSERT_EQ(table.TryRetire(6, retire_req), RetireResult::kRetired);
+    ASSERT_EQ(table.TryRetire(7, retire_req), RetireResult::kRetired);
+    ASSERT_TRUE(table.Find(7)->MarkCleaning());
+
+    cluster.SetMembers({{"10.0.0.1:50051", kEpochA, true}});
+    GcCoordinator::Hooks hooks;
+    hooks.get_leader = [&] { return cluster.GetLeader(); };
+    hooks.try_acquire_leader = [&](const std::string& sid,
+                                   const ServerEpoch& ep) {
+        return cluster.TryAcquire(sid, ep);
+    };
+    hooks.renew_leader = [&](uint64_t term) {
+        return cluster.Renew(kEpochA, term);
+    };
+    hooks.release_leader = [&] { cluster.Release(kEpochA); };
+    hooks.list_online_members = [&](std::vector<GcOnlineMember>& out) {
+        return cluster.ListMembers(out);
+    };
+    hooks.offline_uncleaned_buckets = [&] { return offline_buckets.load(); };
+    hooks.now_unix_s = [&] { return clock.NowUnix(); };
+    hooks.now_mono = [&] { return clock.Now(); };
+
+    GcCoordinator coord(config, "10.0.0.1:50051", kEpochA, table, reclaim,
+                        std::move(hooks));
+    ASSERT_TRUE(coord.TickElectionOnce());
+
+    // 5 sealed + 1 retiring + 1 cleaning + 0 offline = 7 < 8 -> no eviction.
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
+
+    // Add 1 offline uncleaned bucket -> total = 8 >= 8 -> evicts 2 buckets.
+    offline_buckets.store(1);
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 2u);
+
+    // Newly retired buckets (1, 2) are still RETIRING (not yet unlinked), so
+    // total remains 8; confirming unlink on 6 and 7 deducts them from capacity.
+    ASSERT_TRUE(table.Find(6)->MarkDiskUnlinked());
+    ASSERT_TRUE(table.Find(7)->MarkDiskUnlinked());
+    // Now occupied = 3 sealed + 2 retiring (unlinked=false) + 1 offline = 6 < 8
+    // -> no further eviction.
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 2u);
+
+    reclaim.Stop();
+}
+
 }  // namespace
 }  // namespace mooncake::moonindex

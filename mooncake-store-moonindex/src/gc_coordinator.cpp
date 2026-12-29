@@ -496,6 +496,10 @@ bool GcCoordinator::RunLeaderDecisionOnce() {
         const EvictionBudget budget{
             .high_watermark_buckets = config_.GcHighWatermarkBuckets(),
             .round_eviction_buckets = config_.GcRoundEvictionBuckets(),
+            .offline_uncleaned_buckets =
+                hooks_.offline_uncleaned_buckets
+                    ? hooks_.offline_uncleaned_buckets()
+                    : 0,
         };
         const auto rc = report_cache_.ComputeRound(
             NowMono(), config_.max_snapshot_age_ms, budget, round);
