@@ -53,6 +53,7 @@ void DirectoryReconciler::ResetOfflineTimers() {
         offline_first_seen_.clear();
         timers_term_ = 0;
     }
+    offline_uncleaned_buckets_.store(0, std::memory_order_release);
     wake_cv_.notify_all();
 }
 
@@ -136,9 +137,12 @@ void DirectoryReconciler::ChargeDeleteSlot() {
 }
 
 DirectoryReconciler::DeleteStatus DirectoryReconciler::DeleteOfflineFiles(
-    const ServerEpoch& ep, uint64_t term, const std::vector<uint32_t>& ids) {
+    const ServerEpoch& ep, uint64_t term, const std::vector<uint32_t>& ids,
+    uint64_t* remaining_out) {
+    if (remaining_out) *remaining_out = 0;
     if (ids.empty()) return DeleteStatus::Complete;
     std::atomic<size_t> cursor{0};
+    std::atomic<uint64_t> removed{0};
     std::atomic<bool> failed{false};
     std::atomic<bool> aborted{false};
     const DeleteGuard allowed = [&] {
@@ -171,7 +175,10 @@ DirectoryReconciler::DeleteStatus DirectoryReconciler::DeleteOfflineFiles(
             }
             if (result == BucketUnlinkResult::kUnlinked) {
                 ++offline_files_unlinked_total_;
-            } else if (result != BucketUnlinkResult::kAlreadyMissing) {
+                removed.fetch_add(1, std::memory_order_relaxed);
+            } else if (result == BucketUnlinkResult::kAlreadyMissing) {
+                removed.fetch_add(1, std::memory_order_relaxed);
+            } else {
                 if (allowed()) ++offline_unlink_failures_total_;
                 failed = true;
             }
@@ -195,6 +202,10 @@ DirectoryReconciler::DeleteStatus DirectoryReconciler::DeleteOfflineFiles(
         return DeleteStatus::Abort;
     }
     if (!IsStillLeader(term)) return DeleteStatus::Abort;
+    if (remaining_out) {
+        const uint64_t done = removed.load(std::memory_order_relaxed);
+        *remaining_out = ids.size() > done ? ids.size() - done : 0;
+    }
     return failed ? DeleteStatus::Retry : DeleteStatus::Complete;
 }
 
@@ -249,6 +260,7 @@ bool DirectoryReconciler::RunOfflineSweepOnce() {
     const auto grace =
         std::chrono::milliseconds(config_.offline_epoch_grace_period_ms);
 
+    std::vector<ServerEpoch> grace_offline;
     std::vector<ServerEpoch> ready_offline;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -272,6 +284,8 @@ bool DirectoryReconciler::RunOfflineSweepOnce() {
             auto [it, inserted] = offline_first_seen_.emplace(ep, now);
             if (!inserted && now >= it->second && now - it->second >= grace) {
                 ready_offline.push_back(ep);
+            } else {
+                grace_offline.push_back(ep);
             }
         }
     }
@@ -284,6 +298,17 @@ bool DirectoryReconciler::RunOfflineSweepOnce() {
     };
     // Step 3: one complete directory at a time, no per-sweep file cap.
     const DeleteGuard allowed = [this, term] { return IsStillLeader(term); };
+
+    uint64_t remaining_offline_buckets = 0;
+    for (const auto& ep : grace_offline) {
+        if (!allowed() || !trusted()) {
+            return false;
+        }
+        std::vector<uint32_t> bucket_ids;
+        if (hooks_.scan_epoch_bucket_files(ep, bucket_ids)) {
+            remaining_offline_buckets += bucket_ids.size();
+        }
+    }
     for (const auto& ep : ready_offline) {
         // An untrusted directory must not lend its elapsed grace period
         // to a replacement at the same path on the next sweep.
@@ -316,12 +341,15 @@ bool DirectoryReconciler::RunOfflineSweepOnce() {
         // A full directory walk can be slow. Point-read after it.
         if (!allowed()) return false;
         if (!confirmed_offline()) continue;
-        const auto status = DeleteOfflineFiles(ep, term, bucket_ids);
+        uint64_t remaining_in_ep = 0;
+        const auto status =
+            DeleteOfflineFiles(ep, term, bucket_ids, &remaining_in_ep);
         if (status == DeleteStatus::Abort) {
             forget();
             return false;
         }
         if (status == DeleteStatus::Retry) {
+            remaining_offline_buckets += remaining_in_ep;
             complete = false;
             continue;
         }
@@ -347,6 +375,8 @@ bool DirectoryReconciler::RunOfflineSweepOnce() {
         }
     }
     if (!allowed()) return false;
+    offline_uncleaned_buckets_.store(remaining_offline_buckets,
+                                     std::memory_order_release);
     if (complete) offline_last_success_timestamp_seconds_ = UnixSeconds();
     return true;
 }
@@ -504,6 +534,8 @@ DirectoryReconcilerMetrics DirectoryReconciler::MetricsSnapshot() const {
             offline_files_unlinked_total_.load(std::memory_order_relaxed),
         .offline_unlink_failures_total = offline_unlink_failures_total_.load(),
         .offline_scan_failures_total = offline_scan_failures_total_.load(),
+        .offline_uncleaned_buckets =
+            offline_uncleaned_buckets_.load(std::memory_order_relaxed),
         .online_scans_total =
             online_scans_total_.load(std::memory_order_relaxed),
         .online_aborts_mount_total =

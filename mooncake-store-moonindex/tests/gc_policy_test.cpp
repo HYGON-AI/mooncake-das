@@ -85,20 +85,22 @@ TEST_F(HeatSummaryTest, CountsStatesBeforeFilteringSealedBuckets) {
     EXPECT_EQ(report.precreated_count, 4u);
     EXPECT_EQ(report.retiring_count, 2u);
     EXPECT_EQ(report.cleaning_count, 3u);
-    EXPECT_EQ(report.low_utilization_count, 1u);
-    EXPECT_EQ(report.eligible_count, 1u);
-    EXPECT_EQ(report.heat_samples, std::vector<uint32_t>{0});
+    // Low-utilization buckets are handled locally by each server, not reported
+    // separately to the global GC Leader.
+    EXPECT_EQ(report.low_utilization_count, 0u);
+    EXPECT_EQ(report.eligible_count, 2u);
+    EXPECT_EQ(report.heat_samples, std::vector<uint32_t>{30});
     EXPECT_EQ(snapshot.leader_term, report.leader_term);
     EXPECT_EQ(snapshot.server_epoch, report.server_epoch);
     EXPECT_EQ(snapshot.report_seq, report.report_seq);
     EXPECT_EQ(snapshot.frozen_at_mono, kFrozenAt);
-    ASSERT_EQ(snapshot.low_utilization.size(), 1u);
-    EXPECT_EQ(snapshot.low_utilization[0].bucket_id, 4u);
-    EXPECT_EQ(snapshot.low_utilization[0].last_hit_sec, 90u);
-    EXPECT_EQ(snapshot.low_utilization[0].local_rank, 0u);
-    ASSERT_EQ(snapshot.ordinary.size(), 1u);
-    EXPECT_EQ(snapshot.ordinary[0].bucket_id, 5u);
+    EXPECT_TRUE(snapshot.low_utilization.empty());
+    ASSERT_EQ(snapshot.ordinary.size(), 2u);
+    EXPECT_EQ(snapshot.ordinary[0].bucket_id, 4u);
+    EXPECT_EQ(snapshot.ordinary[0].last_hit_sec, 90u);
     EXPECT_EQ(snapshot.ordinary[0].local_rank, 1u);
+    EXPECT_EQ(snapshot.ordinary[1].bucket_id, 5u);
+    EXPECT_EQ(snapshot.ordinary[1].local_rank, 2u);
 }
 
 TEST_F(HeatSummaryTest, UsesMonotonicProtectionAndReplacesWithEmptySamples) {
@@ -255,15 +257,15 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
         bool send;
     };
     const Example examples[] = {
-        {1080, 1000, 30, 500, 50, 50, 0, CUTOFF, true},
-        {1050, 1000, 30, 500, 20, 20, 0, CUTOFF, true},
-        {1000, 1000, 30, 500, 0, 0, 0, NONE, true},
-        {900, 1000, 30, 500, 0, 0, 0, NONE, true},
+        {1080, 1000, 30, 500, 80, 80, 0, CUTOFF, true},
+        {1050, 1000, 30, 500, 50, 50, 0, CUTOFF, true},
+        {1000, 1000, 30, 500, 0, 0, 0, NONE, false},
+        {900, 1000, 30, 500, 0, 0, 0, NONE, false},
         {1000, 1000, 0, 500, 0, 0, 0, NONE, false},
-        {1080, 1000, 30, 0, 50, 0, 50, NONE, true},
+        {1080, 1000, 30, 0, 80, 0, 80, NONE, false},
         {1080, 1000, 0, 0, 80, 0, 80, NONE, false},
-        {1080, 1000, 30, 20, 50, 20, 30, ALL, true},
-        {4294967312, 4294967290, 2, 30, 20, 20, 0, CUTOFF, true},
+        {1080, 1000, 30, 20, 80, 20, 60, ALL, true},
+        {4294967312, 4294967290, 2, 30, 22, 22, 0, CUTOFF, true},
     };
 
     EvictionPolicy policy;
@@ -276,18 +278,18 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
         const auto active = test.total - a.sealed_count;
         b.active_count = static_cast<uint32_t>(active / 2);
         a.active_count = static_cast<uint32_t>(active - b.active_count);
-        b.precreated_count = b.retiring_count = b.cleaning_count = 5;
+        b.precreated_count = 5;
         const HeatSummary* reports[]{&a, &b};
         ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, test.high, policy),
                   ErrorCode::OK);
         EXPECT_EQ(policy.total_count, test.total);
-        EXPECT_EQ(policy.low_utilization_count, test.low);
+        EXPECT_EQ(policy.low_utilization_count, 0u);
         EXPECT_EQ(policy.eligible_count, test.ordinary);
         EXPECT_EQ(policy.deficit, test.deficit);
         EXPECT_EQ(policy.ordinary_target, test.target);
         EXPECT_EQ(policy.shortfall, test.shortfall);
         EXPECT_EQ(policy.mode, test.mode);
-        EXPECT_EQ(policy.evict_low_utilization, test.low > 0);
+        EXPECT_FALSE(policy.evict_low_utilization);
         EXPECT_EQ(policy.cutoff.has_value(), test.mode == CUTOFF);
         EXPECT_EQ(policy.ShouldSend(), test.send);
     }
@@ -298,22 +300,158 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
     EXPECT_FALSE(policy.cutoff);
 }
 
+TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
+    using enum OrdinaryMode;
+    // max_cluster_buckets = 1000, high = 850 (85%), round = 100 (10%).
+    const EvictionBudget budget{
+        .high_watermark_buckets = 850,
+        .round_eviction_buckets = 100,
+    };
+    struct Example {
+        uint64_t total;
+        uint32_t low;
+        uint32_t ordinary;
+        uint64_t deficit;
+        uint64_t target;
+        uint64_t shortfall;
+        OrdinaryMode mode;
+        bool send;
+    };
+    const Example examples[] = {
+        // Below high watermark: no global eviction even if legacy low field set.
+        {849, 30, 500, 0, 0, 0, NONE, false},
+        // Exactly at high watermark: evict full fixed batch (100), not 0.
+        {850, 0, 500, 100, 100, 0, CUTOFF, true},
+        // Slightly above high watermark: evict fixed batch (100), not 5.
+        {855, 0, 500, 100, 100, 0, CUTOFF, true},
+        // Far above high watermark: still evict fixed batch (100) per round.
+        {980, 0, 500, 100, 100, 0, CUTOFF, true},
+        // Above high watermark: evicts fixed batch independent of legacy low.
+        {860, 30, 500, 100, 100, 0, CUTOFF, true},
+        // Eligible fewer than fixed batch -> ALL with shortfall.
+        {850, 0, 40, 100, 40, 60, ALL, true},
+    };
+
+    EvictionPolicy policy;
+    for (const auto& test : examples) {
+        SCOPED_TRACE(test.total);
+        auto a = OwnerReport(1, test.ordinary);
+        a.low_utilization_count = test.low;
+        a.sealed_count += test.low;
+        a.active_count = static_cast<uint32_t>(test.total - a.sealed_count);
+        const HeatSummary* reports[]{&a};
+        ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
+                  ErrorCode::OK);
+        EXPECT_EQ(policy.total_count, test.total);
+        EXPECT_EQ(policy.deficit, test.deficit);
+        EXPECT_EQ(policy.ordinary_target, test.target);
+        EXPECT_EQ(policy.shortfall, test.shortfall);
+        EXPECT_EQ(policy.mode, test.mode);
+        EXPECT_FALSE(policy.evict_low_utilization);
+        EXPECT_EQ(policy.ShouldSend(), test.send);
+    }
+
+    // Zero high watermark with non-zero round batch does not trigger on empty.
+    ASSERT_EQ(ComputeEvictionPolicy({}, kLeader, EvictionBudget{0, 1}, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.deficit, 0u);
+    EXPECT_FALSE(policy.ShouldSend());
+}
+
+TEST_F(HeatSummaryTest, ExcludesDiskUnlinkedReclaimingBuckets) {
+    BucketMetaSnapshot retiring_pending{
+        .bucket_id = 1,
+        .state = LocalBucketState::RETIRING,
+        .disk_unlinked = false,
+    };
+    BucketMetaSnapshot retiring_unlinked{
+        .bucket_id = 2,
+        .state = LocalBucketState::RETIRING,
+        .disk_unlinked = true,
+    };
+    BucketMetaSnapshot cleaning_failed{
+        .bucket_id = 3,
+        .state = LocalBucketState::CLEANING,
+        .disk_unlinked = false,
+    };
+    BucketMetaSnapshot cleaning_unlinked{
+        .bucket_id = 4,
+        .state = LocalBucketState::CLEANING,
+        .disk_unlinked = true,
+    };
+    ASSERT_EQ(Build({retiring_pending, retiring_unlinked, cleaning_failed,
+                     cleaning_unlinked}),
+              ErrorCode::OK);
+    EXPECT_EQ(report.retiring_count, 1u);
+    EXPECT_EQ(report.cleaning_count, 1u);
+}
+
+TEST(EvictionPolicyTest,
+     CountsRetiringCleaningAndOfflineButExcludesPrecreated) {
+    auto a = OwnerReport(1, 5);
+    a.active_count = 2;
+    a.precreated_count = 100;  // Must not count toward occupied capacity.
+    a.retiring_count = 3;
+    a.cleaning_count = 4;
+    const HeatSummary* reports[]{&a};
+
+    // Occupied = 2 (active) + 5 (sealed) + 3 (retiring) + 4 (cleaning)
+    //          + 6 (offline uncleaned) = 20.
+    // Precreated (100) is excluded.
+    const EvictionBudget budget{
+        .high_watermark_buckets = 18,
+        .round_eviction_buckets = 3,
+        .offline_uncleaned_buckets = 6,
+    };
+    EvictionPolicy policy;
+    ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 20u);
+    EXPECT_EQ(policy.deficit, 3u);
+    EXPECT_EQ(policy.ordinary_target, 3u);
+    EXPECT_EQ(policy.mode, OrdinaryMode::CUTOFF);
+
+    // Once retiring, cleaning, and offline files are unlinked (all 0),
+    // occupied drops to 2 + 5 = 7 < 18 even with 100 precreated buckets.
+    a.retiring_count = 0;
+    a.cleaning_count = 0;
+    const EvictionBudget cleared_budget{
+        .high_watermark_buckets = 18,
+        .round_eviction_buckets = 3,
+        .offline_uncleaned_buckets = 0,
+    };
+    ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, cleared_budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 7u);
+    EXPECT_EQ(policy.deficit, 0u);
+    EXPECT_EQ(policy.ordinary_target, 0u);
+    EXPECT_FALSE(policy.ShouldSend());
+
+    // Overflow guard on offline_uncleaned_buckets addition.
+    const EvictionBudget overflow_budget{
+        .high_watermark_buckets = 18,
+        .round_eviction_buckets = 3,
+        .offline_uncleaned_buckets = UINT64_MAX - 1,
+    };
+    EXPECT_EQ(ComputeEvictionPolicy(reports, kLeader, overflow_budget, policy),
+              ErrorCode::INVALID_PARAMS);
+}
+
 TEST(EvictionPolicyTest, CountsProtectedSealedAndNeverFillsFromThem) {
     auto a = OwnerReport(1, 1);
     a.active_count = 1;
     a.sealed_count = 4;
-    a.low_utilization_count = 1;
     const HeatSummary* reports[]{&a};
     EvictionPolicy policy;
-    for (const auto high : {5u, 3u, 2u}) {
+    for (const auto high : {5u, 4u, 3u}) {
         ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, high, policy),
                   ErrorCode::OK);
         EXPECT_EQ(policy.total_count, 5u);
-        EXPECT_TRUE(policy.evict_low_utilization);
+        EXPECT_FALSE(policy.evict_low_utilization);
         EXPECT_EQ(policy.mode,
                   high == 5 ? OrdinaryMode::NONE : OrdinaryMode::ALL);
         EXPECT_EQ(policy.ordinary_target, high == 5 ? 0u : 1u);
-        EXPECT_EQ(policy.shortfall, high == 2 ? 1u : 0u);
+        EXPECT_EQ(policy.shortfall, high == 3 ? 1u : 0u);
     }
 }
 
@@ -324,16 +462,16 @@ TEST(EvictionPolicyTest, WidensEachAdditionAndMergedWeight) {
     auto b = OwnerReport(2, UINT32_MAX, context.group_size);
     auto c = OwnerReport(3, 0, context.group_size);
     auto d = OwnerReport(4, 0, context.group_size);
-    c.low_utilization_count = c.sealed_count = UINT32_MAX;
-    d.low_utilization_count = d.sealed_count = UINT32_MAX;
+    c.sealed_count = UINT32_MAX;
+    d.sealed_count = UINT32_MAX;
     a.active_count = b.active_count = UINT32_MAX;
     const HeatSummary* reports[]{&b, &a, &c, &d};
     constexpr uint64_t n = UINT32_MAX;
     EvictionPolicy policy;
-    ASSERT_EQ(ComputeEvictionPolicy(reports, context, 3 * n - 1, policy),
+    ASSERT_EQ(ComputeEvictionPolicy(reports, context, 5 * n - 1, policy),
               ErrorCode::OK);
     EXPECT_EQ(policy.total_count, 6 * n);
-    EXPECT_EQ(policy.low_utilization_count, 2 * n);
+    EXPECT_EQ(policy.low_utilization_count, 0u);
     EXPECT_EQ(policy.eligible_count, 2 * n);
     EXPECT_EQ(policy.ordinary_target, n + 1);
     ASSERT_TRUE(policy.cutoff);
@@ -342,7 +480,7 @@ TEST(EvictionPolicyTest, WidensEachAdditionAndMergedWeight) {
 
     ASSERT_EQ(ComputeEvictionPolicy(reports, context, 0, policy),
               ErrorCode::OK);
-    EXPECT_EQ(policy.shortfall, 2 * n);
+    EXPECT_EQ(policy.shortfall, 4 * n);
     EXPECT_EQ(policy.mode, OrdinaryMode::ALL);
 }
 

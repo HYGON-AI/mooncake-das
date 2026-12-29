@@ -76,7 +76,7 @@ ReportCoverage HeatReportCache::Coverage(Clock::time_point now,
 
 ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
                                         uint32_t max_age_ms,
-                                        uint64_t high_watermark_buckets,
+                                        const EvictionBudget& budget,
                                         HeatReportRound& out) {
     if (context_.leader_term == 0 || max_age_ms == 0) {
         return ErrorCode::INVALID_PARAMS;
@@ -106,8 +106,8 @@ ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
         for (const auto& report : round.reports) {
             inputs.push_back(report.get());
         }
-        const auto status = ComputeEvictionPolicy(
-            inputs, context_, high_watermark_buckets, round.policy);
+        const auto status =
+            ComputeEvictionPolicy(inputs, context_, budget, round.policy);
         if (status != ErrorCode::OK) return status;
     } else {
         round.reports.clear();
@@ -121,6 +121,15 @@ ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
     }
     out = std::move(round);
     return ErrorCode::OK;
+}
+
+ErrorCode HeatReportCache::ComputeRound(Clock::time_point now,
+                                        uint32_t max_age_ms,
+                                        uint64_t high_watermark_buckets,
+                                        HeatReportRound& out) {
+    return ComputeRound(
+        now, max_age_ms,
+        EvictionBudget{.high_watermark_buckets = high_watermark_buckets}, out);
 }
 
 }  // namespace mooncake::moonindex

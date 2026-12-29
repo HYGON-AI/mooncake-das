@@ -20,6 +20,21 @@ bool ServerConfig::Validate() const {
         !std::has_single_bit(object_index_shards)) {
         return false;
     }
+    if (object_index_initial_slots_per_shard != 0) {
+        if (object_index_initial_slots_per_shard <
+                kMinObjectIndexInitialSlotsPerShard ||
+            object_index_initial_slots_per_shard >
+                kMaxObjectIndexInitialSlotsPerShard ||
+            !std::has_single_bit(object_index_initial_slots_per_shard)) {
+            return false;
+        }
+        const uint64_t total_slots =
+            uint64_t{object_index_shards} *
+            uint64_t{object_index_initial_slots_per_shard};
+        if (total_slots > memory_budget_bytes / kObjectIndexSlotBytes) {
+            return false;
+        }
+    }
     if (rpc_io_threads == 0 || read_pool_threads == 0 ||
         read_pool_queue_size == 0 || write_lane_queue_size == 0 ||
         write_end_pool_threads == 0 || write_end_queue_size == 0 ||
@@ -51,10 +66,13 @@ bool ServerConfig::Validate() const {
         local_mem_hard_reject_watermark_pct > 100 ||
         local_mem_check_interval_ms == 0 ||
         local_mem_self_evict_batch_size == 0 ||
-        low_utilization_threshold_pct > 100) {
+        low_utilization_threshold_pct > 100 ||
+        low_utilization_evict_batch_size == 0) {
         return false;
     }
     if (group_size == 0 || max_snapshot_age_ms == 0 ||
+        gc_high_watermark_pct == 0 || gc_high_watermark_pct > 100 ||
+        gc_eviction_ratio_pct == 0 || gc_eviction_ratio_pct > 100 ||
         summary_report_interval_ms == 0 || eviction_check_interval_ms == 0 ||
         gc_push_threads == 0 || gc_push_queue_size == 0 ||
         gc_peer_timeout_ms == 0 || worker_reclaim_concurrency == 0 ||
@@ -66,6 +84,24 @@ bool ServerConfig::Validate() const {
         return false;
     }
     return true;
+}
+
+uint64_t ServerConfig::GcHighWatermarkBuckets() const {
+    if (!max_cluster_buckets.has_value()) {
+        return 0;
+    }
+    const uint64_t max_buckets = *max_cluster_buckets;
+    const uint64_t pct = gc_high_watermark_pct;
+    return (max_buckets / 100) * pct + ((max_buckets % 100) * pct) / 100;
+}
+
+uint64_t ServerConfig::GcRoundEvictionBuckets() const {
+    if (!max_cluster_buckets.has_value() || *max_cluster_buckets == 0) {
+        return 0;
+    }
+    const uint64_t max_buckets = *max_cluster_buckets;
+    const uint64_t pct = gc_eviction_ratio_pct;
+    return (max_buckets / 100) * pct + ((max_buckets % 100) * pct + 99) / 100;
 }
 
 }  // namespace mooncake::moonindex

@@ -48,7 +48,8 @@ DEFINE_uint32(terminal_grace_ms, 30000,
 DEFINE_uint64(bucket_capacity, 0,
               "Cluster-wide bucket capacity in bytes (required to start)");
 DEFINE_uint64(alignment, 4096, "Cluster-wide bucket alignment in bytes");
-DEFINE_uint32(rpc_io_threads, 4, "Number of coro_rpc IO threads");
+DEFINE_uint32(rpc_io_threads, mooncake::moonindex::kDefaultRpcIoThreads,
+              "Number of coro_rpc IO threads");
 DEFINE_bool(enable_metrics, true, "Expose HTTP metrics and health checks");
 DEFINE_string(metrics_host, "0.0.0.0", "HTTP metrics listen address");
 DEFINE_int32(metrics_port, 9004, "HTTP metrics port (0 for ephemeral port)");
@@ -58,6 +59,10 @@ DEFINE_uint32(write_lanes, 8, "Number of write allocation lanes per server");
 DEFINE_uint32(object_index_shards,
               mooncake::moonindex::kDefaultObjectIndexShards,
               "Number of ObjectIndex shards (power of two in [1, 131072])");
+DEFINE_uint32(
+    object_index_initial_slots_per_shard, 0,
+    "Initial ObjectIndex slots per shard (0 for on-demand, or power of two "
+    "in [16, 1073741824])");
 DEFINE_uint32(write_lane_queue_size, 2048,
               "Shared BatchPutStart write queue capacity");
 DEFINE_uint32(write_end_pool_threads, 4, "Number of BatchPutEnd pool threads");
@@ -73,7 +78,18 @@ DEFINE_uint32(gc_peer_timeout_ms, 2000, "GC peer connect + call budget (ms)");
 DEFINE_uint32(group_size, mooncake::moonindex::kDefaultHeatGroupSize,
               "Ordinary candidates represented by one GC sample");
 DEFINE_uint32(max_snapshot_age_ms, 15000, "Maximum GC snapshot age (ms)");
-DEFINE_uint64(high_watermark_buckets, 0, "Optional GC quota in buckets");
+DEFINE_uint64(max_cluster_buckets, 0,
+              "Cluster-wide max bucket capacity baseline for GC");
+DEFINE_uint32(gc_high_watermark_pct, 85,
+              "GC high watermark percentage of max_cluster_buckets (1-100)");
+DEFINE_uint32(gc_eviction_ratio_pct, 10,
+              "GC fixed eviction percentage per round once high watermark is "
+              "reached (1-100)");
+DEFINE_uint32(low_utilization_threshold_pct, 5,
+              "Local proactive eviction threshold percentage for sealed "
+              "buckets past protection (0 disables, 1-100)");
+DEFINE_uint32(low_utilization_evict_batch_size, 4,
+              "Max local low-utilization buckets retired per guard tick");
 DEFINE_uint32(summary_report_interval_ms, 5000, "GC report interval (ms)");
 DEFINE_uint32(eviction_check_interval_ms, 30000, "GC decision interval (ms)");
 
@@ -88,6 +104,8 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.read_pool_queue_size = FLAGS_read_pool_queue_size;
     config.write_lanes_per_server = FLAGS_write_lanes;
     config.object_index_shards = FLAGS_object_index_shards;
+    config.object_index_initial_slots_per_shard =
+        FLAGS_object_index_initial_slots_per_shard;
     config.write_lane_queue_size = FLAGS_write_lane_queue_size;
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;
@@ -100,10 +118,24 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.max_snapshot_age_ms = FLAGS_max_snapshot_age_ms;
     config.summary_report_interval_ms = FLAGS_summary_report_interval_ms;
     config.eviction_check_interval_ms = FLAGS_eviction_check_interval_ms;
-    if (!gflags::GetCommandLineFlagInfoOrDie("high_watermark_buckets")
+    if (!gflags::GetCommandLineFlagInfoOrDie("max_cluster_buckets")
              .is_default) {
-        config.high_watermark_buckets = FLAGS_high_watermark_buckets;
+        config.max_cluster_buckets = FLAGS_max_cluster_buckets;
     }
+    config.gc_high_watermark_pct =
+        FLAGS_gc_high_watermark_pct <= 100
+            ? static_cast<uint8_t>(FLAGS_gc_high_watermark_pct)
+            : 0;
+    config.gc_eviction_ratio_pct =
+        FLAGS_gc_eviction_ratio_pct <= 100
+            ? static_cast<uint8_t>(FLAGS_gc_eviction_ratio_pct)
+            : 0;
+    config.low_utilization_threshold_pct =
+        FLAGS_low_utilization_threshold_pct <= 100
+            ? static_cast<uint8_t>(FLAGS_low_utilization_threshold_pct)
+            : 101;
+    config.low_utilization_evict_batch_size =
+        FLAGS_low_utilization_evict_batch_size;
     if (FLAGS_max_read_batch_keys != 0) {
         LOG(WARNING) << "--max_read_batch_keys is deprecated and ignored";
     }
@@ -179,7 +211,8 @@ int Serve(const ServerConfig& config, const std::string& address,
     LocalBucketTable table(slabs);
     IndexMetrics activity;
     ObjectIndex index(table, config.object_index_shards,
-                      FLAGS_enable_metrics ? &activity : nullptr);
+                      FLAGS_enable_metrics ? &activity : nullptr,
+                      config.object_index_initial_slots_per_shard);
     std::vector<std::unique_ptr<AllocationLane>> owners;
     std::vector<AllocationLane*> lanes;
     for (uint32_t i = 0; i < config.write_lanes_per_server; ++i) {
@@ -304,6 +337,12 @@ int Serve(const ServerConfig& config, const std::string& address,
                rpc.GetServingState() == ServingState::READY;
     };
     gc_hooks.unregistered_precreated_count = [&] { return pool.ReadyCount(); };
+    gc_hooks.offline_uncleaned_buckets = [&reconciler_ptr]() -> uint64_t {
+        if (auto* r = reconciler_ptr.load(std::memory_order_acquire)) {
+            return r->OfflineUncleanedBuckets();
+        }
+        return 0;
+    };
     gc_hooks.on_leader_acquired = [&reconciler_ptr](uint64_t) {
         if (auto* r = reconciler_ptr.load(std::memory_order_acquire)) {
             r->ResetOfflineTimers();

@@ -4,7 +4,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -140,7 +142,7 @@ class LocalReclaimExecutor {
 
    private:
     struct ArenaTask {
-        uint32_t bucket_id = 0;
+        std::shared_ptr<LocalBucket> bucket;
         ReclaimTrigger trigger = ReclaimTrigger::kGlobalPolicy;
         GcRoundContext round{};
     };
@@ -186,7 +188,7 @@ class LocalReclaimExecutor {
 
     std::mutex arena_mutex_;
     std::condition_variable arena_cv_;
-    std::queue<ArenaTask> arena_queue_;
+    std::deque<ArenaTask> arena_queue_;
     std::thread arena_worker_;
 
     std::mutex disk_mutex_;

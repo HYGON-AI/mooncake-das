@@ -187,17 +187,22 @@ TEST(DirectoryReconcilerTest,
 
     // First trustworthy observation records t0; at +20s still protected.
     ASSERT_TRUE(rec.RunOfflineSweepOnce());
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 4097u);
     clock.Advance(20000ms);
     ASSERT_TRUE(rec.RunOfflineSweepOnce());
     EXPECT_EQ(disk[kDeadEpoch].size(), 4097u);
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 4097u);
 
     // Leadership change resets 30s countdown -> must wait full 30s again!
     rec.ResetOfflineTimers();
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 0u);
     term.store(2);
     ASSERT_TRUE(rec.RunOfflineSweepOnce());  // Records fresh t1.
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 4097u);
     clock.Advance(29999ms);
     ASSERT_TRUE(rec.RunOfflineSweepOnce());
     EXPECT_EQ(disk[kDeadEpoch].size(), 4097u);
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 4097u);
 
     // All 4097 files in one sweep. Exactly two seconds of simulated
     // pacing before the final file, with eight initial permits.
@@ -206,12 +211,96 @@ TEST(DirectoryReconcilerTest,
     ASSERT_TRUE(rec.RunOfflineSweepOnce());
     EXPECT_EQ(clock.Now() - start, 2s);
     EXPECT_EQ(disk.count(kDeadEpoch), 0u);
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 0u);
     EXPECT_EQ(disk[kSlowStartEpoch].size(), 1u);
     EXPECT_EQ(disk[kLeaderEpoch].size(), 2u);
 
     const auto m = rec.MetricsSnapshot();
     EXPECT_EQ(m.offline_epochs_cleaned_total, 1u);
     EXPECT_EQ(m.offline_files_unlinked_total, 4097u);
+    EXPECT_EQ(m.offline_uncleaned_buckets, 0u);
+}
+
+TEST(DirectoryReconcilerTest,
+     OfflineUncleanedCountRetainsFailedUnlinksUntilConfirmedDeleted) {
+    FakeClock clock;
+    std::mutex disk_mutex;
+    std::set<ServerEpoch> live_epochs = {kLeaderEpoch};
+    std::map<ServerEpoch, std::set<uint32_t>> disk;
+    disk[kLeaderEpoch] = {1};
+    disk[kDeadEpoch] = {1, 2, 3};
+    std::atomic<bool> fail_unlink{true};
+
+    DirectoryReconciler::Hooks hooks;
+    hooks.is_leader_term_valid = [](uint64_t t) { return t == 1u; };
+    hooks.leader_term = [] { return 1u; };
+    hooks.verify_mount_and_root = [] { return true; };
+    hooks.scan_top_level_epochs = [&](std::vector<ServerEpoch>& out) {
+        std::lock_guard lock(disk_mutex);
+        out.clear();
+        for (const auto& [ep, _] : disk) out.push_back(ep);
+        return true;
+    };
+    hooks.scan_epoch_bucket_files = [&](const ServerEpoch& ep,
+                                        std::vector<uint32_t>& out) {
+        std::lock_guard lock(disk_mutex);
+        out.clear();
+        if (auto it = disk.find(ep); it != disk.end()) {
+            out.assign(it->second.begin(), it->second.end());
+        }
+        return true;
+    };
+    hooks.unlink_bucket_file =
+        [&](const BucketKey& key,
+            const DirectoryReconciler::DeleteGuard& guard) {
+            if (!guard()) return BucketUnlinkResult::kIoError;
+            if (fail_unlink.load() && key.bucket_id != 1) {
+                return BucketUnlinkResult::kIoError;
+            }
+            std::lock_guard lock(disk_mutex);
+            if (auto it = disk.find(key.server_epoch); it != disk.end()) {
+                it->second.erase(key.bucket_id);
+            }
+            return BucketUnlinkResult::kUnlinked;
+        };
+    hooks.remove_offline_epoch_dir =
+        [&](const ServerEpoch& ep,
+            const DirectoryReconciler::DeleteGuard& guard) {
+            if (!guard()) return EpochRemoval{false, false};
+            std::lock_guard lock(disk_mutex);
+            auto it = disk.find(ep);
+            if (it == disk.end()) return EpochRemoval{true, false};
+            if (!it->second.empty()) return EpochRemoval{false, true};
+            disk.erase(it);
+            return EpochRemoval{true, false};
+        };
+    hooks.list_online_epochs = [&](std::set<ServerEpoch>& out) {
+        out = live_epochs;
+        return true;
+    };
+    hooks.check_epoch_exists = [&](const ServerEpoch& ep, bool& exists) {
+        exists = live_epochs.contains(ep);
+        return true;
+    };
+    hooks.now_mono = [&] { return clock.Now(); };
+    hooks.wait_until = [&](Clock::time_point due) { clock.AdvanceTo(due); };
+
+    DirectoryReconciler rec(MakeTestConfig(), kLeaderEpoch, std::move(hooks));
+    ASSERT_TRUE(rec.RunOfflineSweepOnce());
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 3u);
+
+    // Past grace period: bucket 1 unlinks, buckets 2 & 3 fail with IO error ->
+    // 2 buckets remain counted until deletion succeeds.
+    clock.Advance(30000ms);
+    ASSERT_TRUE(rec.RunOfflineSweepOnce());
+    EXPECT_EQ(disk[kDeadEpoch].size(), 2u);
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 2u);
+
+    // Once IO recovers and deletion succeeds, count drops to 0.
+    fail_unlink.store(false);
+    ASSERT_TRUE(rec.RunOfflineSweepOnce());
+    EXPECT_EQ(disk.count(kDeadEpoch), 0u);
+    EXPECT_EQ(rec.OfflineUncleanedBuckets(), 0u);
 }
 
 struct OfflineSweep {

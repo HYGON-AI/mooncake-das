@@ -556,5 +556,118 @@ TEST(LocalBucketTableTest, ConcurrentAdmissionSnapshotsAndRetirementStress) {
     EXPECT_EQ(pool.TotalSlabBytes(), 0u);
 }
 
+TEST(LocalBucketTableTest, TryRetireHeatRecheckBlocksInFlightAndHeatedRace) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 8);
+
+    const auto t0 = LocalBucket::Clock::now();
+    auto bucket = table.RegisterActive(1, 4ULL << 30, 100);
+    ASSERT_NE(bucket, nullptr);
+    ASSERT_TRUE(table.Seal(1, 101, t0, /*low_utilization=*/false));
+
+    RetireRequest req;
+    req.now_mono = t0 + 33s;
+    req.max_last_hit_sec = 100;
+
+    // While a reader holds admission, heat-checked TryRetire must not close
+    // the gate or retire the bucket.
+    auto guard =
+        table.AcquireAdmission(1, BucketAdmissionMode::kActiveOrSealed);
+    ASSERT_TRUE(guard);
+    EXPECT_EQ(bucket->TryRetire(req), RetireResult::kNotEligible);
+    EXPECT_EQ(bucket->State(), LocalBucketState::SEALED);
+
+    // Reader updates heat and releases; subsequent TryRetire must see heat-up.
+    guard->TouchHit(135);
+    guard.Release();
+    EXPECT_EQ(bucket->TryRetire(req), RetireResult::kHeatedUp);
+    EXPECT_EQ(bucket->State(), LocalBucketState::SEALED);
+
+    // Updating the threshold to allow 135 retires cleanly.
+    req.max_last_hit_sec = 135;
+    EXPECT_EQ(bucket->TryRetire(req), RetireResult::kRetired);
+    EXPECT_EQ(bucket->State(), LocalBucketState::RETIRING);
+    EXPECT_TRUE(table.Remove(1));
+}
+
+TEST(LocalBucketTableTest,
+     ConcurrentHeatTouchAndTryRetireNeverEvictsHotBucket) {
+    BucketSlabPool pool(BucketSlabPool::Options{
+        .slab_size = TestSlabSize(), .max_cached_slabs = 2});
+    LocalBucketTable table(pool, 16);
+
+    constexpr uint32_t kBuckets = 16;
+    const auto t0 = LocalBucket::Clock::now();
+    for (uint32_t id = 1; id <= kBuckets; ++id) {
+        auto b = table.RegisterActive(id, 4ULL << 30, 100);
+        ASSERT_NE(b, nullptr);
+        ASSERT_TRUE(table.Seal(id, 101, t0, /*low_utilization=*/false));
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> violated{false};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            uint64_t iter = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const uint32_t id =
+                    static_cast<uint32_t>((iter++ + t) % kBuckets) + 1;
+                auto b = table.Find(id);
+                if (!b) {
+                    continue;
+                }
+                const LocalBucketState st = b->State();
+                if (st != LocalBucketState::ACTIVE &&
+                    st != LocalBucketState::SEALED &&
+                    st != LocalBucketState::RETIRING &&
+                    st != LocalBucketState::CLEANING) {
+                    violated.store(true, std::memory_order_relaxed);
+                }
+                auto guard = BucketAdmissionGuard::Acquire(
+                    b, BucketAdmissionMode::kActiveOrSealed);
+                if (guard) {
+                    guard->TouchHit(200);
+                }
+            }
+        });
+    }
+
+    RetireRequest req;
+    req.now_mono = t0 + 34s;
+    req.max_last_hit_sec = 100;
+    for (int round = 0; round < 64; ++round) {
+        for (uint32_t id = 1; id <= kBuckets; ++id) {
+            auto b = table.Find(id);
+            if (!b) {
+                continue;
+            }
+            const RetireResult rr = b->TryRetire(req);
+            if (rr == RetireResult::kRetired) {
+                // Any bucket retired under max_last_hit_sec=100 must never have
+                // been heated to 200 before or after retirement.
+                if (b->LastHitSec() > 100u) {
+                    violated.store(true, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& r : readers) {
+        r.join();
+    }
+
+    EXPECT_FALSE(violated.load());
+    for (uint32_t id = 1; id <= kBuckets; ++id) {
+        auto b = table.Find(id);
+        ASSERT_NE(b, nullptr);
+        if (b->State() == LocalBucketState::RETIRING) {
+            EXPECT_LE(b->LastHitSec(), 100u);
+        }
+    }
+}
+
 }  // namespace
 }  // namespace mooncake::moonindex

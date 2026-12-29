@@ -64,6 +64,11 @@ class HeatReportCache {
     // Any error leaves the output unchanged.
     [[nodiscard]] ErrorCode ComputeRound(Clock::time_point now,
                                          uint32_t max_age_ms,
+                                         const EvictionBudget& budget,
+                                         HeatReportRound& out);
+
+    [[nodiscard]] ErrorCode ComputeRound(Clock::time_point now,
+                                         uint32_t max_age_ms,
                                          uint64_t high_watermark_buckets,
                                          HeatReportRound& out);
 

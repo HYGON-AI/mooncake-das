@@ -71,11 +71,21 @@ struct HeatReportContext {
     uint32_t group_size = kDefaultHeatGroupSize;
 };
 
+struct EvictionBudget {
+    uint64_t high_watermark_buckets = 0;
+    // When non-zero, reaching high_watermark_buckets evicts this fixed count
+    // per round instead of only the excess above high_watermark_buckets.
+    uint64_t round_eviction_buckets = 0;
+    // Uncleaned bucket files belonging to offline epochs (still occupy DFS).
+    uint64_t offline_uncleaned_buckets = 0;
+};
+
 struct EvictionPolicy {
-    uint64_t total_count = 0;  // ACTIVE + SEALED.
+    uint64_t total_count =
+        0;  // ACTIVE + SEALED + RETIRING + CLEANING + offline uncleaned.
     uint64_t low_utilization_count = 0;
     uint64_t eligible_count = 0;
-    uint64_t deficit = 0;  // Excess after low-utilization eviction.
+    uint64_t deficit = 0;  // Ordinary eviction target before clamping.
     uint64_t ordinary_target = 0;
     uint64_t shortfall = 0;  // Caller must alert even if ShouldSend is false.
     bool evict_low_utilization = false;
@@ -94,6 +104,11 @@ struct EvictionPolicy {
 
 // Borrow one immutable report per participant for the duration of this call.
 // On error the output stays unchanged.
+[[nodiscard]] ErrorCode ComputeEvictionPolicy(
+    std::span<const HeatSummary* const> reports,
+    const HeatReportContext& context, const EvictionBudget& budget,
+    EvictionPolicy& policy);
+
 [[nodiscard]] ErrorCode ComputeEvictionPolicy(
     std::span<const HeatSummary* const> reports,
     const HeatReportContext& context, uint64_t high_watermark_buckets,

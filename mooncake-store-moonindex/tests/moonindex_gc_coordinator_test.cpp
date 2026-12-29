@@ -43,7 +43,7 @@ const ServerEpoch kEpochA = MakeEpoch("11111111-1111-4111-8111-111111111111");
 const ServerEpoch kEpochB = MakeEpoch("22222222-2222-4222-8222-222222222222");
 const ServerEpoch kEpochC = MakeEpoch("33333333-3333-4333-8333-333333333333");
 
-ServerConfig MakeTestConfig(std::optional<uint64_t> high_watermark = 2) {
+ServerConfig MakeTestConfig(std::optional<uint64_t> max_buckets = 4) {
     ServerConfig config;
     config.bucket_capacity = kBucketCapacity;
     config.alignment = kAlignment;
@@ -59,7 +59,9 @@ ServerConfig MakeTestConfig(std::optional<uint64_t> high_watermark = 2) {
     config.worker_reclaim_concurrency = 1;
     config.group_size = 16;
     config.max_snapshot_age_ms = 15000;
-    config.high_watermark_buckets = high_watermark;
+    config.max_cluster_buckets = max_buckets;
+    config.gc_high_watermark_pct = 50;
+    config.gc_eviction_ratio_pct = 50;
     config.low_utilization_threshold_pct = 50;
     return config;
 }
@@ -239,7 +241,8 @@ class GcPushTest : public testing::Test {
                            .report_seq = seq,
                            .group_size = config.group_size,
                            .sealed_count = 1,
-                           .low_utilization_count = 1};
+                           .eligible_count = 1,
+                           .heat_samples = {0}};
         return gc->HandleReportBucketSummary({}, report).status ==
                ErrorCode::OK;
     }
@@ -448,7 +451,7 @@ TEST_F(GcPushTest, AllThreeSchedulersAdvanceDuringBlockedPush) {
 }
 
 TEST_F(GcPushTest, UnconfiguredQuotaNeverSends) {
-    config.high_watermark_buckets.reset();
+    config.max_cluster_buckets.reset();
     Create();
     ASSERT_TRUE(gc->TickElectionOnce());
     ASSERT_TRUE(Report(members.front()));
@@ -565,7 +568,7 @@ TEST(GcCoordinatorTest,
     ObjectIndex index(table, 16);
     FakeClock clock;
     FakeCluster cluster;
-    auto config = MakeTestConfig(/*high_watermark=*/1);
+    auto config = MakeTestConfig(/*max_buckets=*/2);
 
     LocalReclaimExecutor reclaim(
         config, kEpochA, table, index,
@@ -665,7 +668,9 @@ TEST(GcCoordinatorTest,
 TEST(GcCoordinatorTest, ThreeNodeElectionFailoverAndStatelessEndToEndRound) {
     FakeClock clock;
     FakeCluster cluster;
-    auto config = MakeTestConfig(/*high_watermark=*/2);
+    auto config = MakeTestConfig(/*max_buckets=*/8);
+    config.gc_high_watermark_pct = 25;   // H = 2
+    config.gc_eviction_ratio_pct = 50;   // K = 4 per round
 
     struct Node {
         std::string server_id;
@@ -838,6 +843,177 @@ TEST(GcCoordinatorTest, ThreeNodeElectionFailoverAndStatelessEndToEndRound) {
         n->rpc->Stop();
         n->reclaim->Stop();
     }
+}
+
+TEST(GcCoordinatorTest, MaxClusterBucketsEvictsFixedRatioAtHighWatermark) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    FakeCluster cluster;
+    auto config = MakeTestConfig(/*max_buckets=*/std::nullopt);
+    config.group_size = 1;
+    // max=10, high=80% (8 buckets), round=30% (3 buckets).
+    config.max_cluster_buckets = 10;
+    config.gc_high_watermark_pct = 80;
+    config.gc_eviction_ratio_pct = 30;
+
+    LocalReclaimExecutor reclaim(
+        config, kEpochA, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    // 7 sealed buckets (< 8 high watermark): should not evict.
+    for (uint32_t id = 1; id <= 7; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        b->AddValidBytes(48000);
+        b->TouchHit(100 + id);
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now(), false));
+    }
+    clock.Advance(34000ms);
+
+    cluster.SetMembers({{"10.0.0.1:50051", kEpochA, true}});
+    GcCoordinator::Hooks hooks;
+    hooks.get_leader = [&] { return cluster.GetLeader(); };
+    hooks.try_acquire_leader = [&](const std::string& sid,
+                                   const ServerEpoch& ep) {
+        return cluster.TryAcquire(sid, ep);
+    };
+    hooks.renew_leader = [&](uint64_t term) {
+        return cluster.Renew(kEpochA, term);
+    };
+    hooks.release_leader = [&] { cluster.Release(kEpochA); };
+    hooks.list_online_members = [&](std::vector<GcOnlineMember>& out) {
+        return cluster.ListMembers(out);
+    };
+    hooks.now_unix_s = [&] { return clock.NowUnix(); };
+    hooks.now_mono = [&] { return clock.Now(); };
+
+    GcCoordinator coord(config, "10.0.0.1:50051", kEpochA, table, reclaim,
+                        std::move(hooks));
+    ASSERT_TRUE(coord.TickElectionOnce());
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
+
+    // Add 8th bucket -> reaches high watermark (8) -> evicts fixed ratio (3).
+    auto b8 = table.RegisterActive(8, kBucketCapacity, 100);
+    ASSERT_NE(b8, nullptr);
+    b8->AddValidBytes(48000);
+    b8->TouchHit(108);
+    ASSERT_TRUE(table.Seal(8, 100, clock.Now(), false));
+    for (int i = 0; i < 4; ++i) {
+        clock.Advance(9000ms);
+        ASSERT_TRUE(coord.TickElectionOnce());
+    }
+
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_TRUE(WaitFor([&] {
+        return coord.MetricsSnapshot().buckets_retired_total == 3u;
+    }));
+
+    coord.Stop();
+    reclaim.Stop();
+}
+
+TEST(GcCoordinatorTest,
+     CountsRetiringCleaningAndOfflineBucketsUntilDiskUnlinkConfirmed) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+    FakeCluster cluster;
+    auto config = MakeTestConfig(/*max_buckets=*/10);
+    config.group_size = 1;
+    // max=10, high=80% (8 buckets), round=20% (2 buckets).
+    config.gc_high_watermark_pct = 80;
+    config.gc_eviction_ratio_pct = 20;
+
+    std::atomic<bool> fail_unlink{true};
+    std::atomic<uint64_t> offline_buckets{0};
+    LocalReclaimExecutor reclaim(
+        config, kEpochA, table, index,
+        {.unlink_bucket_file =
+             [&](const BucketKey&) {
+                 return fail_unlink.load() ? BucketUnlinkResult::kIoError
+                                           : BucketUnlinkResult::kUnlinked;
+             },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+
+    // 5 sealed buckets + 1 RETIRING bucket + 1 CLEANING bucket = 7 online.
+    // Precreated bucket 99 must not count toward capacity.
+    ASSERT_NE(table.RegisterPrecreated(99, kBucketCapacity), nullptr);
+    for (uint32_t id = 1; id <= 7; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        b->AddValidBytes(48000);
+        b->TouchHit(100 + id);
+        ASSERT_TRUE(table.Seal(id, 100, clock.Now(), false));
+    }
+    clock.Advance(34000ms);
+
+    RetireRequest retire_req;
+    retire_req.allow_active = false;
+    retire_req.check_submission_protection = true;
+    retire_req.now_mono = clock.Now();
+    ASSERT_EQ(table.TryRetire(6, retire_req), RetireResult::kRetired);
+    ASSERT_EQ(table.TryRetire(7, retire_req), RetireResult::kRetired);
+    ASSERT_TRUE(table.Find(7)->MarkCleaning());
+
+    cluster.SetMembers({{"10.0.0.1:50051", kEpochA, true}});
+    GcCoordinator::Hooks hooks;
+    hooks.get_leader = [&] { return cluster.GetLeader(); };
+    hooks.try_acquire_leader = [&](const std::string& sid,
+                                   const ServerEpoch& ep) {
+        return cluster.TryAcquire(sid, ep);
+    };
+    hooks.renew_leader = [&](uint64_t term) {
+        return cluster.Renew(kEpochA, term);
+    };
+    hooks.release_leader = [&] { cluster.Release(kEpochA); };
+    hooks.list_online_members = [&](std::vector<GcOnlineMember>& out) {
+        return cluster.ListMembers(out);
+    };
+    hooks.offline_uncleaned_buckets = [&] { return offline_buckets.load(); };
+    hooks.now_unix_s = [&] { return clock.NowUnix(); };
+    hooks.now_mono = [&] { return clock.Now(); };
+
+    GcCoordinator coord(config, "10.0.0.1:50051", kEpochA, table, reclaim,
+                        std::move(hooks));
+    ASSERT_TRUE(coord.TickElectionOnce());
+
+    // 5 sealed + 1 retiring + 1 cleaning + 0 offline = 7 < 8 -> no eviction.
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 0u);
+
+    // Add 1 offline uncleaned bucket -> total = 8 >= 8 -> evicts 2 buckets.
+    offline_buckets.store(1);
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_TRUE(WaitFor([&] {
+        return coord.MetricsSnapshot().buckets_retired_total == 2u;
+    }));
+
+    // Newly retired buckets (1, 2) are still RETIRING (not yet unlinked), so
+    // total remains 8; confirming unlink on 6 and 7 deducts them from capacity.
+    (void)table.Find(6)->MarkDiskUnlinked();
+    (void)table.Find(7)->MarkDiskUnlinked();
+    EXPECT_TRUE(table.Find(6)->Snapshot().disk_unlinked);
+    EXPECT_TRUE(table.Find(7)->Snapshot().disk_unlinked);
+    // Now occupied = 3 sealed + 2 retiring (unlinked=false) + 1 offline = 6 < 8
+    // -> no further eviction.
+    ASSERT_TRUE(coord.ReportSummaryOnce());
+    ASSERT_TRUE(coord.RunLeaderDecisionOnce());
+    EXPECT_EQ(coord.MetricsSnapshot().buckets_retired_total, 2u);
+
+    coord.Stop();
+    reclaim.Stop();
 }
 
 }  // namespace

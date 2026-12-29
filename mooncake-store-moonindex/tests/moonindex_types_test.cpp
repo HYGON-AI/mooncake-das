@@ -149,6 +149,7 @@ TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     EXPECT_TRUE(config.Validate());
     EXPECT_EQ(config.write_lanes_per_server, 8u);
     EXPECT_EQ(config.ReadyBucketTarget(), 16u);
+    EXPECT_EQ(config.rpc_io_threads, 8u);
     EXPECT_EQ(config.read_pool_queue_size, 2048u);
     EXPECT_EQ(config.write_lane_queue_size, 2048u);
     EXPECT_EQ(config.write_end_queue_size, 2048u);
@@ -213,6 +214,27 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
         err.object_index_shards = invalid;
         EXPECT_FALSE(err.Validate()) << invalid;
     }
+
+    EXPECT_EQ(config.object_index_initial_slots_per_shard, 0u);
+    for (uint32_t valid : {0u, 16u, 64u, 131072u}) {
+        auto ok = config;
+        ok.object_index_initial_slots_per_shard = valid;
+        EXPECT_TRUE(ok.Validate()) << valid;
+    }
+    for (uint32_t invalid :
+         {1u, 8u, 15u, 24u, 31u, (uint32_t{1} << 30) + 1, uint32_t{1} << 31}) {
+        auto err = config;
+        err.object_index_initial_slots_per_shard = invalid;
+        EXPECT_FALSE(err.Validate()) << invalid;
+    }
+    // Reject pre-reservation whose directory bytes exceed memory_budget_bytes.
+    auto budget_cfg = config;
+    budget_cfg.object_index_shards = 16;
+    budget_cfg.memory_budget_bytes = 10000;
+    budget_cfg.object_index_initial_slots_per_shard = 64;  // 9216 B <= 10000 B
+    EXPECT_TRUE(budget_cfg.Validate());
+    budget_cfg.object_index_initial_slots_per_shard = 128;  // 18432 B > 10000 B
+    EXPECT_FALSE(budget_cfg.Validate());
 }
 
 TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
@@ -266,10 +288,39 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
 
     EXPECT_EQ(base.group_size, 16u);
     EXPECT_EQ(base.max_snapshot_age_ms, 15000u);
-    EXPECT_FALSE(base.high_watermark_buckets.has_value());
+    EXPECT_EQ(base.low_utilization_threshold_pct, 5u);
+    EXPECT_EQ(base.low_utilization_evict_batch_size, 4u);
+    EXPECT_FALSE(base.max_cluster_buckets.has_value());
+    EXPECT_EQ(base.gc_high_watermark_pct, 85u);
+    EXPECT_EQ(base.gc_eviction_ratio_pct, 10u);
+    EXPECT_FALSE(base.HasGcCapacityConfig());
     cfg = base;
-    cfg.high_watermark_buckets = 0;
+    cfg.low_utilization_evict_batch_size = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.max_cluster_buckets = 1000;
     EXPECT_TRUE(cfg.Validate());
+    EXPECT_TRUE(cfg.HasGcCapacityConfig());
+    EXPECT_EQ(cfg.GcHighWatermarkBuckets(), 850u);
+    EXPECT_EQ(cfg.GcRoundEvictionBuckets(), 100u);
+    cfg.max_cluster_buckets = 1;
+    EXPECT_EQ(cfg.GcHighWatermarkBuckets(), 0u);
+    EXPECT_EQ(cfg.GcRoundEvictionBuckets(), 1u);
+    cfg.max_cluster_buckets = 0;
+    EXPECT_TRUE(cfg.Validate());
+    EXPECT_EQ(cfg.GcHighWatermarkBuckets(), 0u);
+    EXPECT_EQ(cfg.GcRoundEvictionBuckets(), 0u);
+    cfg = base;
+    cfg.gc_high_watermark_pct = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.gc_high_watermark_pct = 101;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.gc_eviction_ratio_pct = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.gc_eviction_ratio_pct = 101;
+    EXPECT_FALSE(cfg.Validate());
+    cfg = base;
     cfg.group_size = 0;
     EXPECT_FALSE(cfg.Validate());
     cfg = base;

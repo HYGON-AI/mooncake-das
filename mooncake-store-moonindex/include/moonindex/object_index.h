@@ -75,15 +75,19 @@ struct IndexMetrics {
 class ObjectIndex {
    public:
     // The optional metrics sink must outlive the index.
+    // Throws std::invalid_argument on invalid initial_slots_per_shard or
+    // std::bad_alloc if pre-reservation allocation fails.
     explicit ObjectIndex(LocalBucketTable& bucket_table,
                          size_t shard_count = kDefaultObjectIndexShards,
-                         IndexMetrics* metrics = nullptr);
+                         IndexMetrics* metrics = nullptr,
+                         size_t initial_slots_per_shard = 0);
     ~ObjectIndex() = default;
 
     ObjectIndex(const ObjectIndex&) = delete;
     ObjectIndex& operator=(const ObjectIndex&) = delete;
 
     static bool IsValidShardCount(size_t shard_count);
+    static bool IsValidInitialSlotsPerShard(size_t slots_per_shard);
     static uint64_t HashKey64(std::string_view key);
 
     size_t ShardCount() const { return shard_count_; }
@@ -130,9 +134,14 @@ class ObjectIndex {
     // non-zero pre-filter tags (9 B/slot) with backward-shift deletion.
     class FlatSlotTable {
        public:
-        static constexpr size_t kMinCapacity = 16;
-        static constexpr size_t kMaxCapacity = size_t{1} << 30;
+        static constexpr size_t kMinCapacity =
+            kMinObjectIndexInitialSlotsPerShard;
+        static constexpr size_t kMaxCapacity =
+            kMaxObjectIndexInitialSlotsPerShard;
+        static_assert(sizeof(BucketRecordHeader*) + sizeof(uint8_t) ==
+                      kObjectIndexSlotBytes);
 
+        bool InitSize(size_t initial_capacity, int64_t* delta_bytes_out);
         BucketRecordHeader* Find(uint32_t hash_tag, std::string_view key) const;
         bool EnsureInsertCapacity(int64_t* delta_bytes_out);
         bool UpsertNoThrow(uint32_t hash_tag, std::string_view key,

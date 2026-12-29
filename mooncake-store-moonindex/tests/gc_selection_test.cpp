@@ -84,7 +84,7 @@ struct Owner {
                 return RetireResult::kHeatedUp;
             }
             if (current.state != LocalBucketState::SEALED ||
-                current.low_utilization != low ||
+                (low && !current.low_utilization) ||
                 now - current.sealed_at_mono < 33s ||
                 options.cooling_bucket_ids.contains(current.bucket_id)) {
                 return RetireResult::kNotEligible;
@@ -147,30 +147,25 @@ TEST(GcSelectionTest, LowOnlyAndChangedEligibilityNeverRefillThePrefix) {
     Owner owner(1, 4);
     owner.live[1].low_utilization = true;
     ASSERT_EQ(owner.Publish(), kOk);
+    // Low-utilization buckets are reclaimed locally; global policy below high
+    // watermark does not schedule eviction.
     const HeatSummary* reports[]{&owner.report};
     EvictionPolicy policy;
     ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, 4, policy), kOk);
-    ApplyEvictionPolicyRequest request;
-    ASSERT_EQ(
-        MakeEvictionPolicyRequest(policy, owner.report, 1, 10000, request),
-        kOk);
-    EXPECT_EQ(request.mode, OrdinaryMode::NONE);
-    ASSERT_TRUE(request.evict_low_utilization);
-    EXPECT_FALSE(request.cutoff);
-    const auto low = owner.state.Apply(request, owner.Hooks());
-    ASSERT_EQ(low.status, kOk);
-    EXPECT_EQ(low.selected_count, 1u);
-    EXPECT_EQ(low.retired_count, 1u);
-    EXPECT_EQ(owner.attempts, std::vector<uint32_t>{2});
+    EXPECT_FALSE(policy.ShouldSend());
+    EXPECT_FALSE(policy.evict_low_utilization);
 
-    owner.live[0].low_utilization = true;
+    // Selecting a cutoff prefix that skips ineligible buckets never refills
+    // beyond the frozen cutoff.
+    owner.live[0].state = LocalBucketState::ACTIVE;
     owner.options.cooling_bucket_ids.insert(3);
     owner.live[3].sealed_at_mono = owner.now - 32s;
     const auto all = owner.state.Apply(owner.All(2), owner.Hooks());
     EXPECT_EQ(all.status, kOk);
-    EXPECT_EQ(all.selected_count, 3u);
-    EXPECT_EQ(all.retired_count, 0u);
+    EXPECT_EQ(all.selected_count, 4u);
+    EXPECT_EQ(all.retired_count, 1u);
     EXPECT_EQ(all.skipped_count, 3u);
+    EXPECT_EQ(owner.attempts, (std::vector<uint32_t>{1, 2, 3, 4}));
 }
 
 TEST(GcSelectionTest, UsesSpecifiedVersionUntilItIsEvicted) {
@@ -318,7 +313,7 @@ TEST(GcSelectionTest, StopsMidRoundOnLeaseTimeOrConfigurationChange) {
         EXPECT_EQ(result.selected_count, 3u);
         EXPECT_EQ(result.retired_count, 1u);
         EXPECT_EQ(result.skipped_count, 0u);
-        EXPECT_EQ(owner.attempts, std::vector<uint32_t>{3});
+        EXPECT_EQ(owner.attempts, std::vector<uint32_t>{1});
         EXPECT_EQ(owner.state.Apply(request, hooks).status, kStopped);
     }
 }

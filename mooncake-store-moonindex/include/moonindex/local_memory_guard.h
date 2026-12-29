@@ -37,12 +37,17 @@ struct LocalMemorySnapshot {
     bool hard_reject_active = false;
     uint64_t self_evict_rounds_total = 0;
     uint64_t self_evict_retired_total = 0;
+    uint64_t low_util_retired_total = 0;
     uint64_t hard_reject_transitions_total = 0;
 };
 
-// Dual-metric local memory monitor implementing two-tier self-protection:
+// Dual-metric local memory monitor implementing two-tier self-protection and
+// local proactive low-utilization bucket reclamation:
+// - Independently of memory/global watermarks and GC Leader, proactively
+//   retires SEALED >= 33s buckets whose utilization is below
+//   low_utilization_threshold_pct (never ACTIVE buckets).
 // - 85% high watermark starts asynchronous local LRU eviction of SEALED >= 33s
-//   buckets (low-utilization first) until effective memory drops to <= 75%.
+//   buckets until effective memory drops to <= 75%.
 // - 95% hard watermark sets HardMemoryRejected() so RpcDispatcher rejects only
 //   new BatchPutStart requests with NO_AVAILABLE_HANDLE while reads and V2
 //   completions continue unaffected.
@@ -115,6 +120,7 @@ class LocalMemoryGuard {
     std::atomic<bool> hard_reject_active_{false};
     std::atomic<uint64_t> self_evict_rounds_total_{0};
     std::atomic<uint64_t> self_evict_retired_total_{0};
+    std::atomic<uint64_t> low_util_retired_total_{0};
     std::atomic<uint64_t> hard_reject_transitions_total_{0};
 };
 
