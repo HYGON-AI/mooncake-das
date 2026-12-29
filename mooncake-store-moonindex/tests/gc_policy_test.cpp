@@ -400,6 +400,7 @@ TEST(EvictionPolicyTest,
     ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
               ErrorCode::OK);
     EXPECT_EQ(policy.total_count, 20u);
+    EXPECT_EQ(policy.retiring_count, 3u);
     EXPECT_EQ(policy.reclaiming_count, 13u);
     EXPECT_EQ(policy.cleaning_count, 4u);
     EXPECT_TRUE(policy.reclaim_throttled);
@@ -425,6 +426,7 @@ TEST(EvictionPolicyTest,
         ErrorCode::OK);
     EXPECT_EQ(policy.total_count, 18u);
     EXPECT_EQ(policy.reclaiming_count, 2u);
+    EXPECT_EQ(policy.retiring_count, 1u);
     EXPECT_EQ(policy.cleaning_count, 1u);
     EXPECT_TRUE(policy.reclaim_throttled);
     EXPECT_EQ(policy.deficit, 3u);
@@ -495,6 +497,8 @@ TEST(EvictionPolicyTest,
     EXPECT_EQ(policy.total_count, 7u);
     EXPECT_EQ(policy.reclaiming_count, 0u);
     EXPECT_FALSE(policy.reclaim_throttled);
+    EXPECT_EQ(policy.retiring_count, 0u);
+    EXPECT_EQ(policy.cleaning_count, 0u);
     EXPECT_EQ(policy.deficit, 0u);
     EXPECT_EQ(policy.ordinary_target, 0u);
     EXPECT_FALSE(policy.ShouldSend());

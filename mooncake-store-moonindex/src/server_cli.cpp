@@ -41,6 +41,7 @@ Common options:
 
 Use a dynamic NAME from list_params. Omit --value to reset to the built-in
 default. An explicit empty value is not a reset.
+Changes last until restart. The server never rewrites the config file.
 )";
 
 int Fail(std::ostream& error, const std::string& message) {

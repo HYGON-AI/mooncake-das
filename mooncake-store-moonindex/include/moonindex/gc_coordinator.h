@@ -64,6 +64,8 @@ struct GcDecisionMetrics {
 
 struct GcCoordinatorMetrics {
     ReportCoverage coverage{};
+    uint64_t max_cluster_buckets = 0;
+    uint64_t round_eviction_buckets = 0;
     std::optional<uint64_t> high_watermark;
     std::optional<GcDecisionMetrics> decision;
     bool is_leader = false;

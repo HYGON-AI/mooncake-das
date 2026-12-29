@@ -89,6 +89,7 @@ struct EvictionPolicy {
         0;  // In-flight pending disk unlink (RETIRING + CLEANING + offline).
     uint64_t cleaning_count =
         0;  // Failed disk unlink retries awaiting cleanup.
+    uint64_t retiring_count = 0;
     uint64_t eligible_count = 0;
     uint64_t deficit = 0;  // Ordinary eviction target before clamping.
     uint64_t ordinary_target = 0;

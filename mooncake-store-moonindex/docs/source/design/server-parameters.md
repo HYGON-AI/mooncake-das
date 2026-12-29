@@ -29,7 +29,7 @@
 | `--dfs_root` | string | `""` | — | 否 | Server 侧共享桶文件根目录，列表中脱敏 |
 | `--startup_timeout_ms` | uint32 | `60000` | ms | 否 | 挂载、注册、建桶及就绪的总启动预算 |
 | `--terminal_grace_ms` | uint32 | `30000` | ms | 否 | 计划下线时继续接受原代发布与撤销的时间 |
-| `--registration_timeout_ms` | uint32 | `1500` | ms | 否 | 单次注册及续租操作超时上限 |
+| `--registration_timeout_ms` | uint32 | `1500` | ms | 否 | Server 注册租约操作和注册归属事务的单次超时上限 |
 | `--mount_check_interval_ms` | uint32 | `1000` | ms | 否 | 后台检查共享挂载的周期 |
 | `--mount_max_age_ms` | uint32 | `3000` | ms | 否 | 挂载健康结果从探测开始算起的有效时长 |
 
@@ -46,7 +46,7 @@
 | `--bucket_create_retry_max_ms` | uint32 | `30000` | ms | 是 | 建桶失败后指数退避的上限 |
 | `--bucket_rollover_wait_ms` | uint32 | `200` | ms | 是 | 切桶时等待预建桶的时长上限，仍受请求剩余预算限制 |
 | `--object_index_shards` | uint32 | `16384` | 个 | 否 | 对象索引分片数 |
-| `--object_index_initial_slots_per_shard` | uint32 | `0` | 个 | 否 | 每片预留槽数，0 表示按需扩容。非零值须为 16 至 2³⁰ 内的 2 的幂，总预留空间不得超过内存预算 |
+| `--object_index_initial_slots_per_shard` | uint32 | `0` | 个 | 否 | 每片预留槽数，0 表示按需扩容。非零值须为 16 至 2³⁰ 内的 2 的幂，总预留空间与固定开销之和须低于拒写水位 |
 | `--bucket_table_shards` | uint32 | `64` | 个 | 否 | 本机桶表分片数 |
 | `--slab_size` | uint32 | `2097152` | 字节 | 否 | 桶记录内存块大小，按系统页对齐且可容纳最大记录 |
 | `--max_cached_slabs` | uint32 | `64` | 个 | 否 | 允许缓存的空闲桶记录内存块数，0 表示不缓存 |
@@ -88,7 +88,7 @@
 | `--local_mem_low_watermark_pct` | uint32 | `75` | % | 是 | 内存回落到此比例时停止自保淘汰 |
 | `--local_mem_evict_watermark_pct` | uint32 | `85` | % | 是 | 达到此比例时启动本机自保淘汰 |
 | `--local_mem_hard_reject_watermark_pct` | uint32 | `95` | % | 是 | 达到此比例时拒绝新 Start，保留读取和终态处理 |
-| `--local_mem_check_interval_ms` | uint32 | `1000` | ms | 是 | 本机内存检查周期 |
+| `--local_mem_check_interval_ms` | uint32 | `1000` | ms | 是 | 本机内存检查周期，至少 100 ms |
 | `--local_mem_self_evict_batch_size` | uint32 | `8` | 个 | 是 | 每轮本机自保最多退役的桶数 |
 | `--low_utilization_threshold_pct` | uint32 | `5` | % | 是 | 低于该有效字节占比时本机主动回收，0 关闭该机制 |
 | `--low_utilization_evict_batch_size` | uint32 | `4` | 个 | 是 | 每次低利用率扫描最多主动退役的桶数，必须大于 0 |
@@ -98,7 +98,7 @@
 
 | 参数 | 类型 | 默认值 | 单位 | 可动态修改 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `--summary_report_interval_ms` | uint32 | `5000` | ms | 是 | 各 Server 上报热度摘要的周期 |
+| `--summary_report_interval_ms` | uint32 | `5000` | ms | 是 | 各 Server 上报热度摘要的周期，须小于快照有效期 |
 | `--eviction_check_interval_ms` | uint32 | `30000` | ms | 是 | Leader 执行全局淘汰决策和离线巡检的周期 |
 | `--group_size` | uint32 | `16` | 个 | 否 | 每个热度样本代表的普通候选桶数，集群统一 |
 | `--max_snapshot_age_ms` | uint32 | `15000` | ms | 否 | GC 快照从冻结开始计算的最长有效时间 |
@@ -108,8 +108,8 @@
 | `--gc_eviction_ratio_pct` | uint32 | `10` | % | 是 | 扣减待清理桶之前的每轮目标占最大桶数的比例，范围 1～100，桶数向上取整 |
 | `--gc_push_threads` | uint32 | `4` | 个 | 否 | Leader 并发下发策略的线程数 |
 | `--gc_push_queue_size` | uint32 | `32` | 个 | 否 | 策略发送等待队列容量 |
-| `--gc_peer_timeout_ms` | uint32 | `2000` | ms | 是 | 节点间摘要或策略请求的总预算，包含建连 |
-| `--gc_etcd_timeout_ms` | uint32 | `2000` | ms | 否 | GC 选主租约及归属事务的单次超时 |
+| `--gc_peer_timeout_ms` | uint32 | `2000` | ms | 是 | 节点间摘要或策略请求的总预算，包含建连，至少 2 ms |
+| `--gc_lease_renew_timeout_ms` | uint32 | `2000` | ms | 否 | GC Leader 续租及随后归属复核的单次 RPC 超时，两次分别计时 |
 | `--discovery_retry_ms` | uint32 | `1000` | ms | 是 | 未知属主触发成员刷新时的最短重试间隔 |
 
 ## 7. 属主回收、在线对账与离线清理
@@ -133,7 +133,7 @@
 | `--metrics_host` | string | `0.0.0.0` | — | 否 | 共享 HTTP 监听 IP，默认监听所有 IPv4 网卡 |
 | `--metrics_port` | int32 | `9104` | 端口 | 否 | CLI、健康检查与指标共用端口，0 表示由系统分配 |
 | `--metrics_threads` | uint32 | `2` | 个 | 否 | 共享 HTTP 工作线程数 |
-| `--config_file` | string | `""` | — | 否 | 本实例独占的 JSON 覆盖文件路径，仅命令行指定，列表中脱敏 |
+| `--config_file` | string | `""` | — | 否 | 启动时读取的 JSON 文件路径，仅命令行指定，列表中脱敏，在线修改不回写 |
 
 指标、健康检查与参数管理使用同一组 `metrics_host` 和 `metrics_port`。
 如需仅限本机访问，可在启动时指定 `--metrics_host=127.0.0.1`。
@@ -144,9 +144,23 @@
 - 桶对齐至少 4096 字节且为 2 的幂。容量须为对齐值的正整数倍，最多 2³² 个对齐块。
   两项均须与 Client 一致。预建桶数加活跃桶数不得超过 2147483647。
 - 分片数为 1～131072 之间的 2 的幂。配置的建桶和清理重试上限分别不得小于各自下限。
-- 租约续期间隔须小于 TTL 减安全余量。看门狗检查周期加退出预算须小于安全余量。
+- GC 续租超时须为正，且
+  `keepalive_interval_ms + 2 × gc_lease_renew_timeout_ms < server_lease_ttl_ms − lease_safety_margin_ms`。
+  其他参数均取默认值时，允许范围为 1～3499 ms，3500 ms 恰好达到截止点，启动校验会拒绝。
+  申请和撤销 GC 租约固定使用 2 秒，创建 Leader 键沿用公共接口的 5 秒超时。
+  详见[选主和续租超时](eviction.md#选主和续租超时)。
+- 看门狗检查周期加退出预算须小于安全余量。
   封存保护期至少 33000 ms，且须覆盖占位 TTL 加安全余量。
 - 内存水位满足 `0 < low < evict < hard <= 100`。离线删除并发范围 1～256，
   每秒尝试次数范围 1～1000000。列表的 `range` 给出单项范围，修改还要满足跨项约束。
+- 内存检查和配置校验使用同一水位算法，按预算乘百分比向下取整到字节。
+  索引预留空间等于分片数乘每片预留槽数，再乘每槽字节数（指针大小加 1）。
+  预留空间与固定开销之和达到拒写水位时拒绝配置，达到自保水位时告警。
+  校验覆盖启动、动态更新和恢复默认值。运行中的实际占用仍由内存自保线程检查。
+- 摘要上报周期必须小于快照有效期。若上报周期加节点 RPC 超时达到快照有效期，
+  可能因网络延迟复用或丢弃摘要，配置检查会提示风险。
+  开启全局淘汰时，决策周期短于退役删盘等待期也会提示风险。提示不改变淘汰策略。
+- `--check` 将风险提示输出到标准错误。正常运行时提示写入日志，
+  参数查询和修改的 JSON 结果中也会包含 `warnings` 数组。
 - `--check` 仅检查配置并退出，允许省略部署必填项。旧的 `--max_read_batch_keys`
   仅为兼容保留，已忽略。二者均不会成为运行参数。

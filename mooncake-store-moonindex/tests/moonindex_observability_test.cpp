@@ -239,6 +239,54 @@ TEST(MoonIndexObservabilityTest, SummaryOmitsRpcAndGatesLeaderMetrics) {
               std::string::npos);
 }
 
+TEST(MoonIndexObservabilityTest, CapacityMetricsUseTheRightSnapshot) {
+    ServerMetricsSnapshot snap{.epoch = kLocalEpoch};
+    snap.directories.offline_uncleaned_buckets = 23;
+    snap.gc.is_leader = true;
+    auto text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_offline_uncleaned_buckets 23\n"),
+              std::string::npos);
+    EXPECT_EQ(text.find("gc_max_cluster_buckets"), std::string::npos);
+    EXPECT_EQ(text.find("gc_round_eviction_buckets"), std::string::npos);
+    snap.gc.high_watermark = 0;
+    text = RenderMetrics(snap);
+    EXPECT_NE(text.find("moonindex_gc_max_cluster_buckets 0\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_gc_round_eviction_buckets 0\n"),
+              std::string::npos);
+    EXPECT_EQ(text.find("gc_retiring_buckets"), std::string::npos);
+    EXPECT_EQ(text.find("gc_cleaning_buckets"), std::string::npos);
+
+    snap.gc.max_cluster_buckets = 1000;
+    snap.gc.high_watermark = 850;
+    snap.gc.round_eviction_buckets = 100;
+    auto& decision = snap.gc.decision.emplace();
+    decision.policy.retiring_count = 8;
+    decision.policy.cleaning_count = 3;
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    ObjectIndex index(table, 16);
+    RpcMetrics rpc;
+    const MetricsDetail detail{rpc.Snapshot({}), index, table, slabs};
+    for (const auto& output :
+         {RenderMetrics(snap), RenderMetrics(snap, &detail)}) {
+        for (auto line : {"moonindex_offline_uncleaned_buckets 23\n",
+                          "moonindex_gc_max_cluster_buckets 1000\n",
+                          "moonindex_gc_round_eviction_buckets 100\n",
+                          "moonindex_gc_retiring_buckets 8\n",
+                          "moonindex_gc_cleaning_buckets 3\n"}) {
+            EXPECT_NE(output.find(line), std::string::npos) << line;
+        }
+    }
+    snap.gc.is_leader = false;
+    text = RenderMetrics(snap);
+    for (auto name : {"offline_uncleaned_buckets", "gc_max_cluster_buckets",
+                      "gc_round_eviction_buckets", "gc_retiring_buckets",
+                      "gc_cleaning_buckets"}) {
+        EXPECT_EQ(text.find(name), std::string::npos) << name;
+    }
+}
+
 TEST(MoonIndexObservabilityTest, PrometheusBucketsAreCumulative) {
     BucketSlabPool slabs;
     LocalBucketTable table(slabs);

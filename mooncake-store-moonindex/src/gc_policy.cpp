@@ -234,6 +234,7 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
         next.total_count += occupied;
         next.reclaiming_count +=
             uint64_t{report->retiring_count} + report->cleaning_count;
+        next.retiring_count += report->retiring_count;
         next.cleaning_count += report->cleaning_count;
         next.eligible_count += report->eligible_count;
     }

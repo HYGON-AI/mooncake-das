@@ -37,7 +37,8 @@ class RegistrationTest : public ::testing::Test {
                         .write_end_pool_threads = 1,
                         .server_lease_ttl_ms = 2000,
                         .keepalive_interval_ms = 100,
-                        .lease_safety_margin_ms = 1000};
+                        .lease_safety_margin_ms = 1000,
+                        .gc_lease_renew_timeout_ms = 400};
     ServerEpoch epoch = GenerateServerEpoch();
     std::string uuid = *FormatServerEpoch(epoch);
     std::string cluster = "registration-" + uuid;
@@ -109,6 +110,20 @@ TEST_F(RegistrationTest, ReleasingGcLeaseKeepsServerRegistered) {
     EXPECT_GT(next->term, first->term);
     EXPECT_FALSE(backend.RenewLeader(first->term));
     EXPECT_TRUE(backend.RenewLeader(next->term));
+}
+
+TEST_F(RegistrationTest, GcRenewalRejectsSameValueWithDifferentLease) {
+    EtcdGcBackend leader(config, cluster);
+    const auto lease = leader.TryAcquireLeader(address, epoch);
+    ASSERT_TRUE(lease);
+    const auto key = prefix + "gc_leader";
+    const auto value = Read(key);
+    ASSERT_FALSE(value.empty());
+    // The old lease can still be renewed after another writer takes the key.
+    Replace(key, value);
+    EXPECT_FALSE(leader.RenewLeader(lease->term));
+    leader.ReleaseLeader();
+    EXPECT_EQ(Read(key), value);
 }
 
 TEST_F(RegistrationTest, PeerTimeoutDoesNotRetrySlowPolicy) {

@@ -237,6 +237,25 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
     EXPECT_FALSE(budget_cfg.Validate());
 }
 
+TEST(MoonIndexConfig, GcRenewalReservesTimeForBothCalls) {
+    ServerConfig cfg{.bucket_capacity = 4096};
+    EXPECT_EQ(cfg.gc_lease_renew_timeout_ms, 2000u);
+    // Two RPCs must fit strictly inside the 7s remaining after the tick.
+    cfg.gc_lease_renew_timeout_ms = 3499;
+    EXPECT_TRUE(cfg.Validate());
+    cfg.gc_lease_renew_timeout_ms = 3500;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.keepalive_interval_ms = 4999;
+    EXPECT_TRUE(cfg.Validate());
+    cfg.server_lease_ttl_ms = 14999;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.gc_lease_renew_timeout_ms = 0;
+    EXPECT_FALSE(cfg.Validate());
+    // A 32-bit sum of the interval and two timeouts would wrap here.
+    cfg.gc_lease_renew_timeout_ms = std::numeric_limits<int32_t>::max();
+    EXPECT_FALSE(cfg.Validate());
+}
+
 TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     const ServerConfig base{.bucket_capacity = 4096};
     ASSERT_TRUE(base.Validate());

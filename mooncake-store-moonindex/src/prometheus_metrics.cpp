@@ -67,7 +67,11 @@ void Decisions(Text& out, const GcCoordinatorMetrics& gc) {
     out.Gauge("gc_summary_expired_servers", c.expired);
     out.Gauge("gc_valid_reports", c.online - c.missing - c.expired);
     if (!gc.high_watermark) return;
+    out.Gauge("gc_max_cluster_buckets", gc.max_cluster_buckets);
     out.Gauge("gc_high_watermark_buckets", *gc.high_watermark);
+    out.Help("gc_round_eviction_buckets",
+             "Fixed eviction batch derived from configured capacity.");
+    out.Gauge("gc_round_eviction_buckets", gc.round_eviction_buckets);
     out.Help("gc_decision_age_seconds",
              "Seconds since election or last decision with valid input.");
     out.Ratio("gc_decision_age_seconds", gc.decision_age_ms, 1000);
@@ -78,6 +82,8 @@ void Decisions(Text& out, const GcCoordinatorMetrics& gc) {
     out.Gauge("gc_participating_servers", gc.decision->participants);
     out.Gauge("gc_reused_reports", gc.decision->reused);
     out.Gauge("gc_total_buckets", policy.total_count);
+    out.Gauge("gc_retiring_buckets", policy.retiring_count);
+    out.Gauge("gc_cleaning_buckets", policy.cleaning_count);
     out.Gauge("gc_eligible_buckets", policy.eligible_count);
     out.Gauge("gc_deficit_buckets", policy.deficit);
     out.Gauge("gc_ordinary_target_buckets", policy.ordinary_target);
@@ -165,6 +171,11 @@ void Core(Text& out, const ServerMetricsSnapshot& s) {
     out.Gauge("reclaim_disk_pending_backlog", r.disk_pending_backlog);
     out.Gauge("reclaim_cleaning_backlog", r.cleaning_backlog);
     const auto& d = s.directories;
+    if (s.gc.is_leader) {
+        out.Help("offline_uncleaned_buckets",
+                 "Uncleaned buckets in the latest offline sweep.");
+        out.Gauge("offline_uncleaned_buckets", d.offline_uncleaned_buckets);
+    }
     out.Count("offline_epoch_check_failures_total",
               d.offline_epoch_check_failures_total);
     out.Count("offline_rmdir_failures_total", d.offline_rmdir_failures_total);

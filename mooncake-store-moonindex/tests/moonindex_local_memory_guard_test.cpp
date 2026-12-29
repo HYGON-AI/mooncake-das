@@ -110,7 +110,7 @@ TEST(LocalMemoryGuardTest, LiveIntervalShortensOutstandingWait) {
     ASSERT_EQ(guard.Start(), ErrorCode::OK);
     ASSERT_EQ(first.get_future().wait_for(3s), std::future_status::ready);
     auto next = config.Current();
-    next.local_mem_check_interval_ms = 5;
+    next.local_mem_check_interval_ms = kMinLocalMemCheckIntervalMs;
     config.runtime->Publish(std::make_shared<const ServerConfig>(next));
     EXPECT_EQ(second.get_future().wait_for(3s), std::future_status::ready);
     guard.Stop();

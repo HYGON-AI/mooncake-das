@@ -34,7 +34,7 @@ struct ServerConfig {
     // [1, 131072]).
     uint32_t object_index_shards = kDefaultObjectIndexShards;
     // Optional initial FlatSlotTable slots per shard (0 for on-demand growth,
-    // or power of two in [16, 2^30] within memory_budget_bytes).
+    // or power of two in [16, 2^30] with room below the write cutoff).
     uint32_t object_index_initial_slots_per_shard = 0;
 
     // RPC threads and bounded queues.
@@ -105,7 +105,8 @@ struct ServerConfig {
     uint32_t max_snapshot_versions = 8;
     uint32_t discovery_retry_ms = 1000;
     uint32_t registration_timeout_ms = 1500;
-    uint32_t gc_etcd_timeout_ms = 2000;
+    // Per RPC for GC lease renewal and the subsequent owner check.
+    uint32_t gc_lease_renew_timeout_ms = 2000;
     uint32_t mount_check_interval_ms = 1000;
     uint32_t mount_max_age_ms = 3000;
     uint32_t bucket_table_shards = 64;
@@ -128,6 +129,8 @@ struct ServerConfig {
     }
     uint64_t GcHighWatermarkBuckets() const;
     uint64_t GcRoundEvictionBuckets() const;
+    uint64_t MemoryWatermarkBytes(uint8_t pct) const;
+    bool FixedMemoryFits(uint8_t pct) const;
     bool Validate() const;
 };
 

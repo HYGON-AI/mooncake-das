@@ -85,6 +85,25 @@ GC 与淘汰子系统的所有状态跃迁、清理与对账逻辑必须严格�
    续租按上轮请求发出时刻加 5 秒调度，RPC 耗时计入周期。超时不补发历史轮次。
    成员查询和节点通信在选主锁外执行，慢上报、慢属主不占用续租线程。
 
+#### 选主和续租超时
+
+| 阶段 | 调用 | 单次超时 |
+| --- | --- | --- |
+| 竞选 | 申请 GC 租约 | 固定 2 秒 |
+| 竞选 | 通过原 Master 共用的 `EtcdStoreCreateWithLeaseWrapper` 创建 Leader 键 | 底层固定 5 秒 |
+| 续租 | `KeepAliveOnce` 确认当前租约及 TTL | `gc_lease_renew_timeout_ms`，默认 2 秒 |
+| 续租 | 只读事务复核 Leader 键的值和 Lease ID | 同一参数，另计一次，默认 2 秒 |
+| 退出或竞选失败 | 撤销本次 GC 租约 | 固定 2 秒 |
+
+续租和归属复核串行执行。默认每 5 秒发起续租，两次调用各有 2 秒预算，
+共计 9 秒，小于扣除安全余量后的 12 秒。任一调用失败即退位。
+两次调用都成功且原授权仍有效时才能更新截止点，计时起点仍为续租发出时刻。
+新主首次取得授权也要检查截止点，创建键的耗时不会延长租约。
+
+相对 L4 主线，[公共 Go 封装](../../../../mooncake-common/etcd/etcd_wrapper.go)
+仅新增 `EtcdStoreLeaseStep` 和 `EtcdStoreOwnerTxn`，分别执行单次租约操作和带归属校验的事务。
+注册与选主共用这两个接口，各自使用独立租约。Client 按周期读取成员列表，无需新增 Watch 接口。
+
 #### 简化版 Push
 
 - 沿用 `ReportBucketSummary` 和 `ApplyEvictionPolicy`。决策线程按冻结的
@@ -524,6 +543,7 @@ flowchart TD
 | 模块 | 参数名 | 推荐默认值 | 说明与硬约束 |
 | --- | --- | --- | --- |
 | 选主 | `server_lease_ttl_ms` / `keepalive_interval_ms` | 15000 / 5000 毫秒 | 与注册共用时长配置，两份租约独立 |
+| 选主 | `gc_lease_renew_timeout_ms` | 2000 毫秒 | 仅用于 GC 续租和归属复核，每次调用独立计时，重启生效 |
 | 发送线程 | `--gc_push_threads` | 4 | 有水位时首次当选或在线启用水位后的决策轮启动，含本机执行 |
 | 等待队列 | `--gc_push_queue_size` | 32 | 不计执行中的任务，队满直接拒绝 |
 | 节点通信 | `--gc_peer_timeout_ms` | 2000 毫秒 | 单次摘要或策略请求的总通信预算 |
@@ -591,6 +611,11 @@ Server 不再写 RPC 快照和 GC 事件文件。旧文件路径和采样间隔�
 | 指标 | 含义 |
 | --- | --- |
 | `gc_running`、`reconcile_running` | 后台调度器成功启动且未请求停止。与当选 Leader 分开判断 |
+| `offline_uncleaned_buckets` | 当前 Leader 最近一次离线巡检发布的残留桶数，含宽限期内的桶，未配置全局容量时也可见 |
+| `gc_max_cluster_buckets` | 当前 Leader 配置的集群最大桶数，未配置时省略，显式配置 0 时导出 0 |
+| `gc_round_eviction_buckets` | 按最大桶数和比例计算的每轮初始目标，未配置容量时省略。零容量时该值为 0，扣除待清理桶后的目标看 `gc_deficit_buckets` |
+| `gc_retiring_buckets` | Leader 最近一次有效决策中参与上报、处于 RETIRING 且尚未删盘的桶数 |
+| `gc_cleaning_buckets` | 同一决策中参与上报、处于 CLEANING 且尚未删盘的桶数 |
 | `gc_summary_negative_age_total` | 普通候选的命中秒晚于本机报告秒而作废的摘要数 |
 | `gc_summary_age_overflow_total` | 普通候选的时间差超过 `UINT32_MAX` 秒而作废的摘要数 |
 | `gc_report_failure_streak` | 本机连续上报失败次数，收到成功回包归零 |
@@ -603,6 +628,10 @@ Server 不再写 RPC 快照和 GC 事件文件。旧文件路径和采样间隔�
 | `offline_nonempty_total`、`offline_rmdir_failures_total` | 非空目录保留与移除目录异常分开计数 |
 | `online_scan_changes_total`、`online_verify_failures_total` | 枚举后文件消失与缺桶复核不可用分开计数。文件恢复不算复核异常 |
 | `reclaim_disk_pending_backlog`、`reclaim_cleaning_backlog` | 首次等待删除与失败后等待或执行重试的任务数，互不重复 |
+
+以上五项容量指标由 Leader 在完整和摘要接口中同时提供。离线巡检与 GC 决策独立调度，
+当前离线计数可能比最近一次决策使用的值更新。两项待删桶计数随决策一起发布或隐藏，
+采集指标时不会重新遍历桶表或扫描目录。
 
 示例规则将离线判活不可信、挂载校验中止和后台线程启动失败列为严重告警。
 在线对账超过一小时未成功、离线巡检长期未完成分别告警。调整扫描周期时应同步调整阈值。

@@ -91,7 +91,6 @@ class LocalMemoryGuard {
     LocalMemorySnapshot Snapshot() const;
 
    private:
-    static uint64_t ThresholdBytes(uint64_t budget_bytes, uint8_t pct);
     bool LeaseValid() const;
     Clock::time_point NowMono() const;
     uint64_t MeasureRssBytes() const;

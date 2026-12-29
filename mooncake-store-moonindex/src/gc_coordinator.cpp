@@ -681,6 +681,8 @@ GcCoordinatorMetrics GcCoordinator::MetricsSnapshot() const {
     }
     return GcCoordinatorMetrics{
         .coverage = coverage,
+        .max_cluster_buckets = tuning.max_cluster_buckets.value_or(0),
+        .round_eviction_buckets = quota ? quota->round_eviction : 0,
         .high_watermark =
             quota ? std::optional{quota->high_watermark} : std::nullopt,
         .decision = current ? last_decision_ : std::nullopt,

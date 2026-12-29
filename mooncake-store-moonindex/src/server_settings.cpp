@@ -1,18 +1,13 @@
 #include "moonindex/server_settings.h"
 
 #include <charconv>
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <type_traits>
 #include <utility>
-
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 #include <asio/ip/address.hpp>
 #include <gflags/gflags.h>
@@ -169,26 +164,6 @@ bool ReadOverrides(const std::string& path, Value& out) {
     return input.eof() && !input.bad() && Parse(data, out);
 }
 
-bool Save(const std::string& path, const Value& overrides) {
-    if (path.empty()) return true;
-#ifndef _WIN32
-    auto data = Dump(overrides);
-    if (data.size() > kMaxBytes) return false;
-    auto tmp = path + ".XXXXXX";
-    const int fd = ::mkstemp(tmp.data());
-    if (fd < 0) return false;
-    const bool saved =
-        ::write(fd, data.data(), data.size()) == ssize_t(data.size()) &&
-        ::fsync(fd) == 0;
-    const bool closed = ::close(fd) == 0;
-    if (saved && closed && ::rename(tmp.c_str(), path.c_str()) == 0) {
-        return true;
-    }
-    ::unlink(tmp.c_str());
-#endif
-    return false;
-}
-
 bool Identifier(const std::string& s) {
     return !s.empty() && s.size() <= 128 &&
            s.find_first_not_of(
@@ -238,7 +213,36 @@ bool Validate(ServerOptions o, const Value& sources, bool check) {
 struct Revision {
     ServerOptions target;
     Value sources{Json::objectValue};
-    Value overrides{Json::objectValue};
+    Value warnings{Json::arrayValue};
+
+    void CheckWarnings(bool check) {
+        warnings.clear();
+        const auto warn = [&](const char* message) {
+            warnings.append(message);
+            if (check) {
+                std::cerr << "WARNING: " << message << '\n';
+            } else {
+                LOG(WARNING) << message;
+            }
+        };
+        if (!target.FixedMemoryFits(target.local_mem_evict_watermark_pct)) {
+            warn(
+                "Index reservation and fixed overhead reach the local "
+                "eviction watermark");
+        }
+        if (uint64_t{target.summary_report_interval_ms} +
+                target.gc_peer_timeout_ms >=
+            target.max_snapshot_age_ms) {
+            warn(
+                "Report interval plus peer timeout may exhaust the "
+                "snapshot lifetime");
+        }
+        if (target.HasGcCapacityConfig() &&
+            target.eviction_check_interval_ms <
+                target.gc_retire_grace_period_ms) {
+            warn("GC can run again before retired buckets can be deleted");
+        }
+    }
 
     bool LoadFile(const Value& patch) {
         if (!patch.isObject()) return false;
@@ -247,7 +251,6 @@ struct Revision {
             if (!patch.isMember(p.name)) continue;
             const auto& value = patch[p.name];
             if (!p.set(target, value)) return false;
-            overrides[p.name] = value;
             sources[p.name] = value.isNull() ? "default" : "file";
             ++found;
         }
@@ -309,7 +312,8 @@ struct ServerSettings::State {
         Value out;
         out["server_epoch"] = epoch;
         out["version"] = Json::UInt64(version);
-        out["persistent"] = !startup.config_file.empty();
+        out["persistent"] = false;
+        if (!current->warnings.empty()) out["warnings"] = current->warnings;
         out["bound_rpc_port"] = rpc_port;
         out["bound_metrics_port"] = http_port;
         return out;
@@ -352,6 +356,7 @@ std::unique_ptr<ServerSettings> ServerSettings::Load(bool check) {
         LOG(ERROR) << "Invalid MoonIndex server options or config file";
         return nullptr;
     }
+    current.CheckWarnings(check);
     s.startup = current.target;
     s.startup.runtime = std::make_shared<RuntimeConfig>(s.startup);
     return result;
@@ -428,8 +433,7 @@ ConfigReply ServerSettings::UpdateParams(std::string_view body,
     if (!p) return audit(400, "unknown parameter (see list_params)");
     if (!p->live) return audit(400, "parameter requires restart");
 
-    // Validate the new value against the latest committed revision under
-    // the same lock as persistence and publication.
+    // Publish only in memory. The JSON file is a startup input.
     auto next = std::make_unique<Revision>(*s.current);
     const auto& value = request["value"];
     if (!p->set(next->target, value)) {
@@ -440,16 +444,13 @@ ConfigReply ServerSettings::UpdateParams(std::string_view body,
     diff["from"] = p->Display(s.current->target);
     diff["to"] = p->Display(next->target);
     next->sources[p->name] = reset ? "default" : "runtime";
-    next->overrides[p->name] = value;
     if (!Validate(next->target, next->sources, false)) {
         return audit(400, std::string(p->name) +
                               ": invalid range or combination (" + p->bounds +
                               ")");
     }
+    next->CheckWarnings(false);
     auto snapshot = std::make_shared<const ServerConfig>(next->target);
-    if (!Save(s.startup.config_file, next->overrides)) {
-        return audit(500, "save failed");
-    }
     s.current = std::move(next);
     s.startup.runtime->Publish(std::move(snapshot));
     ++s.version;

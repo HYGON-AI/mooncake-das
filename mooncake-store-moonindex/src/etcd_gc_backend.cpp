@@ -21,6 +21,8 @@
 namespace mooncake::moonindex {
 namespace {
 
+constexpr int kGrantRevokeTimeoutMs = 2000;
+
 std::string PrefixRangeEnd(std::string prefix) {
     for (size_t i = prefix.size(); i > 0; --i) {
         const auto byte = static_cast<unsigned char>(prefix[i - 1]);
@@ -181,7 +183,7 @@ std::optional<GcLeaderLease> EtcdGcBackend::TryAcquireLeader(
     int64_t lease = 0;
     int64_t ttl = ttl_s_;
     if (EtcdStoreLeaseStep(MC_LEASE_GRANT, &lease, &ttl,
-                           config_.gc_etcd_timeout_ms) != 0 ||
+                           kGrantRevokeTimeoutMs) != 0 ||
         lease == 0) {
         return std::nullopt;
     }
@@ -203,7 +205,7 @@ std::optional<GcLeaderLease> EtcdGcBackend::TryAcquireLeader(
     if (rc != 0 || create_rev <= 0) {
         int64_t dummy_ttl = 0;
         (void)EtcdStoreLeaseStep(MC_LEASE_REVOKE, &lease, &dummy_ttl,
-                                 config_.gc_etcd_timeout_ms);
+                                 kGrantRevokeTimeoutMs);
         return std::nullopt;
     }
 
@@ -219,7 +221,7 @@ std::optional<GcLeaderLease> EtcdGcBackend::RenewLeader(uint64_t term) {
         return std::nullopt;
     }
     int64_t ttl = 0;
-    const int timeout = config_.gc_etcd_timeout_ms;
+    const int timeout = config_.gc_lease_renew_timeout_ms;
     if (EtcdStoreLeaseStep(MC_LEASE_RENEW, &lease_id_, &ttl, timeout) != 0 ||
         EtcdStoreOwnerTxn(MC_OWNER_CHECK, lease_id_, timeout,
                           const_cast<char*>(leader_key_.data()),
@@ -236,7 +238,7 @@ void EtcdGcBackend::ReleaseLeader() {
     // This lease owns only gc_leader. MC_OWNER_DELETE requires two keys.
     int64_t dummy_ttl = 0;
     (void)EtcdStoreLeaseStep(MC_LEASE_REVOKE, &lease_id_, &dummy_ttl,
-                             config_.gc_etcd_timeout_ms);
+                             kGrantRevokeTimeoutMs);
     lease_id_ = 0;
     active_term_ = 0;
     active_value_.clear();

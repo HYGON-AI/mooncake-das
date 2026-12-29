@@ -53,15 +53,6 @@ uint64_t ReadProcessRssBytes() {
 #endif
 }
 
-uint64_t LocalMemoryGuard::ThresholdBytes(uint64_t budget_bytes, uint8_t pct) {
-#ifdef __SIZEOF_INT128__
-    return static_cast<uint64_t>(
-        (static_cast<unsigned __int128>(budget_bytes) * pct) / 100U);
-#else
-    return (budget_bytes / 100) * pct + ((budget_bytes % 100) * pct) / 100;
-#endif
-}
-
 LocalMemoryGuard::LocalMemoryGuard(const ServerConfig& config,
                                    BucketSlabPool& slab_pool,
                                    LocalBucketTable& bucket_table,
@@ -159,12 +150,12 @@ uint32_t LocalMemoryGuard::EvaluateOnce() {
     last_logical_bytes_.store(logical, std::memory_order_relaxed);
     last_effective_bytes_.store(effective, std::memory_order_relaxed);
 
-    const uint64_t low_bytes = ThresholdBytes(cfg.memory_budget_bytes,
-                                              cfg.local_mem_low_watermark_pct);
-    const uint64_t evict_bytes = ThresholdBytes(
-        cfg.memory_budget_bytes, cfg.local_mem_evict_watermark_pct);
-    const uint64_t hard_bytes = ThresholdBytes(
-        cfg.memory_budget_bytes, cfg.local_mem_hard_reject_watermark_pct);
+    const auto low_bytes =
+        cfg.MemoryWatermarkBytes(cfg.local_mem_low_watermark_pct);
+    const auto evict_bytes =
+        cfg.MemoryWatermarkBytes(cfg.local_mem_evict_watermark_pct);
+    const auto hard_bytes =
+        cfg.MemoryWatermarkBytes(cfg.local_mem_hard_reject_watermark_pct);
 
     const bool hard_now = effective >= hard_bytes;
     const bool hard_prev =

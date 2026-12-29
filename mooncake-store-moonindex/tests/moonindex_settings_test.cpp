@@ -125,6 +125,37 @@ TEST_F(ServerSettingsTest, RegistryMatchesFlagsAndMasksSecrets) {
     EXPECT_EQ(settings->ListParams("bogus").status, 404);
 }
 
+TEST_F(ServerSettingsTest, GcRenewTimeoutIsAStartupOnlySetting) {
+    const char* name = "gc_lease_renew_timeout_ms";
+    const auto item = Read(name)["parameters"][0];
+    EXPECT_EQ(item["default"], 2000);
+    EXPECT_EQ(item["flag"], "--gc_lease_renew_timeout_ms");
+    EXPECT_EQ(item["unit"], "ms");
+    EXPECT_EQ(item["dynamic"], false);
+    EXPECT_EQ(settings->ListParams("gc_etcd_timeout_ms").status, 404);
+    gflags::CommandLineFlagInfo info;
+    EXPECT_FALSE(gflags::GetCommandLineFlagInfo("gc_etcd_timeout_ms", &info));
+    SetFlag(name, "3499");
+    auto from_flag = ServerSettings::Load(false);
+    ASSERT_TRUE(from_flag);
+    EXPECT_EQ(from_flag->Startup().gc_lease_renew_timeout_ms, 3499u);
+    ASSERT_NO_FATAL_FAILURE(UseFile(R"({"gc_lease_renew_timeout_ms":700})"));
+    EXPECT_EQ(settings->Startup().gc_lease_renew_timeout_ms, 700u);
+    EXPECT_EQ(settings->Startup().registration_timeout_ms, 1500u);
+    EXPECT_EQ(settings->Startup().gc_peer_timeout_ms, 2000u);
+    const auto edit =
+        Write(R"({"name":"gc_lease_renew_timeout_ms","value":1})");
+    EXPECT_EQ(edit.status, 400);
+    EXPECT_EQ(Read(name)["parameters"][0]["value"], 700);
+    for (auto bad : {R"({"gc_lease_renew_timeout_ms":0})",
+                     R"({"gc_lease_renew_timeout_ms":3500})",
+                     R"({"gc_etcd_timeout_ms":500})"}) {
+        std::ofstream(file) << bad;
+        EXPECT_FALSE(ServerSettings::Load(true)) << bad;
+        EXPECT_FALSE(ServerSettings::Load(false)) << bad;
+    }
+}
+
 TEST_F(ServerSettingsTest, StartupAndCheckValidateBeforeNarrowing) {
     SetFlag("write_lanes", "16");
     SetFlag("max_cluster_buckets", "0");
@@ -186,6 +217,87 @@ TEST_F(ServerSettingsTest, LowUtilizationScanIntervalIsLive) {
     EXPECT_EQ(worker.Current().low_utilization_check_interval_ms, 30000u);
 }
 
+TEST_F(ServerSettingsTest, RejectFixedMemoryAtWriteCutoff) {
+    SetFlag("object_index_shards", "16");
+    SetFlag("object_index_initial_slots_per_shard", "64");
+    SetFlag("memory_budget_bytes", "10000");
+    const auto bytes = 16 * 64 * kObjectIndexSlotBytes;
+    const auto margin = 9500 - bytes;
+    SetFlag("local_mem_base_overhead_bytes", std::to_string(margin));
+    EXPECT_FALSE(ServerSettings::Load(true));
+    EXPECT_FALSE(ServerSettings::Load(false));
+    SetFlag("local_mem_base_overhead_bytes", std::to_string(margin - 1));
+    ASSERT_NO_FATAL_FAILURE(UseFile());
+    const auto initial = Read();
+    EXPECT_EQ(initial["warnings"].size(), 1u);
+    for (const auto* edit :
+         {R"({"name":"memory_budget_bytes","value":9999})",
+          R"({"name":"local_mem_hard_reject_watermark_pct","value":94})",
+          R"({"name":"local_mem_base_overhead_bytes","value":10000})",
+          R"({"name":"local_mem_base_overhead_bytes",)"
+          R"("value":18446744073709551615})"}) {
+        EXPECT_EQ(Write(edit).status, 400) << edit;
+    }
+    EXPECT_EQ(Read(), initial);
+    EXPECT_EQ(settings->Startup().Current().memory_budget_bytes, 10000u);
+    auto edit =
+        JsonBody(Write(R"({"name":"memory_budget_bytes","value":20000})"));
+    EXPECT_FALSE(edit.isMember("warnings"));
+}
+
+TEST_F(ServerSettingsTest, OverheadAloneCannotBlockAllWrites) {
+    SetFlag("memory_budget_bytes", "10000");
+    SetFlag("local_mem_base_overhead_bytes", "9500");
+    EXPECT_FALSE(ServerSettings::Load(true));
+    SetFlag("memory_budget_bytes", "18446744073709551615");
+    SetFlag("local_mem_hard_reject_watermark_pct", "100");
+    SetFlag("local_mem_base_overhead_bytes", "18446744073709551614");
+    EXPECT_TRUE(ServerSettings::Load(true));
+    SetFlag("local_mem_base_overhead_bytes", "18446744073709551615");
+    EXPECT_FALSE(ServerSettings::Load(true));
+}
+
+TEST_F(ServerSettingsTest, SameTimingLimitsAtStartupAndDuringUpdates) {
+    ASSERT_NO_FATAL_FAILURE(UseFile());
+    const auto before = Read();
+    struct InvalidOption {
+        const char* name;
+        const char* value;
+    };
+    const InvalidOption cases[] = {{"summary_report_interval_ms", "15000"},
+                                   {"gc_peer_timeout_ms", "1"},
+                                   {"local_mem_check_interval_ms", "99"}};
+    for (const auto& [name, bad] : cases) {
+        std::ofstream(file) << "{\"" << name << "\":" << bad << "}";
+        EXPECT_FALSE(ServerSettings::Load(true)) << name;
+        EXPECT_FALSE(ServerSettings::Load(false)) << name;
+        const auto edit =
+            std::string("{\"name\":\"") + name + "\",\"value\":" + bad + "}";
+        EXPECT_EQ(Write(edit).status, 400) << name;
+    }
+    EXPECT_EQ(Read(), before);
+    EXPECT_EQ(Write(R"({"name":"gc_peer_timeout_ms","value":2})").status, 200);
+    EXPECT_EQ(
+        Write(R"({"name":"local_mem_check_interval_ms","value":100})").status,
+        200);
+    auto warn = JsonBody(
+        Write(R"({"name":"summary_report_interval_ms","value":14999})"));
+    EXPECT_EQ(warn["warnings"].size(), 1u);
+    EXPECT_EQ(Write(R"({"name":"summary_report_interval_ms"})").status, 200);
+    EXPECT_FALSE(Read().isMember("warnings"));
+}
+
+TEST_F(ServerSettingsTest, ShortDecisionIntervalWarnsWithoutChangingPolicy) {
+    ASSERT_NO_FATAL_FAILURE(UseFile(R"({"max_cluster_buckets":1000})"));
+    auto reply = JsonBody(
+        Write(R"({"name":"eviction_check_interval_ms","value":1000})"));
+    EXPECT_EQ(reply["warnings"].size(), 1u);
+    EXPECT_EQ(Read()["warnings"], reply["warnings"]);
+    EXPECT_EQ(settings->Startup().Current().GcRoundEvictionBuckets(), 100u);
+    EXPECT_EQ(Write(R"({"name":"max_cluster_buckets"})").status, 200);
+    EXPECT_FALSE(Read().isMember("warnings"));
+}
+
 TEST_F(ServerSettingsTest, EveryListedNameObeysDynamicFlag) {
     ASSERT_NO_FATAL_FAILURE(UseFile());
     const auto params = Read()["parameters"];
@@ -204,7 +316,7 @@ TEST_F(ServerSettingsTest, EveryListedNameObeysDynamicFlag) {
     changes["write_lanes"] = 5;
     changes["ready_buckets_per_lane"] = 4;
     changes["enable_metrics"] = false;
-    changes["local_mem_base_overhead_bytes"] = Json::UInt64(1ULL << 40);
+    changes["local_mem_base_overhead_bytes"] = Json::UInt64(1ULL << 32);
     changes["max_cluster_buckets"] = 0;
     ASSERT_NO_FATAL_FAILURE(UseFile(changes.toStyledString()));
     EXPECT_EQ(settings->Startup().ReadyBucketTarget(), 20u);
@@ -302,12 +414,14 @@ TEST_F(ServerSettingsTest, ExplicitListenerFlagsOverrideFileLikeMaster) {
     EXPECT_EQ(saved["metrics_port"], 19103);
 }
 
-TEST_F(ServerSettingsTest, SingleEditAndResetPersistOverFlags) {
+TEST_F(ServerSettingsTest, EditAndResetOnlyAffectCurrentProcess) {
     SetFlag("max_cluster_buckets", "55");
     ASSERT_NO_FATAL_FAILURE(UseFile());
     const auto worker = settings->Startup();
     auto response =
         JsonBody(Write(R"({"name":"max_cluster_buckets","value":0})"));
+    EXPECT_EQ(response["persistent"], false);
+    EXPECT_EQ(Read()["persistent"], false);
     EXPECT_EQ(response["previous"], 55);
     EXPECT_EQ(response["value"], 0);
     EXPECT_EQ(worker.Current().max_cluster_buckets, 0u);
@@ -315,14 +429,14 @@ TEST_F(ServerSettingsTest, SingleEditAndResetPersistOverFlags) {
               "runtime");
     auto restart = ServerSettings::Load(false);
     ASSERT_TRUE(restart);
-    EXPECT_EQ(restart->Startup().max_cluster_buckets, 0u);
+    EXPECT_EQ(restart->Startup().max_cluster_buckets, 55u);
     auto reset = JsonBody(Write(R"({"name":"max_cluster_buckets"})"));
     EXPECT_TRUE(reset["reset"].asBool());
     EXPECT_TRUE(reset["value"].isNull());
     EXPECT_FALSE(worker.Current().max_cluster_buckets);
     restart = ServerSettings::Load(false);
     ASSERT_TRUE(restart);
-    EXPECT_FALSE(restart->Startup().max_cluster_buckets);
+    EXPECT_EQ(restart->Startup().max_cluster_buckets, 55u);
     EXPECT_EQ(Read()["version"], 3);
 }
 
@@ -396,15 +510,37 @@ TEST_F(ServerSettingsTest, ConditionalWritesSerializeCompetingWriters) {
     EXPECT_EQ(settings->Startup().Current().offline_deletes_per_second, 42u);
 }
 
-TEST_F(ServerSettingsTest, FileFailureDoesNotPublish) {
+TEST_F(ServerSettingsTest, PreserveExternalEditsAndReloadOnlyAtStartup) {
+    ASSERT_NO_FATAL_FAILURE(UseFile(R"({"offline_delete_concurrency":7})"));
+    const std::string staged =
+        R"({"rpc_io_threads":16, "offline_delete_concurrency":9})";
+    std::ofstream(file) << staged;
+    auto edit =
+        JsonBody(Write(R"({"name":"offline_delete_concurrency","value":5})"));
+    EXPECT_EQ(edit["previous"], 7);
+    EXPECT_EQ(settings->Startup().Current().offline_delete_concurrency, 5u);
+    EXPECT_EQ(Write(R"({"name":"offline_delete_concurrency"})").status, 200);
+    EXPECT_EQ(settings->Startup().Current().offline_delete_concurrency, 8u);
+    std::ifstream input(file);
+    std::string line;
+    ASSERT_TRUE(std::getline(input, line));
+    EXPECT_EQ(line, staged);
+    auto restart = ServerSettings::Load(false);
+    ASSERT_TRUE(restart);
+    EXPECT_EQ(restart->Startup().rpc_io_threads, 16u);
+    EXPECT_EQ(restart->Startup().offline_delete_concurrency, 9u);
+}
+
+TEST_F(ServerSettingsTest, LiveChangesNeedNoConfigFileAccess) {
     ASSERT_NO_FATAL_FAILURE(UseFile());
     std::filesystem::remove(file);
     std::filesystem::create_directory(file);
     EXPECT_EQ(
         Write(R"({"name":"offline_delete_concurrency","value":5})").status,
-        500);
-    EXPECT_EQ(Read()["version"], 1);
-    EXPECT_EQ(settings->Startup().Current().offline_delete_concurrency, 8u);
+        200);
+    EXPECT_EQ(Read()["version"], 2);
+    EXPECT_EQ(settings->Startup().Current().offline_delete_concurrency, 5u);
+    EXPECT_TRUE(std::filesystem::is_directory(file));
     EXPECT_FALSE(ServerSettings::Load(true));
 }
 

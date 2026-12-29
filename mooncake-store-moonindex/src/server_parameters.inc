@@ -23,7 +23,7 @@ MI_PARAM(uint32, object_index_shards, restart, server,
          "count", "power of 2 <=131072",
          "Object index shard count")
 MI_PARAM(uint32, object_index_initial_slots_per_shard, restart, server,
-         "count", "0 or power of 2 in 16..2^30 within memory budget",
+         "count", "0 or power of 2 in 16..2^30 below write cutoff",
          "Initial index slots per shard (0 grows on demand)")
 MI_PARAM(uint32, rpc_io_threads, restart, server, "count", ">0",
          "RPC I/O threads")
@@ -73,7 +73,7 @@ MI_PARAM(uint32, local_mem_evict_watermark_pct, live, server, "pct", "1..100",
 MI_PARAM(uint32, local_mem_hard_reject_watermark_pct, live, server,
          "pct", "1..100",
          "Reject new writes at this usage")
-MI_PARAM(uint32, local_mem_check_interval_ms, live, server, "ms", ">0",
+MI_PARAM(uint32, local_mem_check_interval_ms, live, server, "ms", ">=100",
          "Memory check interval")
 MI_PARAM(uint32, local_mem_self_evict_batch_size, live, server, "count", ">0",
          "Buckets per local eviction round")
@@ -83,13 +83,15 @@ MI_PARAM(uint32, low_utilization_evict_batch_size, live, server, "count", ">0",
          "Low utilization buckets reclaimed per local check")
 MI_PARAM(uint32, low_utilization_check_interval_ms, live, server, "ms",
          ">=1000", "Minimum scan interval without memory pressure")
-MI_PARAM(uint32, summary_report_interval_ms, live, server, "ms", ">0",
+MI_PARAM(uint32, summary_report_interval_ms, live, server,
+         "ms", "0 < interval < max_snapshot_age_ms",
          "Bucket summary report interval")
 MI_PARAM(uint32, eviction_check_interval_ms, live, leader, "ms", ">0",
          "GC decision and offline sweep interval")
 MI_PARAM(uint32, group_size, restart, cluster, "count", ">0",
          "Ordinary candidates per heat sample")
-MI_PARAM(uint32, max_snapshot_age_ms, restart, cluster, "ms", ">0",
+MI_PARAM(uint32, max_snapshot_age_ms, restart, cluster,
+         "ms", ">summary_report_interval_ms",
          "Maximum GC snapshot age")
 MI_PARAM(uint64, max_cluster_buckets, live, leader, "count", "unset or >=0",
          "Cluster bucket capacity (unset disables global GC)")
@@ -101,7 +103,7 @@ MI_PARAM(uint32, gc_push_threads, restart, server, "count", ">0",
          "GC policy sender threads")
 MI_PARAM(uint32, gc_push_queue_size, restart, server, "count", ">0",
          "Pending GC policies")
-MI_PARAM(uint32, gc_peer_timeout_ms, live, server, "ms", ">0",
+MI_PARAM(uint32, gc_peer_timeout_ms, live, server, "ms", ">=2",
          "Peer RPC deadline including connect")
 MI_PARAM(uint32, worker_reclaim_concurrency, restart, server, "count", ">0",
          "Local disk cleanup workers")
@@ -128,8 +130,9 @@ MI_PARAM(uint32, discovery_retry_ms, live, leader, "ms", ">0",
 MI_PARAM(uint32, registration_timeout_ms, restart, server,
          "ms", "1..INT32_MAX",
          "Registration RPC timeout")
-MI_PARAM(uint32, gc_etcd_timeout_ms, restart, server, "ms", "1..INT32_MAX",
-         "GC lease transaction timeout")
+MI_PARAM(uint32, gc_lease_renew_timeout_ms, restart, server, "ms",
+         "positive, interval + 2 * timeout < TTL - safety margin",
+         "Per-call timeout for GC leader renewal and ownership check")
 MI_PARAM(uint32, mount_check_interval_ms, restart, server, "ms", ">0",
          "DFS mount check interval")
 MI_PARAM(uint32, mount_max_age_ms, restart, server, "ms", ">check interval",
@@ -160,7 +163,7 @@ MI_PARAM(string, metrics_host, restart, server, "-", "listen IP",
 MI_PARAM(int32, metrics_port, restart, server, "port", "0..65535",
          "Shared HTTP port (0 selects a free port)")
 MI_PARAM(string, config_file, restart, server, "-", "path or empty",
-         "Per-server JSON override file")
+         "Read-only startup JSON configuration")
 MI_PARAM(uint32, slab_size, restart, server,
          "bytes", "page multiple >= record",
          "Bytes per bucket arena slab")

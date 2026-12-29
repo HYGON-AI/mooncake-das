@@ -5,6 +5,7 @@
 
 `moonindex_server cli` 与 Prometheus 共用同一台 MoonIndex Server 的 HTTP 服务。
 查询返回 77 项参数，其中 27 项允许在线修改。一次只能修改一个参数。
+**在线修改仅对当前进程生效。** Server 不会回写 JSON 文件，重启后重新读取启动配置。
 修改不会广播，Leader 专用参数应在每台候选机上保持一致。
 
 ## 1. 默认监听地址
@@ -108,6 +109,8 @@ curl -fsS -H 'Content-Type: application/json' \
 ```
 
 成功时返回 `name`、`previous`、`value`、`reset` 及更新后的版本。
+查询和更新返回的 `persistent` 均为 `false`。配置存在可接受的风险时，
+JSON 还会返回 `warnings` 数组，列出当前配置的风险。
 如需撤销，按相同接口设置上次返回的 `previous`，旧值为 `null` 时只传名称。
 修改串行校验，HTTP 调用方可把查询返回的 `ETag` 原样放入 `If-Match` 防止覆盖其他修改。
 无条件请求按服务端接收并执行的顺序生效。
@@ -117,16 +120,18 @@ curl -fsS -H 'Content-Type: application/json' \
 | 400 | 未知修改名称、不可动态修改、类型或范围错误、跨项冲突、额外字段或批量请求 |
 | 404 | 按名称查询时找不到参数 |
 | 412 | `If-Match` 中的进程代际或版本过期 |
-| 500 | 持久化失败，未发布新配置 |
 | 503 | Server 尚未就绪或已停止接收修改 |
 
-## 4. 持久化与生效时机
+## 4. 启动配置与生效时机
 
-未指定 `--config_file` 时，修改只在本代生效。要保留修改，启动时指定本实例独占的
-本地 JSON 文件。文件必须已存在，初始内容可为 `{}`，上限为 64 KiB。
+`--config_file` 指向已有的本地 JSON 文件，初始内容可为 `{}`，上限为 64 KiB。
 除共享 HTTP 监听地址和端口外，文件值覆盖命令行。文件内不能重新指定 `config_file`。
-服务端在同一目录写入临时文件、同步并原子替换后才发布新快照。
-文件中记录的 `null` 表示下次启动也恢复内置默认值。拒绝修改或保存失败时保留旧值和版本。
+文件中的 `null` 表示使用内置默认值。仅在启动和 `--check` 时读取文件。
+
+在线更新和恢复默认值都只发布内存快照，不读写文件。校验失败保留旧值和版本。
+例如启动文件设置删除并发为 7，在线改为 5，再省略 `--value` 恢复默认值 8。
+若文件保持原样，重启后并发为 7。运行期间人工编辑的文件将在下次启动时生效。
+内存水位与各周期的联动约束见[参数校验](server-parameters.md#9-约束与检查)。
 
 `dynamic=true` 的参数按下表生效，在途任务继续按原快照执行。
 后台周期基于上次调度时间重新计算，长等待最多每秒复查一次。
@@ -150,7 +155,7 @@ curl -fsS -H 'Content-Type: application/json' \
 [内置 CLI](../../../src/server_cli.cpp)与[管理 HTTP](../../../src/http_server.cpp)
 共用[参数定义](../../../src/server_parameters.inc)和[更新校验](../../../src/server_settings.cpp)。
 [配置与接口单测](../../../tests/moonindex_settings_test.cpp)覆盖同端口指标和管理请求、全量列表、单项更新与重置、
-错误输入、就绪检查、条件修改、文件失败和 HTTP 回环。
+错误输入、就绪检查、条件修改、文件只读、重启恢复与 HTTP 回环。
 [桶池](../../../tests/moonindex_bucket_pool_test.cpp)、
 [内存自保](../../../tests/moonindex_local_memory_guard_test.cpp)、
 [GC](../../../tests/moonindex_gc_coordinator_test.cpp)及

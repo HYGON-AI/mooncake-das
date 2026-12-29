@@ -316,6 +316,7 @@ TEST_F(GcPushTest, DiscoveryAndRemoteFailureCountOnlyWhileServing) {
 }
 
 TEST_F(GcPushTest, DecisionAgeUsesCurrentTermAndNonemptyInput) {
+    config.summary_report_interval_ms = 50;
     config.max_snapshot_age_ms = 100;
     config.eviction_check_interval_ms = 2000;
     Create();
@@ -351,6 +352,7 @@ TEST_F(GcPushTest, DecisionAgeUsesCurrentTermAndNonemptyInput) {
 }
 
 TEST_F(GcPushTest, CoverageDistinguishesNeverReportedAndExpired) {
+    config.summary_report_interval_ms = 50;
     config.max_snapshot_age_ms = 100;
     members.push_back({"c", kEpochC, true});
     Create();
@@ -440,6 +442,7 @@ TEST_F(GcPushTest, SlowOwnerDoesNotHoldDecisionOrHealthyPeer) {
 }
 
 TEST_F(GcPushTest, FullQueueAndExpiredReportNeverReachPeer) {
+    config.summary_report_interval_ms = 50;
     config.max_snapshot_age_ms = 100;
     ASSERT_TRUE(BeginBlockedPush());
     clock.Advance(80ms);
@@ -612,6 +615,8 @@ TEST_F(GcPushTest, LiveQuotaUpdatesBothLimitsAndCountsOfflineBuckets) {
     ASSERT_TRUE(gc->RunLeaderDecisionOnce());
     auto metrics = gc->MetricsSnapshot();
     ASSERT_TRUE(metrics.decision);
+    EXPECT_EQ(metrics.max_cluster_buckets, 100u);
+    EXPECT_EQ(metrics.round_eviction_buckets, 50u);
     EXPECT_EQ(metrics.high_watermark, 50u);
     EXPECT_EQ(metrics.decision->policy.total_count, 50u);
     EXPECT_EQ(metrics.decision->policy.reclaiming_count, 49u);
@@ -625,6 +630,7 @@ TEST_F(GcPushTest, LiveQuotaUpdatesBothLimitsAndCountsOfflineBuckets) {
     ASSERT_TRUE(gc->RunLeaderDecisionOnce());
     metrics = gc->MetricsSnapshot();
     ASSERT_TRUE(metrics.decision);
+    EXPECT_EQ(metrics.round_eviction_buckets, 10u);
     EXPECT_TRUE(metrics.decision->policy.reclaim_throttled);
     EXPECT_EQ(metrics.decision->policy.deficit, 0u);
     EXPECT_EQ(metrics.decision->policy.shortfall, 0u);
