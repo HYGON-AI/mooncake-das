@@ -32,6 +32,7 @@ target_sources(
           src/router.cpp
           src/route_plan.cpp
           src/client.cpp
+          src/write_gate.cpp
           src/rpc_channel.cpp
           src/adapter.cpp
           src/bucket_files.cpp)
@@ -69,6 +70,10 @@ if(BUILD_UNIT_TESTS)
   target_link_libraries(moonindex_route_plan_test
                         PRIVATE mooncake_store Mooncake::xxhash gtest_main)
   add_test(NAME moonindex_route_plan_test COMMAND moonindex_route_plan_test)
+  add_executable(moonindex_write_gate_test tests/write_gate_test.cpp)
+  target_link_libraries(moonindex_write_gate_test PRIVATE mooncake_store
+                                                          gtest_main)
+  add_test(NAME moonindex_write_gate_test COMMAND moonindex_write_gate_test)
   add_executable(moonindex_modes_test tests/client_modes_test.cpp)
   target_include_directories(moonindex_modes_test PRIVATE src)
   target_link_libraries(moonindex_modes_test PRIVATE mooncake_store gtest_main)
@@ -89,6 +94,15 @@ if(BUILD_UNIT_TESTS)
   add_test(NAME moonindex_rpc_channel_test COMMAND moonindex_rpc_channel_test)
   set_tests_properties(moonindex_rpc_channel_test
                        PROPERTIES ENVIRONMENT "MC_RPC_PROTOCOL=tcp" TIMEOUT 45)
+  add_test(
+    NAME moonindex_single_io_test
+    COMMAND moonindex_rpc_channel_test
+            --gtest_filter=RpcChannelTest.HeldEndDoesNotBlockAnotherProcess)
+  set_tests_properties(
+    moonindex_single_io_test
+    PROPERTIES ENVIRONMENT
+               "MC_RPC_PROTOCOL=tcp;MC_STORE_RPC_CLIENT_IO_THREADS=1" TIMEOUT
+               30)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Wrap only the adapter in the test executable, including shared builds.

@@ -27,6 +27,7 @@
 #include "moonindex/setup.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
+#include "store_metadata.h"
 
 namespace mooncake::test {
 
@@ -36,6 +37,9 @@ class DfsBucketClientTest {
    public:
     static void Enqueue(Client& client, std::function<void()> task) {
         client.write_thread_pool_.enqueue(std::move(task));
+    }
+    static void DrainBackground(Client& client) {
+        client.metadata_client_->DrainBackground();
     }
 };
 
@@ -163,16 +167,23 @@ struct WriteGate {
     }
 };
 
-void DrainWriter(Client& client) {
-    // FIFO guarantees that RunAsyncDfsWrite (including V2 Finish) returned.
+void DrainWriter(Client& client, const mi::test::RpcTrace* trace) {
+    // The writer FIFO only guarantees submission, not the V2 replies.
     auto done = std::make_shared<std::promise<void>>();
     auto ready = done->get_future();
     test::DfsBucketClientTest::Enqueue(client, [done] { done->set_value(); });
     Check(ready.wait_for(30s) == std::future_status::ready, "write timeout");
+    if (trace) {
+        Check(trace->WaitForReplies(30s), "terminal reply timeout");
+    } else {
+        // Only the unwrapped, single-batch B32 writer can close admission.
+        test::DfsBucketClientTest::DrainBackground(client);
+    }
 }
 
 // Hold the sole worker until Start has returned and the source is reused.
 void PutBatch(Client& client, const Keys& keys, size_t first,
+              const mi::test::RpcTrace* trace,
               const std::function<void()>& before_io) {
     std::vector<std::string> values(keys.size());
     std::vector<std::vector<Slice>> inputs(keys.size());
@@ -193,7 +204,7 @@ void PutBatch(Client& client, const Keys& keys, size_t first,
     if (before_io) before_io();
     release.set_value();
 
-    DrainWriter(client);
+    DrainWriter(client, trace);
 }
 
 void Write(Client& client, const Keys& keys, Events events,
@@ -204,7 +215,7 @@ void Write(Client& client, const Keys& keys, Events events,
     gate->directory = directory;
     client.GetDedicatedDfsBackend()->SetIoObserver(
         [gate](const FsIoObservation& io) { gate->OnIo(io); });
-    PutBatch(client, keys, 0, [&] {
+    PutBatch(client, keys, 0, nullptr, [&] {
         events.Signal("queued");
         events.Wait("start_io");
     });
@@ -279,7 +290,7 @@ void WritePartial(Client& client, const Keys& keys, Events events,
     events.Wait("reader_ready");
     const auto id = client.getClientId();
     const auto started = std::chrono::steady_clock::now();
-    PutBatch(client, keys, 0, [&] {
+    PutBatch(client, keys, 0, &trace, [&] {
         const auto calls = trace.Snapshot();
         Check(calls.starts.size() == 1 && calls.ends.empty() &&
                   calls.revokes.empty(),
@@ -321,7 +332,7 @@ void WritePartial(Client& client, const Keys& keys, Events events,
     events.Wait("verified");
 
     const Keys retry{keys[kFailed]};
-    PutBatch(client, retry, kCount, [&] {
+    PutBatch(client, retry, kCount, &trace, [&] {
         const auto pending = trace.Snapshot();
         Check(pending.starts.size() == 2 && pending.ends.size() == 1 &&
                   pending.revokes.size() == 1,
@@ -532,11 +543,11 @@ void Collision(mi::test::Case& c) {
 
 namespace mooncake::moonindex::test {
 
-void Case::Drain() { DrainWriter(client); }
+void Case::Drain() { DrainWriter(client, &trace); }
 
 void Case::Put(const Keys& keys, size_t first,
                std::function<void()> before_io) {
-    PutBatch(client, keys, first, before_io);
+    PutBatch(client, keys, first, &trace, before_io);
 }
 
 void Case::Verify(const std::string& key, size_t value_index) {

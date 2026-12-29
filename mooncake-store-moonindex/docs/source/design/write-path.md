@@ -24,19 +24,22 @@ sequenceDiagram
     participant S as 目标属主 Server
     participant F as ParaStor
     E->>C: BatchPut，窗口提示可选
-    C->>S: 按目标并发 BatchPutStart，只传完整 key 和长度等业务字段
+    C->>C: 按目标检查写入状态并预留收尾容量
+    C->>S: 对通过检查的目标并发 BatchPutStart
     S->>S: Lane 判重，按需切桶，创建 PENDING
     S-->>C: 逐项状态和稀疏位置
     C->>C: 汇总待写有效字节，设置 DFS 截止时间
-    alt 暂存或入队失败
-        C->>S: 对原分配尝试 BatchPutRevokeV2
+    alt 暂存前发现属主变慢，或暂存、入队失败
+        C-)S: 对已分配项异步尝试 BatchPutRevokeV2
         C-->>E: 返回写入失败
     else 暂存并入队成功
         C-->>E: 返回已接收
-        C->>F: 未超期时直写已有桶文件
-        F-->>C: 返回写入结果
+        opt 未超期且复查后有可写项
+            C->>F: 仅直写可写项
+            F-->>C: 返回写入结果
+        end
         C->>C: 检查整批超时，再按项决定提交或撤销
-        C->>S: 按原进程分别发 BatchPutEndV2 和 BatchPutRevokeV2
+        C-)S: 按原进程异步提交 End 或 Revoke，写线程返回
         S->>S: 核验代际、PENDING、位置和桶状态
         S-->>C: 返回逐项终态结果
     end
@@ -106,6 +109,10 @@ stateDiagram-v2
 2. **选址与拆批**。固定 READY 快照。按窗口首或未覆盖项的完整 key 选址，
    同目标合批并保存原下标。候选为空返回 `DFS_SERVICE_UNAVAILABLE`。
    Python 辅助函数以 128 项划窗，窗口信息只在 Client 使用。
+   MoonIndex 在 Start 前检查[慢节点状态](routing.md)并按目标
+   [预留收尾容量](optimization-backlog.md)。已暂停的目标返回
+   `DFS_SERVICE_UNAVAILABLE`。未获得额度时返回 `NO_AVAILABLE_HANDLE`。
+   两种情况均不发送该子批、不占暂存区，也不改投其他目标。
 3. **并发发送与独立透传**：向各目标 Server 并发直发 `BatchPutStart`（绝不重试），并记住每个成功分配项所属的原分配进程 `(server_id, server_epoch)`。若某目标子批失败或前缀截断，仅按原下标标记该子批对应项失败，**不回滚或撤回其他已成功目标子批的分配结果**。
 
 ### 4.2 阶段二：Server Write Pool、Lane 调度与本机内存占位
@@ -136,7 +143,8 @@ stateDiagram-v2
    此时用单调时钟设置截止时间，覆盖暂存、排队和写入。Start 和终态 RPC 单独计时。
    没有待写项时不启动 DFS 写入。
 2. [MoonIndex 适配器](../../../client/src/adapter.cpp)设置 `split_writes = false`。
-   本次待写子集共用一个异步写上下文，可以跨多个 Server。申请对齐 Buffer，
+   暂存前按实际属主代际复核写入许可。许可失效的项返回失败，原位置只撤销一次。
+   其余待写项共用一个异步写上下文，可以跨多个 Server。申请对齐 Buffer，
    等待受暂存区上限和剩余预算约束。按原下标复制有效数据并清零对齐填充。
 3. 暂存区分配、拷贝或入队失败时，不把已暂存的前缀单独送去写盘。
    对本次无法写入的分配尝试撤销。无法通知时占位保留，满 30 秒后新写可覆盖。
@@ -156,7 +164,9 @@ stateDiagram-v2
    DFE 扩展可用时尝试合并相邻区间。基础路径逐对象写入。
    合并效果和跨节点可见性需在目标 DFS 验证。
    [RunAsyncDfsWrite](../../../../mooncake-store/src/l4/client_service_l4.cpp)
-   在发起 I/O 前发现超期则跳过写入。已发起的系统调用等待实际返回。
+   发起 I/O 前发现超期则跳过写入。未超期时按原属主复查许可，只提交仍可写的项，
+   全部被拦截则不调用 DFS。校验值与后端结果按原下标配对。跳过项异步撤销，
+   不计作物理写入，也不追改已返回的前台结果。已发起的系统调用等待实际返回。
    - 结果判定时整个上下文超期，统一按 `DFS_BATCH_PUT_TIMEOUT` 处理，
      即使个别写入已成功也不提交。回包数量不符时整批按失败处理。
    - 未超期且结果完整时，成功项提交，失败项撤销。同一批可同时有两个动作。
@@ -164,8 +174,14 @@ stateDiagram-v2
 
 ### 4.5 阶段五　按原分配进程提交与撤销
 
-1. 每个原进程的成功项调用一次 BatchPutEndV2，失败或放弃项调用一次
-   BatchPutRevokeV2，跳过空组。两组分别按输入顺序接收回执。
+1. [PutCompletion](../../../client/src/client.cpp)收集 Store 每 128 项给出的动作，
+   按原进程与动作合批。每个非空组异步发一次 `BatchPutEndV2` 或 `BatchPutRevokeV2`。
+   暂存或入队失败的项由前台单独交给异步撤销，已入队项只由写线程收尾。
+   写线程提交后即可处理下一批。同步入口按原下标回填。后台逐组统计逐项结果，
+   及时释放该组元数据，只保留汇总计数，最后一组完成时确定收尾时间。
+   `completion_us` 包含实际等待回包的时间。若开启跟踪，沿用写线程输出计时，
+   关停时补齐剩余日志。每个 Client 最多暂存 1,024 条待输出日志，
+   超限丢弃诊断行并告警，不影响写入结果。输出等待不计入 RPC 耗时。
 2. 接收端检查租约有效、终态入口仍然开放且状态为 READY 或 DRAINING，校验批次代际。
    跨代逐项返回 INVALID_WRITE。两个方法共用终态线程池。
 3. RpcChannel 拒绝非法编码，终态队列复核桶号和字节偏移，非法项返回 INVALID_PARAMS。

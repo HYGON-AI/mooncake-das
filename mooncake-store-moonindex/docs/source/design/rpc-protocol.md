@@ -87,8 +87,8 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 桶文件缺失时异步上报，与查询时间无关。reason 使用 `dfs_read_missing`。
 [分发器](../../../src/rpc_dispatcher.cpp)在准入通过后检查代际。
 空报告成功返回。任一条跨代时整批逐项返回 `VERIFY_UNAVAILABLE`，不查盘。
-同代非空报告进入独立队列，当前缺少生产复核回调，批状态为
-`UNAVAILABLE_IN_CURRENT_STATUS`（-1010）。四个复核枚举保留给后续处理器。
+同代非空报告进入独立队列，由[属主](../../../src/missing_bucket_verifier.cpp)
+返回逐桶复核结果。生产 Client 后台异步反馈，直接调用 V2 接口仍同步返回。
 
 工作线程从共享队列取出整个 Start 子批，按线程编号设置 `lane_index`。
 [业务处理器](../../../src/data_handlers.cpp) 将子批和原始截止时间交给对应的 Lane。
@@ -97,7 +97,7 @@ Lane 编号只在 Server 内部使用。两个 V2 终态使用同一份本机索
 查询失败保留批错误，不能解释成未命中。
 
 [生产入口](../../../src/server.cpp)通过 `MakeDataHandlers` 接入上述四个回调。
-两个 V2 网络方法共享终态回调。两个控制面方法尚未绑定生产回调。
+两个 V2 网络方法共享终态回调。缺桶复核与两个控制面方法另行绑定。
 
 [GC 控制接口](eviction.md)使用独立控制队列。
 `ReportBucketSummary` 请求按组上报 4 字节秒偏移、桶计数和报告版本。

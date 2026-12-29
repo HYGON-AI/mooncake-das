@@ -14,6 +14,11 @@
 
 namespace mooncake {
 
+namespace moonindex {
+class WriteGate;
+class WriteBatch;
+}  // namespace moonindex
+
 class MasterClient;
 class ThreadPool;
 class QueryResult;
@@ -105,9 +110,16 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
         [[nodiscard]] ErrorCode Flush();
         void Finish(size_t& end_ok, size_t& revoke_ok, size_t& end_failed,
                     size_t& revoke_failed);
+        // The worker can release this writer as soon as the groups are
+        // submitted. The callback receives the four Finish counts by value.
+        using OnFinish = std::function<void(size_t, size_t, size_t, size_t)>;
+        void FinishAsync(std::shared_ptr<moonindex::WriteBatch> batch,
+                         std::shared_ptr<DfsMetric> metric, OnFinish done);
         void Observe(DfsMetric* metric) const;
 
        private:
+        template <class Dispatch>
+        void DispatchGroups(Dispatch dispatch, bool save_indices = true);
         ErrorCode SendGroups();
         void Add(const std::string& key, uint64_t generation, ReplicaType type,
                  const UUID& epoch, moonindex::PutAction action,
@@ -127,6 +139,7 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
         std::vector<Outcome> outcomes_;
         // Views remain stable after construction.
         std::unordered_map<std::string_view, size_t> pending_;
+        size_t end_count_ = 0;
         bool valid_ = true;
         std::atomic<bool> sealed_{false};
     };
@@ -178,7 +191,8 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     Results<Replicas> StartOnSnapshot(
         const Keys& keys, const std::vector<std::vector<uint64_t>>& lengths,
         const ReplicateConfig& config, const BatchRouteHints& hints,
-        const Snapshot& snapshot);
+        const Snapshot& snapshot,
+        const std::shared_ptr<moonindex::WriteBatch>& batch = {});
     Results<GetReplicaListResponse> GetOnSnapshot(const Keys& keys,
                                                   const std::string& tenant,
                                                   ReadSourcePolicy policy,
@@ -188,8 +202,6 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
                                   const BatchRouteHints& hints,
                                   const Snapshot& snapshot);
     struct BucketFiles;
-    void Revoke(Keys keys, std::vector<DistributedFSDescriptor> locations,
-                ThreadPool& pool, DfsMetric* metric);
     struct Foreground;
     std::once_flag foreground_once_;
     std::shared_ptr<Foreground> foreground_;
@@ -197,7 +209,11 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
     moonindex::ChannelContext context_;
     uint32_t timeout_ms_;
     const std::string routing_namespace_;
+    std::shared_ptr<moonindex::WriteGate> write_gate_;
+    std::shared_ptr<RpcDrainGuard> background_ =
+        std::make_shared<RpcDrainGuard>();
     enum class ReportState { Idle, Pending, Stopped };
+    struct MissingBatch;
     std::atomic<ReportState> reports_{ReportState::Idle};
     void FinishReports();
 };

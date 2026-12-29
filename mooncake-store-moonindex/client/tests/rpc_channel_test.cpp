@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "embedded_master.h"
 #include "master_client.h"
 #include "moonindex/client.h"
 #include "moonindex/rpc_observer.h"
@@ -94,12 +95,16 @@ class MockServer {
     std::atomic<Mode> mode{Normal};
     std::atomic<int> starts{0}, gets{0}, exists{0};
     std::atomic<int> classic{0};
+    std::atomic<bool> stale_ping{false};
     std::promise<void> entered;
+    std::promise<void> first_report;
     std::promise<void> resume;
     std::shared_future<void> released = resume.get_future().share();
     coro_rpc::coro_rpc_server server{2, 0, "127.0.0.1"};
 
     bool Start() {
+        server.register_handler<&MockServer::Ping>(
+            this, coro_rpc::func_id<&Wire::Ping>());
         // Catch accidental fallback to the existing Master method IDs.
         using Master = WrappedMasterService;
         server.register_handler<&MockServer::ClassicEnd>(
@@ -144,6 +149,11 @@ class MockServer {
     Member Ready() {
         return {"127.0.0.1:" + std::to_string(server.port()),
                 ServerEpochBytes(owner), Member::READY};
+    }
+
+    PingResponse Ping(const PingRequest&) {
+        return {ErrorCode::OK,
+                stale_ping ? ServerEpoch{} : ServerEpochBytes(owner)};
     }
 
     BatchPutStartResponse Reserve(const BatchPutStartRequest& request) {
@@ -234,8 +244,8 @@ class MockServer {
         EXPECT_EQ(req.client_id, UuidToString(kReader));
         EXPECT_EQ(req.reason, "dfs_read_missing");
         std::unique_lock lock(mutex);
-        ++record.feedback;
         record.reports = req.reports;
+        if (++record.feedback == 1) first_report.set_value();
         BatchInvalidateDfsBucketsResponse reply{ErrorCode::OK, {}, {}};
         for (const auto& report : req.reports) {
             if (StoreEpoch(report.server_epoch) != owner) {
@@ -785,6 +795,148 @@ TEST_F(RpcChannelTest, ShutdownDrainsRetiredCallsAndRejectsSavedHandles) {
 using Completion = MoonIndexClient::PutCompletion;
 constexpr UUID kNext{kOwner.first, kOwner.second + 1};
 
+template <class T, class Submit>
+auto StartBackground(Submit submit) {
+    auto signal = std::make_shared<std::promise<T>>();
+    auto future = signal->get_future();
+    submit([signal](T reply) { signal->set_value(std::move(reply)); });
+    return future;
+}
+
+constexpr ChannelContext kAsyncWriter{kWriter, {12288, 4096}};
+
+auto EndRequest(UUID owner, Deadline deadline) {
+    using Items = std::vector<ObjectMetaV2>;
+    return AsyncRequest<ObjectMetaV2>{
+        deadline, kAsyncWriter, owner,
+        std::make_shared<const Items>(Items{{"a", kCrc, kFirst}}), 73};
+}
+
+TEST_F(RpcChannelTest, HeldEndDoesNotBlockAnotherProcess) {
+    EmbeddedMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    MasterClient legacy(kReader);
+    ASSERT_EQ(legacy.Connect(master.master_address()), E::OK);
+    MockServer other;
+    other.owner = kNext;
+    ASSERT_TRUE(other.Start());
+    router->Update({server.Ready(), other.Ready()});
+    const auto limit = Clock::now() + 2s;
+    server.mode = MockServer::DelayedEnd;
+    auto first = StartBackground<BatchReply<void>>([&](auto done) {
+        router->SubmitEnd(EndRequest(kOwner, limit), std::move(done));
+    });
+    auto entered = server.entered.get_future();
+    ASSERT_EQ(entered.wait_until(limit), std::future_status::ready);
+    EXPECT_EQ(first.wait_for(0ms), std::future_status::timeout);
+    auto second = StartBackground<BatchReply<void>>([&](auto done) {
+        router->SubmitEnd(EndRequest(kNext, limit), std::move(done));
+    });
+    // Both clients use the same Store I/O pool. A real Master miss must
+    // arrive before the first End is released, even with one I/O thread.
+    auto lookup = std::async(std::launch::async, [&] {
+        return legacy.BatchExistKey({"legacy-miss"});
+    });
+    EXPECT_EQ(second.wait_until(limit), std::future_status::ready);
+    EXPECT_EQ(lookup.wait_until(limit), std::future_status::ready);
+    EXPECT_EQ(first.wait_for(0ms), std::future_status::timeout);
+    // Retire both handles. The router must still see the suspended RPC.
+    router->Update({});
+    EXPECT_FALSE(router->Shutdown(1ms));
+    server.resume.set_value();
+    ASSERT_TRUE(router->Shutdown(3s));
+    ASSERT_EQ(first.wait_for(0ms), std::future_status::ready);
+    ASSERT_EQ(second.wait_for(0ms), std::future_status::ready);
+    ASSERT_TRUE(first.get().value().at(0));
+    ASSERT_TRUE(second.get().value().at(0));
+    auto reply = lookup.get();
+    ASSERT_EQ(reply.size(), 1u);
+    ASSERT_TRUE(reply.front().has_value());
+    EXPECT_FALSE(*reply.front());
+    EXPECT_EQ(server.Calls().ends, 1);
+    EXPECT_EQ(other.Calls().ends, 1);
+}
+
+TEST_F(RpcTimingTest, BackgroundEndUsesOwnedRequestAndOriginalBatch) {
+    auto result = StartBackground<BatchReply<void>>([&](auto done) {
+        router->SubmitEnd(EndRequest(kOwner, Clock::now() + 2s),
+                          std::move(done));
+    });
+    ASSERT_EQ(result.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(result.get().value().at(0));
+    ASSERT_TRUE(router->Shutdown(2s));
+    const auto record = server.Calls();
+    ASSERT_EQ(record.published.size(), 1u);
+    EXPECT_EQ(record.published[0].bucket_id, 7);
+    EXPECT_EQ(record.published[0].object_checksum, kCrc);
+    ASSERT_EQ(recorder->samples.size(), 1u);
+    EXPECT_EQ(recorder->samples.front().batch_id, 73);
+    EXPECT_EQ(recorder->samples.front().method, Method::BatchPutEndV2);
+}
+
+TEST_F(RpcChannelTest, BackgroundV2ValidatesWireResultsAndProbeEpoch) {
+    auto ping = [&] {
+        auto result = StartBackground<bool>([&](auto done) {
+            router->SubmitPing(Clock::now() + 2s, kAsyncWriter, kOwner,
+                               std::move(done));
+        });
+        const auto status = result.wait_for(3s);
+        return status == std::future_status::ready && result.get();
+    };
+    EXPECT_TRUE(ping());
+    server.stale_ping = true;
+    EXPECT_FALSE(ping());
+    auto revoke = StartBackground<BatchReply<void>>([&](auto done) {
+        using Items = std::vector<RevokeObjectMetaV2>;
+        auto items =
+            std::make_shared<Items>(Items{{"a", kSecond}, {"c", kSecond}});
+        router->SubmitRevoke(
+            {Clock::now() + 2s, kAsyncWriter, kOwner, std::move(items)},
+            std::move(done));
+    });
+    ASSERT_EQ(revoke.wait_for(3s), std::future_status::ready);
+    const auto statuses = revoke.get().value();
+    ASSERT_EQ(statuses.size(), 2u);
+    EXPECT_EQ(statuses[0].error(), E::INVALID_WRITE);
+    EXPECT_TRUE(statuses[1]);
+    const auto reports = std::make_shared<const Reports>(Reports{{7}, {9}});
+    auto feedback = [&] {
+        return StartBackground<BatchReply<Verify>>([&](auto done) {
+            const auto deadline = Clock::now() + 2s;
+            router->SubmitMissing({deadline, kCaller, kOwner, reports},
+                                  std::move(done));
+        });
+    };
+    auto result = feedback();
+    ASSERT_EQ(result.wait_for(3s), std::future_status::ready);
+    const auto checked = result.get().value();
+    ASSERT_EQ(checked.size(), 2u);
+    EXPECT_EQ(checked[0].value(), Verify::MARKED_CLEANING);
+    EXPECT_EQ(checked[1].value(), Verify::STILL_EXISTS_ON_DFS);
+    server.mode = MockServer::Short;
+    auto short_reply = feedback();
+    ASSERT_EQ(short_reply.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(short_reply.get().error(), RpcFailure::InvalidResponse);
+    EXPECT_EQ(server.Calls().feedback, 2);
+    EXPECT_EQ(server.Calls().revokes, 1);
+}
+
+TEST_F(RpcChannelTest, BackgroundTimeoutDoesNotReplayOrRevoke) {
+    server.mode = MockServer::DelayedEnd;
+    auto result = StartBackground<BatchReply<void>>([&](auto done) {
+        router->SubmitEnd(EndRequest(kOwner, Clock::now() + 300ms),
+                          std::move(done));
+    });
+    ASSERT_EQ(result.wait_for(2s), std::future_status::ready);
+    server.resume.set_value();
+    EXPECT_EQ(result.get().error(), RpcFailure::Timeout);
+    ASSERT_TRUE(router->Shutdown(2s));
+    const auto record = server.Calls();
+    EXPECT_EQ(record.ends, 1);
+    EXPECT_EQ(record.applied, 1);
+    EXPECT_EQ(record.revokes, 0);
+}
+
 TEST_F(RpcChannelTest, ShutdownPreservesPendingEndAndClosesSharedRouter) {
     const auto entries = Reserve();
     const auto a = entries.at(0).value().at(0).get_dfs_descriptor();
@@ -1178,6 +1330,11 @@ TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndFiltersNonMissingErrors) {
                         tl::make_unexpected(E::CHECKSUM_MISMATCH)},
                        workers);
     workers.stop();
+    // Both calls progress on the RPC pool, independently of the DFS pool.
+    for (auto* peer : {&server, &second}) {
+        auto observed = peer->first_report.get_future();
+        ASSERT_EQ(observed.wait_for(3s), std::future_status::ready);
+    }
     const auto first = server.Calls();
     EXPECT_EQ(first.feedback, 1);
     ASSERT_EQ(first.reports.size(), 2u);

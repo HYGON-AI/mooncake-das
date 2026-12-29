@@ -6,8 +6,8 @@ MoonIndex 为推理引擎提供跨节点共享的 DFS 层 KV Cache。
 每台 MoonIndex Server 在本机内存中独占管理自己创建桶的正反向索引，
 Mooncake Client 直接读写共享 DFS 桶文件。
 **Client 选址并直读写，Server 维护本代桶和内存索引。**
-当前已接入注册、建桶、分配、提交、撤销、查询及下线排空。
-缺桶反馈的服务端复核、本地内存自保、第 5 节的自动回收和对账仍待接入。
+当前已接入注册、建桶、分配、提交、撤销、查询、缺桶复核及下线排空。
+容量保护、回收和对账的设计见第 5 节。
 
 本文描述各组件职责、启动顺序与正常请求路径。具体参数基线见
 [设计基线](baseline.md)，协议细节与异常恢复在各模块详设中展开。
@@ -79,7 +79,7 @@ Server 维护本进程的注册租约，读写不依赖其他 Server 的索引�
 | 写入失败或超期 | `BatchPutRevokeV2` | 定向原进程，撤销匹配的占位 |
 | 查询位置、`BatchGet` | `BatchGetReplicaList` | 查已发布位置和可选校验值 |
 | `BatchIsExist` | `BatchExistKey` | 只查存在性 |
-| 缺桶反馈 | `BatchInvalidateDfsBuckets` | 定向原进程，文件复核待接入 |
+| 缺桶反馈 | `BatchInvalidateDfsBuckets` | 定向原进程，按代际复核桶文件 |
 
 控制面现有报文与目标设计的差别见[单副本业务 RPC](rpc-protocol.md)。
 
@@ -130,6 +130,7 @@ flowchart LR
 Client 启动时读取 etcd `servers/`，之后每 30 秒全量刷新。只有查询结果能改变选址。
 断连或网络超时后，对该进程每秒最多放行一个新的 Start、Get 或 Exist 子批，收到正常回包后恢复。
 End 和 Revoke 仍向原进程尝试一次，故障期间可跳过缺桶反馈。
+[慢节点写入保护](optimization-backlog.md)仅暂停对应目标的新写，不改变路由。
 
 引擎可提供 `route_hints`。每一段按窗口首路由，未覆盖项按完整 key 路由。
 Client 对 READY 成员计算 WRH，内置注册默认等权。每个路由键只选一个目标。
@@ -188,7 +189,7 @@ sequenceDiagram
 2. **本机直接计热。** 只有 `BatchGetReplicaList` 命中时，Server 原子刷新本机桶表中该桶的 `last_hit_sec`；`BatchExistKey` 不计热、不读文件。无需跨机热度写回或数据库事务。
 3. **读取和缺桶**。Client 用进程 UUID 和桶号定位分层路径，复用 Store 动态读超时，
    校验有效长度和可选 CRC-32C，按原下标回填。遇 `ENOENT` 或 `ESTALE` 时
-   按原代际异步反馈，Server 侧文件复核尚待接入。详见[读路径](read-path.md)。
+   按原代际异步反馈，由 Server 复核桶文件。详见[读路径](read-path.md)。
 
 ## 5. 全局容量控制、本机回收与双层对账（目标设计）
 
