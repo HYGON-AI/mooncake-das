@@ -105,7 +105,7 @@
 | `--max_snapshot_versions` | uint32 | `8` | 个 | 否 | 本机保留的 GC 冻结快照版本数上限，超出时可提前移除尚未超龄的旧版本 |
 | `--max_cluster_buckets` | uint64 | `null` | 个 | 是 | 集群最大桶数，未配置则关闭全局淘汰，显式设为 0 表示零桶目标 |
 | `--gc_high_watermark_pct` | uint32 | `85` | % | 是 | 全局淘汰触发水位占最大桶数的比例，范围 1～100，桶数向下取整 |
-| `--gc_eviction_ratio_pct` | uint32 | `10` | % | 是 | 扣减待清理桶之前的每轮目标占最大桶数的比例，范围 1～100，桶数向上取整 |
+| `--gc_eviction_ratio_pct` | uint32 | `10` | % | 是 | 每轮基础目标占最大桶数的比例，范围 1～100，桶数向上取整。超水位最多追加一份基础目标，再扣减待清理桶 |
 | `--gc_push_threads` | uint32 | `4` | 个 | 否 | Leader 并发下发策略的线程数 |
 | `--gc_push_queue_size` | uint32 | `32` | 个 | 否 | 策略发送等待队列容量 |
 | `--gc_peer_timeout_ms` | uint32 | `2000` | ms | 是 | 节点间摘要或策略请求的总预算，包含建连，至少 2 ms |

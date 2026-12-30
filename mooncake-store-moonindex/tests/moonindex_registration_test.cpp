@@ -126,6 +126,40 @@ TEST_F(RegistrationTest, GcRenewalRejectsSameValueWithDifferentLease) {
     EXPECT_EQ(Read(key), value);
 }
 
+TEST_F(RegistrationTest, RepeatedPeerCallsRecheckPolicyAuthorization) {
+    std::atomic<int> attempts{0};
+    RpcServiceHandlers handlers;
+    handlers.report_bucket_summary = [](const auto&, const auto& req) {
+        return ReportBucketSummaryResponse{ErrorCode::OK, req.leader_term};
+    };
+    handlers.apply_eviction_policy = [&](const auto&, const auto&) {
+        ++attempts;
+        return ApplyEvictionPolicyResponse{ErrorCode::OK};
+    };
+    RpcServer peer(config, epoch, {"127.0.0.1", 0}, std::move(handlers));
+    ASSERT_EQ(peer.Start(true), ErrorCode::OK);
+    EtcdGcBackend backend(config, cluster);
+    const auto target = "127.0.0.1:" + std::to_string(peer.port());
+    HeatSummary report{.leader_term = 1,
+                       .target_epoch = epoch,
+                       .server_id = address,
+                       .server_epoch = GenerateServerEpoch(),
+                       .group_size = config.group_size};
+    for (uint64_t seq = 1; seq <= 160; ++seq) {
+        report.report_seq = seq;
+        ASSERT_EQ(backend.SendReportRpc(target, report).status, ErrorCode::OK);
+    }
+    const ApplyEvictionPolicyRequest policy{
+        1, 1, epoch, 1, 15000, OrdinaryMode::ALL, std::nullopt};
+    EXPECT_EQ(
+        backend.SendPolicyRpc(target, policy, [] { return false; }).status,
+        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(attempts, 0);
+    auto reply = backend.SendPolicyRpc(target, policy, [] { return true; });
+    EXPECT_EQ(reply.status, ErrorCode::OK);
+    EXPECT_EQ(attempts, 1);
+}
+
 TEST_F(RegistrationTest, PeerTimeoutDoesNotRetrySlowPolicy) {
     config.gc_peer_timeout_ms = 200;
     std::atomic<int> attempts{0};

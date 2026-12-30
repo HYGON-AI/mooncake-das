@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -50,6 +51,8 @@ class EtcdGcBackend {
     void BindCoordinatorHooks(GcCoordinator::Hooks& hooks);
 
    private:
+    struct PeerPool;
+    std::unique_ptr<PeerPool> peers_;
     const int64_t ttl_s_;
     const ServerConfig config_;
     const std::string leader_key_;

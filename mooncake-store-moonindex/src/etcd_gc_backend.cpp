@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <list>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -67,10 +68,66 @@ bool SplitHostPort(const std::string& server_id, std::string& host,
     return true;
 }
 
+}  // namespace
+
+// Keep GC independent of the hardware-sized global RPC executor. A connection
+// is checked out exclusively, with no lock held across connect or call.
+struct EtcdGcBackend::PeerPool {
+    using Client = std::unique_ptr<coro_rpc::coro_rpc_client>;
+    struct Entry {
+        std::string address;
+        ServerEpoch epoch;
+        Client client;
+    };
+
+    static constexpr size_t kMaxIdle = 128;
+    std::shared_ptr<coro_io::io_context_pool> io =
+        coro_io::create_io_context_pool(2);
+    std::mutex mutex;
+    std::list<Entry> idle;
+
+    ~PeerPool() {
+        // Client destruction schedules socket close on the owning executor.
+        idle.clear();
+        io->stop();
+    }
+
+    Client Take(const std::string& address, const ServerEpoch& epoch) {
+        std::lock_guard lock(mutex);
+        for (auto it = idle.begin(); it != idle.end(); ++it) {
+            if (it->address != address) continue;
+            auto entry = std::move(*it);
+            idle.erase(it);
+            if (entry.epoch == epoch && !entry.client->has_closed()) {
+                return std::move(entry.client);
+            }
+            break;
+        }
+        return {};
+    }
+
+    void Put(const std::string& address, const ServerEpoch& epoch,
+             Client client) {
+        std::lock_guard lock(mutex);
+        // A concurrent call may already have returned a newer connection.
+        for (const auto& entry : idle) {
+            if (entry.address == address) return;
+        }
+        idle.push_front({address, epoch, std::move(client)});
+        if (idle.size() > kMaxIdle) idle.pop_back();
+    }
+
+    template <auto Method, typename Req, typename Resp>
+    Resp Invoke(const std::string& target, const Req& request,
+                std::chrono::milliseconds timeout,
+                const std::function<bool()>& can_send = {});
+};
+
 template <auto Method, typename Req, typename Resp>
-Resp InvokePeerRpc(const std::string& target, const Req& request,
-                   std::chrono::milliseconds timeout,
-                   const std::function<bool()>& can_send = {}) {
+Resp EtcdGcBackend::PeerPool::Invoke(const std::string& target,
+                                     const Req& request,
+                                     std::chrono::milliseconds timeout,
+                                     const std::function<bool()>& can_send) {
     std::string host;
     std::string port;
     if (!SplitHostPort(target, host, port)) {
@@ -81,26 +138,32 @@ Resp InvokePeerRpc(const std::string& target, const Req& request,
     try {
         using Clock = std::chrono::steady_clock;
         const auto deadline = Clock::now() + timeout;
-        coro_rpc::coro_rpc_client client;
+        auto client = Take(target, request.target_epoch);
         const auto remaining = [&] {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - Clock::now());
         };
-        auto budget = remaining();
-        if (budget.count() <= 0) return {ErrorCode::DFS_NETWORK_TIMEOUT};
-        const auto ec =
-            async_simple::coro::syncAwait(client.connect(host, port, budget));
-        budget = remaining();
-        if (budget.count() <= 0 || ec == coro_rpc::errc::timed_out) {
-            return {ErrorCode::DFS_NETWORK_TIMEOUT};
+        if (!client) {
+            auto* executor = io->get_executor();
+            client = std::make_unique<coro_rpc::coro_rpc_client>(executor);
+            const auto budget = remaining();
+            if (budget.count() <= 0) return {ErrorCode::DFS_NETWORK_TIMEOUT};
+            const auto ec = async_simple::coro::syncAwait(
+                client->connect(host, port, budget));
+            if (ec == coro_rpc::errc::timed_out || Clock::now() >= deadline) {
+                return {ErrorCode::DFS_NETWORK_TIMEOUT};
+            }
+            if (ec != coro_rpc::errc::ok) {
+                return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS};
+            }
         }
-        if (ec != coro_rpc::errc::ok || (can_send && !can_send())) {
+        if (can_send && !can_send()) {
             return {ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS};
         }
-        budget = remaining();
+        const auto budget = remaining();
         if (budget.count() <= 0) return {ErrorCode::DFS_NETWORK_TIMEOUT};
         auto reply = async_simple::coro::syncAwait(
-            client.call_for<Method>(budget, request));
+            client->template call_for<Method>(budget, request));
         if (Clock::now() >= deadline) return {ErrorCode::DFS_NETWORK_TIMEOUT};
         if (!reply.has_value()) {
             Resp resp{};
@@ -109,6 +172,8 @@ Resp InvokePeerRpc(const std::string& target, const Req& request,
                               : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             return resp;
         }
+        // Discard broken clients without replaying an ambiguous request.
+        Put(target, request.target_epoch, std::move(client));
         return std::move(reply.value());
     } catch (const std::exception& e) {
         LOG(WARNING) << "MoonIndex GC peer RPC failed, target=" << target
@@ -119,8 +184,6 @@ Resp InvokePeerRpc(const std::string& target, const Req& request,
     }
 }
 
-}  // namespace
-
 EtcdGcBackend::EtcdGcBackend(const ServerConfig& config, std::string cluster_id)
     : ttl_s_((config.server_lease_ttl_ms + 999LL) / 1000),
       config_(config),
@@ -130,6 +193,7 @@ EtcdGcBackend::EtcdGcBackend(const ServerConfig& config, std::string cluster_id)
     if (cluster_id.empty()) {
         throw std::invalid_argument("Invalid cluster_id for EtcdGcBackend");
     }
+    peers_ = std::make_unique<PeerPool>();
 }
 
 EtcdGcBackend::~EtcdGcBackend() { ReleaseLeader(); }
@@ -366,22 +430,22 @@ bool EtcdGcBackend::CheckEpochExists(const ServerEpoch& epoch,
 
 ReportBucketSummaryResponse EtcdGcBackend::SendReportRpc(
     const std::string& target, const ReportBucketSummaryRequest& request) {
-    return InvokePeerRpc<&MoonIndexRpcContract::ReportBucketSummary,
-                         ReportBucketSummaryRequest,
-                         ReportBucketSummaryResponse>(
-        target, request,
-        std::chrono::milliseconds(config_.Current().gc_peer_timeout_ms));
+    return peers_
+        ->Invoke<&MoonIndexRpcContract::ReportBucketSummary,
+                 ReportBucketSummaryRequest, ReportBucketSummaryResponse>(
+            target, request,
+            std::chrono::milliseconds(config_.Current().gc_peer_timeout_ms));
 }
 
 ApplyEvictionPolicyResponse EtcdGcBackend::SendPolicyRpc(
     const std::string& target, const ApplyEvictionPolicyRequest& request,
     const std::function<bool()>& can_send) {
-    return InvokePeerRpc<&MoonIndexRpcContract::ApplyEvictionPolicy,
-                         ApplyEvictionPolicyRequest,
-                         ApplyEvictionPolicyResponse>(
-        target, request,
-        std::chrono::milliseconds(config_.Current().gc_peer_timeout_ms),
-        can_send);
+    return peers_
+        ->Invoke<&MoonIndexRpcContract::ApplyEvictionPolicy,
+                 ApplyEvictionPolicyRequest, ApplyEvictionPolicyResponse>(
+            target, request,
+            std::chrono::milliseconds(config_.Current().gc_peer_timeout_ms),
+            can_send);
 }
 
 void EtcdGcBackend::BindCoordinatorHooks(GcCoordinator::Hooks& hooks) {
