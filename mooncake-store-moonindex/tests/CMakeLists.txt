@@ -186,6 +186,23 @@ if(TARGET moonindex_registration)
 endif()
 
 add_test(NAME moonindex_check COMMAND moonindex_server --check)
+add_test(NAME moonindex_allocator_log COMMAND moonindex_server --check
+                                              --logtostderr)
+if(STORE_USE_JEMALLOC)
+  string(
+    CONCAT allocator_pattern "MoonIndex allocator jemalloc [0-9]+[.]"
+           ".*background_thread=.*dirty_decay_ms=4321, muzzy_decay_ms=5678")
+  set_tests_properties(
+    moonindex_allocator_log
+    PROPERTIES ENVIRONMENT
+               "MALLOC_CONF=dirty_decay_ms:4321,muzzy_decay_ms:5678"
+               PASS_REGULAR_EXPRESSION "${allocator_pattern}")
+else()
+  set_tests_properties(
+    moonindex_allocator_log
+    PROPERTIES PASS_REGULAR_EXPRESSION
+               "MoonIndex allocator jemalloc disabled at build time")
+endif()
 
 add_test(NAME moonindex_start_unavailable COMMAND moonindex_server)
 add_test(NAME moonindex_unknown_flag COMMAND moonindex_server --check --unknown)

@@ -348,6 +348,7 @@ class RpcChannel final : public Channel,
         // Preserve the wire field for interoperability. It does not set
         // the immutable bucket's DFS I/O deadline.
         const auto ttl = reply->read_protection_window_ms;
+        if (!ttl || ttl > UINT32_MAX) return Malformed();
         Batch<QueryResponse> results;
         results.reserve(count);
         std::optional<ServerEpoch> owner;
@@ -359,7 +360,7 @@ class RpcChannel final : public Channel,
             }
             auto replicas =
                 ToReplica(item, client.layout, ReplicaStatus::COMPLETE, owner);
-            if (!replicas || !ttl || ttl > UINT32_MAX) return Malformed();
+            if (!replicas) return Malformed();
             QueryResponse hit{std::move(*replicas), ttl, item.object_checksum};
             hit.resolved_tenant_id = tenant;
             results.emplace_back(std::move(hit));

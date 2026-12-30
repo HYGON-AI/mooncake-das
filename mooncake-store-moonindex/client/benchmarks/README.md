@@ -11,6 +11,9 @@ Store 真实读写路径，启用校验，关闭 DFE 和自动淘汰。未接入
 
 Linux 下使用启用 WITH_STORE、WITH_MOONINDEX、STORE_USE_ETCD、
 BUILD_UNIT_TESTS 或 BUILD_BENCHMARK 的构建目录。Python 3.10 及以上。
+基准测试 Client 启动时向标准错误打印一次[分配器状态](../../docs/source/design/server-environment.md#jemalloc-构建与启动检查)。
+对比延迟和内存占用时，应同时记录 `STORE_USE_JEMALLOC` 和衰减设置。
+内嵌 Client 使用宿主进程的分配器，可能与基准测试进程不同。
 在仓库根执行，以下示例只生成少量输入和检查预算。
 
 ```sh

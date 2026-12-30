@@ -44,6 +44,13 @@ failures: the AHE `RUNPATH` (missing or not pointing at a device runtime only
 warns) and the glibc/GLIBCXX floor (printed, not compared against a
 threshold). Read those as information, not as a pass/fail verdict.
 
+`EXPECT_PROVIDERS=all` (the default) requires both libraries and
+`mc_copy_kernel.co`. Use `dfe` or `ahe` to check a single-provider package.
+The gate checks every library present. AHE always requires the kernel file.
+The ABI smoke test checks the same four required AHE callbacks as the loader
+(`create`, `submit`, `sync`, `destroy`) without submitting device work.
+Mapped host allocation callbacks remain optional.
+
 Three gaps are worth knowing about:
 
 - **ABI header source.** The C smoke test in `plugins/verify_release.sh`

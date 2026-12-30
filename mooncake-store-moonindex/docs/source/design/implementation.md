@@ -455,6 +455,10 @@ Server 创建 Lane 时初始化进程共享的 [DFE 加载器](../../../../moonc
 [插件发布检查](../../../../plugins/verify_release.sh)与加载器使用同一份
 [公共 ABI 头文件](../../../../mooncake-common/include/ext/mooncake_private_ext_abi.h)。
 检查程序编译时直接引用 DFE 和 AHE 的版本宏与结构体大小。Store 旧路径保留转发头。
+完整包必须同时提供 DFE、AHE 和 `mc_copy_kernel.co`。单插件包需显式指定
+`EXPECT_PROVIDERS=dfe` 或 `ahe`。AHE 握手成功后还会核对
+`create`、`submit`、`sync`、`destroy` 四个必要回调，无需启动设备任务。
+
 判重并取得目标桶准入后，首次分配才调用 `AlignBatchOffset`，传入对象对齐后的长度。
 批首粒度必须为 2 的幂、不小于对象粒度且能整除桶容量。返回的起点须不小于桶尾、
 符合对象对齐并能放下完整对象。插件拒绝、粒度或偏移无效时按原桶尾紧凑追加。
@@ -964,6 +968,9 @@ curl -fsS http://127.0.0.1:9104/metrics/summary
 curl -fsS http://127.0.0.1:9104/metrics
 ```
 
+- [jemalloc 启动检查](server-environment.md#jemalloc-构建与启动检查)只在启动时读取一次。
+  Linux 下桶记录的 Slab 仍由 `mmap` 和 `munmap` 管理。
+  本机内存自保继续取 RSS 与逻辑用量的较大值。
 - [配置管理](server-config.md)可查询 77 项，其中 27 项可在线修改。
   在线更新按名称单项校验，仅发布本进程内存快照，不写启动 JSON，
   不向其他 Server 广播。省略 `--value` 即恢复内置默认值。

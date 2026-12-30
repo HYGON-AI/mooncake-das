@@ -319,7 +319,9 @@ Prometheus 文本快照，未初始化、关闭或禁用时返回 `None`。
 每次调用只复制共享引用，超时后仍在执行的 I/O 可以在返回时安全记录样本。
 安装和清除回调须避开在途 I/O。未安装时跳过计时。
 
-同一目标的 Start 或 Get 回包若混入不同进程代际，整批拒绝，
+同一目标的 Start 或 Get 回包混入不同进程代际，或批状态成功的 Get 回包
+携带非法读取保护窗口时，Client 拒绝该目标的整个回包。
+即使全部未命中也会校验窗口。每个此类异常回包只使
 `mooncake_dfs_moonindex_rpc_errors_total{error="invalid_response"}` 增加一次。
 不同目标可以属于不同代际，见[RPC 协议](rpc-protocol.md)第 2 节。
 

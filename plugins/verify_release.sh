@@ -64,12 +64,10 @@ if [ -f "$EXT_DIR/$AHE" ]; then
     say_ok "$AHE"
     [ -f "$EXT_DIR/$KERNEL" ] && say_ok "$KERNEL 与 AHE 同目录" \
         || say_fail "缺少 $KERNEL（必须与 $AHE 同目录）"
-elif [ "$EXPECT_PROVIDERS" = "ahe" ]; then
-    say_fail "缺少 $AHE"
 elif [ "$EXPECT_PROVIDERS" = "dfe" ]; then
     : # DFE-only package: AHE is intentionally absent.
 else
-    say_warn "未发现 $AHE（仅发布 DFE）"
+    say_fail "缺少 $AHE"
 fi
 
 echo "[2] 架构"
@@ -192,8 +190,8 @@ static int check(const char* path, const char* sym) {
         printf("  [FAIL] dlopen %s: %s\n", path, dlerror());
         return 1;
     }
-    int (*get)(void*) = (int (*)(void*))dlsym(handle, sym);
-    if (get == NULL) {
+    void* entry = dlsym(handle, sym);
+    if (entry == NULL) {
         printf("  [FAIL] %s 缺少入口 %s\n", path, sym);
         return 1;
     }
@@ -205,14 +203,18 @@ static int check(const char* path, const char* sym) {
     } ext;
     memset(&ext, 0, sizeof(ext));
     const int is_dfe = strcmp(sym, "mooncake_dfe_extension_get") == 0;
+    int rc;
     if (is_dfe) {
+        int (*get)(mooncake_dfe_ext*) = (int (*)(mooncake_dfe_ext*))entry;
         ext.dfe.abi_version = MOONCAKE_DFE_ABI_VERSION;
         ext.dfe.struct_size = sizeof(ext.dfe);
+        rc = get(&ext.dfe);
     } else {
+        int (*get)(mooncake_ahe_ext*) = (int (*)(mooncake_ahe_ext*))entry;
         ext.ahe.abi_version = MOONCAKE_AHE_ABI_VERSION;
         ext.ahe.struct_size = sizeof(ext.ahe);
+        rc = get(&ext.ahe);
     }
-    int rc = get(&ext);
     if (rc != MOONCAKE_EXT_STATUS_OK) {
         printf("  [FAIL] %s ABI 握手返回 %d\n", sym, rc);
         return 1;
@@ -229,6 +231,10 @@ static int check(const char* path, const char* sym) {
             printf("  [FAIL] DFE initialize failed\n");
             return 1;
         }
+    } else if (ext.ahe.create == NULL || ext.ahe.submit == NULL ||
+               ext.ahe.sync == NULL || ext.ahe.destroy == NULL) {
+        printf("  [FAIL] AHE required callbacks are incomplete\n");
+        return 1;
     }
     printf("  [ OK ] %s 握手成功\n", sym);
     return 0;

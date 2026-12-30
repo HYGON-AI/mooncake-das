@@ -95,6 +95,10 @@ if(NOT WIN32)
     set_tests_properties(
       extension_release_gate_test
       PROPERTIES ENVIRONMENT "REQUIRE_ABI_SMOKE=1;EXPECT_PROVIDERS=dfe")
+    add_test(
+      NAME extension_release_providers_test
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/ext/release_providers_test.sh"
+              "$<TARGET_FILE:fake_dfe_provider>")
   endif()
 endif()
 add_store_test(dfs_probe_gc_test dfs_probe_gc_test.cpp)
