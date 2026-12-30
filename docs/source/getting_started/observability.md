@@ -187,9 +187,10 @@ against a container-level metric.
 These come from `/proc/self/status` and are exported whichever allocator the
 binary is linked against, so they stay comparable across an allocator change.
 
-When the binary is built with `-DSTORE_USE_JEMALLOC=ON` (see below),
-`mooncake_jemalloc_enabled` reports `1` and the allocator's own accounting is
-exported alongside: `allocated` / `active` / `metadata` / `resident` /
+When `mooncake_master` or `mooncake_client` is built with
+`-DSTORE_USE_JEMALLOC=ON` and jemalloc statistics are available,
+`mooncake_jemalloc_enabled` reports `1`. The allocator metrics include
+`allocated` / `active` / `metadata` / `resident` /
 `retained` / `mapped` / `dirty` / `muzzy` bytes, arena and background-thread
 counts, the `opt.dirty_decay_ms` and `opt.muzzy_decay_ms` settings, and
 cumulative purge counters (`mooncake_jemalloc_dirty_purge_runs_total`,
@@ -209,24 +210,34 @@ Note that `mooncake_jemalloc_resident_bytes` is the allocator's own upper
 estimate over the extents it maps and can exceed `mooncake_process_rss_bytes`;
 compare the two for divergence rather than subtracting them.
 
-When the binary is not built with jemalloc, `mooncake_jemalloc_enabled` reports
-`0`, no `mooncake_jemalloc_*` values or per-size-class series are emitted, and
-the process series above still export.
+If the Store collector is absent or cannot read jemalloc statistics,
+`mooncake_jemalloc_enabled` reports `0`. Use the process metrics above in
+that case.
 
 #### Building with jemalloc
 
-`STORE_USE_JEMALLOC` is **off by default**. It links jemalloc into the
-`mooncake_master` and `mooncake_client` executables only, never into
-`libmooncake_store`, so the Python extension keeps its host process's
-allocator:
+`STORE_USE_JEMALLOC` defaults to **OFF** in CMake. Enabling it links jemalloc
+privately into `mooncake_master` and `mooncake_client`. With
+`WITH_MOONINDEX=ON`, it also applies to `moonindex_server` and
+`moonindex_benchmark_client` when those executables are built.
+`libmooncake_store` and the Python extension keep the host process's allocator.
 
 ```bash
 cmake .. -DSTORE_USE_JEMALLOC=ON
 ```
 
-Both executables are stripped at link time, so each logs the jemalloc version,
-`background_thread` state and both decay settings at startup. That line is the
-way to confirm on a release binary that the allocator was actually replaced.
+The variant build script explicitly enables jemalloc. With `--moonindex`
+the wheel includes the server. The benchmark client is a separate build target.
+
+With jemalloc enabled, each executable logs the version, background thread
+state and count, and dirty and muzzy decay settings at startup. The MoonIndex
+server writes one INFO record and the benchmark client writes to stderr.
+Both report `jemalloc disabled at build time` when the option is off.
+An unavailable field reads `unknown`. Only the two Store executables install
+the jemalloc metrics collector.
+
+To see the server's startup record without starting any services, run
+`moonindex_server --check --logtostderr`. The `cli` subcommand skips this log.
 
 ## Service replica I/O metrics on the master
 

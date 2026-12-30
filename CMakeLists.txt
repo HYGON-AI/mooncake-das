@@ -113,10 +113,8 @@ else()
   message(STATUS "USE_NOF=OFF, NoF SSD pool support is disabled")
 endif()
 
-# The matching STORE_USE_JEMALLOC compile definition is scoped to the master and
-# client executables in mooncake-store/src, since only they link the allocator.
-option(STORE_USE_JEMALLOC
-       "Use jemalloc in the mooncake store master and client binaries" OFF)
+# Keep allocator selection local to executables, including standalone builds.
+option(STORE_USE_JEMALLOC "Use jemalloc in Store and MoonIndex binaries" OFF)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Dependencies.cmake)
 if(WITH_STORE)
@@ -171,6 +169,17 @@ if(WITH_STORE)
   add_subdirectory(mooncake-store)
   add_subdirectory(mooncake-store-moonindex/client)
   include_directories(mooncake-store/include)
+endif()
+
+if(WITH_MOONINDEX AND STORE_USE_JEMALLOC)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(MOONINDEX_JEMALLOC REQUIRED IMPORTED_TARGET jemalloc)
+  foreach(binary IN ITEMS moonindex_server moonindex_benchmark_client)
+    if(TARGET ${binary})
+      target_compile_definitions(${binary} PRIVATE STORE_USE_JEMALLOC)
+      target_link_libraries(${binary} PRIVATE PkgConfig::MOONINDEX_JEMALLOC)
+    endif()
+  endforeach()
 endif()
 
 if(WITH_CONDUCTOR)

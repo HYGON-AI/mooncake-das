@@ -427,7 +427,9 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
     Start 区分 `allocated`、`duplicate`（批内重复）、`existing`（已有有效记录）
     和 `failed`（含被截断项）。EndV2 区分 `published` 与 `failed`，
     RevokeV2 区分 `revoked` 与 `failed`。入口拒绝只计入 RPC 指标。
-  - `moonindex_bucket_rollovers_total` 记录从旧桶成功切到新桶的次数，首次激活不计。
+  - `moonindex_bucket_rollovers_total` 统计因空间不足封存旧桶后成功激活新桶的次数。
+    取桶超时或激活失败时保留待切桶状态。跨批次重试、期间只遇到重复 key，
+    都要等新桶激活后才累计一次。首次激活、缺桶退役后的补桶和退出封桶均不计。
     `moonindex_batch_alignment_gap_bytes_total` 只累计批首跳过的空间，
     `moonindex_object_padding_bytes_total` 统计对象尾部对齐填充。
     二者在分配时累计，失租、超时或撤销都不退回，均不包括封桶时未用的尾部。

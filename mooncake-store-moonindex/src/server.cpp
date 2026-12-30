@@ -14,6 +14,7 @@
 #include <glog/logging.h>
 
 #include "glog_compat.h"
+#include "jemalloc_status.h"
 #include "moonindex/server_cli.h"
 #include "moonindex/server_settings.h"
 #include "moonindex/http_server.h"
@@ -471,6 +472,7 @@ int main(int argc, char* argv[]) {
 
     auto settings = mooncake::moonindex::ServerSettings::Load(FLAGS_check);
     if (!settings) return EXIT_FAILURE;
+    LOG(INFO) << "MoonIndex allocator " << mooncake::JemallocStartupStatus();
     if (FLAGS_check) {
         std::cout << "MoonIndex server initialization check passed\n";
         return EXIT_SUCCESS;

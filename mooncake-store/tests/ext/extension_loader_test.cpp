@@ -36,6 +36,7 @@ void PrepareEnv() {
     ::unsetenv("FAKE_DFE_NO_INITIALIZE");
     ::unsetenv("FAKE_DFE_PROBE");
     ::unsetenv("MOONCAKE_ENABLE_EXT");
+    ::unsetenv("MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT");
 }
 
 // Runs `body` in a child process. Returns the child's exit status.

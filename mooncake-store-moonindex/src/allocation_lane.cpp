@@ -23,7 +23,7 @@ void Add(IndexMetrics::Counter& counter, uint64_t count) {
 struct StartStats {
     IndexMetrics* metrics;
     size_t count;
-    uint64_t allocated = 0, duplicates = 0, existing = 0, rollovers = 0;
+    uint64_t allocated = 0, duplicates = 0, existing = 0;
     uint64_t gaps = 0, padding = 0, overwritten = 0, prefix = 0;
 
     void Reserved(const ReservePendingResult& result, uint64_t alignment) {
@@ -44,7 +44,6 @@ struct StartStats {
         Add(metrics->duplicate, duplicates);
         Add(metrics->existing, existing);
         Add(metrics->start_failed, count - allocated - duplicates - existing);
-        Add(metrics->rollovers, rollovers);
         Add(metrics->batch_gap_bytes, gaps);
         Add(metrics->allocated_prefix_bytes, prefix);
         Add(metrics->object_padding_bytes, padding);
@@ -150,22 +149,25 @@ ErrorCode AllocationLane::AcquireAndActivateLocked(Clock::time_point deadline,
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    auto existing = bucket_table_.Find(acquired.bucket_id);
-    if (existing != nullptr) {
-        if (existing->Capacity() != config_.bucket_capacity ||
-            !existing->Activate(now_s)) {
+    auto next = bucket_table_.Find(acquired.bucket_id);
+    if (next) {
+        if (next->Capacity() != config_.bucket_capacity ||
+            !next->Activate(now_s)) {
             return ErrorCode::INTERNAL_ERROR;
         }
-        active_bucket_ = std::move(existing);
-        return ErrorCode::OK;
+    } else {
+        next = bucket_table_.RegisterActive(acquired.bucket_id,
+                                            config_.bucket_capacity, now_s);
+        if (!next) return ErrorCode::INTERNAL_ERROR;
     }
 
-    auto fresh = bucket_table_.RegisterActive(
-        acquired.bucket_id, config_.bucket_capacity, now_s);
-    if (fresh == nullptr) {
-        return ErrorCode::INTERNAL_ERROR;
+    active_bucket_ = std::move(next);
+    if (std::exchange(rollover_pending_, false)) {
+        rollover_count_.fetch_add(1, std::memory_order_relaxed);
+        if (auto* metrics = object_index_.Metrics()) {
+            Add(metrics->rollovers, 1);
+        }
     }
-    active_bucket_ = std::move(fresh);
     return ErrorCode::OK;
 }
 
@@ -262,10 +264,9 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
             config_.pending_ttl_ms, active_bucket_, place_batch);
 
         if (res.status == ReserveStatus::kNeedBucket) {
-            const bool had_bucket = (active_bucket_ != nullptr);
             if (active_bucket_ != nullptr) {
-                active_bucket_->Seal(now_s, NowMono(),
-                                     /*low_utilization=*/false);
+                rollover_pending_ = active_bucket_->Seal(
+                    now_s, NowMono(), /*low_utilization=*/false);
                 active_bucket_.reset();
             }
             const ErrorCode acq_rc =
@@ -273,10 +274,6 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
             if (acq_rc != ErrorCode::OK) {
                 truncate_from(i, acq_rc);
                 break;
-            }
-            if (had_bucket) {
-                ++stats.rollovers;
-                rollover_count_.fetch_add(1, std::memory_order_relaxed);
             }
             place_batch = hooks_.place_batch;
             res = object_index_.ReservePending(

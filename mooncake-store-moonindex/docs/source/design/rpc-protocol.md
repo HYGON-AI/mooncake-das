@@ -44,9 +44,16 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 2. Start 和 Get 从 file_path 解析真实分配进程 UUID，用本机桶号和偏移
    [编码位置](index-store.md#23-由位置计算-v2-分配代号)。每个成功项生成一个 DFS
    副本，分别为 PROCESSING 和 COMPLETE。描述符 ID 使用代际内的位置代号。
+   [RpcChannel](../../../client/src/rpc_channel.cpp) 解码时用首个成功项的 UUID
+   核对同一目标回包内的其他成功项。混入其他代际时拒绝该目标的整批位置，
+   并按 RPC 记一次 `invalid_response`。不同目标之间不比较 UUID，
+   未命中和已有 key 等无位置项不参与核对。
    只有 master_epoch 与 allocation_generation 参与终态定向及位置还原。
-3. Get 按原序返回。为兼容旧报文，read_protection_window_ms 仍须为正且能放入
-   uint32_t，按原值映射到 lease_ttl_ms。新 Client 对 MoonIndex 的不可变 DFS 位置
+3. Get 按原序返回。批状态成功后，Client 在逐项解析前校验一次
+   `read_protection_window_ms`，有效范围为 1 到 `UINT32_MAX`，含两端。
+   即使所有 key 都未命中，非法值也会让该目标整批返回 `RPC_FAIL`，
+   并计一次 `invalid_response`。合法值按原值映射到命中项的 `lease_ttl_ms`。
+   新 Client 对 MoonIndex 的不可变 DFS 位置
    不设置读取租约，普通 Master 和 L3 租约不变。read_lease_deadline_s 不用作 TTL。
    原生可选 CRC-32C 无损扩为 Store 的 64 位字段，保留缺省和零值的区别。
 4. Get 未命中为 -704，Exist 未命中为成功的 false。Exist 的存在性字节只允许

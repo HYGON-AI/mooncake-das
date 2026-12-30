@@ -470,4 +470,8 @@ The following options can be passed to `cmake ..`.
 | `-DBUILD_SHARED_LIBS=ON/OFF` | `OFF` | Build Transfer Engine as a shared library. |
 | `-DBUILD_UNIT_TESTS=ON/OFF` | `ON` | Build unit tests. |
 | `-DBUILD_EXAMPLES=ON/OFF` | `ON` | Build examples. |
-| `-DSTORE_USE_JEMALLOC=ON/OFF` | `OFF` | Use jemalloc in the Mooncake Store master. |
+| `-DSTORE_USE_JEMALLOC=ON/OFF` | `OFF` | Link jemalloc into `mooncake_master`, `mooncake_client` and, with `WITH_MOONINDEX=ON`, the MoonIndex server and benchmark client when built. |
+
+`scripts/variant_build.sh` explicitly enables jemalloc for its Wheel builds.
+Add `--moonindex` to include the MoonIndex server. The Store shared library
+keeps the host process's allocator. See [allocator startup logs](observability.md).

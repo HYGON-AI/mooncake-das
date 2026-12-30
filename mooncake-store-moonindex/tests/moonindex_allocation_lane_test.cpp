@@ -515,6 +515,38 @@ TEST(AllocationLaneTest, PendingOverwriteAt30sClockRollbackAndStaleEnd) {
     EXPECT_EQ(snap->checksum, std::optional<uint32_t>{88u});
 }
 
+TEST(AllocationLaneTest, CountsRolloverOnceAfterPoolRecovery) {
+    TestEnv env(8192, 1, /*precreate_in_table=*/true);
+    auto& lane = env.lane;
+    auto check = [&](uint64_t expected) {
+        EXPECT_EQ(lane.RolloverCount(), expected);
+        EXPECT_EQ(env.metrics.rollovers.load(), expected);
+    };
+    ASSERT_EQ(lane.ActivateInitialBucket(), ErrorCode::OK);
+    const BatchPutStartRequest first{"c", {{"a", 8192}}, 0};
+    ASSERT_EQ(lane.BatchPutStart(first).allocated_items.size(), 1u);
+    check(0);
+
+    const BatchPutStartRequest next{"c", {{"b", 1}}, 0};
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(lane.BatchPutStart(next).key_status,
+                  std::vector{ErrorCode::NO_AVAILABLE_HANDLE});
+        EXPECT_EQ(lane.ActiveBucketId(), 0u);
+        check(0);
+    }
+    env.stub_pool.AddCapacity(1);
+    EXPECT_EQ(lane.BatchPutStart(first).key_status,
+              std::vector{ErrorCode::OBJECT_ALREADY_EXISTS});
+    check(0);
+    ASSERT_EQ(lane.BatchPutStart(next).allocated_items.size(), 1u);
+    EXPECT_EQ(lane.ActiveBucketId(), 2u);
+    check(1);
+    ASSERT_EQ(lane.BatchPutStart({"c", {{"c", 1}}, 0}).allocated_items.size(),
+              1u);
+    EXPECT_TRUE(lane.SealActiveBucket());
+    check(1);
+}
+
 TEST(AllocationLaneTest, BucketRolloverSealedEndAndExternalRetire) {
     // 8192 B bucket fits two 4096 B aligned objects.
     TestEnv env(/*bucket_capacity=*/8192, /*max_buckets=*/4);
@@ -568,8 +600,7 @@ TEST(AllocationLaneTest, BucketRolloverSealedEndAndExternalRetire) {
     EXPECT_EQ(late_k3.key_status,
               (std::vector<ErrorCode>{ErrorCode::INVALID_WRITE}));
 
-    // Next PutStart automatically detects RETIRING bucket 2, rolls over to
-    // bucket 3, and allows re-allocating k3 into bucket 3.
+    // Replacing an externally retired bucket is not a space-driven seal.
     const auto realloc_k3 = env.lane.BatchPutStart(
         BatchPutStartRequest{"c2", {{"k3", 300}, {"k4", 400}}, 0});
     ASSERT_EQ(realloc_k3.status, ErrorCode::OK);
@@ -579,7 +610,8 @@ TEST(AllocationLaneTest, BucketRolloverSealedEndAndExternalRetire) {
     EXPECT_EQ(realloc_k3.allocated_items[1].shard_idx, 3);
     EXPECT_EQ(realloc_k3.allocated_items[1].offset, 4096u);
     EXPECT_EQ(env.lane.ActiveBucketId(), 3u);
-    EXPECT_EQ(env.lane.RolloverCount(), 2u);
+    EXPECT_EQ(env.lane.RolloverCount(), 1u);
+    EXPECT_EQ(env.metrics.rollovers.load(), 1u);
 
     // Graceful shutdown seals the active bucket and drops lane reference.
     EXPECT_TRUE(env.lane.SealActiveBucket());

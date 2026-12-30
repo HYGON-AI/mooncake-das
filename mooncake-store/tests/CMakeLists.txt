@@ -83,6 +83,23 @@ if(NOT WIN32)
   add_test(NAME extension_loader_absent_test
            COMMAND extension_loader_absent_test
                    --gtest_filter=*.MissingLibraryFallsBackCleanly)
+  # The release gate checks for x86-64 ELF providers. Exercise the same
+  # compiled ABI handshake as wheel builds without requiring private plugins.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES
+                                            "^(x86_64|amd64|AMD64)$")
+    add_test(
+      NAME extension_release_gate_test
+      COMMAND
+        bash "${CMAKE_CURRENT_SOURCE_DIR}/../../plugins/verify_release.sh"
+        "$<TARGET_FILE_DIR:fake_dfe_provider>")
+    set_tests_properties(
+      extension_release_gate_test
+      PROPERTIES ENVIRONMENT "REQUIRE_ABI_SMOKE=1;EXPECT_PROVIDERS=dfe")
+    add_test(
+      NAME extension_release_providers_test
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/ext/release_providers_test.sh"
+              "$<TARGET_FILE:fake_dfe_provider>")
+  endif()
 endif()
 add_store_test(dfs_probe_gc_test dfs_probe_gc_test.cpp)
 add_store_test(dfs_mount_health_test dfs_mount_health_test.cpp)

@@ -10,9 +10,11 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "types.h"
@@ -98,13 +100,13 @@ class FileSystemAdapter {
     /**
      * @brief Install the sink for per-call positional I/O observations.
      *
-     * Optional and off by default: with no observer installed the hot path
-     * only pays for a null check. Install or clear it only while no I/O is in
-     * flight, which is what Client's teardown drain already guarantees; the
-     * hot path copies the observer into each IoScope rather than locking.
+     * Install or clear only while no I/O is in flight. All workers share
+     * the same callable, which must support concurrent observations.
      */
-    void SetIoObserver(FsIoObserver observer) {
-        io_observer_ = std::move(observer);
+    void SetIoObserver(FsIoObserver sink) {
+        io_observer_ =
+            sink ? std::make_shared<const FsIoObserver>(std::move(sink))
+                 : nullptr;
     }
 
     // === File I/O ===
@@ -412,11 +414,8 @@ class FileSystemAdapter {
     // every return site. Calls rejected before the scope is constructed (bad
     // arguments, adapter not ready) produce no observation at all.
     //
-    // The observer is copied at construction rather than re-read at
-    // destruction, so a report never depends on adapter state at completion
-    // time. Install or clear the observer only while no I/O is in flight:
-    // the copy protects this report from a later change, but a copy racing an
-    // assignment to the same std::function is still a data race.
+    // Keep the installed sink alive through late completions. Copying its
+    // shared handle avoids cloning a heap-backed std::function on every I/O.
     class IoScope {
        public:
         IoScope(const FileSystemAdapter* adapter, bool write, FsIoPath path,
@@ -425,7 +424,8 @@ class FileSystemAdapter {
               write_(write),
               path_(path),
               bytes_(bytes),
-              start_(std::chrono::steady_clock::now()) {}
+              start_(observer_ ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{}) {}
 
         ~IoScope() {
             if (!observer_) return;
@@ -437,7 +437,7 @@ class FileSystemAdapter {
             // would call std::terminate and take the whole process down for a
             // metric update. Observation is best-effort by definition.
             try {
-                observer_(FsIoObservation{
+                (*observer_)(FsIoObservation{
                     write_, path_, bytes_,
                     elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0,
                     success_});
@@ -454,7 +454,7 @@ class FileSystemAdapter {
         void MarkSuccess(bool success) { success_ = success; }
 
        private:
-        FsIoObserver observer_;
+        std::shared_ptr<const FsIoObserver> observer_;
         bool write_;
         FsIoPath path_;
         uint64_t bytes_;
@@ -462,7 +462,7 @@ class FileSystemAdapter {
         bool success_ = false;
     };
 
-    FsIoObserver io_observer_;
+    std::shared_ptr<const FsIoObserver> io_observer_;
 };
 
 // Sum of iovec lengths, saturating instead of overflowing on hostile input.

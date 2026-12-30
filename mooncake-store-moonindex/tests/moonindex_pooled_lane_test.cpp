@@ -229,6 +229,7 @@ TEST_F(PooledLaneTest, RolloverCannotReopenSealedBucket) {
     const auto retry = lane.BatchPutStart({"c", {{"b", 1}, {"c", 1}}});
     ASSERT_EQ(retry.key_status, std::vector<ErrorCode>(2, kOk));
     EXPECT_EQ(lane.ActiveBucketId(), 3u);
+    EXPECT_EQ(lane.RolloverCount(), 1u);
     EXPECT_TRUE(lane.SealActiveBucket());
     pool.Stop();
     EXPECT_EQ(FileCount(), 3u);
@@ -322,6 +323,7 @@ TEST_F(PooledLaneTest, TimeoutKeepsPrefixAndRetryUsesLateRefill) {
     EXPECT_EQ(retry.key_status, std::vector<ErrorCode>(2, empty));
     EXPECT_TRUE(retry.allocated_items.empty());
     EXPECT_EQ(lane.ActiveBucketId(), 0u);
+    EXPECT_EQ(lane.RolloverCount(), 1u);
 
     slow.resume.set_value();
     ASSERT_EQ(pool.WaitUntilReady(Clock::now() + 5s), kOk);
@@ -330,6 +332,7 @@ TEST_F(PooledLaneTest, TimeoutKeepsPrefixAndRetryUsesLateRefill) {
     ASSERT_EQ(recovered.key_status, std::vector<ErrorCode>(2, kOk));
     ASSERT_EQ(recovered.allocated_items.size(), 2u);
     EXPECT_EQ(lane.ActiveBucketId(), 3u);
+    EXPECT_EQ(lane.RolloverCount(), 2u);
     EXPECT_EQ(recovered.allocated_items[0].shard_idx, 3);
     EXPECT_EQ(recovered.allocated_items[0].offset, 0u);
     EXPECT_EQ(recovered.allocated_items[1].offset, 4096u);

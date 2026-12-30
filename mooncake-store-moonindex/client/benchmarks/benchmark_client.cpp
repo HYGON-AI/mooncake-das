@@ -1,4 +1,5 @@
 #include "driver.h"
+#include "jemalloc_status.h"
 
 #include <array>
 #include <atomic>
@@ -405,6 +406,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: moonindex_benchmark_client RUN_DIR CLIENT_ID");
         }
+        const auto allocator = mooncake::JemallocStartupStatus();
+        std::clog << "MoonIndex allocator " << allocator << '\n';
         Run(argv[1], Decimal(argv[2]));
         return 0;
     } catch (const std::exception& e) {
