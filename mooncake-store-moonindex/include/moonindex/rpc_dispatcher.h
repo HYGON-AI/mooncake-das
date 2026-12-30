@@ -14,6 +14,7 @@
 
 #include "moonindex/config.h"
 #include "moonindex/error_code.h"
+#include "moonindex/packed_rpc.h"
 #include "moonindex/rpc_metrics.h"
 #include "moonindex/rpc_types.h"
 #include "moonindex/types.h"
@@ -72,7 +73,21 @@ struct RpcServiceHandlers {
     std::function<ApplyEvictionPolicyResponse(
         const RpcCallContext&, const ApplyEvictionPolicyRequest&)>
         apply_eviction_policy;
+    std::function<BatchPutStartResponse(const RpcCallContext&,
+                                        const packed::Owned<packed::Start>&)>
+        packed_batch_put_start;
+    std::function<BatchPutEndResponse(const RpcCallContext&,
+                                      const packed::Owned<packed::Terminal>&)>
+        packed_batch_put_end;
+    std::function<BatchGetReplicaListResponse(
+        const RpcCallContext&, const packed::Owned<packed::Read>&)>
+        packed_batch_get_replica_list;
+    std::function<BatchExistKeyResponse(const RpcCallContext&,
+                                        const packed::Owned<packed::Read>&)>
+        packed_batch_exist_key;
 };
+
+class ReadGroups;
 
 class BoundedWorkerPool {
    public:
@@ -104,6 +119,9 @@ class BoundedWorkerPool {
     std::vector<uint64_t> WorkerInFlightSnapshot() const;
 
    private:
+    friend class ReadGroups;
+    void Close(bool cancel_pending);
+    void Join();
     void WorkerLoop(uint32_t worker_index);
 
     const uint32_t thread_count_;
@@ -144,18 +162,35 @@ class RpcDispatcher {
     ServingState GetServingState() const;
 
     void DispatchPing(PingRequest request, ReplyCallback<PingResponse> reply);
-    void DispatchBatchPutStart(BatchPutStartRequest request,
+    template <class Request = BatchPutStartRequest>
+    void DispatchBatchPutStart(Request request,
                                ReplyCallback<BatchPutStartResponse> reply);
+    void DispatchPackedBatchPutStart(
+        packed::Start request, size_t max_key_bytes,
+        ReplyCallback<BatchPutStartResponse> reply);
     // Only the RPC handler knows the wire method, including for empty calls.
     // Direct callers can mix actions and contribute only to the total.
+    template <class Request = BatchPutEndRequest>
     void DispatchBatchPutEnd(
-        BatchPutEndRequest request, ReplyCallback<BatchPutEndResponse> reply,
+        Request request, ReplyCallback<BatchPutEndResponse> reply,
         std::optional<PutAction> wire_action = std::nullopt);
+    template <class Item>
+    void DispatchPackedBatchPutEnd(
+        packed::TerminalWire<Item> request, size_t max_key_bytes,
+        ReplyCallback<BatchPutEndResponse> reply,
+        std::optional<PutAction> wire_action = std::nullopt);
+    template <class Request = BatchGetReplicaListRequest>
     void DispatchBatchGetReplicaList(
-        BatchGetReplicaListRequest request,
+        Request request, ReplyCallback<BatchGetReplicaListResponse> reply);
+    void DispatchPackedBatchGetReplicaList(
+        packed::Read request, size_t max_key_bytes,
         ReplyCallback<BatchGetReplicaListResponse> reply);
-    void DispatchBatchExistKey(BatchExistKeyRequest request,
+    template <class Request = BatchExistKeyRequest>
+    void DispatchBatchExistKey(Request request,
                                ReplyCallback<BatchExistKeyResponse> reply);
+    void DispatchPackedBatchExistKey(
+        packed::Read request, size_t max_key_bytes,
+        ReplyCallback<BatchExistKeyResponse> reply);
     void DispatchBatchInvalidateDfsBuckets(
         BatchInvalidateDfsBucketsRequest request,
         ReplyCallback<BatchInvalidateDfsBucketsResponse> reply);
@@ -172,6 +207,22 @@ class RpcDispatcher {
     bool LeaseValid() const;
     bool HardMemoryRejected() const;
     bool AdmitState(bool allow_draining) const;
+    template <class Request>
+    void EnqueueBatchPutStart(Request request,
+                              ReplyCallback<BatchPutStartResponse> reply,
+                              Clock::time_point received_at);
+    template <class Request>
+    void EnqueueBatchPutEnd(Request request,
+                            ReplyCallback<BatchPutEndResponse> reply,
+                            RpcMethod method, Clock::time_point received_at);
+    template <class Request>
+    void EnqueueBatchGetReplicaList(
+        Request request, ReplyCallback<BatchGetReplicaListResponse> reply,
+        Clock::time_point received_at);
+    template <class Request>
+    void EnqueueBatchExistKey(Request request,
+                              ReplyCallback<BatchExistKeyResponse> reply,
+                              Clock::time_point received_at);
 
     const ServerConfig config_;
     const ServerEpoch local_epoch_;
@@ -186,7 +237,7 @@ class RpcDispatcher {
     // Metrics may be read from a handler while Stop joins that handler.
     // Only publishing a new set of queues needs to exclude snapshots.
     mutable std::mutex queues_mutex_;
-    std::unique_ptr<BoundedWorkerPool> read_pool_;
+    std::unique_ptr<ReadGroups> read_pool_;
     std::unique_ptr<BoundedWorkerPool> write_start_pool_;
     std::unique_ptr<BoundedWorkerPool> write_end_pool_;
     std::unique_ptr<BoundedWorkerPool> invalidate_pool_;

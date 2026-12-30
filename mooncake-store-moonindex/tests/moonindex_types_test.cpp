@@ -151,6 +151,8 @@ TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     EXPECT_EQ(config.ReadyBucketTarget(), 16u);
     EXPECT_EQ(config.rpc_io_threads, 8u);
     EXPECT_EQ(config.read_pool_queue_size, 2048u);
+    EXPECT_EQ(config.read_pool_groups, 1u);
+    EXPECT_FALSE(config.rpc_packed_keys);
     EXPECT_EQ(config.write_lane_queue_size, 2048u);
     EXPECT_EQ(config.write_end_queue_size, 2048u);
     EXPECT_EQ(config.invalidate_queue_size, 512u);
@@ -186,6 +188,16 @@ TEST(MoonIndexConfig, RejectInvalidLayoutAndQueueLimits) {
     EXPECT_FALSE(bad.Validate());
     bad = config;
     bad.read_pool_queue_size = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.read_pool_groups = 0;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.read_pool_groups = bad.read_pool_threads + 1;
+    EXPECT_FALSE(bad.Validate());
+    bad = config;
+    bad.read_pool_queue_size = 4;
+    bad.read_pool_groups = 5;
     EXPECT_FALSE(bad.Validate());
     bad = config;
     bad.write_lane_queue_size = 0;

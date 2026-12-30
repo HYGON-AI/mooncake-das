@@ -638,5 +638,140 @@ TEST_F(DataHandlersTest, BatchReadHandlesDecisionSlotCollisionsAndOver128Keys) {
     EXPECT_GT(b17->LastHitSec(), 1u);
 }
 
+TEST(DataHandlersPackedTest, EndToEndBinaryLengthsDuplicatesEndRevoke) {
+    ServerConfig config{.bucket_capacity = 65536,
+                        .write_lanes_per_server = 2,
+                        .bucket_create_concurrency = 1,
+                        .object_index_shards = 16,
+                        .rpc_io_threads = 2,
+                        .read_pool_threads = 4,
+                        .read_pool_groups = 2,
+                        .rpc_packed_keys = true,
+                        .write_end_pool_threads = 1,
+                        .read_protection_window_ms = 12345};
+    ScopedTempDir root;
+    ASSERT_FALSE(root.path().empty());
+    PosixBucketFiles files{root.path().string()};
+    std::atomic<bool> lease{true};
+    std::atomic<bool> mounted{true};
+    BucketPool pool{
+        config,
+        kEpoch,
+        files,
+        {[&] { return lease.load(); }, [&] { return mounted.load(); },
+         [](BucketPool::FatalError) {}}};
+    BucketSlabPool slabs;
+    LocalBucketTable table{slabs, 8};
+    ObjectIndex index{table, config.object_index_shards};
+    AllocationLane left{pool, table, index};
+    AllocationLane right{pool, table, index};
+    auto handlers = MakeDataHandlers(pool, index, {&left, &right});
+    RpcServer rpc{config,
+                  kEpoch,
+                  {"127.0.0.1", 0, config.rpc_packed_keys},
+                  handlers,
+                  {[&] { return pool.LeaseValidForAllocation(); }, {}}};
+    auto confirm = [](ServerLifecycle::Stage, Clock::time_point) {
+        return ServerLifecycle::Result::Confirmed;
+    };
+    ServerLifecycle service{
+        rpc, pool, {&left, &right}, {confirm, confirm, {}, [&] {
+                                         return lease.load();
+                                     }}};
+    ASSERT_EQ(service.Start(Clock::now() + 5s), kOk);
+
+    coro_rpc::coro_rpc_client client;
+    ASSERT_FALSE(syncAwait(
+        client.connect("127.0.0.1", std::to_string(rpc.port()))));
+
+    const std::string one("a");
+    const std::string bin("bin\0key\0z", 9);
+    const std::string max_key(kMaxObjectKeyLength, 'k');
+    const std::string rev_key("rev\0key", 7);
+
+    auto start = syncAwait(client.call<&Contract::BatchPutStart>(
+        BatchPutStartRequest{
+            "c1",
+            {{one, 10}, {bin, 20}, {bin, 20}, {max_key, 30}, {rev_key, 40}},
+            5000}));
+    ASSERT_TRUE(start.has_value());
+    ASSERT_EQ(start->status, kOk);
+    EXPECT_EQ(start->key_status,
+              (std::vector{kOk, kOk, ErrorCode::REPLICA_IS_NOT_READY, kOk,
+                           kOk}));
+    ASSERT_EQ(start->allocated_items.size(), 4u);
+
+    auto dup_existing = syncAwait(client.call<&Contract::BatchPutStart>(
+        BatchPutStartRequest{"c1", {{bin, 20}}, 5000}));
+    ASSERT_TRUE(dup_existing.has_value());
+    ASSERT_EQ(dup_existing->status, kOk);
+    EXPECT_EQ(dup_existing->key_status,
+              (std::vector{ErrorCode::OBJECT_ALREADY_EXISTS}));
+
+    const std::string keys_by_idx[] = {one, bin, bin, max_key, rev_key};
+    BatchPutEndV2Request end{"c1", kEpoch, {}};
+    BatchPutRevokeV2Request revoke{"c1", kEpoch, {}};
+    for (const auto& alloc : start->allocated_items) {
+        if (alloc.input_index == 4) {
+            revoke.items.push_back({keys_by_idx[alloc.input_index],
+                                    static_cast<uint32_t>(alloc.shard_idx),
+                                    alloc.offset});
+        } else {
+            const std::optional<uint64_t> crc =
+                alloc.input_index == 1 ? std::optional<uint64_t>{0}
+                                       : std::nullopt;
+            end.items.push_back({keys_by_idx[alloc.input_index],
+                                 static_cast<uint32_t>(alloc.shard_idx),
+                                 alloc.offset, crc});
+        }
+    }
+
+    auto bad_epoch = end;
+    ++bad_epoch.server_epoch[0];
+    EXPECT_EQ(syncAwait(client.call<&Contract::BatchPutEndV2>(bad_epoch))
+                  ->status,
+              ErrorCode::INVALID_WRITE);
+
+    auto end_res = syncAwait(client.call<&Contract::BatchPutEndV2>(end));
+    ASSERT_TRUE(end_res.has_value());
+    EXPECT_EQ(end_res->status, kOk);
+    EXPECT_EQ(end_res->key_status, std::vector(3, kOk));
+
+    auto rev_res = syncAwait(client.call<&Contract::BatchPutRevokeV2>(revoke));
+    ASSERT_TRUE(rev_res.has_value());
+    EXPECT_EQ(rev_res->status, kOk);
+    EXPECT_EQ(rev_res->key_status, (std::vector{kOk}));
+
+    const Keys query{one, bin, max_key, rev_key, "miss"};
+    auto exist = syncAwait(
+        client.call<&Contract::BatchExistKey>(
+            BatchExistKeyRequest{"c1", query, 5000}));
+    ASSERT_TRUE(exist.has_value());
+    ASSERT_EQ(exist->status, kOk);
+    EXPECT_EQ(exist->exists, (std::vector<uint8_t>{1, 1, 1, 0, 0}));
+
+    auto get = syncAwait(
+        client.call<&Contract::BatchGetReplicaList>(
+            BatchGetReplicaListRequest{"c1", query, 5000}));
+    ASSERT_TRUE(get.has_value());
+    ASSERT_EQ(get->status, kOk);
+    ASSERT_EQ(get->items.size(), 5u);
+    EXPECT_EQ(get->items[0].status, kOk);
+    EXPECT_EQ(get->items[0].object_size, 10u);
+    EXPECT_EQ(get->items[1].status, kOk);
+    EXPECT_EQ(get->items[1].object_checksum, std::optional<uint32_t>{0});
+    EXPECT_EQ(get->items[2].status, kOk);
+    EXPECT_EQ(get->items[2].object_size, 30u);
+    EXPECT_EQ(get->items[3].status, kMiss);
+    EXPECT_EQ(get->items[4].status, kMiss);
+
+    EXPECT_EQ(syncAwait(client.call<&Contract::BatchGetReplicaList>(
+                            BatchGetReplicaListRequest{"c1", {""}, 5000}))
+                  ->status,
+              ErrorCode::INVALID_PARAMS);
+
+    EXPECT_EQ(service.Stop(Clock::now() + 5s, 0ms), kOk);
+}
+
 }  // namespace
 }  // namespace mooncake::moonindex

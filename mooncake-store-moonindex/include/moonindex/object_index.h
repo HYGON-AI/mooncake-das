@@ -154,7 +154,8 @@ class ObjectIndex {
     // Executes V2 END or REVOKE under the key stripe lock after verifying
     // PENDING state, exact (bucket_id, offset), and non-RETIRING bucket state.
     // Report the original size only on a successful state change.
-    ErrorCode CompletePending(const BatchPutEndItem& item,
+    template <class Item = BatchPutEndItem>
+    ErrorCode CompletePending(const Item& item,
                               uint32_t* changed_size = nullptr);
 
     // Single-hop read lookup. Copies metadata by value inside the stripe lock
@@ -174,8 +175,8 @@ class ObjectIndex {
     // metadata and refreshes bucket last_hit_sec on admitted hits; when
     // std::nullopt (Exist semantics), checks existence without touching heat.
     // Preserves per-key lookup semantics (no whole-batch atomic snapshot).
-    template <typename Item, typename Consume>
-    ErrorCode ReadBatch(const std::vector<ObjectKey>& keys,
+    template <typename Item, typename Consume, class Key = ObjectKey>
+    ErrorCode ReadBatch(const std::vector<Key>& keys,
                         std::optional<uint64_t> now_s,
                         std::vector<Item>& out, Consume&& consume) const {
         return ReadBatchImpl(keys, now_s, out, std::forward<Consume>(consume),
@@ -199,8 +200,8 @@ class ObjectIndex {
                                   IndexMetrics::ReadOutcome& outcome) const;
     bool AdmitRead(uint32_t bucket_id, std::optional<uint64_t> now_s) const;
 
-    template <typename Item, typename Consume, typename AfterStage>
-    ErrorCode ReadBatchImpl(const std::vector<ObjectKey>& keys,
+    template <typename Item, typename Consume, typename AfterStage, class Key>
+    ErrorCode ReadBatchImpl(const std::vector<Key>& keys,
                             std::optional<uint64_t> now_s,
                             std::vector<Item>& out, Consume&& consume,
                             AfterStage&& after_stage) const {

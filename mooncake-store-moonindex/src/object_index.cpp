@@ -466,7 +466,8 @@ ReservePendingResult ObjectIndex::ReservePending(
     };
 }
 
-ErrorCode ObjectIndex::CompletePending(const BatchPutEndItem& item,
+template <class Item>
+ErrorCode ObjectIndex::CompletePending(const Item& item,
                                        uint32_t* changed_size) {
     if (changed_size) *changed_size = 0;
     if (item.key.empty() || item.key.size() > kMaxObjectKeyLength ||
@@ -758,5 +759,10 @@ BucketCleanupStats ObjectIndex::CleanupRetiredBucket(
     const LocalBucket& bucket) {
     return CleanupRetiredBucketImpl(bucket, CleanupOptions{}, nullptr);
 }
+
+template ErrorCode ObjectIndex::CompletePending(const BatchPutEndItem&,
+                                                uint32_t*);
+template ErrorCode ObjectIndex::CompletePending(
+    const BasicBatchPutEndItem<std::string_view>&, uint32_t*);
 
 }  // namespace mooncake::moonindex

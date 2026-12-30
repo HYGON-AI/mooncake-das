@@ -192,7 +192,8 @@ int Serve(ServerSettings& settings, const std::string& address,
             return gc->HandleApplyEvictionPolicy(ctx, req);
         };
     const auto port = static_cast<uint16_t>(config.listen_port);
-    RpcServer rpc(config, epoch, {address, port}, std::move(handlers),
+    RpcServer rpc(config, epoch, {address, port, config.rpc_packed_keys},
+                  std::move(handlers),
                   {[&] { return pool.LeaseValidForAllocation(); },
                    [&] { return memory_guard.HardMemoryRejected(); },
                    [] { return stop_requested.load(); }});

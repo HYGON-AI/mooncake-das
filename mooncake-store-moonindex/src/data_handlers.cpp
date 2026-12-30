@@ -25,7 +25,7 @@ Response Failure(ErrorCode code) {
 template <typename Item, typename Consume>
 ErrorCode ReadBatch(BucketPool& pool, ObjectIndex& index,
                     std::optional<uint64_t> now, const RpcCallContext& ctx,
-                    const std::vector<ObjectKey>& keys, std::vector<Item>& out,
+                    const auto& keys, std::vector<Item>& out,
                     Consume&& consume) {
     if (!pool.LeaseValidForAllocation() || !pool.MountHealthy()) {
         return kUnavailable;
@@ -71,9 +71,8 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
     }
 
     RpcServiceHandlers handlers;
-    handlers.batch_put_start = [&pool, lanes = std::move(lanes)](
-                                   const RpcCallContext& ctx,
-                                   const BatchPutStartRequest& req) {
+    auto batch_put_start = [&pool, lanes = std::move(lanes)](
+                               const RpcCallContext& ctx, const auto& req) {
         if (ctx.lane_index >= lanes.size()) {
             return Failure<BatchPutStartResponse>(ErrorCode::INVALID_PARAMS);
         }
@@ -84,15 +83,15 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
         }
         return lanes[ctx.lane_index]->BatchPutStart(req, ctx.deadline);
     };
-    handlers.batch_put_end = [&pool, &index](const RpcCallContext&,
-                                             const BatchPutEndRequest& req) {
+    auto batch_put_end = [&pool, &index](const RpcCallContext&,
+                                         const auto& req) {
         return HandleBatchPutEnd(
             pool.Config(), pool.Epoch(), index, req,
             [&pool] { return pool.LeaseValidForAllocation(); });
     };
-    handlers.batch_get_replica_list =
+    auto batch_get_replica_list =
         [&pool, &index, uuid = *epoch](const RpcCallContext& ctx,
-                                       const BatchGetReplicaListRequest& req) {
+                                       const auto& req) {
             using namespace std::chrono;
             const auto time = system_clock::now().time_since_epoch();
             const auto secs = duration_cast<seconds>(time).count();
@@ -130,9 +129,8 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
             }
             return response;
         };
-    handlers.batch_exist_key = [&pool, &index](
-                                   const RpcCallContext& ctx,
-                                   const BatchExistKeyRequest& req) {
+    auto batch_exist_key = [&pool, &index](const RpcCallContext& ctx,
+                                           const auto& req) {
         BatchExistKeyResponse response;
         auto exists = [&](const ObjectValueSnapshot* hit, uint8_t& out) {
             out = hit != nullptr;
@@ -142,6 +140,14 @@ RpcServiceHandlers MakeDataHandlers(BucketPool& pool, ObjectIndex& index,
                                     response.exists, exists);
         return response;
     };
+    handlers.batch_put_start = batch_put_start;
+    handlers.packed_batch_put_start = std::move(batch_put_start);
+    handlers.batch_put_end = batch_put_end;
+    handlers.packed_batch_put_end = std::move(batch_put_end);
+    handlers.batch_get_replica_list = batch_get_replica_list;
+    handlers.packed_batch_get_replica_list = std::move(batch_get_replica_list);
+    handlers.batch_exist_key = batch_exist_key;
+    handlers.packed_batch_exist_key = std::move(batch_exist_key);
     return handlers;
 }
 

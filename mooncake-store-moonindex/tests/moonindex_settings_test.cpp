@@ -94,7 +94,7 @@ TEST_F(ServerSettingsTest, RegistryMatchesFlagsAndMasksSecrets) {
     EXPECT_EQ(root["bound_metrics_port"], 5678);
     const auto& params = root["parameters"];
     ASSERT_TRUE(params.isArray());
-    ASSERT_EQ(params.size(), 77u);
+    ASSERT_EQ(params.size(), 79u);
     std::set<std::string> names;
     int live = 0;
     for (const auto& p : params) {
@@ -123,6 +123,35 @@ TEST_F(ServerSettingsTest, RegistryMatchesFlagsAndMasksSecrets) {
     EXPECT_EQ(Read("dfs_root")["parameters"][0]["value"], "***");
     EXPECT_EQ(settings->ListParams().body.find("private"), std::string::npos);
     EXPECT_EQ(settings->ListParams("bogus").status, 404);
+}
+
+TEST_F(ServerSettingsTest, ReadGroupsAndPackedKeysAtStartup) {
+    EXPECT_EQ(settings->Startup().read_pool_groups, 1u);
+    EXPECT_FALSE(settings->Startup().rpc_packed_keys);
+    EXPECT_EQ(Read("read_pool_groups")["parameters"][0]["dynamic"], false);
+    EXPECT_EQ(Read("rpc_packed_keys")["parameters"][0]["dynamic"], false);
+
+    SetFlag("read_pool_groups", "8");
+    SetFlag("rpc_packed_keys", "true");
+    auto loaded = ServerSettings::Load(false);
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(loaded->Startup().read_pool_groups, 8u);
+    EXPECT_TRUE(loaded->Startup().rpc_packed_keys);
+
+    ASSERT_NO_FATAL_FAILURE(
+        UseFile(R"({"read_pool_groups":4,"rpc_packed_keys":true})"));
+    EXPECT_EQ(settings->Startup().read_pool_groups, 4u);
+    EXPECT_TRUE(settings->Startup().rpc_packed_keys);
+
+    for (auto bad : {R"({"read_pool_groups":0})",
+                     R"({"read_pool_groups":33})",
+                     R"({"read_pool_groups":3,"read_pool_queue_size":2})",
+                     R"({"read_pool_groups":"bad"})",
+                     R"({"rpc_packed_keys":"yes"})",
+                     R"({"rpc_packed_keys":1})"}) {
+        std::ofstream(file) << bad;
+        EXPECT_FALSE(ServerSettings::Load(true)) << bad;
+    }
 }
 
 TEST_F(ServerSettingsTest, GcRenewTimeoutIsAStartupOnlySetting) {
@@ -649,7 +678,7 @@ TEST_F(ServerSettingsTest, LoopbackHttpCliListsEditsAndResets) {
             EXPECT_EQ(line.at(header.find("VALUE")), '6');
         }
     }
-    EXPECT_EQ(rows, 77u);
+    EXPECT_EQ(rows, 79u);
     EXPECT_NE(Cli({cmd, addr, key, "--value=0"}).code, 0);
     EXPECT_EQ(settings->Startup().Current().offline_delete_concurrency, 6u);
     auto reset = Cli({cmd, addr, key, "--pretty=true"});

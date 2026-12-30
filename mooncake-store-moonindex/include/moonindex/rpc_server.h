@@ -20,6 +20,8 @@ namespace mooncake::moonindex {
 struct RpcServerOptions {
     std::string listen_address = "0.0.0.0";
     uint16_t listen_port = 50051;
+    bool packed_keys = false;
+    size_t packed_max_batch_key_bytes = packed::kDefaultMaxPackedBatchKeyBytes;
 };
 
 // coro_rpc listener wiring MoonIndexRpcContract routes to RpcDispatcher.
@@ -57,6 +59,18 @@ class RpcServer {
     RpcMetricsSnapshot MetricsSnapshot() const;
 
    private:
+    void PackedBatchPutStart(coro_rpc::context<BatchPutStartResponse> ctx,
+                             packed::Start request);
+    void PackedBatchPutEndV2(coro_rpc::context<BatchPutEndResponse> ctx,
+                             packed::TerminalWire<packed::EndItem> request);
+    void PackedBatchPutRevokeV2(
+        coro_rpc::context<BatchPutEndResponse> ctx,
+        packed::TerminalWire<packed::RevokeItem> request);
+    void PackedBatchGetReplicaList(
+        coro_rpc::context<BatchGetReplicaListResponse> ctx,
+        packed::Read request);
+    void PackedBatchExistKey(coro_rpc::context<BatchExistKeyResponse> ctx,
+                             packed::Read request);
     void HandlePing(coro_rpc::context<PingResponse> ctx, PingRequest request);
     void HandleBatchPutStart(coro_rpc::context<BatchPutStartResponse> ctx,
                              BatchPutStartRequest request);
@@ -89,6 +103,7 @@ class RpcServer {
 
     // Keep dispatcher_ declared before server_ so server_ I/O threads always
     // stop and destruct before dispatcher_ is torn down.
+    const bool packed_ready_;
     RpcDispatcher dispatcher_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
 };
