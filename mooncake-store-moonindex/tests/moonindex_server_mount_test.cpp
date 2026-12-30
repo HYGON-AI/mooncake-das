@@ -1,16 +1,22 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
+#include <array>
+#include <barrier>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 
 #include "dfs_filesystem.h"
+#include "dfs_root_file.h"
 #include "moonindex/server_mount.h"
 #include "scoped_temp_dir.h"
 
@@ -37,6 +43,11 @@ constexpr auto kCluster = "test-1";
 constexpr auto kMarker = ".mooncake_dfs_root_identity";
 constexpr auto kValue = "mooncake-dfs-root-identity-v1\ntest-1\n11-22\n";
 
+std::string Contents(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
 bool WaitFor(const ServerMount& mount, bool healthy) {
     const auto deadline = std::chrono::steady_clock::now() + 3s;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -52,6 +63,24 @@ class ServerMountTest : public ::testing::Test {
     fs::path root = temp.path() / "buckets";
     fs::path marker = root / kMarker;
     std::optional<std::string> previous;
+
+    fs::path Probe(size_t i) const {
+        return root / kDfsReadProbeDirectoryNames[i] / kDfsReadProbeFileName;
+    }
+
+    void CheckProbes() const {
+        for (size_t i = 0; i < kDfsReadProbeDirectoryNames.size(); ++i) {
+            const auto path = Probe(i);
+            ASSERT_TRUE(fs::is_regular_file(path));
+            EXPECT_EQ(fs::file_size(path), 1U << 20);
+            const auto expected = BuildDfsReadProbeContents(kValue, i);
+            EXPECT_TRUE(Contents(path) == expected);
+            const auto directory = path.parent_path();
+            for (const auto& entry : fs::directory_iterator(directory)) {
+                EXPECT_EQ(entry.path(), path);
+            }
+        }
+    }
 
     void SetUp() override {
         if (auto* env = std::getenv(kAllowed)) previous = env;
@@ -81,6 +110,7 @@ TEST_F(ServerMountTest, RequiresExistingAllowedMountAndMarker) {
     ASSERT_EQ(::setenv(kAllowed, "unrelated", 1), 0);
     EXPECT_FALSE(ServerMount(root.string(), kCluster).Start());
     EXPECT_EQ(fs::file_size(marker), std::string(kValue).size());
+    EXPECT_FALSE(fs::exists(Probe(0).parent_path()));
 }
 
 TEST_F(ServerMountTest, RequiresCanonicalNonzeroTokenForExpectedCluster) {
@@ -95,7 +125,96 @@ TEST_F(ServerMountTest, RequiresCanonicalNonzeroTokenForExpectedCluster) {
     EXPECT_FALSE(ServerMount(root.string(), kCluster).Start());
     std::ofstream(marker) << prefix << "0-18446744073709551615\n";
     EXPECT_FALSE(ServerMount(root.string(), "other").Start());
+    EXPECT_FALSE(fs::exists(Probe(0).parent_path()));
     EXPECT_TRUE(ServerMount(root.string() + "/", kCluster).Start());
+}
+
+TEST_F(ServerMountTest, ConcurrentServersPublishCompleteSharedProbes) {
+    std::ofstream(marker) << kValue;
+    std::array<std::future<bool>, 4> starts;
+    std::barrier ready(static_cast<std::ptrdiff_t>(starts.size()));
+    for (auto& start : starts) {
+        start = std::async(std::launch::async, [&] {
+            ServerMount mount(root.string(), kCluster);
+            ready.arrive_and_wait();
+            return mount.Start() && mount.Healthy();
+        });
+    }
+    for (auto& start : starts) EXPECT_TRUE(start.get());
+    CheckProbes();
+    EXPECT_EQ(Contents(marker), kValue);
+}
+
+TEST_F(ServerMountTest, RestartsOnlyCreateMissingProbes) {
+    std::ofstream(marker) << kValue;
+    ServerMount mount(root.string(), kCluster);
+    ServerMountTestPeer::ShortenPeriod(mount);
+    ASSERT_TRUE(mount.Start());
+    const auto original = temp.path() / "original";
+    fs::create_hard_link(Probe(0), original);
+    const auto timestamp = fs::last_write_time(original);
+    ASSERT_TRUE(fs::remove(Probe(1)));
+    std::ofstream(marker) << "invalid";
+    ASSERT_TRUE(WaitFor(mount, false));
+    std::ofstream(marker) << kValue;
+    ASSERT_TRUE(WaitFor(mount, true));
+    EXPECT_FALSE(fs::exists(Probe(1)));
+    mount.Stop();
+    ASSERT_TRUE(ServerMount(root.string(), kCluster).Start());
+    ASSERT_TRUE(ServerMount(root.string(), kCluster).Start());
+    EXPECT_TRUE(fs::equivalent(original, Probe(0)));
+    EXPECT_EQ(fs::last_write_time(original), timestamp);
+    CheckProbes();
+}
+
+TEST_F(ServerMountTest, NeverRepairsInvalidOrForeignProbes) {
+    std::ofstream(marker) << kValue;
+    ASSERT_TRUE(ServerMount(root.string(), kCluster).Start());
+    std::ofstream(Probe(1)) << "truncated";
+    EXPECT_FALSE(ServerMount(root.string(), kCluster).Start());
+    EXPECT_EQ(Contents(Probe(1)), "truncated");
+    const auto foreign = BuildDfsReadProbeContents(
+        "mooncake-dfs-root-identity-v1\ntest-1\n11-23\n", 1);
+    std::ofstream(Probe(1)) << foreign;
+    EXPECT_FALSE(ServerMount(root.string(), kCluster).Start());
+    EXPECT_TRUE(Contents(Probe(1)) == foreign);
+}
+
+TEST_F(ServerMountTest, RejectsProbeSymlinksAndSpecialFiles) {
+    std::ofstream(marker) << kValue;
+    const auto path = Probe(0);
+    const auto parent = path.parent_path();
+    const auto external = temp.path() / "external";
+    fs::create_directory(external);
+    fs::create_directory_symlink(external, parent);
+    EXPECT_FALSE(ServerMount(root.string(), kCluster).Start());
+    EXPECT_TRUE(fs::is_empty(external));
+    ASSERT_TRUE(fs::remove(parent));
+    fs::create_directory(parent);
+    std::ofstream(external / "data") << BuildDfsReadProbeContents(kValue, 0);
+    fs::create_symlink(external / "data", path);
+    EXPECT_FALSE(ServerMount(root.string(), kCluster).Start());
+    EXPECT_TRUE(fs::is_symlink(path));
+    ASSERT_TRUE(fs::remove(path));
+    ASSERT_EQ(::mkfifo(path.c_str(), 0600), 0);
+    EXPECT_FALSE(ServerMount(root.string(), kCluster).Start());
+}
+
+TEST_F(ServerMountTest, PublishRechecksConcurrentWinnerAndRoot) {
+    const auto file = root / "probe";
+    const auto publish = [&](const std::string& data, bool valid) {
+        return PublishDfsRootFile(root.string(), file.string(), data, AT_FDCWD,
+                                  "test", [&] { return valid; });
+    };
+    EXPECT_FALSE(publish("first", false));
+    EXPECT_TRUE(fs::is_empty(root));
+    ASSERT_TRUE(publish("first", true));
+    EXPECT_TRUE(publish("first", true));
+    EXPECT_FALSE(publish("other", true));
+    EXPECT_EQ(Contents(file), "first");
+    for (const auto& entry : fs::directory_iterator(root)) {
+        EXPECT_EQ(entry.path(), file);
+    }
 }
 
 TEST_F(ServerMountTest, RefusesSymlinksAndSpecialFiles) {

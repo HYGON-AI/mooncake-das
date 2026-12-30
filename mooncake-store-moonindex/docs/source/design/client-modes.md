@@ -61,6 +61,14 @@ Python 扩展的部署入口需要 `WITH_MOONINDEX=ON` 和
   桶容量和对齐值均以字节为单位，须与 Server 一致。对齐值至少 4096
   且为二次幂，容量为对齐值的正整数倍，最多 2³² 个对齐块。
 
+### DFS 读探针与超时恢复
+
+纯 MoonIndex 部署先启动支持[读探针初始化](implementation.md#共享读探针的初始化与恢复)
+的 Server，待注册 READY 后再启动引擎。SGLang 和 CakeBox 无需补建文件。
+保留原生 [ProbeRead](../../../../mooncake-store/src/l4/distributed_storage_backend_l4.cpp)
+和引擎的健康检查。读超时后，Client 通过直接 I/O 读回并校验两份 1 MiB 的探针，
+全部成功才清除读超时状态。Server 的 `/health` 不能替代这一步。
+
 ### 复用 Store 的直接读和 RPC 配置
 
 新调用通常省略以下两个兼容字段。引擎只转发用户指定的值，避免用默认值

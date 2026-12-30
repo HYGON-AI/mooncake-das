@@ -187,12 +187,22 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    participant S as ServerLifecycle
+    participant S as MoonIndex Server
+    participant D as 共享 DFS
     participant E as etcd
     participant H as HTTP
     participant P as BucketPool
     participant L as 8 条 Lane
-    S->>S: 检查挂载和根标识，生成 UUID，RPC 暂停业务准入
+    S->>D: 校验挂载和根标识，持有根目录描述符
+    loop 依次检查两个读探针
+        S->>D: 校验目录和探针内容
+        opt 文件不存在
+            S->>D: 写临时文件并同步，复核身份后用硬链接发布
+            S->>D: 清理临时文件，回读并校验最终文件
+        end
+    end
+    S->>D: 复核原挂载和根标识
+    S->>S: 生成 UUID，RPC 暂停业务准入
     S->>E: 申请注册租约，占用 epochs/U
     E-->>S: 确认归属，开始续租
     S->>S: 校验并准备本代目录，记录共享路径身份
@@ -213,6 +223,26 @@ sequenceDiagram
 本机回收线程和内存监控在 RPC 开放前启动。GC 调度和目录对账在发布后启动，
 启动失败会记警告。无法确认原共享目录身份时禁止在线修复。
 `/health` 只检查就绪、退出、注册租约和挂载，判断后台是否运行还应查看指标。
+
+#### 共享读探针的初始化与恢复
+
+每台 [Server](../../../src/server_mount.cpp) 都在申请注册租约前独立检查，
+无需 Master、GC Leader 或引擎参与。部署方须预先准备共享根目录和
+`.mooncake_dfs_root_identity`。Server 校验集群标识和挂载，不生成或改写根标识。
+
+1. Server 与原 Master 共用[探针生成算法](../../../../mooncake-common/include/dfs_read_probe.h)
+   和[文件发布逻辑](../../../../mooncake-common/include/dfs_root_file.h)。
+   `.health1/.mooncake_dfs_read_probe` 和 `.health2/.mooncake_dfs_read_probe`
+   各占 1 MiB，按根标识内容、探针序号和 4 KiB 块号生成，所有实例期望相同的两份内容。
+2. 通过已打开的目录描述符访问，拒绝符号链接和异常文件类型。
+   仅在明确缺失时创建目录或文件。已有文件必须逐字节匹配，正常重启不改写。
+3. 同目录独占创建临时文件，写完并执行 `fsync`，复核根和目录后用
+   `linkat` 发布，避免覆盖同名文件。发布成功或遇到 `EEXIST` 都清理本次临时文件，
+   回读最终文件并校验，随后同步目录。每份探针独立发布，启动中断后可补齐缺少的那份。
+4. 挂载变化、根标识异常、内容不符或读写错误均阻止注册，保留已有探针供排查。
+   启动完成后，Server 的挂载巡检不再读写这两份文件。运行中若丢失，
+   应先确认挂载和根标识正确，再重启任一新版 Server 补建。
+   Client 的读超时保护仍由[原生读探测](client-modes.md)解除。
 
 ### 4.2 入站线程池与后台任务
 

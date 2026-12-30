@@ -106,6 +106,10 @@ def server(
             )
         try:
             address, epoch = wait_ready(proc, log)
+            for name in (".health1", ".health2"):
+                probe = root / name / ".mooncake_dfs_read_probe"
+                if not probe.is_file() or probe.stat().st_size != 1 << 20:
+                    raise RuntimeError(f"READY without read probe {probe}")
             match = re.search(r"READY .* metrics_port=(\d+)", log.read_text())
             if not match or not int(match.group(1)):
                 raise RuntimeError("Missing shared HTTP port in READY")
