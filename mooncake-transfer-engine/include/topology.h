@@ -111,6 +111,12 @@ class Topology {
     int getDeviceIndex(const std::string &storage_type,
                        std::string_view device_name) const;
 
+    bool hasPreferredHca(const std::string &storage_type) const {
+        const auto it = resolved_matrix_.find(storage_type);
+        return it != resolved_matrix_.end() &&
+               !it->second.preferred_hca.empty();
+    }
+
     TopologyMatrix getMatrix() const { return matrix_; }
 
     const std::vector<std::string> &getHcaList() const { return hca_list_; }
