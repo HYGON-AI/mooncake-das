@@ -16,6 +16,7 @@
 
 #include "dfs_filesystem.h"
 #include "dfs_mount_health.h"
+#include "dfs_root_file.h"
 #include "integer_parser.h"
 
 namespace mooncake::moonindex {
@@ -594,8 +595,27 @@ bool ServerMount::Start() {
     if (stopping_ || worker_.joinable()) return false;
     // Keep the original root open to prevent inode reuse after replacement.
     auto original = std::make_shared<Binding>();
-    const auto expires = Clock::now() + max_age_;
+    auto expires = Clock::now() + max_age_;
     if (!original->Probe(root_, cluster_id_) || Clock::now() >= expires) {
+        return false;
+    }
+    // Every Server can initialize the shared probes before registration.
+    // A submount must not redirect a probe outside the validated root.
+    const auto valid = [&](int fd) {
+        return ReadDfsMountInfo(fd).mount_id == original->mount.mount_id &&
+               Binding{}.Probe(root_, cluster_id_, original.get());
+    };
+    const auto suffix = [] {
+        return FormatServerEpoch(GenerateServerEpoch()).value();
+    };
+    if (!EnsureDfsReadProbes(original->root.value, original->marker, valid,
+                             suffix)) {
+        return false;
+    }
+    // Probe initialization can outlast the first mount health snapshot.
+    expires = Clock::now() + max_age_;
+    if (!Binding{}.Probe(root_, cluster_id_, original.get()) ||
+        Clock::now() >= expires) {
         return false;
     }
     std::lock_guard lock(mutex_);

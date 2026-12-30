@@ -101,7 +101,9 @@ Server 维护本进程的注册租约，读写不依赖其他 Server 的索引�
 
 ```mermaid
 flowchart LR
-    M["校验挂载，生成 UUID，监听但不接收业务"] --> E["申请租约并占用 UUID"]
+    M["校验挂载和根标识"] --> D["各 Server 校验共享读探针，缺失时原子补建"]
+    D --> U["生成 UUID，监听但不接收业务"]
+    U --> E["申请租约并占用 UUID"]
     E --> H["续租，绑定共享 HTTP 端口"]
     H --> P["备齐共享池，激活首桶，再补满"]
     P --> R["发布 READY"]
@@ -112,12 +114,15 @@ flowchart LR
 [生产入口](../../../src/server.cpp)需要启用 etcd 支持，指定
 `--cluster_id`、`--dfs_root`、`--etcd_endpoints`、`--bucket_capacity`
 和可注册的 `--listen_address`。端口默认 50051，设为 0 时注册实际绑定端口。
-`--check` 只走配置检查，不连接 etcd、不建桶，不能用作启动成功的依据。
+`--check` 只检查配置，不创建探针、不连接 etcd、不建桶，不能用作启动成功的依据。
 
 - **挂载检查**。[ServerMount](../../../src/server_mount.cpp)
   要求根目录和 `.mooncake_dfs_root_identity` 已存在且身份匹配。
   后台默认每秒探测，健康结果从探测开始最多有效 3 秒。
   失效时停止新分配和查询，暂停建桶及文件清理。同代终态仍按租约和占位检查。
+- **共享读探针**。每台 Server 启动时都检查根目录下 `.health1`、`.health2`
+  中各一份 1 MiB 的读探针，无需选主。仅补建缺失文件，并发创建时复核最终内容。
+  文件损坏、身份不匹配或 I/O 失败时终止启动。详见[启动流程](implementation.md#41-启动时先准备什么)。
 - **两步注册**。[ServerLifecycle](../../../src/server_lifecycle.cpp)
   先占用 `epochs/{uuid}`，再启动[共享 HTTP 服务](server-config.md)，默认监听 `0.0.0.0:9104`。
   激活各 Lane 的首桶并补满预建池后，才发布 `servers/{ip:port}`。
@@ -151,7 +156,9 @@ wheel 放在共享目录，两台测试机校验后分别安装。跳板只用�
 使用 `scripts/variant_build.sh --moonindex` 同时打包
 `moonindex_server` 和 `mooncake_client`，自动启用 etcd 支持。
 两台机器使用相同集群 ID、etcd 地址、桶容量、对齐值和专用 DFS 根目录。
-根标识仅初始化一次，安装包和日志放在桶目录外。
+部署时先初始化一次根标识，安装包和日志放在桶目录外。
+首次创建探针要求 Server 能写入共享目录，文件系统支持同目录硬链接。
+引擎和 Client 无需准备读探针。
 待 Server 注册 READY 后，从一台机器写入，另一台等待发布后读回，
 逐项核对长度和内容，再反向验证。纯 MoonIndex 模式无需启动 Master。
 

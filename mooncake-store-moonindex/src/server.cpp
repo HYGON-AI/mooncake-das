@@ -95,7 +95,8 @@ int Serve(ServerSettings& settings, const std::string& address,
                       Ms(config.mount_check_interval_ms),
                       Ms(config.mount_max_age_ms));
     if (!mount.Start()) {
-        LOG(ERROR) << "MoonIndex DFS mount or root identity check failed";
+        LOG(ERROR) << "MoonIndex DFS mount, root identity or read probe "
+                      "initialization failed";
         return EXIT_FAILURE;
     }
     const auto epoch = GenerateServerEpoch();
