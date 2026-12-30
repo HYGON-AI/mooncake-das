@@ -6030,6 +6030,16 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
     return master_client_.NotifyOffloadSuccess(client_id_, tasks, metadatas);
 }
 
+void Client::AttachDfsIoMetrics(DistributedStorageBackend& backend) {
+    if (!metrics_) return;
+    // Detached reads may finish after Client teardown. Keep just the
+    // metrics alive, with no back reference to Client or the backend.
+    backend.SetIoObserver([metric = metrics_](const FsIoObservation& o) {
+        metric->dfs_metric.ObservePosixIo(o.write, FsIoPathName(o.path),
+                                          o.bytes, o.latency_us, o.success);
+    });
+}
+
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
     SetDfsStorageBackend(std::move(backend), {});
@@ -6046,22 +6056,7 @@ void Client::SetDfsStorageBackend(
         backend->SetBatchTimeoutFixedMs(GetDfsBatchTimeoutFixedMs());
         backend->SetMasterEpochProvider(
             master_client_.MakeDfsMasterEpochProvider());
-        // Report per-call positional I/O so a scrape can derive the adapter
-        // level average latency and IO size. The callback captures the metric
-        // by value, never `this`: a timed-out BatchGet keeps reading on a
-        // detached thread after the foreground call returns, so an observation
-        // can outlive this Client. The shared_ptr keeps the metric alive until
-        // that last I/O finishes. It only touches DfsMetric's atomics and must
-        // never take service_metrics_mutex_, which is on the reporting path.
-        if (metrics_) {
-            std::shared_ptr<ClientMetric> metric = metrics_;
-            backend->SetIoObserver(
-                [metric = std::move(metric)](const FsIoObservation& o) {
-                    metric->dfs_metric.ObservePosixIo(
-                        o.write, FsIoPathName(o.path), o.bytes, o.latency_us,
-                        o.success);
-                });
-        }
+        AttachDfsIoMetrics(*backend);
     }
     std::atomic_store_explicit(&heartbeat_dfs_backend_, backend,
                                std::memory_order_release);
@@ -7898,6 +7893,10 @@ void Client::SubmitDfsWriteChunk(
                 staging_wait, &staging_allocation_timed_out,
                 &staging_request_exceeds_limit);
         context->buffer_wait_us = elapsed_us_since(alloc_started);
+        if (dfs_metric && client_options_.moonindex) {
+            dfs_metric->ObserveMoonIndexWriteStage("buffer_wait",
+                                                   context->buffer_wait_us);
+        }
         if (!context->staging_buffer) {
             static DfsLogLimiter allocation_timing_limiter;
             const bool trace = dfs_read_trace_enabled();
@@ -7944,15 +7943,17 @@ void Client::SubmitDfsWriteChunk(
         }
         context->is_upsert = is_upsert;
         context->object_checksums.resize(keys.size());
-        context->service_dual_writes.resize(keys.size());
-        for (size_t i = 0; i < op_indices.size(); ++i) {
-            const auto& op = ops[op_indices[i]];
-            auto& metric = context->service_dual_writes[i];
-            metric.eligible = op.service_dual_write_eligible;
-            metric.memory_succeeded =
-                op.transfer_summary.successful_memory_transfers ==
-                op.requested_memory_replicas;
-            metric.requested_dfs_replicas = op.requested_dfs_replicas;
+        if (!client_options_.moonindex) {
+            context->service_dual_writes.resize(keys.size());
+            for (size_t i = 0; i < op_indices.size(); ++i) {
+                const auto& op = ops[op_indices[i]];
+                auto& metric = context->service_dual_writes[i];
+                metric.eligible = op.service_dual_write_eligible;
+                metric.memory_succeeded =
+                    op.transfer_summary.successful_memory_transfers ==
+                    op.requested_memory_replicas;
+                metric.requested_dfs_replicas = op.requested_dfs_replicas;
+            }
         }
         const auto staging_start = std::chrono::steady_clock::now();
         staged = StageDfsWriteData(*context, slice_lists);
@@ -8029,7 +8030,7 @@ void Client::SubmitDfsWriteChunk(
     }
 
     try {
-        {
+        if (!client_options_.moonindex) {
             std::lock_guard<std::mutex> lock(service_metrics_mutex_);
             if (!service_metrics_snapshot_.service_endpoint.empty() &&
                 context->deadline !=

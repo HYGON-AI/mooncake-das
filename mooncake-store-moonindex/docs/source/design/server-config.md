@@ -20,9 +20,11 @@ HTTP 服务随 Server 自动启动。Server 在发布 READY 前绑定端口，�
 `--metrics_host` 设置绑定 IP，`--metrics_port` 设置端口。二者以显式命令行为准，
 未指定时读取 JSON 文件，再使用默认值。端口设为 0 时由系统分配，
 实际端口见 READY 日志的 `metrics_port`。这两个参数同时作用于全部 HTTP 路由。
-`--noenable_metrics` 仅关闭 `/metrics` 和 `/metrics/summary`。
+`--noenable_metrics` 关闭 `/metrics`、`/metrics/summary` 和每 10 秒一条的概览日志，
+健康检查和参数管理继续可用。
 完整指标额外尝试遍历本机桶表，锁冲突时会省略桶状态和 Arena 使用量样本。
-只需检查核心状态和 GC 容量时，可抓取不遍历桶表的 `/metrics/summary`。
+查看本机 key 总数、DFS 用量和 GC 容量，抓取 `/metrics/summary` 即可，无需遍历桶表。
+统计口径见[Server 概览](eviction.md#server-概览)。
 
 **访问范围**　所有 HTTP 接口均无需令牌，默认监听所有 IPv4 网卡。
 能连接此端口的客户端均可修改动态参数。仅在本机使用时指定

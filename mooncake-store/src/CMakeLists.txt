@@ -16,8 +16,8 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     thread_pool.cpp
     etcd_helper.cpp
     uds_transport.cpp
-    ext/shared_library.cpp
-    ext/dfe_loader.cpp
+    ../../mooncake-common/src/ext/shared_library.cpp
+    ../../mooncake-common/src/ext/dfe_loader.cpp
     ext/ahe_loader.cpp
     config/distributed_storage_config.cpp
     config/rpc_protocol_config.cpp

@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <ylt/metric/gauge.hpp>
 
 #include "moonindex/bucket_fd_config.h"
 
@@ -43,9 +45,16 @@ class BucketFdCache {
         }
     };
 
-    BucketFdCache(uint32_t capacity, std::chrono::milliseconds idle)
-        : capacity_(capacity), idle_(idle) {
+    using Gauge = ylt::metric::gauge_t;
+    BucketFdCache(uint32_t capacity, std::chrono::milliseconds idle,
+                  std::shared_ptr<Gauge> size = {})
+        : capacity_(capacity), idle_(idle), size_(std::move(size)) {
         assert(capacity_ > 0 && idle_.count() > 0);
+        if (size_) size_->update(0);
+    }
+
+    ~BucketFdCache() {
+        if (size_) size_->update(0);
     }
 
     std::shared_ptr<Handle> Get(const std::string& key,
@@ -55,6 +64,7 @@ class BucketFdCache {
         // after unlocking, even when the adapter blocks in CloseFile.
         Entries retired;
         std::lock_guard lock(mutex_);
+        const SizeChange change{*this};
         const auto now = Clock::now();
         Expire(now, retired);
         if (attempt && opened) {
@@ -93,6 +103,7 @@ class BucketFdCache {
     void Sweep() {
         Entries retired;
         std::lock_guard lock(mutex_);
+        const SizeChange change{*this};
         Expire(Clock::now(), retired);
     }
 
@@ -102,6 +113,7 @@ class BucketFdCache {
         std::lock_guard lock(mutex_);
         const auto it = entries_.find(key);
         if (it == entries_.end() || it->second->handle != failed) return;
+        const SizeChange change{*this};
         retired.splice(retired.end(), lru_, it->second);
         entries_.erase(it);
         for (auto& pending : pending_) {
@@ -110,6 +122,18 @@ class BucketFdCache {
     }
 
    private:
+    // Publish the final size under the lock, once per mutation. Replacing
+    // an LRU entry at capacity never exposes a transient drop.
+    struct SizeChange {
+        const BucketFdCache& cache;
+        const size_t before = cache.entries_.size();
+
+        ~SizeChange() {
+            const auto after = cache.entries_.size();
+            if (cache.size_ && after != before) cache.size_->update(after);
+        }
+    };
+
     struct Entry {
         std::string key;
         std::shared_ptr<Handle> handle;
@@ -130,6 +154,8 @@ class BucketFdCache {
 
     const uint32_t capacity_;
     const std::chrono::milliseconds idle_;
+    // The backend can outlive the client during a detached read.
+    const std::shared_ptr<Gauge> size_;
     std::mutex mutex_;
     std::list<Pending> pending_;
     Entries lru_;

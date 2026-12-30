@@ -36,6 +36,8 @@ class AllocationLane {
         // Optional clocks for deterministic testing.
         std::function<uint64_t()> now_unix_s = {};
         std::function<Clock::time_point()> now_mono = {};
+        // Optional placement for the first new entry per batch and bucket.
+        BatchPlacementFn place_batch = nullptr;
     };
 
     // The shared pool supplies the layout, epoch, lease and rollover budget.

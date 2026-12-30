@@ -35,6 +35,9 @@
 | `MC_RPC_TIMEOUT_MS` | 未设置 | 未指定专用批次预算时继承正数值，否则批次预算为 3000 ms。单次请求还受连接池策略限制 |
 | `MC_RPC_CONNECT_TIMEOUT_MS` | 1000 ms | 节点 RPC 建连预算，仍受本次请求剩余时间约束 |
 | `MC_RPC_PROTOCOL` | 未设置 | 默认 TCP。选择 `rdma` 需相应构建和传输支持 |
+| `MC_STORE_CLIENT_METRIC` | `true` | 采集本地 [Client 指标](client-modes.md#6-观察指标和联调范围)。设为 `0` 时不安装 I/O 采集回调，Python 快照返回 `None` |
+| `MC_STORE_CLIENT_METRIC_INTERVAL` | `0` 秒 | 本地摘要日志周期。0 关闭周期打印，仍可读取快照。SGLang 的采集周期由引擎控制 |
+| `MC_STORE_CLIENT_METRIC_BANDWIDTH` | `true` | 仅影响本地日志中的传输带宽摘要。DFS 带宽由字节计数器计算 |
 | `MOONCAKE_STORE_CHECKSUM` | `false` | 开启后计算对象有效字节的校验值，并在读取携带校验值的数据时核验 |
 
 etcd 使用的 CA、客户端证书、私钥和服务名见

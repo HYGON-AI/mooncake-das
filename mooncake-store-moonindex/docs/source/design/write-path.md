@@ -26,7 +26,7 @@ sequenceDiagram
     E->>C: BatchPut，窗口提示可选
     C->>C: 按目标检查写入状态并预留收尾容量
     C->>S: 对通过检查的目标并发 BatchPutStart
-    S->>S: Lane 判重，按需切桶，创建 PENDING
+    S->>S: Lane 判重，计算批首和对象偏移，按需切桶并占位
     S-->>C: 逐项状态和稀疏位置
     C->>C: 汇总待写有效字节，设置 DFS 截止时间
     alt 暂存前发现属主变慢，或暂存、入队失败
@@ -63,7 +63,7 @@ sequenceDiagram
 | 编号 | 不变量 | 含义与保障手段 |
 | --- | --- | --- |
 | **I1** | 绝不暴露未发布或未落盘数据 | `PENDING` 槽位读路径严格不命中；仅当 DFS 完整写入、满足跨客户端可见性且原分配进程 `END` 翻转 `COMMITTED` 后才可读。 |
-| **I2** | 物理文件区间绝不重叠写串 | 单 Lane 64 位 `append_tail` 严格单调递增，任何响应丢失、写盘失败、撤回或覆盖均**绝不回退尾指针**；进程重启换新 UUID 与新 `epoch_{uuid}/` 目录。 |
+| **I2** | 物理文件区间绝不重叠写串 | 同一桶的 64 位 `append_tail` 严格单调递增，任何响应丢失、写盘失败、撤回或覆盖均**绝不回退尾指针**；进程重启换新 UUID 与新 `epoch_{uuid}/` 目录。 |
 | **I3** | 单个对象不跨桶 | 对象非空，大小和 key 长度在编码范围内，对齐后不得超过桶容量 |
 | **I4** | 本机排重边界 | 同批后续重复项返回 -703。旧桶可取得 ACTIVE 或 SEALED 准入时，已提交或未到覆盖阈值的占位返回 -705。占位到期或旧桶已退役时可另分配位置。 |
 | **I5** | 分配阶段按目标截断 | 分配失败保留已分配前缀，不回滚其他目标。暂存失败另见第 4.3 节 |
@@ -133,9 +133,15 @@ stateDiagram-v2
    - 先做批内去重（后续重复标 `-703`）；
    - 对首次出现的项，校验 `0 < object_size <= 4 GiB − 1`、`key_len <= 65,535` 与 `aligned_size = align_up(object_size, alignment) <= bucket_capacity`（64 位算术防溢出）；遇非法参数立即前缀截断后续项；
    - 在 `key 条带锁` 内查 `ObjectIndex` 并通过本机桶共享准入核对旧桶为 ACTIVE 或 SEALED，按第 2.1 节决策表排重。
-   - 剩余空间不足时先封存旧桶，再从共享池取桶并激活。封存时记录时间，
+   - 每个 `BatchPutStart` 子批在每个桶中首次实际分配时，复用原 Master 的
+     [DFE 批首策略](../../../../mooncake-common/include/ext/dfe_loader.h)。
+     传入当前桶尾、桶容量和首个待分配对象的 `aligned_size`。
+     重复项不占用批首，整批重复不推进桶尾。批内后续对象按 `alignment`
+     （默认 4 KiB）紧接上一对象的对齐末端。
+   - 当前桶连紧凑布局都放不下，或有效的批首策略返回放不下时，
+     先封存旧桶，再从共享池取桶并激活。封存时记录时间，
      此时已退出 `ReservePending`，等待桶池不会占用 key 分片锁。
-     激活后重试当前项并重新判重，另一 Lane 可能已经占位。
+     激活后重试当前项，重新判重并计算新桶批首。另一 Lane 可能已经占位。
      封存时 `low_utilization` 初值为 `false`。本机扫描在保护期后按有效字节占比
      分类，本机回收前复核类别。全局策略只按热度选桶，不按利用率分类。
      取桶失败保留已分配前缀，封存桶不重新打开。
@@ -146,6 +152,14 @@ stateDiagram-v2
    - Lane 返回实际桶号和字节偏移。RpcChannel 按[位置编码](index-store.md#23-由位置计算-v2-分配代号)
      计算 allocation_generation。槽位仅保留现有位置字段，发布后 Get 仍可重算。
 4. **发放前复核租约**：整子批规划完成后再次检查本地 12 秒租约截止点；已超期则放弃返回位置并按租约失效流程退出，有效则按原顺序返回各项描述符或错误。
+
+**批首与对象对齐示例**。桶尾为 4 KiB，DFE 批首边界为 512 KiB。
+本次子批跳过一个已存在的 key 后，先写 4097 B，再写 1 B。
+两个对象分别从 512 KiB 和 520 KiB 开始，新桶尾为 524 KiB。
+前面跳过的 508 KiB 只占用桶内地址空间，Client 不写这段间隙，
+它也不计入 `aligned_size`、校验和或桶的有效字节。小批次频繁写入时，
+间隙可能降低桶利用率。插件不可用或关闭批首对齐时，同一示例的
+两个起点为 4 KiB 和 12 KiB。配置见[服务端环境变量](server-environment.md)。
 
 ### 4.3 阶段三：Client 暂存统一 Buffer 与前台返回
 
@@ -299,7 +313,7 @@ flowchart LR
 原样传入截止时间。取桶成功即转移文件归属，激活失败也不还池，未确认归属的文件保留待核对。
 池、桶表和索引须比 Lane 存活更久。
 
-桶恰好写满时保留当前桶，下一次需要分配且空间不足时才封桶。
+桶恰好写满时保留当前桶，下次分配时若对齐后空间不足才封桶。
 切桶失败后旧桶保持封存，已分配项仍可提交或撤销。后续请求可以再取新桶。
 若发放位置前失租，整批不返回位置。即使活动桶仍有空间，也须复查本代是否有效。
 相关用例见[写入通道与真实桶池组合测试](../../../tests/moonindex_pooled_lane_test.cpp)。
@@ -408,8 +422,29 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
   用 `moonindex_precreated_pool_buckets` 查看待用桶数，
   用 `moonindex_rpc_rejected_mem_hard_limit_total` 查看内存拒写次数。
   全局策略、主动自保和缺桶清表的指标见[回收设计](eviction.md) §8.2。
-  逐 key 结果、换桶次数、空洞字节等仍属于扩展目标。
-- **Client 数据面**：`moonindex_client_staging_wait_us`、`moonindex_client_dfs_write_latency_us`、`moonindex_client_merged_write_runs_per_batch`、`moonindex_client_write_deadline_expired_total`。
+  完整 `/metrics` 还提供以下计数，均按本机累计。
+  - `moonindex_write_keys_total{method,outcome}` 记录进入逐项处理后的结果。
+    Start 区分 `allocated`、`duplicate`（批内重复）、`existing`（已有有效记录）
+    和 `failed`（含被截断项）。EndV2 区分 `published` 与 `failed`，
+    RevokeV2 区分 `revoked` 与 `failed`。入口拒绝只计入 RPC 指标。
+  - `moonindex_bucket_rollovers_total` 记录从旧桶成功切到新桶的次数，首次激活不计。
+    `moonindex_batch_alignment_gap_bytes_total` 只累计批首跳过的空间，
+    `moonindex_object_padding_bytes_total` 统计对象尾部对齐填充。
+    二者在分配时累计，失租、超时或撤销都不退回，均不包括封桶时未用的尾部。
+  - `moonindex_write_hole_bytes_total{reason}` 记录已确认无法再发布的占位区间。
+    `revoke` 只在撤销匹配原占位且确实摘除索引时累计。
+    `expired_overwrite` 只在旧桶仍可准入、旧占位已满覆盖时间且新占位成功替换时累计。
+    计入原对象按本机对象粒度补齐后的长度，包含该对象的尾部填充，不含批首间隙。
+    例如 4097 B 的占位按 4 KiB 对齐，成功撤销计入 8192 B，重复撤销不增加。
+    仅达到覆盖时间、换桶重试失败、旧请求迟到、整个桶退役都不增加计数。
+    该累计值不随删桶减少，不代表当前在盘空洞，也不能和对象填充量直接相加。
+- **Client 数据面**见[指标口径和查询示例](client-modes.md#6-观察指标和联调范围)。
+  区分暂存区等待、拷贝、后台排队、DFS 写入和异步终态。
+  写盘字节不等于成功发布的字节。写句柄缓存单独查看
+  `mooncake_dfs_moonindex_write_fd_cache_size`。写入前的慢节点保护和收尾额度
+  拒绝查看 `mooncake_dfs_moonindex_throttled_total` 的 `reason`。
+  每批合并写段数留给后续 DFE 优化。本版本不导出该指标，
+  适配器请求数受拆分和短传输续接影响，不能代替 DFE 的实际合并段数。
 
 ### 7.3 故障注入与验证矩阵
 
@@ -429,6 +464,8 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
    注入同批成功与失败，验证未超期时按动作分组，超期时全部撤销。
 10. **动态预算与迟到提交**。覆盖 1 GiB、4 GiB 两侧和关闭计时。
     分别验证超过 30 秒但占位仍匹配、已被覆盖和下线窗口已关闭三个场景。
+11. **批首对齐**。[分配测试](../../../tests/moonindex_allocation_lane_test.cpp)
+    覆盖重复项、批内连续追加、切桶重算、无可用桶及无效偏移回退。
 
 ### 7.4 异步收尾与慢节点隔离验证
 

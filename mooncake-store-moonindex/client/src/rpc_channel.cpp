@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "client_metric.h"
 #include "master_client.h"
 #include "rpc_batch_invoker.h"
 #include "rpc_pool.h"
@@ -111,35 +112,91 @@ RpcFailure Failure(const coro_rpc::rpc_error& error) {
     return RpcFailure::InvalidResponse;
 }
 
+const std::array<std::string, 1>& RpcLabel(ClientRpcMethod method) {
+    // Keep the original Client RPC series. A mixed client can issue a
+    // BatchPutStart to both Master and MoonIndex on the same logical write.
+    static const std::array<std::string, 1> names[] = {
+        {"MoonIndex.BatchPutStart"},
+        {"MoonIndex.BatchPutEndV2"},
+        {"MoonIndex.BatchPutRevokeV2"},
+        {"MoonIndex.BatchGetReplicaList"},
+        {"MoonIndex.BatchExistKey"},
+        {"MoonIndex.BatchInvalidateDfsBuckets"}};
+    static const std::array<std::string, 1> unknown{"MoonIndex.Unknown"};
+    const auto index = static_cast<size_t>(method);
+    return index < std::size(names) ? names[index] : unknown;
+}
+
+void RecordRpc(ClientMetric& metrics, const RpcSample& sample) {
+    if (!sample.Attempted()) return;
+    const auto& label = RpcLabel(sample.method);
+    auto& rpc = metrics.master_client_metric;
+    using namespace std::chrono;
+    rpc.rpc_count.inc(label);
+    const auto us = duration_cast<microseconds>(sample.latency).count();
+    rpc.rpc_latency.observe(label, us);
+    const char* error = nullptr;
+    switch (sample.outcome) {
+        case RpcOutcome::Timeout:
+            error = "timeout";
+            break;
+        case RpcOutcome::Disconnected:
+            error = "disconnected";
+            break;
+        case RpcOutcome::InvalidResponse:
+            error = "invalid_response";
+            break;
+        case RpcOutcome::BatchError:
+            error = "batch_error";
+            break;
+        default:
+            return;  // Misses and per-key rejections are valid replies.
+    }
+    metrics.dfs_metric.moonindex_rpc_errors.inc({label[0], error});
+}
+
 // Time the wire call, then classify the validated response. A malformed
 // response can exit any decoder early, so publish once at scope exit.
 class Observation {
    public:
+    // The calling frame owns its ChannelContext through reply decoding.
+    Observation() = default;
+    explicit Observation(ClientMetric* metrics) : metrics_(metrics) {}
+
     void Begin(RpcObserver* observer, ClientRpcMethod method,
                const Member& target, size_t count,
                RpcOutcome outcome = RpcOutcome::InvalidResponse,
                RpcBatchScope::Id id = RpcBatchScope::Current()) noexcept {
-        if (!observer) return;
+        if (!observer && !metrics_) return;
         try {
-            sample_.emplace(RpcSample{method, target.address, count, {}});
+            sample_.emplace(RpcSample{method, {}, count, {}});
             observer_ = observer;
-            sample_->epoch = target.epoch;
             sample_->outcome = outcome;
-            if (method != ClientRpcMethod::BatchInvalidateDfsBuckets) {
-                sample_->batch_id = id;
+            if (observer) {
+                sample_->address = target.address;
+                sample_->epoch = target.epoch;
+                if (method != ClientRpcMethod::BatchInvalidateDfsBuckets) {
+                    sample_->batch_id = id;
+                }
             }
             sample_->start = std::chrono::steady_clock::now();
         } catch (...) {
             // A dropped sample must not prevent a send.
+            sample_.reset();
         }
     }
 
     ~Observation() {
         if (!sample_) return;
         try {
-            observer_->Observe(*sample_);
+            if (metrics_) RecordRpc(*metrics_, *sample_);
         } catch (...) {
-            // Diagnostics must not change a successful write into a failure.
+            // A failed observation must not change the RPC result.
+        }
+        try {
+            if (observer_) observer_->Observe(*sample_);
+        } catch (...) {
+            // External diagnostics are independent of client counters.
         }
     }
 
@@ -175,6 +232,11 @@ class Observation {
                const std::vector<size_t>& indices = {}) {
         if (!sample_ || sample_->status != ErrorCode::OK) return;
         auto& sample = *sample_;
+        if (!observer_) {
+            // Production counts RPCs. Only replay needs another key scan.
+            sample.outcome = RpcOutcome::Success;
+            return;
+        }
         for (size_t i = 0; i < sample.key_count; ++i) {
             const auto& item = results[indices.empty() ? i : indices[i]];
             if constexpr (std::is_same_v<T, QueryResponse>) {
@@ -200,6 +262,7 @@ class Observation {
     }
 
    private:
+    ClientMetric* metrics_ = nullptr;
     RpcObserver* observer_ = nullptr;
     std::optional<RpcSample> sample_;
 };
@@ -249,7 +312,7 @@ class RpcChannel final : public Channel,
             request.items.push_back({keys[i], totals[i]});
         }
         request.rpc_timeout_ms = QueueBudget(deadline);
-        Observation trace;
+        Observation trace(client.metrics.get());
         auto reply =
             Send<&Service::BatchPutStart>(deadline, request, count, trace);
         if (!reply) return tl::unexpected(reply.error());
@@ -268,7 +331,7 @@ class RpcChannel final : public Channel,
         if (!count) return Batch<QueryResponse>{};
         BatchGetReplicaListRequest req{UuidToString(client.client_id), keys,
                                        QueueBudget(deadline)};
-        Observation trace;
+        Observation trace(client.metrics.get());
         auto reply =
             Send<&Service::BatchGetReplicaList>(deadline, req, count, trace);
         if (!reply) return tl::unexpected(reply.error());
@@ -309,7 +372,7 @@ class RpcChannel final : public Channel,
         if (!count) return Batch<bool>{};
         BatchExistKeyRequest request{UuidToString(client.client_id), keys,
                                      QueueBudget(deadline)};
-        Observation trace;
+        Observation trace(client.metrics.get());
         auto reply =
             Send<&Service::BatchExistKey>(deadline, request, count, trace);
         if (!reply) return tl::unexpected(reply.error());
@@ -485,7 +548,7 @@ class RpcChannel final : public Channel,
             request.reports.push_back({owner, static_cast<uint32_t>(id)});
         }
         if (indices.empty()) co_return results;
-        Observation trace;
+        Observation trace(client.metrics.get());
         auto reply = co_await SendAsync<&Service::BatchInvalidateDfsBuckets>(
             deadline, request, indices.size(), trace, {});
         if (!reply) co_return tl::unexpected(reply.error());
@@ -558,7 +621,7 @@ class RpcChannel final : public Channel,
             }
         }
         if (indices.empty()) co_return results;
-        Observation trace;
+        Observation trace(client.metrics.get());
         auto reply = co_await SendAsync<Method>(deadline, request,
                                                 indices.size(), trace, id);
         if (!reply) co_return tl::unexpected(reply.error());
@@ -628,6 +691,26 @@ class RpcChannel final : public Channel,
 };
 
 }  // namespace
+
+void ChannelContext::Throttled(ClientRpcMethod method,
+                               const char* reason) const noexcept {
+    if (!metrics) return;
+    try {
+        metrics->dfs_metric.moonindex_throttled.inc(
+            {RpcLabel(method).front(), reason});
+    } catch (...) {
+        // Never change a rejection into a different RPC error.
+    }
+}
+
+void ChannelContext::NetworkThrottled(ClientRpcMethod method,
+                                      RpcFailure failure) const noexcept {
+    if (failure == RpcFailure::Timeout) {
+        Throttled(method, "network_timeout");
+    } else if (failure == RpcFailure::Disconnected) {
+        Throttled(method, "network_disconnected");
+    }
+}
 
 std::shared_ptr<const RpcPoolLease> RpcPoolLease::Acquire(
     const Member& member, const Config& config) {

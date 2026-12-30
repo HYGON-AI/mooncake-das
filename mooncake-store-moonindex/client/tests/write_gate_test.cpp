@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "client_metric.h"
 #include "moonindex/write_gate.h"
 #include "../tools/dfs_client.h"
 
@@ -16,7 +17,7 @@ using namespace std::chrono_literals;
 constexpr UUID a{1, 1}, b{2, 2}, newer{3, 3};
 const Member first{"10.0.0.1:50051", ServerEpochBytes(a), Member::READY};
 const Member second{"10.0.0.2:50051", ServerEpochBytes(b), Member::READY};
-constexpr ChannelContext caller{{8, 8}, {4096, 4096}};
+const ChannelContext caller{{8, 8}, {4096, 4096}};
 
 class PingChannel final : public tools::ForwardingChannel {
    public:
@@ -77,6 +78,28 @@ class Gate : public ::testing::Test {
         return permit->Begin();
     }
 };
+
+TEST_F(Gate, ThrottleReasonsSeparateLimitsFromSlowRecovery) {
+    auto context = caller;
+    context.metrics = std::make_shared<ClientMetric>();
+    const WriteLimits limits{.owner_groups = 1, .client_groups = 1};
+    auto measured = std::make_shared<WriteGate>(router, context, 3000, limits,
+                                                [this] { return now; });
+    WriteBatch pending(measured), next(measured);
+    auto end = Begin(pending);
+    EXPECT_EQ(next.Reserve(left, {"x"}).error(), E::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(next.Reserve(right, {"y"}).error(), E::NO_AVAILABLE_HANDLE);
+    now += 1s;
+    EXPECT_TRUE(next.Blocked(left));
+    end->Finish({});
+    EXPECT_FALSE(next.Reserve(left, {"x"}));
+    auto& counts = context.metrics->dfs_metric.moonindex_throttled;
+    for (auto reason :
+         {"owner_budget", "client_budget", "write_slow", "write_recovery"}) {
+        EXPECT_EQ(counts.value({"MoonIndex.BatchPutStart", reason}), 1)
+            << reason;
+    }
+}
 
 TEST_F(Gate, HeldEndClosesOnlyOriginalOwnerBeforeTimeout) {
     WriteBatch pending(gate), queued(gate), next(gate);
@@ -265,12 +288,18 @@ TEST_F(Gate, ProcessAddressLimitAppliesAcrossClients) {
             held.push_back(*grant);
         }
     }
-    WriteBatch next(gate);
+    auto context = caller;
+    context.metrics = std::make_shared<ClientMetric>();
+    WriteBatch next(std::make_shared<WriteGate>(router, context, 3000));
     EXPECT_GT(held.size(), WriteLimits{}.owner_groups);
     EXPECT_EQ(next.Reserve(left, {"x"}).error(), E::NO_AVAILABLE_HANDLE);
     EXPECT_TRUE(next.Reserve(right, {"y"}));
     held.clear();
     EXPECT_TRUE(next.Reserve(left, {"x"}));
+    auto& dfs = context.metrics->dfs_metric;
+    EXPECT_EQ(dfs.moonindex_throttled.value(
+                  {"MoonIndex.BatchPutStart", "process_budget"}),
+              1);
 }
 
 TEST_F(Gate, ObservedGenerationAndEpochReplacementAreIndependent) {

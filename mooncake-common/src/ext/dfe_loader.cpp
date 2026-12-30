@@ -82,14 +82,14 @@ void Load() {
     if (!state.library.Open(path)) {
         state.state = "load_failed";
         state.detail = state.library.error();
-        LOG(WARNING) << "dfe_provider=disabled reason=load_failed path=" << path
-                     << " detail=" << state.detail;
+        LOG(WARNING) << "dfe_provider=disabled reason=load_failed "
+                     << "path=" << path << " detail=" << state.detail;
         return;
     }
 
     using GetProviderFn = int (*)(mooncake_dfe_ext*);
-    auto get_provider = reinterpret_cast<GetProviderFn>(
-        state.library.Symbol(kDfeSymbol));
+    auto get_provider =
+        reinterpret_cast<GetProviderFn>(state.library.Symbol(kDfeSymbol));
     if (get_provider == nullptr) {
         state.state = "symbol_not_found";
         state.detail = kDfeSymbol;
@@ -151,11 +151,11 @@ DfeProvider::DfeProvider() {
 }
 
 bool DfeProvider::IoBatch(const mooncake_ext_io_request* requests,
-                          mooncake_ext_io_result* results, size_t count) const {
+                          mooncake_ext_io_result* out, size_t count) const {
     if (ext_ == nullptr || ext_->io_batch == nullptr) return false;
-    if (count != 0 && (requests == nullptr || results == nullptr)) return false;
+    if (count != 0 && (requests == nullptr || out == nullptr)) return false;
     if (count == 0) return true;
-    return ext_->io_batch(ext_->user_data, requests, results, count) ==
+    return ext_->io_batch(ext_->user_data, requests, out, count) ==
            MOONCAKE_EXT_STATUS_OK;
 }
 
@@ -177,7 +177,7 @@ bool DfeProvider::AlignBatchOffset(uint64_t append_offset, uint64_t capacity,
 }
 
 int DfeProvider::PrepareBucketWrite(int fd, uint64_t max_write_bytes,
-                                     const std::string& dfs_root) const {
+                                    const std::string& dfs_root) const {
     if (ext_ == nullptr || ext_->prepare_bucket_write == nullptr) {
         return MOONCAKE_EXT_STATUS_UNAVAILABLE;
     }

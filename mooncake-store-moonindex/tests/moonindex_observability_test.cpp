@@ -15,6 +15,7 @@
 
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
+#include "moonindex/allocation_lane.h"
 #include "moonindex/bucket_arena.h"
 #include "moonindex/bucket_file.h"
 #include "moonindex/bucket_pool.h"
@@ -285,6 +286,139 @@ TEST(MoonIndexObservabilityTest, CapacityMetricsUseTheRightSnapshot) {
                       "gc_cleaning_buckets"}) {
         EXPECT_EQ(text.find(name), std::string::npos) << name;
     }
+}
+
+TEST(MoonIndexObservabilityTest, OverviewTracksAllocationThroughRemoval) {
+    auto cfg = MakeTestConfig();
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    IndexMetrics activity;
+    ObjectIndex index(table, 16, &activity);
+    AllocationLane lane(cfg, kLocalEpoch, table, index,
+                        {.acquire_bucket = [](auto, BucketKey& key) {
+                            key = {kLocalEpoch, 1};
+                            return ErrorCode::OK;
+                        }});
+    const auto observe = [&] {
+        return ReadStorageOverview(index, table, 2, cfg.bucket_capacity);
+    };
+    const auto start = lane.BatchPutStart({"c", {{"a", 3}, {"b", 4100}}, 0});
+    ASSERT_EQ(start.allocated_items.size(), 2u);
+    const auto pending = observe();
+    EXPECT_EQ(pending.entries, 2u);
+    EXPECT_EQ(pending.used_bytes, 12288u);
+    EXPECT_EQ(pending.payload_bytes, 0u);
+
+    BatchPutEndRequest end;
+    end.client_id = "c";
+    end.items = {{"a", kLocalEpoch, 1, 0, PutAction::END, std::nullopt},
+                 {"b", kLocalEpoch, 1, 4096, PutAction::REVOKE, std::nullopt}};
+    const auto reply = HandleBatchPutEnd(cfg, kLocalEpoch, index, end);
+    ASSERT_EQ(reply.key_status, (std::vector{ErrorCode::OK, ErrorCode::OK}));
+    HandleBatchPutEnd(cfg, kLocalEpoch, index, end);
+    ServerMetricsSnapshot snap{.epoch = kLocalEpoch, .storage = observe()};
+    EXPECT_EQ(snap.storage.reserved_bytes, 3 * kBucketCapacity);
+    EXPECT_EQ(snap.storage.payload_bytes, 3u);
+    EXPECT_EQ(snap.storage.used_bytes, 12288u);
+    EXPECT_EQ(snap.storage.entries, 1u);
+    snap.gc.is_leader = true;
+    snap.gc.high_watermark = 85;
+    snap.gc.max_cluster_buckets = 100;
+    const MetricsDetail detail{{}, index, table, slabs};
+    for (const auto& text :
+         {RenderMetrics(snap), RenderMetrics(snap, &detail)}) {
+        constexpr const char* lines[] = {
+            "moonindex_index_entries 1\n",
+            "moonindex_registered_buckets 1\n",
+            "moonindex_precreated_pool_buckets 2\n",
+            "moonindex_dfs_used_bytes 12288\n",
+            "moonindex_dfs_payload_bytes 3\n",
+            "moonindex_dfs_reserved_bytes 196608\n",
+            "moonindex_gc_cluster_capacity_bytes 6553600\n",
+        };
+        for (auto line : lines) {
+            const auto pos = text.find(line);
+            ASSERT_NE(pos, std::string::npos) << line;
+            EXPECT_EQ(text.find(line, pos + 1), std::string::npos);
+        }
+    }
+    const auto log = FormatServerOverview(snap.storage, {}, true, false);
+    EXPECT_NE(log.find("index_entries=1 "), std::string::npos);
+    EXPECT_NE(log.find("dfs_used_bytes=12288 "), std::string::npos);
+    snap.gc.is_leader = false;
+    EXPECT_EQ(RenderMetrics(snap).find("gc_cluster_capacity_bytes"),
+              std::string::npos);
+
+    FakeClock clock;
+    LocalReclaimExecutor reclaim(
+        cfg, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(reclaim.Start(), ErrorCode::OK);
+    ASSERT_TRUE(lane.SealActiveBucket());
+    RetireRequest retire;
+    retire.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(1, retire), RetireResult::kRetired);
+    ASSERT_TRUE(reclaim.SubmitAlreadyRetired(
+        1, clock.Now(), ReclaimTrigger::kGlobalPolicy, {}, false));
+    ASSERT_TRUE(WaitUntil(
+        [&] { return reclaim.MetricsSnapshot().arena_cleaned_total == 1; }));
+    EXPECT_EQ(observe().entries, 0u);
+    EXPECT_EQ(observe().used_bytes, 12288u);
+    clock.Advance(30000ms);
+    reclaim.NotifyClockChanged();
+    ASSERT_TRUE(WaitUntil([&] { return !table.Find(1); }));
+    reclaim.Stop();
+    EXPECT_EQ(observe().used_bytes, 0u);
+    EXPECT_EQ(observe().payload_bytes, 0u);
+    EXPECT_EQ(observe().reserved_bytes, 2 * kBucketCapacity);
+}
+
+TEST(MoonIndexObservabilityTest, InconsistentStorageSamplesAreOmitted) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    IndexMetrics m;
+    ObjectIndex index(table, 16, &m);
+    m.released_bytes = 4096;
+    const auto s = ReadStorageOverview(index, table, 2, UINT64_MAX);
+    EXPECT_FALSE(s.reserved_bytes);
+    EXPECT_FALSE(s.used_bytes);
+    EXPECT_FALSE(s.payload_bytes);
+    EXPECT_EQ(RenderMetrics({.storage = s}).find("moonindex_dfs_used_bytes"),
+              std::string::npos);
+    m.allocated_prefix_bytes = 8192;
+    m.published_bytes = 4097;
+    EXPECT_FALSE(ReadStorageOverview(index, table, 1, 8192).payload_bytes);
+}
+
+TEST(MoonIndexObservabilityTest, KeyResultsOnlyAppearInFullScrapes) {
+    BucketSlabPool slabs;
+    LocalBucketTable table(slabs);
+    IndexMetrics activity;
+    activity.get_keys[IndexMetrics::Hit] = 3;
+    activity.revoked = 1;
+    activity.batch_gap_bytes = 4096;
+    activity.revoked_bytes = 8192;
+    activity.expired_overwrite_bytes = 12288;
+    ObjectIndex index(table, 16, &activity);
+    const MetricsDetail detail{{}, index, table, slabs};
+    const auto text = RenderMetrics({}, &detail);
+    EXPECT_NE(text.find("moonindex_read_keys_total{"
+                        "method=\"BatchGetReplicaList\",outcome=\"hit\"} 3\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_write_keys_total{method="
+                        "\"BatchPutRevokeV2\",outcome=\"revoked\"} 1\n"),
+              std::string::npos);
+    EXPECT_NE(text.find("moonindex_batch_alignment_gap_bytes_total 4096\n"),
+              std::string::npos);
+    const std::string hole = "moonindex_write_hole_bytes_total{reason=\"";
+    EXPECT_NE(text.find(hole + "revoke\"} 8192\n"), std::string::npos);
+    EXPECT_NE(text.find(hole + "expired_overwrite\"} 12288\n"),
+              std::string::npos);
+    EXPECT_EQ(RenderMetrics({}).find(hole), std::string::npos);
+    EXPECT_EQ(RenderMetrics({}).find("moonindex_read_keys_total"),
+              std::string::npos);
 }
 
 TEST(MoonIndexObservabilityTest, PrometheusBucketsAreCumulative) {

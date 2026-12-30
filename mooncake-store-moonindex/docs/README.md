@@ -22,6 +22,7 @@ Python 辅助函数每 128 项划窗。Client 按 etcd 成员快照计算 WRH，
 | 缺桶 | Client 已按代际反馈。属主复核文件并按代际退役 |
 | 参数管理 | [内置 CLI 与单项修改](source/design/server-config.md)，默认启动，监听 `0.0.0.0:9104`，无需令牌 |
 | 运行监控 | 每台 Server 提供 [Prometheus 指标、摘要与健康检查](source/design/eviction.md)，与参数管理共用 HTTP 服务 |
+| Client 监控 | [推理引擎采集、两种 I/O 粒度与查询示例](source/design/client-modes.md#6-观察指标和联调范围) |
 | 空间回收 | Leader 主动下发，属主退役、清表、延迟删盘和自保。各 Server 独立核对本代在线目录 |
 
 [生产入口](../src/server.cpp)和[协议说明](source/design/rpc-protocol.md)

@@ -3,9 +3,23 @@
 [设计目录](../../README.md) · [服务端参数](server-parameters.md) ·
 [CLI 和管理接口](server-config.md) · [Client 环境变量](client-environment.md)
 
-本页列出 MoonIndex 服务端及其管理工具使用的环境变量。服务端的桶布局、
+本页列出 MoonIndex 服务端及其管理工具使用的环境变量。服务端的桶容量、对象对齐、
 内存水位、调度周期、端口等通过启动参数或 JSON 文件设置，没有同名环境变量。
 Client 使用的 `MOONCAKE_MOONINDEX_*` 变量不会改变服务端配置。
+
+## DFE 批首对齐
+
+Server 在创建写入 Lane 时加载可执行文件旁的 `plugins/libmooncake_dfe.so.1`。
+以下变量在进程启动前设置，修改后重启生效。没有插件时沿用紧凑布局。
+批首策略只影响每个写子批在各桶的起点。对象仍使用 [`--alignment`](server-parameters.md)。
+
+| 环境变量 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `MOONCAKE_ENABLE_EXT` | bool | `true` | 允许加载可用扩展，设为 `0` 则禁用本进程的扩展 |
+| `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` | uint64，字节 | `524288`（当前 DFE 默认值） | 由 DFE 读取。`0` 关闭批首对齐。粒度需为 2 的幂，不小于对象对齐且整除桶容量 |
+
+只想关闭批首对齐时，将 `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` 设为 `0` 即可。
+Server 与 Client 各自加载插件，单独设置 Client 环境变量不会改变 Server 分配的偏移。
 
 ## HTTP 服务与 CLI
 
