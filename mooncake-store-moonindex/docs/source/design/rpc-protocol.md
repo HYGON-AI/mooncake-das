@@ -44,6 +44,10 @@ Store 和 MoonIndexClient 保留原有调用方式、逐项结果和两个独立
 2. Start 和 Get 从 file_path 解析真实分配进程 UUID，用本机桶号和偏移
    [编码位置](index-store.md#23-由位置计算-v2-分配代号)。每个成功项生成一个 DFS
    副本，分别为 PROCESSING 和 COMPLETE。描述符 ID 使用代际内的位置代号。
+   [RpcChannel](../../../client/src/rpc_channel.cpp) 解码时用首个成功项的 UUID
+   核对同一目标回包内的其他成功项。混入其他代际时拒绝该目标的整批位置，
+   并按 RPC 记一次 `invalid_response`。不同目标之间不比较 UUID，
+   未命中和已有 key 等无位置项不参与核对。
    只有 master_epoch 与 allocation_generation 参与终态定向及位置还原。
 3. Get 按原序返回。为兼容旧报文，read_protection_window_ms 仍须为正且能放入
    uint32_t，按原值映射到 lease_ttl_ms。新 Client 对 MoonIndex 的不可变 DFS 位置

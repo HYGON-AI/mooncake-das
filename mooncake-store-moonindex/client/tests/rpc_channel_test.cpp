@@ -293,6 +293,7 @@ class MockServer {
             fault == BadTtl ? 0u : window_ms.load(),
             {hit, miss, hit}};
         if (fault == Short) result.items.pop_back();
+        if (fault == MixedEpochs) result.items.back().file_path.back() = '1';
         return result;
     }
 
@@ -510,6 +511,47 @@ TEST_F(RpcTimingTest, LocalValidationAndExpiredBudgetDoNotCountAsRpc) {
     EXPECT_EQ(sample.outcome, RpcOutcome::NotSent);
     EXPECT_FALSE(sample.Attempted());
     EXPECT_EQ(sample.latency, 0ns);
+}
+
+TEST_F(RpcTimingTest, MixedEpochsCountOncePerTargetReply) {
+    auto metrics = std::make_shared<ClientMetric>();
+    MoonIndexClient put_client(router, kWriter, 12288, 4096, 2000, "default",
+                               metrics);
+    MoonIndexClient get_client(router, kReader, 12288, 4096, 2000, "default",
+                               metrics);
+    auto start = [&] {
+        return put_client.BatchPutStart(kWrites, {{3, 6}, {9}, {1}, {4096, 1}},
+                                        DfsConfig());
+    };
+    server.mode = MockServer::MixedEpochs;
+    const auto writes = start();
+    ASSERT_EQ(writes.size(), kWrites.size());
+    for (const auto& item : writes) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), E::RPC_FAIL);
+    }
+    const auto reads = get_client.BatchGetReplicaList(kReads, "default");
+    ASSERT_EQ(reads.size(), kReads.size());
+    for (const auto& item : reads) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), E::RPC_FAIL);
+    }
+    ASSERT_EQ(recorder->samples.size(), 2u);
+    for (const auto& sample : recorder->samples) {
+        EXPECT_EQ(sample.outcome, RpcOutcome::InvalidResponse);
+    }
+
+    // A normal reply can mix hits with misses or existing keys.
+    server.mode = MockServer::Normal;
+    ASSERT_TRUE(start().at(0));
+    ASSERT_TRUE(get_client.BatchGetReplicaList(kReads, "default").at(0));
+    for (const auto* name :
+         {"MoonIndex.BatchPutStart", "MoonIndex.BatchGetReplicaList"}) {
+        EXPECT_EQ(metrics->master_client_metric.rpc_count.value({name}), 2);
+        EXPECT_EQ(metrics->dfs_metric.moonindex_rpc_errors.value(
+                      {name, "invalid_response"}),
+                  1);
+    }
 }
 
 TEST_F(RpcTimingTest, SharedChannelAttributesMetricsToEachCaller) {

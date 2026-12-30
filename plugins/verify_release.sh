@@ -33,13 +33,15 @@ need()     { command -v "$1" >/dev/null 2>&1; }
 
 find_abi_header() {
     local dir=$SELF_DIR
-    local i
+    local i module header
     for i in 1 2 3 4 5; do
-        local header="$dir/mooncake-store/include/ext/mooncake_private_ext_abi.h"
-        if [ -f "$header" ]; then
-            printf '%s\n' "$header"
-            return 0
-        fi
+        for module in mooncake-common mooncake-store; do
+            header="$dir/$module/include/ext/mooncake_private_ext_abi.h"
+            if [ -f "$header" ]; then
+                printf '%s\n' "$header"
+                return 0
+            fi
+        done
         dir=$(dirname "$dir")
     done
     return 1
@@ -184,7 +186,7 @@ static int initialize_dfe(mooncake_dfe_ext* dfe) {
            MOONCAKE_EXT_STATUS_OK ? 0 : 1;
 }
 
-static int check(const char* path, const char* sym, uint32_t abi) {
+static int check(const char* path, const char* sym) {
     void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (handle == NULL) {
         printf("  [FAIL] dlopen %s: %s\n", path, dlerror());
@@ -202,17 +204,20 @@ static int check(const char* path, const char* sym, uint32_t abi) {
         mooncake_ahe_ext ahe;
     } ext;
     memset(&ext, 0, sizeof(ext));
-    uint32_t* fields = (uint32_t*)&ext;
-    fields[0] = abi;
-    fields[1] = (uint32_t)(strstr(sym, "dfe") != NULL
-                               ? sizeof(mooncake_dfe_ext)
-                               : sizeof(mooncake_ahe_ext));
+    const int is_dfe = strcmp(sym, "mooncake_dfe_extension_get") == 0;
+    if (is_dfe) {
+        ext.dfe.abi_version = MOONCAKE_DFE_ABI_VERSION;
+        ext.dfe.struct_size = sizeof(ext.dfe);
+    } else {
+        ext.ahe.abi_version = MOONCAKE_AHE_ABI_VERSION;
+        ext.ahe.struct_size = sizeof(ext.ahe);
+    }
     int rc = get(&ext);
     if (rc != MOONCAKE_EXT_STATUS_OK) {
         printf("  [FAIL] %s ABI 握手返回 %d\n", sym, rc);
         return 1;
     }
-    if (strstr(sym, "dfe") != NULL) {
+    if (is_dfe) {
         mooncake_dfe_ext* dfe = &ext.dfe;
         if (dfe->initialize == NULL || dfe->io_batch == NULL ||
             dfe->align_batch_offset == NULL ||
@@ -232,10 +237,8 @@ static int check(const char* path, const char* sym, uint32_t abi) {
 int main(int argc, char** argv) {
     int fail = 0;
     int i;
-    /* Arguments come in triples: <path> <symbol> <expected abi version>. */
-    for (i = 1; i + 2 < argc; i += 3) {
-        fail += check(argv[i], argv[i + 1],
-                      (uint32_t)strtoul(argv[i + 2], NULL, 10));
+    for (i = 1; i + 1 < argc; i += 2) {
+        fail += check(argv[i], argv[i + 1]);
     }
     if (i == 1) {
         printf("  [FAIL] 未指定要检查的 provider\n");
@@ -246,17 +249,11 @@ int main(int argc, char** argv) {
 EOF
     if cc -O0 -o "$tmpdir/smoke" "$tmpdir/smoke.c" -ldl \
         -I "$(dirname "$header")" 2>"$tmpdir/build.log"; then
-        dfe_abi=$(sed -n \
-            's/^#define[[:space:]]*MOONCAKE_DFE_ABI_VERSION[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
-            "$header" | head -1)
-        ahe_abi=$(sed -n \
-            's/^#define[[:space:]]*MOONCAKE_AHE_ABI_VERSION[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
-            "$header" | head -1)
         args=()
         [ -f "$EXT_DIR/$DFE" ] && args+=("$EXT_DIR/$DFE" \
-            mooncake_dfe_extension_get "${dfe_abi:-2}")
+            mooncake_dfe_extension_get)
         [ -f "$EXT_DIR/$AHE" ] && args+=("$EXT_DIR/$AHE" \
-            mooncake_ahe_extension_get "${ahe_abi:-1}")
+            mooncake_ahe_extension_get)
         if [ "${#args[@]}" -eq 0 ]; then
             say_warn "目录中没有可做冒烟测试的 provider"
         elif "$tmpdir/smoke" "${args[@]}"; then

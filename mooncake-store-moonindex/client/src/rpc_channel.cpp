@@ -43,12 +43,15 @@ uint32_t QueueBudget(Deadline deadline) {
         std::clamp<int64_t>(left.count(), 1, UINT32_MAX));
 }
 
+// A single wire reply can contain locations from only one server epoch.
+// Validate while decoding so the RPC observation includes this failure.
 template <class Location>
 std::optional<Replicas> ToReplica(Location& item, DfsLayout layout,
-                                  ReplicaStatus state) {
+                                  ReplicaStatus state,
+                                  std::optional<ServerEpoch>& owner) {
     const auto epoch = ParseServerEpoch(item.file_path);
     const auto gen = EncodeDfsGeneration(layout, item.shard_idx, item.offset);
-    if (!epoch || !gen || !item.object_size ||
+    if (!epoch || (owner && *owner != *epoch) || !gen || !item.object_size ||
         item.object_size > kMaxObjectSize) {
         return std::nullopt;
     }
@@ -58,6 +61,7 @@ std::optional<Replicas> ToReplica(Location& item, DfsLayout layout,
         entry->end() > layout.bucket_capacity) {
         return std::nullopt;
     }
+    if (!owner) owner = *epoch;
     auto dfs = MakeBucketDescriptor(*entry, item.shard_idx, *gen);
     dfs.file_path = std::move(item.file_path);
     dfs.master_epoch = StoreEpoch(*epoch);
@@ -89,13 +93,15 @@ BatchReply<Replicas> StartResults(BatchPutStartResponse response,
             result[i] = tl::unexpected(static_cast<StoreError>(codes[i]));
         }
     }
+    std::optional<ServerEpoch> owner;
     for (auto& item : response.allocated_items) {
         const auto i = item.input_index;
         if (i >= count || codes[i] != ErrorCode::OK || result[i] ||
             item.object_size != totals[i]) {
             return Malformed();
         }
-        auto replicas = ToReplica(item, layout, ReplicaStatus::PROCESSING);
+        auto replicas =
+            ToReplica(item, layout, ReplicaStatus::PROCESSING, owner);
         if (!replicas) return Malformed();
         result[i] = std::move(*replicas);
     }
@@ -344,6 +350,7 @@ class RpcChannel final : public Channel,
         const auto ttl = reply->read_protection_window_ms;
         Batch<QueryResponse> results;
         results.reserve(count);
+        std::optional<ServerEpoch> owner;
         for (auto& item : reply->items) {
             if (item.status != ErrorCode::OK) {
                 results.emplace_back(
@@ -351,7 +358,7 @@ class RpcChannel final : public Channel,
                 continue;
             }
             auto replicas =
-                ToReplica(item, client.layout, ReplicaStatus::COMPLETE);
+                ToReplica(item, client.layout, ReplicaStatus::COMPLETE, owner);
             if (!replicas || !ttl || ttl > UINT32_MAX) return Malformed();
             QueryResponse hit{std::move(*replicas), ttl, item.object_checksum};
             hit.resolved_tenant_id = tenant;

@@ -100,6 +100,8 @@ class AllocationLane {
 
     mutable std::mutex lane_mutex_;
     std::shared_ptr<LocalBucket> active_bucket_;
+    // Set only by a space-driven seal. Survives failed pool handoffs.
+    bool rollover_pending_ = false;
     std::atomic<uint64_t> rollover_count_{0};
 };
 
