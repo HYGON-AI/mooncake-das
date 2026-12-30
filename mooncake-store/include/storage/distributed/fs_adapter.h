@@ -10,6 +10,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -70,6 +71,8 @@ struct FsIoObservation {
     uint64_t bytes;
     uint64_t latency_us;
     bool success;
+    // Only POSIX writes report alignment. An absent flag means unobserved.
+    std::optional<bool> unaligned_512k = std::nullopt;
 };
 
 // Opaque sink for FsIoObservation. Storage-layer code only forwards to it, so
@@ -427,6 +430,12 @@ class FileSystemAdapter {
               bytes_(bytes),
               start_(std::chrono::steady_clock::now()) {}
 
+        IoScope(const FileSystemAdapter* adapter, bool write, FsIoPath path,
+                uint64_t bytes, bool unaligned_512k)
+            : IoScope(adapter, write, path, bytes) {
+            unaligned_512k_ = unaligned_512k;
+        }
+
         ~IoScope() {
             if (!observer_) return;
             const auto elapsed =
@@ -439,8 +448,8 @@ class FileSystemAdapter {
             try {
                 observer_(FsIoObservation{
                     write_, path_, bytes_,
-                    elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0,
-                    success_});
+                    elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0, success_,
+                    unaligned_512k_});
             } catch (...) {
             }
         }
@@ -460,6 +469,7 @@ class FileSystemAdapter {
         uint64_t bytes_;
         std::chrono::steady_clock::time_point start_;
         bool success_ = false;
+        std::optional<bool> unaligned_512k_;
     };
 
     FsIoObserver io_observer_;

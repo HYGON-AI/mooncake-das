@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -797,6 +798,41 @@ TEST_F(DfsSyncClientTest, DfsMetricsRecordUnavailableBackend) {
     EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
     EXPECT_EQ(metric->dfs_write_errors.value(unavailable_label), 1);
     EXPECT_EQ(metric->dfs_write_ops.value(), 0);
+}
+
+TEST_F(DfsSyncClientTest, DfsMetricsForwardPosixWriteAlignment) {
+    if (!writer_->GetDfsMetricPtr()) {
+        GTEST_SKIP() << "Client metrics are disabled";
+    }
+
+    // Use the observer installed by Client::SetDfsStorageBackend. Control the
+    // offsets independently of the bucket allocator's placement policy.
+    auto fd = adapter_->OpenFile(root_ + "/write_metrics.data");
+    ASSERT_TRUE(fd.has_value());
+    std::string data(4u << 20, 'W');
+    iovec iov{data.data(), data.size()};
+    auto aligned = adapter_->WriteAt(*fd, &iov, 1, 512u << 10);
+    auto unaligned = adapter_->WriteAt(*fd, &iov, 1, 4096);
+    ASSERT_TRUE(adapter_->CloseFile(*fd).has_value());
+    ASSERT_TRUE(aligned.has_value());
+    ASSERT_TRUE(unaligned.has_value());
+    ASSERT_EQ(*aligned, data.size());
+    ASSERT_EQ(*unaligned, data.size());
+
+    auto text = writer_->SerializeMetrics();
+    ASSERT_TRUE(text.has_value());
+    const auto has_sample = [&](const std::string& name, int count) {
+        std::istringstream samples(*text);
+        const auto prefix = "mooncake_dfs_posix_write_" + name + "_ops_total{";
+        const auto suffix =
+            "path=\"buffered\",result=\"success\"} " + std::to_string(count);
+        for (std::string line; std::getline(samples, line);) {
+            if (line.starts_with(prefix) && line.ends_with(suffix)) return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(has_sample("4m", 2));
+    EXPECT_TRUE(has_sample("unaligned_512k", 1));
 }
 
 TEST_F(DfsSyncClientTest, DfsMetricsAppearInSerializedOutput) {
