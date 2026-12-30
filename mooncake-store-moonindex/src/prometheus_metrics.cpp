@@ -1,6 +1,7 @@
 #include "moonindex/metrics_server.h"
 
 #include <chrono>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <string_view>
@@ -13,6 +14,13 @@
 
 namespace mooncake::moonindex {
 namespace {
+
+std::optional<uint64_t> BucketBytes(uint64_t count, uint64_t capacity) {
+    if (!capacity || count > std::numeric_limits<uint64_t>::max() / capacity) {
+        return std::nullopt;
+    }
+    return count * capacity;
+}
 
 // Families are emitted contiguously. Labels come only from fixed enums,
 // lane numbers and a validated UUID in the single process info sample.
@@ -103,7 +111,33 @@ void Core(Text& out, const ServerMetricsSnapshot& s) {
     out.Gauge("gc_running", s.gc_running);
     out.Gauge("reconcile_running", s.reconcile_running);
     out.Gauge("online_reconcile_enabled", s.online_reconcile_enabled);
-    out.Gauge("precreated_pool_buckets", s.precreated);
+    const auto& storage = s.storage;
+    out.Gauge("index_entries", storage.entries);
+    out.Gauge("precreated_pool_buckets", storage.precreated);
+    out.Gauge("registered_buckets", storage.registered);
+    if (storage.reserved_bytes) {
+        out.Help("dfs_reserved_bytes",
+                 "Logical capacity of local registered and ready buckets.");
+        out.Gauge("dfs_reserved_bytes", *storage.reserved_bytes);
+    }
+    if (storage.used_bytes) {
+        out.Help("dfs_used_bytes",
+                 "Local allocated prefixes including holes and alignment.");
+        out.Gauge("dfs_used_bytes", *storage.used_bytes);
+    }
+    if (storage.payload_bytes) {
+        out.Help("dfs_payload_bytes",
+                 "Committed payload in buckets still registered locally.");
+        out.Gauge("dfs_payload_bytes", *storage.payload_bytes);
+    }
+    if (s.gc.is_leader && s.gc.high_watermark) {
+        if (const auto quota =
+                BucketBytes(s.gc.max_cluster_buckets, storage.bucket_bytes)) {
+            out.Help("gc_cluster_capacity_bytes",
+                     "Configured cluster bucket quota, not filesystem size.");
+            out.Gauge("gc_cluster_capacity_bytes", *quota);
+        }
+    }
     const auto& mem = s.memory;
     out.Gauge("local_mem_rss_bytes", mem.rss_bytes);
     out.Gauge("local_mem_logical_bytes", mem.logical_bytes);
@@ -216,6 +250,49 @@ void Core(Text& out, const ServerMetricsSnapshot& s) {
     out.Count("missing_bucket_disk_probes_total", s.missing.disk_probes_total);
 }
 
+void KeyResults(Text& out, const IndexMetrics& m) {
+    constexpr auto order = std::memory_order_relaxed;
+    out.Type("read_keys_total", "counter");
+    const auto read = [&](const char* method, const auto& counts) {
+        const auto emit = [&](IndexMetrics::ReadOutcome result,
+                              const char* name) {
+            out.Sample("read_keys_total", counts[result].load(order),
+                       std::string("{method=\"") + method + "\",outcome=\"" +
+                           name + "\"}");
+        };
+        emit(IndexMetrics::Hit, "hit");
+        emit(IndexMetrics::Miss, "miss");
+        emit(IndexMetrics::Pending, "pending");
+        emit(IndexMetrics::Retiring, "retiring");
+    };
+    read("BatchGetReplicaList", m.get_keys);
+    read("BatchExistKey", m.exist_keys);
+
+    out.Type("write_keys_total", "counter");
+    const auto write = [&](const char* method, const char* outcome,
+                           const IndexMetrics::Counter& count) {
+        out.Sample("write_keys_total", count.load(order),
+                   std::string("{method=\"") + method + "\",outcome=\"" +
+                       outcome + "\"}");
+    };
+    write("BatchPutStart", "allocated", m.allocated);
+    write("BatchPutStart", "duplicate", m.duplicate);
+    write("BatchPutStart", "existing", m.existing);
+    write("BatchPutStart", "failed", m.start_failed);
+    write("BatchPutEndV2", "published", m.published);
+    write("BatchPutEndV2", "failed", m.publish_failed);
+    write("BatchPutRevokeV2", "revoked", m.revoked);
+    write("BatchPutRevokeV2", "failed", m.revoke_failed);
+    out.Count("bucket_rollovers_total", m.rollovers);
+    out.Count("batch_alignment_gap_bytes_total", m.batch_gap_bytes);
+    out.Count("object_padding_bytes_total", m.object_padding_bytes);
+    out.Type("write_hole_bytes_total", "counter");
+    out.Sample("write_hole_bytes_total", m.revoked_bytes.load(order),
+               "{reason=\"revoke\"}");
+    out.Sample("write_hole_bytes_total", m.expired_overwrite_bytes.load(order),
+               "{reason=\"expired_overwrite\"}");
+}
+
 void Resources(Text& out, const MetricsDetail& detail) {
 #ifdef __linux__
     out.Gauge("process_rss_bytes", ReadProcessRssBytes());
@@ -230,7 +307,6 @@ void Resources(Text& out, const MetricsDetail& detail) {
     }
 #endif
     const auto& index = detail.index;
-    out.Gauge("index_entries", index.EntryCount());
     out.Gauge("index_directory_bytes", index.DirectoryBytes());
     const auto pool = detail.slabs.Stats();
     out.Gauge("slab_size_bytes", pool.slab_size);
@@ -243,6 +319,7 @@ void Resources(Text& out, const MetricsDetail& detail) {
     out.Count("slab_unmapped_total", pool.os_unmapped_slabs_total);
     out.Count("slab_reclaimed_bytes_total", pool.reclaimed_bytes_total);
     if (const auto* m = index.Metrics()) {
+        KeyResults(out, *m);
         out.Count("index_lookup_batches_total", m->lookup_batches);
         out.Count("index_lookup_keys_total", m->lookup_keys);
         out.Count("index_lookup_ns_total", m->lookup_ns);
@@ -349,6 +426,58 @@ void Rpc(Text& out, const RpcMetricsSnapshot& rpc) {
 }
 
 }  // namespace
+
+StorageOverview ReadStorageOverview(const ObjectIndex& index,
+                                    const LocalBucketTable& table,
+                                    uint64_t precreated, uint64_t capacity) {
+    StorageOverview s;
+    s.entries = index.EntryCount();
+    s.registered = table.Size();
+    s.precreated = precreated;
+    s.bucket_bytes = capacity;
+    if (precreated <= std::numeric_limits<uint64_t>::max() - s.registered) {
+        s.reserved_bytes = BucketBytes(precreated + s.registered, capacity);
+    }
+    const auto* m = index.Metrics();
+    if (!m) return s;
+
+    // A scrape may straddle a batch flush or a final bucket removal.
+    // Omit inconsistent byte samples instead of reporting unsigned wrap.
+    constexpr auto order = std::memory_order_relaxed;
+    const auto released = m->released_bytes.load(order);
+    const auto retired = m->released_payload_bytes.load(order);
+    const auto committed = m->published_bytes.load(order);
+    const auto allocated = m->allocated_prefix_bytes.load(order);
+    if (allocated < released || committed < retired) return s;
+    const auto used = allocated - released;
+    const auto payload = committed - retired;
+    if (payload > used || (s.reserved_bytes && used > *s.reserved_bytes)) {
+        return s;
+    }
+    s.used_bytes = used;
+    s.payload_bytes = payload;
+    return s;
+}
+
+std::string FormatServerOverview(const StorageOverview& s,
+                                 const LocalMemorySnapshot& memory,
+                                 bool healthy, bool leader) {
+    const auto bytes = [](std::optional<uint64_t> value) {
+        return value ? std::to_string(*value) : "n/a";
+    };
+    std::ostringstream out;
+    out << "MoonIndex overview healthy=" << healthy << " gc_leader=" << leader
+        << " index_entries=" << s.entries
+        << " registered_buckets=" << s.registered
+        << " precreated_buckets=" << s.precreated
+        << " dfs_used_bytes=" << bytes(s.used_bytes)
+        << " dfs_payload_bytes=" << bytes(s.payload_bytes)
+        << " dfs_reserved_bytes=" << bytes(s.reserved_bytes)
+        << " mem_effective_bytes=" << memory.effective_bytes
+        << " mem_budget_bytes=" << memory.budget_bytes
+        << " reject_writes=" << memory.hard_reject_active;
+    return out.str();
+}
 
 std::string RenderMetrics(const ServerMetricsSnapshot& snapshot,
                           const MetricsDetail* detail) {

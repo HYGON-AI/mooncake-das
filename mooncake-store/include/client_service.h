@@ -1287,6 +1287,7 @@ class Client {
     friend class test::DfsBucketClientTest;
     friend class StoreMetadataClient;
     friend class RealClient;
+    void AttachDfsIoMetrics(DistributedStorageBackend& backend);
     void StopMissingReports();
 
     tl::expected<void, ErrorCode> PutImpl(const ObjectKey& key,

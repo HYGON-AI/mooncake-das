@@ -348,6 +348,10 @@ int Serve(ServerSettings& settings, const std::string& address,
     const auto healthy = [&] {
         return ready() && registration.LeaseValid() && mount.Healthy();
     };
+    const auto storage = [&] {
+        return ReadStorageOverview(index, table, pool.ReadyCount(),
+                                   config.bucket_capacity);
+    };
     const auto scrape = [&](bool summary) {
         const auto age = Clock::now() - started_at;
         const auto seconds =
@@ -361,7 +365,7 @@ int Serve(ServerSettings& settings, const std::string& address,
             .gc_running = gc_running,
             .reconcile_running = reconcile_running,
             .uptime_seconds = static_cast<uint64_t>(seconds.count()),
-            .precreated = pool.ReadyCount(),
+            .storage = storage(),
             .memory = memory_guard.Snapshot(),
             .reclaim = reclaim.MetricsSnapshot(),
             .gc = gc.MetricsSnapshot(),
@@ -404,7 +408,16 @@ int Serve(ServerSettings& settings, const std::string& address,
                   << " epoch=" << *uuid << " metrics_port=" << http.Port()
                   << std::endl;
     }
+    constexpr auto interval = std::chrono::seconds(10);
+    auto next_overview = Clock::now() + interval;
     while (!stop_requested.load() && !watch.Failed()) {
+        if (config.enable_metrics && Clock::now() >= next_overview) {
+            const auto memory = memory_guard.Snapshot();
+            const bool leader = gc.LeaderTerm() != 0;
+            LOG(INFO) << FormatServerOverview(storage(), memory, healthy(),
+                                              leader);
+            next_overview = Clock::now() + interval;
+        }
         std::this_thread::sleep_for(Ms(20));
     }
     const Ms grace(config.terminal_grace_ms);

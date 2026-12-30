@@ -40,13 +40,25 @@ enum class ReserveStatus : uint8_t {
     kArenaAllocFailed = 4,
 };
 
+struct BatchPlacement {
+    uint64_t offset = 0;
+    uint64_t alignment = 0;  // Zero keeps compact placement.
+    bool fits = false;
+};
+
+// Pure geometry under the key stripe lock, after checking for duplicates.
+using BatchPlacementFn = BatchPlacement (*)(uint64_t tail, uint64_t capacity,
+                                            uint64_t aligned_size);
+
 struct ReservePendingResult {
     ReserveStatus status = ReserveStatus::kInvalidParams;
     uint32_t bucket_id = 0;
     uint64_t offset = 0;
     uint32_t object_size = 0;
+    uint32_t expired_object_size = 0;
     uint64_t aligned_size = 0;
     uint64_t put_start_time_s = 0;
+    uint64_t batch_gap = 0;
 };
 
 struct BucketCleanupStats {
@@ -58,13 +70,37 @@ struct BucketCleanupStats {
 
 // Optional cumulative observations, updated once per batch or drained bucket.
 struct IndexMetrics {
-    std::atomic<uint64_t> lookup_batches{0};
-    std::atomic<uint64_t> lookup_keys{0};
-    std::atomic<uint64_t> lookup_ns{0};
-    std::atomic<uint64_t> cleanup_batches{0};
-    std::atomic<uint64_t> cleanup_scanned{0};
-    std::atomic<uint64_t> cleanup_removed{0};
-    std::atomic<uint64_t> cleanup_ns{0};
+    enum ReadOutcome : uint8_t { Hit, Miss, Pending, Retiring, OutcomeCount };
+    using Counter = std::atomic<uint64_t>;
+    using ReadCounters = std::array<Counter, OutcomeCount>;
+    // Keep counters updated by different thread pools on separate lines.
+    alignas(64) ReadCounters get_keys{};
+    ReadCounters exist_keys{};
+    Counter lookup_batches{0};
+    Counter lookup_keys{0};
+    Counter lookup_ns{0};
+    alignas(64) Counter allocated{0};
+    Counter duplicate{0};
+    Counter existing{0};
+    Counter start_failed{0};
+    Counter rollovers{0};
+    Counter batch_gap_bytes{0};
+    Counter object_padding_bytes{0};
+    Counter expired_overwrite_bytes{0};
+    Counter allocated_prefix_bytes{0};
+    alignas(64) Counter published{0};
+    Counter publish_failed{0};
+    Counter revoked{0};
+    Counter revoke_failed{0};
+    Counter revoked_bytes{0};
+    Counter published_bytes{0};
+    // Final bucket removal credits its prefix and committed payload once.
+    alignas(64) Counter released_bytes{0};
+    Counter released_payload_bytes{0};
+    Counter cleanup_batches{0};
+    Counter cleanup_scanned{0};
+    Counter cleanup_removed{0};
+    Counter cleanup_ns{0};
 };
 
 // Sharded concurrent in-memory directory mapping full ObjectKeys to stable
@@ -112,11 +148,14 @@ class ObjectIndex {
     ReservePendingResult ReservePending(
         std::string_view key, uint64_t object_size, uint64_t alignment,
         uint64_t now_s, uint32_t pending_ttl_ms,
-        const std::shared_ptr<LocalBucket>& active_bucket);
+        const std::shared_ptr<LocalBucket>& active_bucket,
+        BatchPlacementFn place_batch = nullptr);
 
     // Executes V2 END or REVOKE under the key stripe lock after verifying
     // PENDING state, exact (bucket_id, offset), and non-RETIRING bucket state.
-    ErrorCode CompletePending(const BatchPutEndItem& item);
+    // Report the original size only on a successful state change.
+    ErrorCode CompletePending(const BatchPutEndItem& item,
+                              uint32_t* changed_size = nullptr);
 
     // Single-hop read lookup. Copies metadata by value inside the stripe lock
     // and atomically refreshes the owning bucket's last_hit_sec on COMMITTED
@@ -156,7 +195,8 @@ class ObjectIndex {
     // retaining pointers or locks. Zero bucket_id denotes miss. Never expose
     // staged snapshots before AdmitRead succeeds for their bucket_id.
     ObjectValueSnapshot StageRead(std::string_view key, uint64_t hash64,
-                                  bool fetch_value) const;
+                                  bool fetch_value,
+                                  IndexMetrics::ReadOutcome& outcome) const;
     bool AdmitRead(uint32_t bucket_id, std::optional<uint64_t> now_s) const;
 
     template <typename Item, typename Consume, typename AfterStage>
@@ -165,7 +205,7 @@ class ObjectIndex {
                             std::vector<Item>& out, Consume&& consume,
                             AfterStage&& after_stage) const {
         const size_t n = keys.size();
-        if (n == 0) {
+        if (n == 0 || n > UINT32_MAX) {
             return ErrorCode::INVALID_PARAMS;
         }
         // Gather immutable committed values before any admission. Within one
@@ -176,7 +216,10 @@ class ObjectIndex {
         constexpr size_t kInlineDedupSlots = 1024;
         struct StagedRow {
             ObjectValueSnapshot value;
-            size_t first = 0;
+            // Wire indices are 32-bit. Keep result classification in the
+            // existing row footprint on 64-bit servers.
+            uint32_t first = 0;
+            IndexMetrics::ReadOutcome outcome = IndexMetrics::Miss;
         };
         StagedRow local_rows[kInlineRows];
         std::unique_ptr<StagedRow[]> heap_rows;
@@ -207,8 +250,9 @@ class ObjectIndex {
                     continue;
                 }
                 positions[pos] = static_cast<uint16_t>(i + 1);
-                rows[i].first = i;
-                rows[i].value = StageRead(key, h64, fetch_value);
+                rows[i].first = static_cast<uint32_t>(i);
+                rows[i].value =
+                    StageRead(key, h64, fetch_value, rows[i].outcome);
             }
         } else {
             std::unordered_map<std::string_view, size_t> first;
@@ -219,9 +263,10 @@ class ObjectIndex {
                     return ErrorCode::INVALID_PARAMS;
                 }
                 const auto [it, inserted] = first.try_emplace(key, i);
-                rows[i].first = it->second;
+                rows[i].first = static_cast<uint32_t>(it->second);
                 if (inserted) {
-                    rows[i].value = StageRead(key, HashKey64(key), fetch_value);
+                    rows[i].value = StageRead(key, HashKey64(key), fetch_value,
+                                              rows[i].outcome);
                 }
             }
         }
@@ -240,10 +285,12 @@ class ObjectIndex {
 
         const size_t base = out.size();
         out.reserve(base + n);
+        std::array<size_t, IndexMetrics::OutcomeCount> counts{};
         for (size_t i = 0; i < n; ++i) {
-            const StagedRow& row = rows[i];
+            auto& row = rows[i];
             if (row.first != i) {
                 out.push_back(out[base + row.first]);
+                if (metrics_) ++counts[rows[row.first].outcome];
                 continue;
             }
             const uint32_t bucket_id = row.value.bucket_id;
@@ -255,11 +302,24 @@ class ObjectIndex {
                     slot.admitted = AdmitRead(bucket_id, now_s);
                 }
                 hit = slot.admitted;
+                row.outcome = hit ? IndexMetrics::Hit : IndexMetrics::Retiring;
             }
+            if (metrics_) ++counts[row.outcome];
             const ErrorCode status =
                 consume(hit ? &row.value : nullptr, out.emplace_back());
             if (status != ErrorCode::OK) {
                 return status;
+            }
+        }
+        // Publish only complete local lookups, including duplicate inputs.
+        if (metrics_) {
+            auto& keys_by_result =
+                fetch_value ? metrics_->get_keys : metrics_->exist_keys;
+            for (size_t i = 0; i < counts.size(); ++i) {
+                if (counts[i]) {
+                    keys_by_result[i].fetch_add(counts[i],
+                                                std::memory_order_relaxed);
+                }
             }
         }
         return ErrorCode::OK;

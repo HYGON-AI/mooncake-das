@@ -166,7 +166,7 @@ class LocalReclaimExecutor {
     Clock::time_point NowMono() const;
     void RecordTrigger(ReclaimTrigger trigger);
     void EmitEvent(const ReclaimEvent& event);
-    void FinishBucketRemoval(uint32_t bucket_id, ReclaimTrigger trigger,
+    void FinishBucketRemoval(const LocalBucket& bucket, ReclaimTrigger trigger,
                              GcRoundContext round);
     void ArenaWorkerLoop();
     void DiskWorkerLoop();

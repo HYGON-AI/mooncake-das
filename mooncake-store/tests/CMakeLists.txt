@@ -53,16 +53,17 @@ if(NOT WIN32)
     fake_dfe_provider
     PROPERTIES OUTPUT_NAME mooncake_dfe
                SUFFIX ".so.1"
-               LIBRARY_OUTPUT_DIRECTORY
-               "${extension_test_package}/plugins")
+               LIBRARY_OUTPUT_DIRECTORY "${extension_test_package}/plugins")
   foreach(test_name IN ITEMS extension_loader_test extension_loader_absent_test)
     add_executable(
-      ${test_name} ext/extension_loader_test.cpp ../src/ext/dfe_loader.cpp
-                    ../src/ext/shared_library.cpp)
+      ${test_name}
+      ext/extension_loader_test.cpp
+      ../../mooncake-common/src/ext/dfe_loader.cpp
+      ../../mooncake-common/src/ext/shared_library.cpp)
     target_include_directories(${test_name}
                                PRIVATE ${MOONCAKE_STORE_INCLUDE_ROOT})
-    target_link_libraries(
-      ${test_name} PRIVATE glog::glog gtest_main gtest pthread ${CMAKE_DL_LIBS})
+    target_link_libraries(${test_name} PRIVATE glog::glog gtest_main gtest
+                                               pthread ${CMAKE_DL_LIBS})
     target_compile_definitions(
       ${test_name}
       PRIVATE FAKE_DFE_PROVIDER_DIR="$<TARGET_FILE_DIR:fake_dfe_provider>")
@@ -70,17 +71,18 @@ if(NOT WIN32)
   set_target_properties(
     extension_loader_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                      "${extension_test_package}")
-  set_target_properties(extension_loader_absent_test
-                        PROPERTIES RUNTIME_OUTPUT_DIRECTORY
-                                   "${extension_test_package}/without_plugins")
+  set_target_properties(
+    extension_loader_absent_test
+    PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+               "${extension_test_package}/without_plugins")
   add_dependencies(extension_loader_test fake_dfe_provider)
   add_dependencies(extension_loader_absent_test fake_dfe_provider)
-  add_test(
-    NAME extension_loader_test
-    COMMAND extension_loader_test --gtest_filter=-*.MissingLibraryFallsBackCleanly)
-  add_test(
-    NAME extension_loader_absent_test
-    COMMAND extension_loader_absent_test --gtest_filter=*.MissingLibraryFallsBackCleanly)
+  add_test(NAME extension_loader_test
+           COMMAND extension_loader_test
+                   --gtest_filter=-*.MissingLibraryFallsBackCleanly)
+  add_test(NAME extension_loader_absent_test
+           COMMAND extension_loader_absent_test
+                   --gtest_filter=*.MissingLibraryFallsBackCleanly)
 endif()
 add_store_test(dfs_probe_gc_test dfs_probe_gc_test.cpp)
 add_store_test(dfs_mount_health_test dfs_mount_health_test.cpp)

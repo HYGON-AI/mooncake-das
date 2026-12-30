@@ -402,6 +402,43 @@ TEST_F(DataHandlersTest, IndexMetricsCountOnlyAdmittedLookupBatches) {
     EXPECT_EQ(metrics.lookup_batches.load(), 2u);
     EXPECT_EQ(metrics.lookup_keys.load(), 6u);
     EXPECT_GT(metrics.lookup_ns.load(), 0u);
+    EXPECT_EQ(metrics.get_keys[IndexMetrics::Miss].load(), 3u);
+    EXPECT_EQ(metrics.exist_keys[IndexMetrics::Miss].load(), 3u);
+}
+
+TEST_F(DataHandlersTest, KeyMetricsExpandDuplicatesAndSeparateRetirement) {
+    IndexMetrics m;
+    ObjectIndex measured(table, config.object_index_shards, &m);
+    AllocationLane a(pool, table, measured), b(pool, table, measured);
+    auto api = MakeDataHandlers(pool, measured, {&a, &b});
+    RpcCallContext ctx;
+    ctx.lane_index = 0;
+    auto start = api.batch_put_start(ctx, {"c", {{"x", 1}, {"y", 1}}, 0});
+    ASSERT_EQ(start.allocated_items.size(), 2u);
+    const uint32_t id = a.ActiveBucketId();
+    const Keys keys{"x", "x", "y", "z"};
+    ASSERT_EQ(api.batch_exist_key(ctx, {"c", keys}).status, kOk);
+    EXPECT_EQ(m.exist_keys[IndexMetrics::Pending].load(), 3u);
+    EXPECT_EQ(m.exist_keys[IndexMetrics::Miss].load(), 1u);
+    BatchPutEndRequest end;
+    end.client_id = "c";
+    end.items = {{"x", kEpoch, id, 0, PutAction::END, std::nullopt},
+                 {"y", kEpoch, id, 4096, PutAction::REVOKE, std::nullopt}};
+    ASSERT_EQ(api.batch_put_end(ctx, end).key_status,
+              (std::vector<ErrorCode>{kOk, kOk}));
+    EXPECT_EQ(m.published.load(), 1u);
+    EXPECT_EQ(m.revoked.load(), 1u);
+    ASSERT_EQ(api.batch_get_replica_list(ctx, {"c", keys}).status, kOk);
+    EXPECT_EQ(m.get_keys[IndexMetrics::Hit].load(), 2u);
+    EXPECT_EQ(m.get_keys[IndexMetrics::Miss].load(), 2u);
+    RetireRequest retire;
+    retire.allow_active = true;
+    retire.check_submission_protection = false;
+    ASSERT_EQ(table.TryRetire(id, retire), RetireResult::kRetired);
+    ASSERT_EQ(api.batch_exist_key(ctx, {"c", keys}).status, kOk);
+    EXPECT_EQ(m.exist_keys[IndexMetrics::Retiring].load(), 2u);
+    EXPECT_EQ(m.exist_keys[IndexMetrics::Miss].load(), 3u);
+    EXPECT_EQ(m.get_keys[IndexMetrics::Retiring].load(), 0u);
 }
 
 TEST_F(DataHandlersTest, RejectsInvalidBindingsLaneIndexAndExpiredBudget) {

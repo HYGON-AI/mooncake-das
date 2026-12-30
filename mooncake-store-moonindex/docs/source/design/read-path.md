@@ -324,16 +324,29 @@ flowchart LR
 容量限制缓存持有的引用，文件按需打开。默认读写缓存同时满载时每个后端共 66560 项。
 部署时应核对进程文件描述符上限，为其他后端、网络连接、并发打开和在途 I/O 预留余量。
 
-### 7.2 目标观测指标
+### 7.2 读路径指标
 
 [当前 Server 接口](eviction.md)提供 `moonindex_rpc_latency_microseconds`、
 `moonindex_rpc_read_queue_depth`、`moonindex_index_lookup_ns_total` 和
 `moonindex_missing_bucket_*`。按 [设计基线](baseline.md) 区分元数据 RPC、
-本机索引查找与 Client 直读 DFS I/O。下列分阶段、逐 key 和客户端指标属于扩展目标。
+本机索引查找与 Client 直读 DFS I/O。
 
-- **读 RPC 与路由**：`moonindex_read_rpc_latency_us{method=batch_get_replica_list|batch_exist_key, phase=normal|fault}`（正常均值 ≤ 20 ms，重点监控 P99 / P99.9）、`moonindex_read_rpc_total{method, status}`、`moonindex_client_server_excluded_total{reason}`、`moonindex_read_pool_queue_depth`。
-- **本机索引命中**：`moonindex_read_lookup_latency_us`、`moonindex_read_keys_total{method, outcome=hit|miss|pending|retiring}`。
-- **缺失桶复核与数据面**：`moonindex_missing_bucket_reports_total{result}`、`moonindex_client_read_fd_cache_size`（DFS 读带宽、IOPS、合并段数与 CRC 错误复用现有 `dfs_metric`）。
+- Server 完整 `/metrics` 中 `moonindex_read_keys_total` 按
+  `method=BatchGetReplicaList/BatchExistKey` 和 `outcome` 分类。
+  `hit` 为已提交且桶准入成功，`miss` 为无记录，`pending` 为尚未发布，
+  `retiring` 为有已提交记录但桶已不能准入。后三者对外均返回未命中。
+  仅在本机查表完整成功后累计，批内重复项按原始输入次数展开。
+  查询前拒绝、整批查表错误不记为未命中。查表后失租仍可能导致批级失败。
+- 查看命中率时，同一方法的 `hit` 增量除以四类结果的总增量。
+  本地查找总耗时用 `moonindex_index_lookup_ns_total`，
+  分方法的排队、执行、总耗时使用 Server 的 RPC 直方图。
+- [Client 指标](client-modes.md#6-观察指标和联调范围)给出包含网络的 RPC 延迟、
+  批次读取量、底层块大小和带宽。CRC 错误沿用 `mooncake_dfs_read_errors_total`。
+  读节点因超时或断连进入冷却后，后续被拦截的子批单独计入
+  `mooncake_dfs_moonindex_throttled_total`，不增加已发 RPC 次数。
+  `mooncake_dfs_moonindex_read_fd_cache_size` 统计当前读缓存条目，
+  包含两种读模式。过期、LRU 淘汰、精确失效或清扫后按实际条目数更新。
+  缺桶反馈沿用 Server 复核计数。
 
 ### 7.3 故障注入与验证矩阵
 

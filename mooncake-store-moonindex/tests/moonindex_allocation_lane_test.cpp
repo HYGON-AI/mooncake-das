@@ -118,6 +118,7 @@ struct TestEnv {
     ServerConfig config;
     BucketSlabPool slab_pool;
     LocalBucketTable bucket_table;
+    IndexMetrics metrics;
     ObjectIndex object_index;
     StubBucketPool stub_pool;
     std::atomic<uint64_t> now_unix_s{1000};
@@ -127,13 +128,14 @@ struct TestEnv {
     AllocationLane lane;
 
     TestEnv(uint64_t bucket_capacity = 16384, uint32_t max_buckets = 8,
-            bool precreate_in_table = false, size_t max_cached_slabs = 2)
+            bool precreate_in_table = false, size_t max_cached_slabs = 2,
+            BatchPlacementFn place_batch = nullptr)
         : config(MakeConfig(bucket_capacity)),
-          slab_pool(BucketSlabPool::Options{
-              .slab_size = TestSlabSize(),
-              .max_cached_slabs = max_cached_slabs}),
+          slab_pool(
+              BucketSlabPool::Options{.slab_size = TestSlabSize(),
+                                      .max_cached_slabs = max_cached_slabs}),
           bucket_table(slab_pool, 8),
-          object_index(bucket_table, config.object_index_shards),
+          object_index(bucket_table, config.object_index_shards, &metrics),
           stub_pool(kLocalEpoch, max_buckets,
                     precreate_in_table ? &bucket_table : nullptr,
                     bucket_capacity),
@@ -156,6 +158,7 @@ struct TestEnv {
                            std::lock_guard<std::mutex> lock(clock_mutex);
                            return now_mono;
                        },
+                   .place_batch = place_batch,
                }) {}
 
     void AdvanceMono(std::chrono::milliseconds delta) {
@@ -271,6 +274,186 @@ TEST(AllocationLaneTest, SequentialAllocationDedupAndEndRevokeFlow) {
     EXPECT_EQ(retry_k2.allocated_items[0].input_index, 1u);
     EXPECT_EQ(retry_k2.allocated_items[0].shard_idx, 1);
     EXPECT_EQ(retry_k2.allocated_items[0].offset, 12288u);
+}
+
+constexpr uint64_t kBatchBoundary = 512 * 1024;
+
+BatchPlacement AlignBatch(uint64_t tail, uint64_t capacity, uint64_t size) {
+    const uint64_t start =
+        (tail + kBatchBoundary - 1) / kBatchBoundary * kBatchBoundary;
+    return {start, kBatchBoundary, start + size <= capacity};
+}
+
+TEST(AllocationLaneTest, OnlyFirstNewKeyUsesBatchPlacement) {
+    TestEnv env(2 * kBatchBoundary, 2, false, 2, AlignBatch);
+    auto& lane = env.lane;
+    const BatchPutStartRequest first{"c", {{"a", 9}}, 0};
+    ASSERT_EQ(lane.BatchPutStart(first).allocated_items.size(), 1u);
+    ASSERT_TRUE(lane.BatchPutStart(first).allocated_items.empty());
+    ASSERT_EQ(env.bucket_table.Find(1)->AppendTail(), 4096u);
+
+    const auto res = lane.BatchPutStart(
+        {"c", {{"a", 9}, {"a", 9}, {"b", 4097}, {"c", 1}}, 0});
+    EXPECT_EQ(res.key_status, (std::vector{ErrorCode::OBJECT_ALREADY_EXISTS,
+                                           ErrorCode::REPLICA_IS_NOT_READY,
+                                           ErrorCode::OK, ErrorCode::OK}));
+    ASSERT_EQ(res.allocated_items.size(), 2u);
+    EXPECT_EQ(res.alignment, 4096u);
+    EXPECT_EQ(res.allocated_items[0].offset, kBatchBoundary);
+    EXPECT_EQ(res.allocated_items[0].aligned_size, 8192u);
+    EXPECT_EQ(res.allocated_items[1].offset, kBatchBoundary + 8192);
+    EXPECT_EQ(res.allocated_items[1].aligned_size, 4096u);
+    EXPECT_EQ(env.bucket_table.Find(1)->AppendTail(), kBatchBoundary + 12288);
+
+    BatchPutEndRequest end;
+    end.client_id = "c";
+    end.items = {MakeEndItem("b", 1, kBatchBoundary)};
+    const auto done =
+        HandleBatchPutEnd(env.config, kLocalEpoch, env.object_index, end);
+    ASSERT_EQ(done.key_status, std::vector{ErrorCode::OK});
+    const auto value = env.object_index.Lookup("b", 1001);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->offset, kBatchBoundary);
+    EXPECT_EQ(env.bucket_table.Find(1)->ValidBytes(), 4097u);
+    EXPECT_EQ(env.metrics.allocated.load(), 3u);
+    EXPECT_EQ(env.metrics.existing.load(), 2u);
+    EXPECT_EQ(env.metrics.duplicate.load(), 1u);
+    EXPECT_EQ(env.metrics.batch_gap_bytes.load(), kBatchBoundary - 4096);
+    EXPECT_EQ(env.metrics.allocated_prefix_bytes.load(),
+              env.bucket_table.Find(1)->AppendTail());
+    EXPECT_EQ(env.metrics.published_bytes.load(), 4097u);
+    EXPECT_EQ(env.metrics.object_padding_bytes.load(), 16384 - 9 - 4097 - 1);
+    EXPECT_EQ(env.metrics.published.load(), 1u);
+    EXPECT_EQ(env.metrics.revoked.load(), 0u);
+}
+
+TEST(AllocationLaneTest, BatchPlacementRollsAndRechecksEachBucket) {
+    // A compact entry would fit, but the next batch boundary is at EOF.
+    TestEnv env(kBatchBoundary, 2, false, 2, AlignBatch);
+    auto& lane = env.lane;
+    ASSERT_EQ(lane.BatchPutStart({"c", {{"a", 1}}, 0}).allocated_items.size(),
+              1u);
+    const auto res = lane.BatchPutStart({"c", {{"b", 1}, {"c", 1}}, 0});
+    ASSERT_EQ(res.allocated_items.size(), 2u);
+    EXPECT_EQ(res.allocated_items[0].shard_idx, 2);
+    EXPECT_EQ(res.allocated_items[0].offset, 0u);
+    EXPECT_EQ(res.allocated_items[1].offset, 4096u);
+    EXPECT_EQ(lane.RolloverCount(), 1u);
+    EXPECT_EQ(env.bucket_table.Find(1)->AppendTail(), 4096u);
+
+    const auto full = lane.BatchPutStart({"c", {{"d", 1}, {"e", 1}}, 0});
+    EXPECT_TRUE(full.allocated_items.empty());
+    EXPECT_EQ(full.key_status, (std::vector{ErrorCode::NO_AVAILABLE_HANDLE,
+                                            ErrorCode::NO_AVAILABLE_HANDLE}));
+    EXPECT_EQ(env.bucket_table.Find(2)->AppendTail(), 8192u);
+    EXPECT_EQ(env.metrics.rollovers.load(), 1u);
+    EXPECT_EQ(env.metrics.batch_gap_bytes.load(), 0u);
+    EXPECT_EQ(env.metrics.start_failed.load(), 2u);
+}
+
+TEST(AllocationLaneTest, MidBatchRolloverPlacesFirstEntryOfNewBucket) {
+    auto check_size = [](uint64_t tail, uint64_t cap, uint64_t size) {
+        EXPECT_EQ(tail, 0u);
+        EXPECT_EQ(size, 8192u);
+        // A nonzero start makes a missed placement on retry observable.
+        return BatchPlacement{cap / 2, cap / 2, true};
+    };
+    TestEnv env(16384, 2, false, 2, check_size);
+    const auto res =
+        env.lane.BatchPutStart({"c", {{"a", 4097}, {"b", 4097}}, 0});
+    ASSERT_EQ(res.allocated_items.size(), 2u);
+    EXPECT_EQ(res.allocated_items[0].shard_idx, 1);
+    EXPECT_EQ(res.allocated_items[1].shard_idx, 2);
+    EXPECT_EQ(res.allocated_items[0].offset, 8192u);
+    EXPECT_EQ(res.allocated_items[1].offset, 8192u);
+}
+
+TEST(AllocationLaneTest, InvalidBatchHintsKeepCompactPlacement) {
+    auto invalid = [](uint64_t tail, uint64_t capacity, uint64_t) {
+        switch (tail) {
+            case 0:
+                return BatchPlacement{0, 8192, false};
+            case 4096:
+                return BatchPlacement{0, 8192, true};
+            case 8192:
+                return BatchPlacement{capacity, 8192, true};
+            case 12288:
+                return BatchPlacement{tail + 1, 8192, true};
+            case 16384:
+                return BatchPlacement{0, 12288, false};
+            case 20480:
+                return BatchPlacement{0, capacity * 2, false};
+            default:
+                return BatchPlacement{};
+        }
+    };
+    TestEnv env(32768, 1, false, 2, invalid);
+    for (uint64_t i = 0; i < 8; ++i) {
+        const auto res =
+            env.lane.BatchPutStart({"c", {{std::to_string(i), 1}}, 0});
+        ASSERT_EQ(res.allocated_items.size(), 1u);
+        EXPECT_EQ(res.allocated_items[0].offset, i * 4096);
+    }
+    EXPECT_EQ(env.lane.RolloverCount(), 0u);
+}
+
+TEST(AllocationLaneTest, FailedBatchStillAccountsTheReservedPrefix) {
+    TestEnv env(4096, 2);
+    int calls = 0;
+    AllocationLane lane(env.config, kLocalEpoch, env.bucket_table,
+                        env.object_index,
+                        {.acquire_bucket = [&](auto, BucketKey& key) {
+                            if (++calls == 2) throw std::bad_alloc();
+                            key = {kLocalEpoch, 1};
+                            return ErrorCode::OK;
+                        }});
+    const BatchPutStartRequest request{"c", {{"a", 3}, {"b", 1}}, 0};
+    EXPECT_THROW(lane.BatchPutStart(request), std::bad_alloc);
+    EXPECT_EQ(env.metrics.allocated.load(), 1u);
+    EXPECT_EQ(env.metrics.start_failed.load(), 1u);
+    EXPECT_EQ(env.metrics.allocated_prefix_bytes.load(), 4096u);
+    EXPECT_EQ(env.metrics.object_padding_bytes.load(), 4093u);
+}
+
+TEST(AllocationLaneTest, CountOnlyDiscardedReservationsOnce) {
+    TestEnv env(8192, 2);
+    auto& lane = env.lane;
+    const auto old = lane.BatchPutStart({"c", {{"a", 4097}}, 0});
+    ASSERT_EQ(old.allocated_items.size(), 1u);
+    env.now_unix_s.store(1030);
+    EXPECT_EQ(env.metrics.expired_overwrite_bytes.load(), 0u);
+
+    // Both the original attempt and the new bucket see the expired slot.
+    const auto fresh = lane.BatchPutStart({"c", {{"a", 1}}, 0});
+    ASSERT_EQ(fresh.allocated_items.size(), 1u);
+    EXPECT_EQ(fresh.allocated_items.front().shard_idx, 2);
+    EXPECT_EQ(env.metrics.expired_overwrite_bytes.load(), 8192u);
+    auto revoke = [&](uint32_t bucket) {
+        return HandleBatchPutEnd(
+            env.config, kLocalEpoch, env.object_index,
+            BatchPutEndRequest{{MakeRevokeItem("a", bucket, 0)}, "c"});
+    };
+    EXPECT_EQ(revoke(1).key_status[0], ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(env.metrics.revoked_bytes.load(), 0u);
+    EXPECT_EQ(revoke(2).key_status[0], ErrorCode::OK);
+    EXPECT_EQ(revoke(2).key_status[0], ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(env.metrics.revoked_bytes.load(), 4096u);
+    EXPECT_EQ(env.metrics.expired_overwrite_bytes.load(), 8192u);
+}
+
+TEST(AllocationLaneTest, FailedOverwriteStillAllowsLateCommitWithoutHole) {
+    TestEnv env(4096, 1);
+    const BatchPutStartRequest request{"c", {{"a", 1}}, 0};
+    ASSERT_EQ(env.lane.BatchPutStart(request).allocated_items.size(), 1u);
+    env.now_unix_s.store(1031);
+    const auto failed = env.lane.BatchPutStart(request);
+    ASSERT_EQ(failed.key_status.front(), ErrorCode::NO_AVAILABLE_HANDLE);
+    const auto end =
+        HandleBatchPutEnd(env.config, kLocalEpoch, env.object_index,
+                          BatchPutEndRequest{{MakeEndItem("a", 1, 0)}, "c"});
+    ASSERT_EQ(end.key_status.front(), ErrorCode::OK);
+    EXPECT_EQ(env.metrics.expired_overwrite_bytes.load(), 0u);
+    EXPECT_EQ(env.metrics.revoked_bytes.load(), 0u);
 }
 
 TEST(AllocationLaneTest, PendingOverwriteAt30sClockRollbackAndStaleEnd) {

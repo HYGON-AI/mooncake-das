@@ -56,7 +56,8 @@ class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
                     uint32_t timeout_ms);
     MoonIndexClient(std::shared_ptr<moonindex::ServerRouter> router,
                     UUID client_id, uint64_t capacity, uint64_t alignment,
-                    uint32_t timeout_ms, std::string routing_namespace);
+                    uint32_t timeout_ms, std::string routing_namespace,
+                    std::shared_ptr<ClientMetric> metrics = {});
 
     Results<Replicas> BatchPutStart(
         const Keys& keys,

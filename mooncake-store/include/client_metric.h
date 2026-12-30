@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <iomanip>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -263,35 +265,13 @@ struct MasterClientMetric {
             return ss.str();
         }
 
-        // Get all available RPC names from the dynamic metrics
-        // We'll iterate through all possible RPC names instead of using a fixed
-        // list
-        std::vector<std::string> all_rpc_names = {
-            "GetReplicaList",
-            "PutStart",
-            "PutEnd",
-            "PutRevoke",
-            "ExistKey",
-            "Remove",
-            "RemoveAll",
-            "MountSegment",
-            "UnmountSegment",
-            "GetFsdir",
-            "BatchGetReplicaList",
-            "BatchGetReplicaListWithPolicy",
-            "BatchPutStart",
-            "BatchPutEnd",
-            "BatchPutRevoke",
-            "MountLocalDiskSegment",
-            "OffloadObjectHeartbeat",
-            "NotifyOffloadSuccess"};
-
+        // A shared client can call both Master and MoonIndex. Use the same
+        // method labels for the text summary and the Prometheus snapshot.
+        const auto bucket_counts = rpc_latency.get_bucket_counts();
         bool found_any = false;
-        for (const auto& rpc_name : all_rpc_names) {
-            std::array<std::string, 1> label_array = {rpc_name};
-
-            // Check if this RPC has any data by trying to access bucket counts
-            auto bucket_counts = rpc_latency.get_bucket_counts();
+        for (const auto& entry : rpc_count.copy()) {
+            const auto& label_array = entry->label;
+            const auto& rpc_name = label_array.front();
             int64_t total_count = 0;
             for (auto& bucket : bucket_counts) {
                 total_count += bucket->value(label_array);
@@ -304,7 +284,7 @@ struct MasterClientMetric {
             ss << rpc_name << ": count=" << total_count;
 
             // Find P95
-            int64_t p95_target = (total_count * 95) / 100;
+            const auto p95_target = total_count - total_count / 20;
             int64_t cumulative = 0;
             double p95_bucket = 0;
 
@@ -851,6 +831,42 @@ struct UnifiedBufferMetric {
     }
 };
 
+// Inclusive powers of two: 4 KiB through 4 GiB, then +Inf.
+inline constexpr unsigned kFirstDfsSizeBit = 12;
+inline constexpr unsigned kLastDfsSizeBit = 32;
+inline const std::vector<double> kDfsIoSizeBuckets = [] {
+    std::vector<double> bytes;
+    for (unsigned bit = kFirstDfsSizeBit; bit <= kLastDfsSizeBit; ++bit) {
+        bytes.push_back(uint64_t{1} << bit);
+    }
+    return bytes;
+}();
+
+// The adapter has three paths and two results. Update just one bin per
+// call. The original positional byte counters already supply the sums.
+class DfsIoSizeBins {
+   public:
+    void Observe(std::string_view path, bool success, uint64_t bytes) {
+        const auto row = path == "direct"     ? 0
+                         : path == "staged"   ? 1
+                         : path == "buffered" ? 2
+                                              : 3;
+        const unsigned bit = bytes ? std::bit_width(bytes - 1) : 0;
+        const auto bound =
+            std::clamp(bit, kFirstDfsSizeBit, kLastDfsSizeBit + 1);
+        bins_[row][success][bound - kFirstDfsSizeBit].fetch_add(
+            1, std::memory_order_relaxed);
+    }
+
+    void Serialize(std::string& out, bool write,
+                   const std::map<std::string, std::string>& labels,
+                   ylt::metric::hybrid_counter_2t& bytes) const;
+
+   private:
+    static constexpr size_t kBins = kLastDfsSizeBit - kFirstDfsSizeBit + 2;
+    std::atomic<uint64_t> bins_[4][2][kBins]{};
+};
+
 // DFS metrics. The DFS data plane is descriptor-addressed BatchWrite/BatchRead
 // against preallocated shard files and never passes through FileStorage, so
 // SsdMetric does not observe any of it; these counters are recorded in Client
@@ -881,6 +897,12 @@ struct DfsMetric {
           dfs_write_ops("mooncake_dfs_write_ops_total",
                         "Total number of DFS write operations (key count)",
                         labels),
+          dfs_read_batch_size_bytes("mooncake_dfs_read_batch_size_bytes",
+                                    "Successful bytes per DFS read batch",
+                                    kDfsIoSizeBuckets, labels),
+          dfs_write_batch_size_bytes("mooncake_dfs_write_batch_size_bytes",
+                                     "Successful bytes per DFS write batch",
+                                     kDfsIoSizeBuckets, labels),
           dfs_read_latency_us("mooncake_dfs_read_latency_us",
                               "DFS BatchRead latency per batch (us)",
                               kSsdLatencyBucket, labels),
@@ -912,6 +934,26 @@ struct DfsMetric {
           moonindex_write_keys("mooncake_dfs_moonindex_write_keys_total",
                                "MoonIndex keys by enqueue or completion stage",
                                labels, write_stage_names),
+          moonindex_rpc_errors(
+              "mooncake_dfs_moonindex_rpc_errors_total",
+              "MoonIndex metadata RPC failures before per-key results", labels,
+              {"rpc_name", "error"}),
+          moonindex_throttled(
+              "mooncake_dfs_moonindex_throttled_total",
+              "Destination batches suppressed before RPC dispatch", labels,
+              {"rpc_name", "reason"}),
+          moonindex_read_fds("mooncake_dfs_moonindex_read_fd_cache_size",
+                             "Cached MoonIndex read handles", labels, 1),
+          moonindex_write_fds("mooncake_dfs_moonindex_write_fd_cache_size",
+                              "Cached MoonIndex write handles", labels, 1),
+          moonindex_write_stage_us(
+              "mooncake_dfs_moonindex_write_stage_latency_us",
+              "MoonIndex async write batch latency by stage (us)",
+              kSsdLatencyBucket, labels, write_stage_names),
+          moonindex_write_timeouts(
+              "mooncake_dfs_moonindex_write_deadline_expired_total",
+              "MoonIndex async write batches past their deadline", labels,
+              {"phase"}),
           dfs_posix_read_latency_us(
               "mooncake_dfs_posix_read_latency_us",
               "Per-call DFS positional read latency (us), one sample per "
@@ -942,6 +984,8 @@ struct DfsMetric {
     ylt::metric::counter_t dfs_write_bytes;
     ylt::metric::counter_t dfs_read_ops;
     ylt::metric::counter_t dfs_write_ops;
+    ylt::metric::histogram_t dfs_read_batch_size_bytes;
+    ylt::metric::histogram_t dfs_write_batch_size_bytes;
     ylt::metric::histogram_t dfs_read_latency_us;
     ylt::metric::histogram_t dfs_write_latency_us;
     ylt::metric::histogram_t dfs_write_staging_latency_us;
@@ -951,8 +995,16 @@ struct DfsMetric {
     ylt::metric::hybrid_counter_1t dfs_write_errors;
     ylt::metric::counter_t dfs_writes_skipped;
     ylt::metric::hybrid_counter_1t moonindex_write_keys;
+    ylt::metric::hybrid_counter_2t moonindex_rpc_errors;
+    ylt::metric::hybrid_counter_2t moonindex_throttled;
+    ylt::metric::gauge_t moonindex_read_fds;
+    ylt::metric::gauge_t moonindex_write_fds;
+    ylt::metric::hybrid_histogram_1t moonindex_write_stage_us;
+    ylt::metric::hybrid_counter_1t moonindex_write_timeouts;
     ylt::metric::hybrid_histogram_2t dfs_posix_read_latency_us;
     ylt::metric::hybrid_histogram_2t dfs_posix_write_latency_us;
+    DfsIoSizeBins dfs_posix_read_size_bytes;
+    DfsIoSizeBins dfs_posix_write_size_bytes;
     ylt::metric::hybrid_counter_2t dfs_posix_read_ops;
     ylt::metric::hybrid_counter_2t dfs_posix_read_bytes;
     ylt::metric::hybrid_counter_2t dfs_posix_write_ops;
@@ -965,6 +1017,7 @@ struct DfsMetric {
     void ObserveRead(int64_t key_count, int64_t bytes, uint64_t latency_us) {
         dfs_read_ops.inc(key_count);
         dfs_read_bytes.inc(bytes);
+        dfs_read_batch_size_bytes.observe(bytes);
         dfs_read_latency_us.observe(latency_us);
         dfs_read_latency_summary.observe(latency_us);
     }
@@ -972,6 +1025,7 @@ struct DfsMetric {
     void ObserveWrite(int64_t key_count, int64_t bytes, uint64_t latency_us) {
         dfs_write_ops.inc(key_count);
         dfs_write_bytes.inc(bytes);
+        dfs_write_batch_size_bytes.observe(bytes);
         dfs_write_latency_us.observe(latency_us);
         dfs_write_latency_summary.observe(latency_us);
     }
@@ -1011,6 +1065,14 @@ struct DfsMetric {
         }
     }
 
+    void ObserveMoonIndexWriteStage(const char* stage, uint64_t us) noexcept {
+        try {
+            moonindex_write_stage_us.observe({stage}, us);
+        } catch (...) {
+            // Never interrupt a write or its asynchronous completion.
+        }
+    }
+
     // One observation per adapter-level positional I/O call. `path` keeps the
     // three adapter paths apart: averaging across them mixes different copy
     // strategies and cache behaviour, which differ by an order of magnitude.
@@ -1041,11 +1103,13 @@ struct DfsMetric {
             dfs_posix_write_bytes.inc(label, static_cast<int64_t>(bytes));
             dfs_posix_write_latency_us.observe(
                 label, static_cast<int64_t>(latency_us));
+            dfs_posix_write_size_bytes.Observe(label[0], success, bytes);
         } else {
             dfs_posix_read_ops.inc(label);
             dfs_posix_read_bytes.inc(label, static_cast<int64_t>(bytes));
             dfs_posix_read_latency_us.observe(
                 label, static_cast<int64_t>(latency_us));
+            dfs_posix_read_size_bytes.Observe(label[0], success, bytes);
         }
     }
 
@@ -1054,17 +1118,30 @@ struct DfsMetric {
         dfs_write_bytes.serialize(str);
         dfs_read_ops.serialize(str);
         dfs_write_ops.serialize(str);
-        dfs_read_latency_us.serialize(str);
-        dfs_write_latency_us.serialize(str);
-        dfs_write_staging_latency_us.serialize(str);
+        SerializeHistogram(dfs_read_batch_size_bytes, str);
+        SerializeHistogram(dfs_write_batch_size_bytes, str);
+        SerializeHistogram(dfs_read_latency_us, str);
+        SerializeHistogram(dfs_write_latency_us, str);
+        SerializeHistogram(dfs_write_staging_latency_us, str);
         dfs_read_latency_summary.serialize(str);
         dfs_write_latency_summary.serialize(str);
         dfs_read_errors.serialize(str);
         dfs_write_errors.serialize(str);
         dfs_writes_skipped.serialize(str);
         moonindex_write_keys.serialize(str);
+        moonindex_rpc_errors.serialize(str);
+        moonindex_throttled.serialize(str);
+        moonindex_read_fds.serialize(str);
+        moonindex_write_fds.serialize(str);
+        moonindex_write_stage_us.serialize(str);
+        moonindex_write_timeouts.serialize(str);
         dfs_posix_read_latency_us.serialize(str);
         dfs_posix_write_latency_us.serialize(str);
+        const auto& labels = dfs_read_bytes.get_static_labels();
+        dfs_posix_read_size_bytes.Serialize(str, false, labels,
+                                            dfs_posix_read_bytes);
+        dfs_posix_write_size_bytes.Serialize(str, true, labels,
+                                             dfs_posix_write_bytes);
         dfs_posix_read_ops.serialize(str);
         dfs_posix_read_bytes.serialize(str);
         dfs_posix_write_ops.serialize(str);
@@ -1101,6 +1178,9 @@ struct DfsMetric {
     }
 
    private:
+    static void SerializeHistogram(ylt::metric::histogram_t& hist,
+                                   std::string& str);
+
     std::mutex observed_errors_mutex_;
     std::unordered_set<std::string> observed_read_errors_;
     std::unordered_set<std::string> observed_write_errors_;

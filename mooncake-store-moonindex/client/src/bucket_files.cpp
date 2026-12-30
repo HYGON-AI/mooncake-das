@@ -5,6 +5,7 @@
 
 #include "bucket_fd_cache.h"
 #include "bucket_fd_sweeper.h"
+#include "client_metric.h"
 #include "environ.h"
 #include "client_service.h"
 #include "moonindex/bucket_file.h"
@@ -29,10 +30,21 @@ struct MoonIndexClient::BucketFiles final
         const DistributedFSDescriptor& desc, bool read, bool direct) override;
     tl::expected<ResolvedTarget, ErrorCode> Open(const std::string& name,
                                                  bool read, bool direct);
-    BucketFiles(DistributedStorageBackend& owner, const Config& config)
+    using Gauge = ylt::metric::gauge_t;
+    static std::shared_ptr<Gauge> Size(
+        const std::shared_ptr<ClientMetric>& metrics,
+        Gauge DfsMetric::* member) {
+        if (!metrics) return {};
+        return {metrics, &(metrics->dfs_metric.*member)};
+    }
+
+    BucketFiles(DistributedStorageBackend& owner, const Config& config,
+                const std::shared_ptr<ClientMetric>& metrics)
         : backend(owner),
-          reads(config.read_capacity, config.idle_timeout),
-          writes(config.write_capacity, config.idle_timeout),
+          reads(config.read_capacity, config.idle_timeout,
+                Size(metrics, &DfsMetric::moonindex_read_fds)),
+          writes(config.write_capacity, config.idle_timeout,
+                 Size(metrics, &DfsMetric::moonindex_write_fds)),
           sweeper(config.sweep_interval, [&r = reads, &w = writes] {
               r.Sweep();
               w.Sweep();
@@ -85,7 +97,8 @@ bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
         context_.layout.alignment != config.alignment) {
         return false;
     }
-    auto resolver = std::make_unique<BucketFiles>(backend, files);
+    auto resolver =
+        std::make_unique<BucketFiles>(backend, files, context_.metrics);
     if (effective) {
         const auto root = std::atomic_load(&backend.root_binding_);
         *effective = EffectiveDfsConfig{config, root->identity, config.fsdir};

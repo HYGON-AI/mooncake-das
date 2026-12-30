@@ -418,6 +418,8 @@ void ServerRouter::SubmitBatch(AsyncRequest<T> request, AsyncDone<R> done) {
                 if (!grant) {
                     failure = grant.error();
                     reason = RpcOutcome::Throttled;
+                    request.client.NetworkThrottled(
+                        ClientMethod<Channel, Method>(), *failure);
                 }
             }
         }

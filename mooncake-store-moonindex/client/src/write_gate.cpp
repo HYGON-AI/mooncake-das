@@ -313,15 +313,21 @@ bool WriteBatch::Blocked(const ServerRouter::Handle& target) const {
     if (epoch == UUID{}) return true;
     const auto& address = ServerRouter::Identity(target).address;
     const auto now = state.now();
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.mutex);
     auto it = state.owners.find(address);
     if (it == state.owners.end()) return false;
     const auto& health = it->second.health;
     if (!health || health->epoch != epoch) return false;
     const auto& node = *health;
-    if (node.Expired(now, state.slow)) return true;
-    if (node.phase == Phase::Cooldown) return now < node.retry_at;
-    return node.phase == Phase::Trial || node.phase == Phase::Pinging;
+    const bool slow = node.Expired(now, state.slow);
+    const bool cooling = node.phase == Phase::Cooldown && now < node.retry_at;
+    const bool probing =
+        node.phase == Phase::Trial || node.phase == Phase::Pinging;
+    if (!slow && !cooling && !probing) return false;
+    lock.unlock();
+    state.client.Throttled(ClientRpcMethod::BatchPutStart,
+                           slow ? "write_slow" : "write_recovery");
+    return true;
 }
 
 tl::expected<std::shared_ptr<WritePermit>, E> WriteBatch::Reserve(
@@ -350,24 +356,36 @@ tl::expected<std::shared_ptr<WritePermit>, E> WriteBatch::Reserve(
         owner.health = std::make_shared<Health>(epoch);
     }
     auto& node = *owner.health;
-    if (state.stopped || node.Overdue(now, state.slow, state.retry)) {
-        return tl::unexpected(E::DFS_SERVICE_UNAVAILABLE);
+    if (state.stopped) return tl::unexpected(E::DFS_SERVICE_UNAVAILABLE);
+    auto reject = [&](const char* reason, E error) {
+        lock.unlock();
+        state.client.Throttled(ClientRpcMethod::BatchPutStart, reason);
+        return tl::unexpected(error);
+    };
+    if (node.Overdue(now, state.slow, state.retry)) {
+        return reject("write_slow", E::DFS_SERVICE_UNAVAILABLE);
     }
     if (node.phase == Phase::Cooldown && now >= node.retry_at) {
         node.phase = Phase::Pinging;
         auto ping = owner.health;
         lock.unlock();
         state.Ping(address, ping);
+        state.client.Throttled(ClientRpcMethod::BatchPutStart,
+                               "write_recovery");
         return tl::unexpected(E::DFS_SERVICE_UNAVAILABLE);
     }
     if (node.phase != Phase::Open && node.phase != Phase::TrialReady) {
-        return tl::unexpected(E::DFS_SERVICE_UNAVAILABLE);
+        return reject("write_recovery", E::DFS_SERVICE_UNAVAILABLE);
     }
     if (!cost ||
-        !owner.usage.Fits(cost, limits.owner_groups, limits.owner_bytes) ||
-        !state.total.Fits(cost, limits.client_groups, limits.client_bytes) ||
-        !writes.Acquire(address, cost)) {
-        return tl::unexpected(E::NO_AVAILABLE_HANDLE);
+        !owner.usage.Fits(cost, limits.owner_groups, limits.owner_bytes)) {
+        return reject("owner_budget", E::NO_AVAILABLE_HANDLE);
+    }
+    if (!state.total.Fits(cost, limits.client_groups, limits.client_bytes)) {
+        return reject("client_budget", E::NO_AVAILABLE_HANDLE);
+    }
+    if (!writes.Acquire(address, cost)) {
+        return reject("process_budget", E::NO_AVAILABLE_HANDLE);
     }
     lease.node = owner.health;
     lease.generation = node.generation;

@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "client_metric.h"
 #include "embedded_master.h"
 #include "master_client.h"
 #include "moonindex/client.h"
@@ -34,7 +35,7 @@ constexpr UUID kOwner{0x550e8400e29b41d4ULL, 0xa716446655440000ULL};
 constexpr UUID kWriter{11, 22};
 constexpr UUID kReader{33, 44};
 constexpr auto kDfs = ReplicaType::DFS;
-constexpr ChannelContext kCaller{kReader, {12288, 4096}};
+const ChannelContext kCaller{kReader, {12288, 4096}};
 constexpr uint64_t kFirst = 7ULL << 32;
 constexpr uint64_t kSecond = kFirst + 1;
 constexpr uint64_t kCrc = 3808858755ULL;
@@ -464,14 +465,22 @@ TEST_F(RpcTimingTest, SeparatesBusinessErrorsBadRepliesAndDisconnects) {
 TEST_F(RpcTimingTest, OnlyWireTimeoutCountsDuringSuppression) {
     ASSERT_TRUE(Exists().at(0).value());
     server.mode = MockServer::Delayed;
-    MoonIndexClient short_call(router, kReader, 12288, 4096, 200);
+    auto metrics = std::make_shared<ClientMetric>();
+    MoonIndexClient short_call(router, kReader, 12288, 4096, 200, "default",
+                               metrics);
     auto result = short_call.BatchExistKey(kReads);
     server.mode = MockServer::Normal;
     server.resume.set_value();
     ASSERT_FALSE(result.at(0));
     EXPECT_EQ(result.at(0).error(), E::DFS_NETWORK_TIMEOUT);
-    EXPECT_EQ(Exists().at(0).error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(short_call.BatchExistKey(kReads).at(0).error(),
+              E::DFS_NETWORK_TIMEOUT);
     EXPECT_EQ(server.exists.load(), 2);
+    const std::string name = "MoonIndex.BatchExistKey";
+    EXPECT_EQ(metrics->master_client_metric.rpc_count.value({name}), 1);
+    auto& dfs = metrics->dfs_metric;
+    EXPECT_EQ(dfs.moonindex_rpc_errors.value({name, "timeout"}), 1);
+    EXPECT_EQ(dfs.moonindex_throttled.value({name, "network_timeout"}), 1);
 
     const auto& samples = recorder->samples;
     ASSERT_EQ(samples.size(), 3u);
@@ -501,6 +510,41 @@ TEST_F(RpcTimingTest, LocalValidationAndExpiredBudgetDoNotCountAsRpc) {
     EXPECT_EQ(sample.outcome, RpcOutcome::NotSent);
     EXPECT_FALSE(sample.Attempted());
     EXPECT_EQ(sample.latency, 0ns);
+}
+
+TEST_F(RpcTimingTest, SharedChannelAttributesMetricsToEachCaller) {
+    auto channel = MakeRpcChannelFactory()(server.Ready());
+    auto first = kCaller;
+    auto second = kCaller;
+    first.metrics = std::make_shared<ClientMetric>();
+    second.metrics = std::make_shared<ClientMetric>();
+    const auto exists = [&](const ChannelContext& client) {
+        return channel->BatchExistKey(Clock::now() + 2s, client, kReads,
+                                      "default", ReadSourcePolicy::DFS_ONLY);
+    };
+    ASSERT_TRUE(exists(first));
+    ASSERT_TRUE(exists(kCaller));  // Metrics disabled.
+    server.mode = MockServer::Busy;
+    ASSERT_TRUE(exists(second));
+    server.mode = MockServer::BadBool;
+    ASSERT_FALSE(exists(second));
+
+    const std::string method = "MoonIndex.BatchExistKey";
+    auto& a = *first.metrics;
+    auto& b = *second.metrics;
+    EXPECT_NE(b.master_client_metric.summary_metrics().find(method),
+              std::string::npos);
+    EXPECT_EQ(a.master_client_metric.rpc_count.value({method}), 1);
+    EXPECT_EQ(b.master_client_metric.rpc_count.value({method}), 2);
+    EXPECT_EQ(a.dfs_metric.moonindex_rpc_errors.label_value_count(), 0u);
+    auto& errors = b.dfs_metric.moonindex_rpc_errors;
+    EXPECT_EQ(errors.value({method, "batch_error"}), 1);
+    EXPECT_EQ(errors.value({method, "invalid_response"}), 1);
+    std::string snapshot;
+    b.serialize(snapshot);
+    EXPECT_NE(snapshot.find("mooncake_client_rpc_latency_count{"
+                            "rpc_name=\"MoonIndex.BatchExistKey\"} 2\n"),
+              std::string::npos);
 }
 
 TEST_F(RpcTimingTest, ObserverFailureAndDefaultFactoryPreserveResults) {
@@ -803,7 +847,7 @@ auto StartBackground(Submit submit) {
     return future;
 }
 
-constexpr ChannelContext kAsyncWriter{kWriter, {12288, 4096}};
+const ChannelContext kAsyncWriter{kWriter, {12288, 4096}};
 
 auto EndRequest(UUID owner, Deadline deadline) {
     using Items = std::vector<ObjectMetaV2>;

@@ -282,6 +282,50 @@ TEST_F(ClientMetricsTest, PosixIoMetricsSeparatePathAndResult) {
     EXPECT_EQ(
         find_value("mooncake_dfs_posix_read_latency_us_count", direct_fail),
         "1");
+    const std::string read = "mooncake_dfs_posix_read_size_bytes";
+    EXPECT_EQ(find_value(read + "_sum", direct_ok), "8388608");
+    EXPECT_EQ(find_value(read + "_count", direct_ok), "2");
+    EXPECT_EQ(find_value(read + "_count", direct_fail), "1");
+    EXPECT_EQ(find_value(read + "_bucket", direct_ok + ",le=\"+Inf\""), "2");
+    const std::string write = "mooncake_dfs_posix_write_size_bytes";
+    const std::string buffered = "path=\"buffered\",result=\"success\"";
+    EXPECT_EQ(find_value(write + "_sum", buffered), "1048576");
+    EXPECT_EQ(find_value(write + "_count", buffered), "1");
+}
+
+TEST_F(ClientMetricsTest, DfsHistogramLabelsAndInclusiveSizeBoundaries) {
+    DfsMetric dfs({{"client_mode", "real"}, {"cluster_id", "alpha"}});
+    dfs.ObserveRead(2, 8195, 70);
+    dfs.ObserveWrite(1, 3, 60);
+    dfs.ObserveWriteStaging(55);
+    for (auto bytes :
+         {0ULL, 4096ULL, 4097ULL, 8192ULL, 1ULL << 32, (1ULL << 32) + 1}) {
+        dfs.ObservePosixIo(false, "direct", bytes, 2, true);
+    }
+    const std::string labels = "client_mode=\"real\",cluster_id=\"alpha\"";
+    for (int i = 0; i < 2; ++i) {
+        std::string text;
+        dfs.serialize(text);
+        for (auto name : {"read_batch_size_bytes", "write_batch_size_bytes",
+                          "read_latency_us", "write_latency_us",
+                          "write_staging_latency_us"}) {
+            const auto prefix = std::string("mooncake_dfs_") + name;
+            EXPECT_NE(text.find(prefix + "_bucket{" + labels + ",le="),
+                      std::string::npos);
+            EXPECT_NE(text.find(prefix + "_sum{" + labels + "} "),
+                      std::string::npos);
+            EXPECT_NE(text.find(prefix + "_count{" + labels + "} 1\n"),
+                      std::string::npos);
+        }
+        const auto read = "mooncake_dfs_posix_read_size_bytes_bucket{" +
+                          labels + ",path=\"direct\",result=\"success\",le=\"";
+        for (auto bucket : {"4096.000000\"} 2\n", "8192.000000\"} 4\n",
+                            "4294967296.000000\"} 5\n", "+Inf\"} 6\n"}) {
+            EXPECT_NE(text.find(read + bucket), std::string::npos) << bucket;
+        }
+        EXPECT_EQ(text.find("mooncake_dfs_posix_write_size_bytes"),
+                  std::string::npos);
+    }
 }
 
 TEST_F(ClientMetricsTest, PosixIoPathLabelsAreStable) {

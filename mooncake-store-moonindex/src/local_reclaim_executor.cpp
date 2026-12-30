@@ -66,10 +66,16 @@ void LocalReclaimExecutor::EmitEvent(const ReclaimEvent& event) {
     }
 }
 
-void LocalReclaimExecutor::FinishBucketRemoval(uint32_t bucket_id,
+void LocalReclaimExecutor::FinishBucketRemoval(const LocalBucket& bucket,
                                                ReclaimTrigger trigger,
                                                GcRoundContext round) {
+    const auto bucket_id = bucket.BucketId();
     if (bucket_table_.Remove(bucket_id)) {
+        if (auto* m = object_index_.Metrics()) {
+            constexpr auto order = std::memory_order_relaxed;
+            m->released_bytes.fetch_add(bucket.AppendTail(), order);
+            m->released_payload_bytes.fetch_add(bucket.ValidBytes(), order);
+        }
         buckets_removed_total_.fetch_add(1, std::memory_order_relaxed);
         EmitEvent(ReclaimEvent{
             .bucket_id = bucket_id,
@@ -249,7 +255,7 @@ bool LocalReclaimExecutor::SubmitAlreadyRetired(uint32_t bucket_id,
             .stage = ReclaimEventStage::kAlreadyMissing,
         });
         if (bucket->MarkDiskUnlinked()) {
-            FinishBucketRemoval(bucket_id, trigger, round);
+            FinishBucketRemoval(*bucket, trigger, round);
         }
         return true;
     }
@@ -332,7 +338,7 @@ void LocalReclaimExecutor::ArenaWorkerLoop() {
             .slab_reclaimed_bytes = freed_bytes,
         });
         if (task.bucket->MarkArenaCleaned()) {
-            FinishBucketRemoval(bucket_id, task.trigger, task.round);
+            FinishBucketRemoval(*task.bucket, task.trigger, task.round);
         }
     }
 }
@@ -405,7 +411,7 @@ void LocalReclaimExecutor::DiskWorkerLoop() {
                                 : ReclaimEventStage::kDiskUnlinked,
             });
             if (bucket->MarkDiskUnlinked()) {
-                FinishBucketRemoval(task.bucket_id, task.trigger, task.round);
+                FinishBucketRemoval(*bucket, task.trigger, task.round);
             }
             continue;
         }

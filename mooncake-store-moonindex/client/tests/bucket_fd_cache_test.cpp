@@ -78,6 +78,37 @@ struct ManualClock {
 
 using Cache = BucketFdCache<int, ManualClock>;
 
+TEST(BucketFdCache, GaugesTrackCachedEntriesOnly) {
+    auto read = std::make_shared<Cache::Gauge>("reads", "read handles");
+    auto write = std::make_shared<Cache::Gauge>("writes", "write handles");
+    {
+        Cache reads(2, 60s, read);
+        Cache writes(1, 60s, write);
+        EXPECT_EQ(read->value(), 0);
+        EXPECT_EQ(write->value(), 0);
+        Cache::OpenAttempt pending;
+        EXPECT_FALSE(reads.Get("A", {}, &pending));
+        EXPECT_EQ(read->value(), 0);
+        auto old = reads.Get("A", std::make_shared<int>(1));
+        auto current = reads.Get("B", std::make_shared<int>(2));
+        writes.Get("A", std::make_shared<int>(3));
+        writes.Get("C", std::make_shared<int>(4));
+        EXPECT_EQ(read->value(), 2);
+        EXPECT_EQ(write->value(), 1);
+        reads.Invalidate("A", old);
+        auto stale = reads.Get("A", std::make_shared<int>(5), &pending);
+        EXPECT_TRUE(stale);
+        reads.Invalidate("B", old);
+        EXPECT_EQ(read->value(), 1);
+        ManualClock::current += 60s;
+        reads.Sweep();
+        EXPECT_EQ(read->value(), 0);
+        EXPECT_NE(current, nullptr);
+        EXPECT_EQ(write->value(), 1);
+    }
+    EXPECT_EQ(write->value(), 0);
+}
+
 TEST(BucketFdCache, IndependentLruOrderAndCapacity) {
     Cache reads(3, 60s);
     Cache writes(1, 60s);
@@ -285,7 +316,8 @@ TEST(BucketFdSweeper, ExitDrainsRunningSweepAndCancelsNextTick) {
 }
 
 TEST(BucketFdCache, ConcurrentColdOpensKeepOneHandle) {
-    Cache cache(1, 60s);
+    auto gauge = std::make_shared<Cache::Gauge>("cache", "handles");
+    Cache cache(1, 60s, gauge);
     std::promise<void> start;
     auto gate = start.get_future().share();
     std::array<std::future<std::shared_ptr<int>>, 8> calls;
@@ -305,6 +337,7 @@ TEST(BucketFdCache, ConcurrentColdOpensKeepOneHandle) {
         EXPECT_EQ(calls[i].get(), winner);
     }
     EXPECT_EQ(cache.Get("A"), winner);
+    EXPECT_EQ(gauge->value(), 1);
     for (size_t i = 0; i < opened.size(); ++i) {
         EXPECT_EQ(opened[i].lock(),
                   i == static_cast<size_t>(*winner) ? winner : nullptr);

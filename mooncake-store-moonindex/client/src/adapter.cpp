@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "client_metric.h"
 #include "read_through.h"
 #include "store_metadata.h"
 #include "crc32c.h"
@@ -374,10 +375,18 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
                 }
                 return true;
             }
-            auto finish = [ticket, trace = trace_,
+            const auto sent = std::chrono::steady_clock::now();
+            auto finish = [ticket, trace = trace_, metric = metric_, sent,
                            done = std::move(done)](auto... counts) {
-                if (!done) return;
                 const auto finished = std::chrono::steady_clock::now();
+                if (metric) {
+                    using namespace std::chrono;
+                    const auto us =
+                        duration_cast<microseconds>(finished - sent);
+                    metric->ObserveMoonIndexWriteStage("completion",
+                                                       us.count());
+                }
+                if (!done) return;
                 trace->Post([=] { done(finished, counts...); });
             };
             batch_.FinishAsync(std::move(write_), std::move(metric_),
@@ -445,7 +454,7 @@ std::unique_ptr<StoreMetadataClient> StoreMetadataClient::MakeMoonIndex(
     auto index = std::make_shared<MoonIndexClient>(
         options.router, client.getClientId(), options.capacity,
         options.alignment, options.timeout_ms,
-        std::move(options.routing_namespace));
+        std::move(options.routing_namespace), client.metrics_);
     const auto& backend = options.backend;
     EffectiveDfsConfig effective;
     if (!backend || !TenantId(client.tenant_id()).IsDefault()) {
@@ -462,6 +471,7 @@ std::unique_ptr<StoreMetadataClient> StoreMetadataClient::MakeMoonIndex(
     client.effective_dfs_config_ = std::move(effective);
     client.SetDfsWriteAlignment(index->alignment());
     backend->SetBatchTimeoutFixedMs(client.GetDfsBatchTimeoutFixedMs());
+    client.AttachDfsIoMetrics(*backend);
     client.dfs_storage_backend_ = backend;
     return std::make_unique<MoonIndexMetadataClient>(client, std::move(index));
 }
