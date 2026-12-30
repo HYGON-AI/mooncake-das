@@ -614,6 +614,9 @@ void loadGlobalConfig(GlobalConfig& config) {
     parseNicPeerAffinity(std::getenv("MC_NIC_PEER_AFFINITY"),
                          config.nic_peer_affinity);
 
+    // Older callers leave this byte as padding in GlobalConfig.
+    config.rdma_write_prefer_dest_nic = false;
+
     // Resolved before the clash below, so that next to
     // MC_ENABLE_HCA_PEER_AFFINITY the option is ignored whatever
     // MC_ENABLE_DEST_DEVICE_AFFINITY says, and that clash then applies as is.
