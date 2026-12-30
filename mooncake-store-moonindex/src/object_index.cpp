@@ -371,6 +371,7 @@ ReservePendingResult ObjectIndex::ReservePending(
     const uint32_t hash_tag = HashTag(h64);
     Shard& shard = shards_[ShardIndex(h64)];
     const uint64_t pending_ttl_s = (uint64_t{pending_ttl_ms} + 999ULL) / 1000;
+    uint32_t expired_size = 0;
 
     std::unique_lock<std::shared_mutex> lock(shard.mutex);
     if (BucketRecordHeader* existing = shard.table.Find(hash_tag, key);
@@ -390,6 +391,9 @@ ReservePendingResult ObjectIndex::ReservePending(
                 return ReservePendingResult{
                     .status = ReserveStatus::kAlreadyExists};
             }
+            // Expiry only allows replacement. Account it after the new
+            // reservation succeeds, never on a failed or retried attempt.
+            expired_size = existing->object_size;
         }
         // Release old bucket admission before acquiring target bucket admission
         // so at most one bucket admission is held at a time.
@@ -455,12 +459,16 @@ ReservePendingResult ObjectIndex::ReservePending(
         .bucket_id = slot->bucket_id,
         .offset = slot->offset,
         .object_size = slot->object_size,
+        .expired_object_size = expired_size,
         .aligned_size = layout->aligned_size,
         .put_start_time_s = now_s,
+        .batch_gap = layout->offset - tail,
     };
 }
 
-ErrorCode ObjectIndex::CompletePending(const BatchPutEndItem& item) {
+ErrorCode ObjectIndex::CompletePending(const BatchPutEndItem& item,
+                                       uint32_t* changed_size) {
+    if (changed_size) *changed_size = 0;
     if (item.key.empty() || item.key.size() > kMaxObjectKeyLength ||
         !IsValidBucketId(item.bucket_id)) {
         return ErrorCode::INVALID_PARAMS;
@@ -500,23 +508,27 @@ ErrorCode ObjectIndex::CompletePending(const BatchPutEndItem& item) {
     if (item.action == PutAction::END) {
         slot->MarkCommitted(crc32);
         guard->AddValidBytes(slot->object_size);
+        if (changed_size) *changed_size = slot->object_size;
         return ErrorCode::OK;
     }
     int64_t delta_bytes = 0;
     if (shard.table.EraseExact(slot->hash_tag, slot, &delta_bytes)) {
+        if (changed_size) *changed_size = slot->object_size;
         entry_count_.fetch_sub(1, std::memory_order_relaxed);
         AdjustDirectoryBytes(delta_bytes);
     }
     return ErrorCode::OK;
 }
 
-ObjectValueSnapshot ObjectIndex::StageRead(std::string_view key,
-                                           uint64_t hash64,
-                                           bool fetch_value) const {
+ObjectValueSnapshot ObjectIndex::StageRead(
+    std::string_view key, uint64_t hash64, bool fetch_value,
+    IndexMetrics::ReadOutcome& outcome) const {
     const Shard& shard = shards_[ShardIndex(hash64)];
     std::shared_lock<std::shared_mutex> lock(shard.mutex);
     const BucketRecordHeader* slot = shard.table.Find(HashTag(hash64), key);
-    if (slot == nullptr || !slot->IsCommitted()) {
+    if (slot == nullptr) return {};
+    if (!slot->IsCommitted()) {
+        outcome = IndexMetrics::Pending;
         return {};
     }
     if (!fetch_value) {

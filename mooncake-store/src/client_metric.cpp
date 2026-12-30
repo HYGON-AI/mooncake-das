@@ -10,6 +10,60 @@
 
 namespace mooncake {
 
+void DfsIoSizeBins::Serialize(std::string& out, bool write,
+                              const std::map<std::string, std::string>& labels,
+                              ylt::metric::hybrid_counter_2t& bytes) const {
+    // Keep YLT label formatting and cumulative boundaries. Only build
+    // the export object when a scrape actually has observations.
+    std::optional<ylt::metric::hybrid_histogram_2t> hist;
+    constexpr std::array paths{"direct", "staged", "buffered", "unknown"};
+    for (size_t i = 0; i < paths.size(); ++i) {
+        for (bool ok : {false, true}) {
+            std::array<uint64_t, kBins> counts;
+            bool observed = false;
+            for (size_t j = 0; j < kBins; ++j) {
+                counts[j] = bins_[i][ok][j].load(std::memory_order_relaxed);
+                observed |= counts[j] != 0;
+            }
+            if (!observed) continue;
+            if (!hist) {
+                const std::string op = write ? "write" : "read";
+                hist.emplace("mooncake_dfs_posix_" + op + "_size_bytes",
+                             "Bytes requested per DFS " + op + " call",
+                             kDfsIoSizeBuckets, labels,
+                             std::array<std::string, 2>{"path", "result"});
+            }
+            const std::array<std::string, 2> key{paths[i],
+                                                 ok ? "success" : "failure"};
+            hist->merge(key, counts, bytes.value(key));
+        }
+    }
+    if (hist) hist->serialize(out);
+}
+
+void DfsMetric::SerializeHistogram(ylt::metric::histogram_t& hist,
+                                   std::string& out) {
+    const auto start = out.size();
+    hist.serialize(out);
+    if (out.size() == start || hist.get_static_labels().empty()) return;
+
+    // Some YLT versions label only the buckets. Reuse the emitted labels
+    // for unlabeled sums and counts. Leave already labeled samples intact.
+    const auto& name = hist.str_name();
+    const auto prefix = "\n" + name + "_bucket{";
+    const auto first = out.find(prefix, start);
+    if (first == std::string::npos) return;
+    const auto from = first + prefix.size();
+    const auto end = out.find(",le=\"", from);
+    if (end == std::string::npos) return;
+    const auto labels = "{" + out.substr(from, end - from) + "}";
+    for (auto suffix : {"_sum", "_count"}) {
+        const auto line = "\n" + name + suffix;
+        const auto pos = out.find(line + " ", start);
+        if (pos != std::string::npos) out.insert(pos + line.size(), labels);
+    }
+}
+
 const std::map<std::string, std::string> merge_labels(
     const std::map<std::string, std::string>& labels) {
     static const std::string cluster_id =

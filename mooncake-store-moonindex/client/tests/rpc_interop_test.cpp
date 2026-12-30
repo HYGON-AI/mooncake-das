@@ -22,7 +22,7 @@ using E = mooncake::ErrorCode;
 constexpr char kFile[] = "550e8400-e29b-41d4-a716-446655440000";
 constexpr UUID kOwner{0x550e8400e29b41d4ULL, 0xa716446655440000ULL};
 constexpr UUID kClient{11, 22};
-constexpr ChannelContext kCaller{kClient, {12288, 4096}};
+const ChannelContext kCaller{kClient, {12288, 4096}};
 constexpr UUID kOld{0x660e8400e29b41d4ULL, 0xa716446655440000ULL};
 // Fixed M01 vectors computed independently of the server encoder.
 constexpr uint64_t kFirst = 30064771072ULL;

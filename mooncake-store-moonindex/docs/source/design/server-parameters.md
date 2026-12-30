@@ -129,7 +129,7 @@
 
 | 参数 | 类型 | 默认值 | 单位 | 可动态修改 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `--enable_metrics` | bool | `true` | — | 否 | 是否提供 Prometheus 指标，关闭后保留健康检查和参数管理 |
+| `--enable_metrics` | bool | `true` | — | 否 | 是否提供 Prometheus 指标并每 10 秒打印概览，关闭后保留健康检查和参数管理 |
 | `--metrics_host` | string | `0.0.0.0` | — | 否 | 共享 HTTP 监听 IP，默认监听所有 IPv4 网卡 |
 | `--metrics_port` | int32 | `9104` | 端口 | 否 | CLI、健康检查与指标共用端口，0 表示由系统分配 |
 | `--metrics_threads` | uint32 | `2` | 个 | 否 | 共享 HTTP 工作线程数 |

@@ -967,8 +967,12 @@ curl -fsS http://127.0.0.1:9104/metrics
   摘要适合检查就绪、租约、内存、GC 和目录情况。
 - [24 条告警规则](../../../monitoring/moonindex.rules.yml)与
   [指标导出](../../../src/prometheus_metrics.cpp)配套。RPC 成功反映批级状态，
-  不代表每一个 key 命中或写盘成功。Client 写入阶段计数见[Client 指标](client-modes.md)。
-  读写专题中列出的扩展指标不能作为当前版本已有的观测值。
+  逐 key 结果单独查看 `moonindex_read_keys_total` 和 `moonindex_write_keys_total`。
+  [撤销和覆盖空洞](write-path.md)按原占位对齐后的长度累计。Client 的
+  [限流与读写句柄](client-modes.md#6-观察指标和联调范围)随本地快照导出。
+  读写缓存分别在各自锁内更新数量，采集快照时无需遍历缓存。
+  DFS 有效带宽、I/O 大小和延迟由[内嵌 Client 快照](client-modes.md#6-观察指标和联调范围)
+  提供。Server 只掌握元数据请求和桶分配情况。
 
 ### 完整指标和摘要的采集开销
 
@@ -981,6 +985,12 @@ flowchart TB
     L -->|"全部成功"| OK["附带桶状态与 Arena 使用量样本"]
     L -->|"锁竞争或读到不一致的容量"| OMIT["本次省略这组样本，其余指标照常返回"]
 ```
+
+[Server 概览](eviction.md#server-概览)直接读取本机原子计数。每批 Start 汇总成功分配的
+对齐长度与批首间隙，返回前发生异常也保留已占用前缀。EndV2 汇总实际发布的有效字节。
+[回收执行器](../../../src/local_reclaim_executor.cpp)只在桶表移除成功后扣减该桶使用量，
+处理清表和删盘任意先后顺序。每 10 秒的概览日志复用同一采集函数，不在业务线程拼接文本。
+关闭指标同时关闭周期概览，不影响参数和健康接口。
 
 两个接口读取 GC 容量指标时都不重新计算淘汰目标，也不扫描 DFS 目录。
 完整接口额外调用 [TryArenaUsage](../../../src/local_bucket_table.cpp)。

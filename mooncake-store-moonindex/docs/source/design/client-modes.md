@@ -270,9 +270,114 @@ L4 前台成功表示已分配、复制到统一 Buffer 并入队，返回后可
 
 ## 6. 观察指标和联调范围
 
-设置 `MC_STORE_CLIENT_METRIC=1`，启动时传入
-`enable_client_http_server=True`，在 Client 的 `/metrics` 查看
-`mooncake_dfs_moonindex_write_keys_total`。按 `stage` 标签统计 key 数。
+### 6.1 指标如何到达推理引擎
+
+内嵌 Client 默认启用指标。Python 调用 `store.get_client_metrics()` 即可读取
+Prometheus 文本快照，未初始化、关闭或禁用时返回 `None`。
+可选的 Client HTTP `/metrics` 使用同一份快照。单独读取 Python 快照无需监听端口。
+独立 daemon 不通过这个 Python 接口采集。
+
+配套 SGLang 开启 `--enable-metrics` 后，启用存储监控的内嵌 worker 在取得服务地址后，
+约每 5 秒调用一次上述接口，并把快照发送给 SGLang。Prometheus 抓取推理引擎
+业务端口的 `/metrics`。各 worker 由 `mooncake_client`、`mooncake_host`、
+`mooncake_pid` 和 `mooncake_rank` 区分。单独抓 Client 和引擎两处会重复统计。
+指标必须保留 `mooncake_` 前缀，避免整份快照被接收端拒绝。
+
+启用 MoonIndex 时，纯 L4 和 L3/L4 混合 Client 都只校验
+`set_service_endpoint` 参数。有效地址返回 0，不保存地址、不启动上报线程，
+退出时也不向 Master 发送服务快照。混合模式的 L3 业务 RPC 与心跳照常运行。
+没有启用 MoonIndex 的 Client 保留既有 Master 服务上报。
+[快照入口](../../../../mooncake-store/src/real_client.cpp)、
+[采集点](../../../../mooncake-store/include/client_metric.h)和
+[服务上报](../../../../mooncake-store/src/l4/client_service_l4.cpp)分开维护。
+
+### 6.2 如何看读写延迟、块大小和带宽
+
+表中用 `read` 表示读，写时换成 `write`。大小单位为字节，延迟单位为微秒。
+
+| 观测对象 | 指标 | 统计口径 |
+| --- | --- | --- |
+| 业务批次 | `mooncake_dfs_read_latency_us`、`mooncake_dfs_read_batch_size_bytes` | 至少一个 key 成功才记录一次。部分成功只累计成功项的有效字节。异步写不含前台暂存和终态 RPC |
+| 业务有效量 | `mooncake_dfs_read_bytes_total`、`mooncake_dfs_read_ops_total`、`mooncake_dfs_read_errors_total` | 成功字节、成功 key 数及按错误分类的失败 key 数。异步写成功指后端成功，仍可能因超期而撤销 |
+| 适配器调用 | `mooncake_dfs_posix_read_latency_us`、`mooncake_dfs_posix_read_size_bytes` | 每次定位 I/O 调用采样一次。按 `path=direct/staged/buffered` 和 `result=success/failure` 分开 |
+| 适配器请求量 | `mooncake_dfs_posix_read_bytes_total`、`mooncake_dfs_posix_read_ops_total` | 请求字节和调用次数。包括对齐填充、探针、合并后拆分、短传输续接等影响，无法推断存储介质实际传输量 |
+| 预取与按需读 | `mooncake_l4_read_*`、`mooncake_l4_restore_*` | 沿用 Session 的预取、按需读和有效消费统计。不要与 DFS 字节数相加 |
+| 写入等待 | `mooncake_dfs_moonindex_write_stage_latency_us` | `buffer_wait` 为暂存区分配等待，含失败尝试。`queue` 为入队到写线程领取。`completion` 为异步终态发起到所有目标收尾 |
+| 写入暂存与过期 | `mooncake_dfs_write_staging_latency_us`、`mooncake_dfs_moonindex_write_deadline_expired_total` | 前者记录暂存耗时。后者按已经入队的批次计数，区分写线程发现已超时 `before_io` 和处理后判定超时 `after_dispatch`。End 超时单独看 RPC |
+| 元数据 RPC | `mooncake_client_rpc_count`、`mooncake_client_rpc_latency` | 复用原 Client 指标。按 `rpc_name` 区分 `MoonIndex.BatchPutStart`、`MoonIndex.BatchPutEndV2`、`MoonIndex.BatchPutRevokeV2`、`MoonIndex.BatchGetReplicaList`、`MoonIndex.BatchExistKey` 和 `MoonIndex.BatchInvalidateDfsBuckets` |
+| 元数据 RPC 异常 | `mooncake_dfs_moonindex_rpc_errors_total` | 按 `rpc_name` 和 `error` 区分超时、断连、响应格式错误、批级错误。未发出、读未命中和正常返回的逐 key 冲突不归入 RPC 故障 |
+| 节点限流 | `mooncake_dfs_moonindex_throttled_total` | 以发起请求的 Client 为准，按 `rpc_name` 和 `reason` 统计在发包前被限流的目标子批 |
+| 读句柄缓存 | `mooncake_dfs_moonindex_read_fd_cache_size` | 当前缓存的直接读和缓冲读句柄数，单位为个 |
+| 写句柄缓存 | `mooncake_dfs_moonindex_write_fd_cache_size` | 当前缓存的写句柄数，单位为个 |
+
+同一进程内多个 Client 可共用连接和网络恢复状态。限流计数归被拦截的请求，
+每个被拦截的目标子批只记一次，不按 key 数放大，也不写入真实 RPC 耗时。
+每个原因均使用固定标签，避免把地址、UUID、key 或桶号写入时间序列。
+
+| `reason` | 触发条件 |
+| --- | --- |
+| `network_timeout`、`network_disconnected` | 上次调用超时或断连后，目标仍在冷却或已有其他请求在试探恢复 |
+| `write_slow` | 该目标仍有超出慢写阈值的在途请求 |
+| `write_recovery` | 慢写冷却中，或正在进行 Ping、单批试写恢复 |
+| `owner_budget`、`client_budget`、`process_budget` | 写入前的收尾预留分别触及单目标、单 Client 或进程共享上限 |
+
+首次超时或断连由 RPC 错误指标记录。没有可选节点、请求本地预算耗尽、
+关停或参数校验失败不算节点限流。已分配后被跳过的写仍按 `skipped_slow` 统计。
+两个句柄指标是瞬时值。打开中、已移出缓存但仍被在途 I/O 引用的句柄均不计入。
+缓存满后替换旧句柄不改变数量，命中不会重复增加。独立读写上限与清理周期见
+[Client 环境变量](client-environment.md)。
+
+例如一个写批次只有 3 B 有效数据，按 4 KiB 写盘时，批次大小为 3 B，
+适配器请求大小为 4096 B。DFE 可把相邻区间合并，同一批次也能产生多次调用。
+不能把适配器调用次数当成 key 数。批次、调用两种粒度都可直接查大小分布，
+带宽由累计字节的变化率计算，无需 Client 再开定时采样线程。
+
+以下 PromQL 适用于推理引擎的 `/metrics`。多模型部署应按作业或实例限制范围。
+
+```promql
+# 每秒被限流的目标子批，按方法和原因拆分
+sum by (rpc_name, reason) (
+  rate(mooncake_dfs_moonindex_throttled_total[5m])
+)
+
+# 成功读取的有效带宽，MiB/s
+sum(rate(mooncake_dfs_read_bytes_total[5m])) / 1048576
+
+# 每次成功写调用平均请求字节，按路径拆分
+sum by (path) (rate(mooncake_dfs_posix_write_bytes_total{result="success"}[5m]))
+/
+sum by (path) (rate(mooncake_dfs_posix_write_ops_total{result="success"}[5m]))
+
+# 成功读调用 P99 延迟，微秒
+histogram_quantile(0.99, sum by (le, path) (
+  rate(mooncake_dfs_posix_read_latency_us_bucket{result="success"}[5m])
+))
+
+# 写入批次有效载荷 P95，字节
+histogram_quantile(0.95, sum by (le) (
+  rate(mooncake_dfs_write_batch_size_bytes_bucket[5m])
+))
+
+# 每个 MoonIndex 方法的 RPC P99，微秒
+histogram_quantile(0.99, sum by (le, rpc_name) (
+  rate(mooncake_client_rpc_latency_bucket{rpc_name=~"MoonIndex[.].+"}[5m])
+))
+```
+
+大小直方图以 4 KiB 起按 2 的幂分桶至 4 GiB，超出值进入 `+Inf`。
+单次 I/O 记录按读写、路径、结果定位固定桶，每次只增加一个大小分桶，
+导出时复用已有字节累计值。DFS 批次大小、延迟和暂存耗时的 `_bucket`、
+`_sum`、`_count` 保持相同的实例和集群标签，只有 `_bucket` 额外携带 `le`。
+把以上延迟查询的 `latency_us_bucket` 换成 `size_bytes_bucket` 可看底层块大小分位值。
+统计批次大小时使用 `mooncake_dfs_read_batch_size_bytes_bucket`，按 `le` 聚合。
+平均有效 key 大小用有效字节速率除以成功 key 速率。
+原始快照的 `mooncake_client_rpc_count` 经配套 SGLang 的 Python Prometheus
+导出器规范为 `mooncake_client_rpc_count_total`。两种入口均保留 `rpc_name`。
+跨入口查询 RPC 速率可使用 `mooncake_client_rpc_latency_count`。
+
+### 6.3 写入结果
+
+`mooncake_dfs_moonindex_write_keys_total` 按 `stage` 标签统计 key 数。
 
 | `stage` | 含义 |
 | --- | --- |
@@ -284,6 +389,8 @@ L4 前台成功表示已分配、复制到统一 Buffer 并入队，返回后可
 
 同一 key 可经过多个阶段，暂存失败也可能直接撤销。不能把这些计数
 相加当作成功数，或从前台成功数推算发布数。
+
+### 6.4 联调范围
 
 - [配置测试][options]、[混合读写测试][modes]和 [I/O 测试][io]
   覆盖配置优先级、非法值、读写句柄容量、两侧等待、故障和后台发布。

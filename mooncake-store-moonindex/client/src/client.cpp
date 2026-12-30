@@ -92,7 +92,7 @@ mi::BatchReply<T> BindLocations(mi::ServerRouter& router,
 
 template <class T, auto Method, class Send>
 mi::Batch<T> RouteBatch(
-    mi::ServerRouter& router,
+    mi::ServerRouter& router, const mi::ChannelContext& client,
     const std::shared_ptr<const mi::RoutingSnapshot>& snapshot,
     const mi::Keys& keys, const BatchRouteHints& hints, mi::Deadline deadline,
     std::string_view routing_namespace, Send send,
@@ -121,6 +121,8 @@ mi::Batch<T> RouteBatch(
                                   mi::RpcOutcome::Throttled);
             replies[i] = tl::unexpected(mi::RpcFailure::NoServer);
         } else if (auto failure = router.Blocked(group.target)) {
+            client.NetworkThrottled(mi::ClientMethod<mi::Channel, Method>(),
+                                    *failure);
             router.Unsent<Method>(group.target, group.slots.size(),
                                   mi::RpcOutcome::Throttled);
             replies[i] = tl::unexpected(*failure);
@@ -215,9 +217,10 @@ MoonIndexClient::MoonIndexClient(std::shared_ptr<mi::ServerRouter> router,
 MoonIndexClient::MoonIndexClient(std::shared_ptr<mi::ServerRouter> router,
                                  UUID client_id, uint64_t capacity,
                                  uint64_t alignment, uint32_t timeout_ms,
-                                 std::string routing_namespace)
+                                 std::string routing_namespace,
+                                 std::shared_ptr<ClientMetric> metrics)
     : router_(std::move(router)),
-      context_{client_id, {capacity, alignment}},
+      context_{client_id, {capacity, alignment}, std::move(metrics)},
       timeout_ms_(timeout_ms),
       routing_namespace_(std::move(routing_namespace)) {
     if (!router_ || client_id == UUID{} || !timeout_ms_ ||
@@ -299,8 +302,9 @@ MoonIndexClient::StartOnSnapshot(
         return call(Gather(totals, group.slots),
                     config.ForKeySubset(group.slots));
     };
-    return RouteBatch<Replicas, rpc>(*router_, snapshot, keys, hints, deadline,
-                                     routing_namespace_, send, batch.get());
+    return RouteBatch<Replicas, rpc>(*router_, context_, snapshot, keys, hints,
+                                     deadline, routing_namespace_, send,
+                                     batch.get());
 }
 
 MoonIndexClient::Results<GetReplicaListResponse>
@@ -339,8 +343,8 @@ MoonIndexClient::Results<mi::QueryResponse> MoonIndexClient::GetOnSnapshot(
         };
         return BindLocations(*router_, group, std::move(reply), check);
     };
-    return RouteBatch<Response, rpc>(*router_, snapshot, keys, hints, deadline,
-                                     routing_namespace_, send);
+    return RouteBatch<Response, rpc>(*router_, context_, snapshot, keys, hints,
+                                     deadline, routing_namespace_, send);
 }
 
 MoonIndexClient::Results<bool> MoonIndexClient::BatchExistKey(
@@ -365,8 +369,8 @@ MoonIndexClient::Results<bool> MoonIndexClient::ExistOnSnapshot(
         return router_->CallBatch<rpc>(group.target, subset.size(), deadline,
                                        context_, subset, "default", policy);
     };
-    return RouteBatch<bool, rpc>(*router_, snapshot, keys, hints, deadline,
-                                 routing_namespace_, send);
+    return RouteBatch<bool, rpc>(*router_, context_, snapshot, keys, hints,
+                                 deadline, routing_namespace_, send);
 }
 
 MoonIndexClient::Results<void> MoonIndexClient::BatchPutEndV2(

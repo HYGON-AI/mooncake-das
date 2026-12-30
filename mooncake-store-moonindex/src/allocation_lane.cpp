@@ -13,6 +13,45 @@
 namespace mooncake::moonindex {
 namespace {
 
+void Add(IndexMetrics::Counter& counter, uint64_t count) {
+    if (count) counter.fetch_add(count, std::memory_order_relaxed);
+}
+
+// Once a slot is reserved it occupies DFS space even if building the
+// reply throws or the final lease check rejects the batch. Publish once
+// when leaving the lane, including on an exceptional exit.
+struct StartStats {
+    IndexMetrics* metrics;
+    size_t count;
+    uint64_t allocated = 0, duplicates = 0, existing = 0, rollovers = 0;
+    uint64_t gaps = 0, padding = 0, overwritten = 0, prefix = 0;
+
+    void Reserved(const ReservePendingResult& result, uint64_t alignment) {
+        if (!metrics) return;
+        ++allocated;
+        gaps += result.batch_gap;
+        prefix += result.batch_gap + result.aligned_size;
+        padding += result.aligned_size - result.object_size;
+        const auto expired = result.expired_object_size;
+        if (expired) {
+            overwritten += CheckedAlignUp(expired, alignment).value_or(0);
+        }
+    }
+
+    ~StartStats() {
+        if (!metrics) return;
+        Add(metrics->allocated, allocated);
+        Add(metrics->duplicate, duplicates);
+        Add(metrics->existing, existing);
+        Add(metrics->start_failed, count - allocated - duplicates - existing);
+        Add(metrics->rollovers, rollovers);
+        Add(metrics->batch_gap_bytes, gaps);
+        Add(metrics->allocated_prefix_bytes, prefix);
+        Add(metrics->object_padding_bytes, padding);
+        Add(metrics->expired_overwrite_bytes, overwritten);
+    }
+};
+
 BatchPlacement PlaceDfeBatch(uint64_t tail, uint64_t capacity,
                              uint64_t aligned_size) {
     BatchPlacement result;
@@ -194,6 +233,7 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
 
     // Only a successful reservation consumes this bucket's batch start.
     auto place_batch = hooks_.place_batch;
+    StartStats stats{object_index_.Metrics(), count};
     for (size_t i = 0; i < count; ++i) {
         const auto& item = request.items[i];
         if (item.key.empty()) {
@@ -201,6 +241,7 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
             break;
         }
         if (!seen_keys.insert(item.key).second) {
+            ++stats.duplicates;
             response.key_status[i] = ErrorCode::REPLICA_IS_NOT_READY;
             continue;
         }
@@ -234,6 +275,7 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
                 break;
             }
             if (had_bucket) {
+                ++stats.rollovers;
                 rollover_count_.fetch_add(1, std::memory_order_relaxed);
             }
             place_batch = hooks_.place_batch;
@@ -245,6 +287,7 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
         switch (res.status) {
             case ReserveStatus::kOk:
                 place_batch = nullptr;
+                stats.Reserved(res, config_.alignment);
                 response.key_status[i] = ErrorCode::OK;
                 response.allocated_items.push_back(BatchPutStartResult{
                     .input_index = static_cast<uint32_t>(i),
@@ -257,6 +300,7 @@ BatchPutStartResponse AllocationLane::BatchPutStart(
                 });
                 break;
             case ReserveStatus::kAlreadyExists:
+                ++stats.existing;
                 response.key_status[i] = ErrorCode::OBJECT_ALREADY_EXISTS;
                 break;
             case ReserveStatus::kInvalidParams:
@@ -333,16 +377,41 @@ BatchPutEndResponse HandleBatchPutEnd(
     BatchPutEndResponse response;
     response.status = ErrorCode::OK;
     response.key_status.assign(request.items.size(), ErrorCode::INTERNAL_ERROR);
+    uint64_t end_ok = 0, end_failed = 0, revoke_ok = 0, revoke_failed = 0;
+    uint64_t revoked_bytes = 0, published_bytes = 0;
+    auto* metrics = object_index.Metrics();
     for (size_t i = 0; i < request.items.size(); ++i) {
         const auto& item = request.items[i];
+        uint32_t changed_size = 0;
         if (item.key.empty() || item.key.size() > kMaxObjectKeyLength ||
             !IsValidBucketId(item.bucket_id) ||
             item.offset >= config.bucket_capacity ||
             item.offset % config.alignment != 0) {
             response.key_status[i] = ErrorCode::INVALID_PARAMS;
-            continue;
+        } else {
+            response.key_status[i] = object_index.CompletePending(
+                item, metrics ? &changed_size : nullptr);
         }
-        response.key_status[i] = object_index.CompletePending(item);
+        if (!metrics) continue;
+        const bool ok = response.key_status[i] == ErrorCode::OK;
+        if (item.action == PutAction::END) {
+            ++(ok ? end_ok : end_failed);
+            published_bytes += changed_size;
+        } else {
+            ++(ok ? revoke_ok : revoke_failed);
+            if (changed_size) {
+                revoked_bytes +=
+                    CheckedAlignUp(changed_size, config.alignment).value_or(0);
+            }
+        }
+    }
+    if (metrics) {
+        Add(metrics->published, end_ok);
+        Add(metrics->publish_failed, end_failed);
+        Add(metrics->revoked, revoke_ok);
+        Add(metrics->revoke_failed, revoke_failed);
+        Add(metrics->revoked_bytes, revoked_bytes);
+        Add(metrics->published_bytes, published_bytes);
     }
     return response;
 }

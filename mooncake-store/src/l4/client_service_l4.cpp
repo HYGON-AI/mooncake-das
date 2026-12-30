@@ -122,6 +122,7 @@ void Client::ObserveL4Read(bool prefetch, bool success, uint64_t bytes,
     if (metrics_ != nullptr) {
         metrics_->ObserveL4Read(prefetch, success, bytes, duration_seconds);
     }
+    if (client_options_.moonindex) return;
     std::lock_guard<std::mutex> lock(service_metrics_mutex_);
     if (service_metrics_snapshot_.service_endpoint.empty()) return;
     auto& l4 = service_metrics_snapshot_.l4;
@@ -141,6 +142,7 @@ void Client::ObserveL4Restore(bool prefetched, uint64_t ranges,
     if (metrics_ != nullptr) {
         metrics_->ObserveL4Restore(prefetched, ranges, bytes);
     }
+    if (client_options_.moonindex) return;
     std::lock_guard<std::mutex> lock(service_metrics_mutex_);
     if (service_metrics_snapshot_.service_endpoint.empty()) return;
     const size_t index = prefetched ? 0 : 1;
@@ -149,10 +151,12 @@ void Client::ObserveL4Restore(bool prefetched, uint64_t ranges,
 }
 
 int Client::SetServiceEndpoint(const std::string& endpoint) {
-    if (IsL4Only()) return toInt(ErrorCode::NOT_SUPPORTED);
     if (!IsValidServiceEndpoint(endpoint)) {
         return toInt(ErrorCode::INVALID_PARAMS);
     }
+    // Engines register the same endpoint in every mode. MoonIndex uses
+    // local snapshots only, even when a Master serves the memory tier.
+    if (client_options_.moonindex) return 0;
 
     std::lock_guard<std::mutex> lock(service_metrics_mutex_);
     if (!service_metrics_snapshot_.service_endpoint.empty()) {
@@ -176,6 +180,7 @@ int Client::SetServiceEndpoint(const std::string& endpoint) {
 }
 
 void Client::RecordServiceReadFailure(ReplicaType replica_type) {
+    if (client_options_.moonindex) return;
     std::lock_guard<std::mutex> lock(service_metrics_mutex_);
     if (service_metrics_snapshot_.service_endpoint.empty()) return;
     if (replica_type == ReplicaType::MEMORY) {
@@ -187,6 +192,7 @@ void Client::RecordServiceReadFailure(ReplicaType replica_type) {
 
 void Client::RecordServiceDualWrite(bool memory_succeeded,
                                     bool dfs_succeeded) {
+    if (client_options_.moonindex) return;
     std::lock_guard<std::mutex> lock(service_metrics_mutex_);
     if (service_metrics_snapshot_.service_endpoint.empty()) return;
     if (memory_succeeded && dfs_succeeded) {
@@ -236,7 +242,10 @@ void Client::CompleteServiceDualWrite(bool memory_succeeded,
 void Client::CompleteAsyncDfsWriteMetrics(
     const std::shared_ptr<AsyncDfsWriteContext>& context,
     const std::vector<ErrorCode>& outcomes) {
-    if (context->service_metrics_settled.exchange(true)) return;
+    if (context->service_dual_writes.empty() ||
+        context->service_metrics_settled.exchange(true)) {
+        return;
+    }
     for (size_t i = 0; i < context->service_dual_writes.size(); ++i) {
         const auto& metric = context->service_dual_writes[i];
         if (!metric.eligible) continue;
@@ -581,6 +590,18 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
         expired_before_io ||
         (context->deadline != std::chrono::steady_clock::time_point::max() &&
          decision_at > context->deadline);
+    if (client_options_.moonindex && metrics_) {
+        auto& metric = metrics_->dfs_metric;
+        metric.ObserveMoonIndexWriteStage("queue", queue_us);
+        if (timed_out) {
+            try {
+                metric.moonindex_write_timeouts.inc(
+                    {expired_before_io ? "before_io" : "after_dispatch"});
+            } catch (...) {
+                // A failed observation must not interrupt the revoke.
+            }
+        }
+    }
     const auto overrun_ms =
         timed_out
             ? std::max<int64_t>(

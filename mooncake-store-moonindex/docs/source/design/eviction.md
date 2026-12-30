@@ -633,7 +633,7 @@ Server 不再写 RPC 快照和 GC 事件文件。旧文件路径和采样间隔�
 
 | 启动参数 | 默认值 | 用途 |
 | --- | --- | --- |
-| `--enable_metrics` | `true` | 关闭后只停用两个指标接口，健康检查和参数管理继续可用 |
+| `--enable_metrics` | `true` | 关闭后停用两个指标接口与概览日志，健康检查和参数管理继续可用 |
 | `--metrics_host` | `0.0.0.0` | 默认监听所有 IPv4 网卡，跨机部署时需限制参数接口的访问范围 |
 | `--metrics_port` | `9104` | 独立于业务 RPC，0 表示由系统分配端口，同机多实例需分开配置 |
 
@@ -647,6 +647,44 @@ Server 不再写 RPC 快照和 GC 事件文件。旧文件路径和采样间隔�
 读取本机计数和快照，不向 etcd、DFS 或其他 Server 发请求，不扫描对象索引。
 实例由 Prometheus 的 job 和 instance 区分。单独的进程信息指标提供代际。
 桶号、轮次、报告序号不作为标签。监控数据不能重建逐桶历史。
+
+#### Server 概览
+
+`/metrics` 和 `/metrics/summary` 均提供下表指标。
+Server 启动完成后默认每 10 秒打印一条 `MoonIndex overview` 信息日志，
+包含健康状态、GC 角色、本机索引条目、桶数、DFS 字节数、内存用量与预算、拒写状态。
+该日志不执行文件系统查询，不扫描桶表或 key。
+
+| 指标 | 统计口径 |
+| --- | --- |
+| `moonindex_index_entries` | 本机正向索引当前 key 总数，含未发布的 PENDING 和退役后尚未清表的记录。同 key 被覆盖仍只算一项 |
+| `moonindex_registered_buckets` | 本机桶表中的桶数，包括退役、清理中的桶 |
+| `moonindex_precreated_pool_buckets` | 已经预建、尚未交给写入 Lane 的就绪桶数 |
+| `moonindex_dfs_reserved_bytes` | 本机登记桶和就绪桶的文件逻辑容量总和。建桶在途、交接窗口和脱离管理的孤儿文件不在统计内 |
+| `moonindex_dfs_used_bytes` | 本机登记桶已分配的文件区间总长度，含 PENDING、批首间隙、尾部填充和空洞。与原 Master 桶分配器的已用量口径一致 |
+| `moonindex_dfs_payload_bytes` | 本机登记桶已提交对象的原始字节，不计填充。退役后到桶移除前仍计入，因此不能直接推算当前可读量 |
+| `moonindex_gc_cluster_capacity_bytes` | 只有已配置额度的 Leader 提供，等于 `max_cluster_buckets × bucket_capacity`。未配置时省略，显式配置 0 时为 0 |
+
+例如本机有 1 个活跃桶和 2 个就绪桶，每桶 64 KiB。在一次请求中为 3 B 和
+4100 B 两个对象分配了 4 KiB 和 8 KiB，随后提交前者、撤销后者。
+此时 key 总数为 1，预留容量 192 KiB，已分配 12 KiB，已提交数据 3 B。
+撤销不返还已占区间。退役后的内存清表可先使 key 数归零，待清表和文件清理
+两条路径均完成，桶从本机桶表成功移除时才扣减该桶的已用量与已提交数据量。
+
+这些字节数描述当前进程管理的桶。共享 DFS 的实际磁盘占用、剩余空间和其他进程的
+文件应从存储系统监控获取。按集群汇总时选择同一集群当前各实例，避免重复抓取
+两个指标接口。查看已分配量占配置额度的百分比可使用下式，未设额度或额度为零时无结果。
+
+```promql
+100 * sum(moonindex_dfs_used_bytes{job="moonindex"})
+  / (max(moonindex_gc_cluster_capacity_bytes{job="moonindex"}) > 0)
+```
+
+各计数独立采样。并发移除或写入导致字节数次序不一致时，本次省略不一致的容量样本，
+概览日志相应字段输出 `n/a`。容量乘积超出 64 位无符号整数时省略该乘积。
+使用节点和指标说明见 [Server 参数管理](server-config.md)。
+
+#### 其他运行指标
 
 - **RPC** 逐方法记录接收、完成、过期、各类拒绝和队列深度。成功与失败按处理器返回的整批状态统计，
   逐 key 结果单独由业务判断。排队、处理和端到端延迟

@@ -7,6 +7,10 @@
 
 ## 指标口径
 
+使用 MoonIndex 时，纯 L4 和混合模式均通过
+[内嵌 Client 快照](../mooncake-store-moonindex/docs/source/design/client-modes.md#6-观察指标和联调范围)
+导出本地 `mooncake_l4_*`。以下 Master 汇总指标只适用于未启用 MoonIndex 的 Client。
+
 默认从 **master 的 `/metrics`** 抓取下表指标，按 `service_endpoint`（SGLang 业务 IP:端口）汇总各客户端。SGLang 已在初始化时自动注册服务地址，复用约 5 秒一次的后台累计快照上报，不增加前台 RPC，不依赖客户端 HTTP 端口或 `MC_STORE_CLIENT_METRIC` 开关。
 
 原客户端 `mooncake_l4_*` 指标仍可用于排障，计数与服务上报相互独立。需要同时更新 master 和 SGLang 使用的 Mooncake 包，本次扩展了服务指标 RPC 快照；不要混用新旧版本报告端。
@@ -89,9 +93,11 @@ adapter positional I/O；这些调用内部可能使用 `preadv`/`pwritev`/`prea
 | `mooncake_dfs_posix_read_latency_us` | `path`, `result` | 每次读调用耗时（us） |
 | `mooncake_dfs_posix_read_ops_total` | `path`, `result` | 读调用次数 |
 | `mooncake_dfs_posix_read_bytes_total` | `path`, `result` | 请求字节数 |
+| `mooncake_dfs_posix_read_size_bytes` | `path`, `result` | 每次读请求大小直方图 |
 | `mooncake_dfs_posix_write_latency_us` | `path`, `result` | 每次写调用耗时（us） |
 | `mooncake_dfs_posix_write_ops_total` | `path`, `result` | 写调用次数 |
 | `mooncake_dfs_posix_write_bytes_total` | `path`, `result` | 请求字节数 |
+| `mooncake_dfs_posix_write_size_bytes` | `path`, `result` | 每次写请求大小直方图 |
 
 `path` 区分适配器走的代码路径，三者延迟差一个数量级，**不要跨 path 求平均**：
 

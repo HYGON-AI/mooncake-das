@@ -422,8 +422,29 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
   用 `moonindex_precreated_pool_buckets` 查看待用桶数，
   用 `moonindex_rpc_rejected_mem_hard_limit_total` 查看内存拒写次数。
   全局策略、主动自保和缺桶清表的指标见[回收设计](eviction.md) §8.2。
-  逐 key 结果、换桶次数、空洞字节等仍属于扩展目标。
-- **Client 数据面**：`moonindex_client_staging_wait_us`、`moonindex_client_dfs_write_latency_us`、`moonindex_client_merged_write_runs_per_batch`、`moonindex_client_write_deadline_expired_total`。
+  完整 `/metrics` 还提供以下计数，均按本机累计。
+  - `moonindex_write_keys_total{method,outcome}` 记录进入逐项处理后的结果。
+    Start 区分 `allocated`、`duplicate`（批内重复）、`existing`（已有有效记录）
+    和 `failed`（含被截断项）。EndV2 区分 `published` 与 `failed`，
+    RevokeV2 区分 `revoked` 与 `failed`。入口拒绝只计入 RPC 指标。
+  - `moonindex_bucket_rollovers_total` 记录从旧桶成功切到新桶的次数，首次激活不计。
+    `moonindex_batch_alignment_gap_bytes_total` 只累计批首跳过的空间，
+    `moonindex_object_padding_bytes_total` 统计对象尾部对齐填充。
+    二者在分配时累计，失租、超时或撤销都不退回，均不包括封桶时未用的尾部。
+  - `moonindex_write_hole_bytes_total{reason}` 记录已确认无法再发布的占位区间。
+    `revoke` 只在撤销匹配原占位且确实摘除索引时累计。
+    `expired_overwrite` 只在旧桶仍可准入、旧占位已满覆盖时间且新占位成功替换时累计。
+    计入原对象按本机对象粒度补齐后的长度，包含该对象的尾部填充，不含批首间隙。
+    例如 4097 B 的占位按 4 KiB 对齐，成功撤销计入 8192 B，重复撤销不增加。
+    仅达到覆盖时间、换桶重试失败、旧请求迟到、整个桶退役都不增加计数。
+    该累计值不随删桶减少，不代表当前在盘空洞，也不能和对象填充量直接相加。
+- **Client 数据面**见[指标口径和查询示例](client-modes.md#6-观察指标和联调范围)。
+  区分暂存区等待、拷贝、后台排队、DFS 写入和异步终态。
+  写盘字节不等于成功发布的字节。写句柄缓存单独查看
+  `mooncake_dfs_moonindex_write_fd_cache_size`。写入前的慢节点保护和收尾额度
+  拒绝查看 `mooncake_dfs_moonindex_throttled_total` 的 `reason`。
+  每批合并写段数留给后续 DFE 优化。本版本不导出该指标，
+  适配器请求数受拆分和短传输续接影响，不能代替 DFE 的实际合并段数。
 
 ### 7.3 故障注入与验证矩阵
 
@@ -443,7 +464,6 @@ Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空�
    注入同批成功与失败，验证未超期时按动作分组，超期时全部撤销。
 10. **动态预算与迟到提交**。覆盖 1 GiB、4 GiB 两侧和关闭计时。
     分别验证超过 30 秒但占位仍匹配、已被覆盖和下线窗口已关闭三个场景。
-
 11. **批首对齐**。[分配测试](../../../tests/moonindex_allocation_lane_test.cpp)
     覆盖重复项、批内连续追加、切桶重算、无可用桶及无效偏移回退。
 

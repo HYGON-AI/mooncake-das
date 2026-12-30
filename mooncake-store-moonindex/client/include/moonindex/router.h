@@ -21,6 +21,7 @@
 #include "rpc_client_io_context.h"
 
 namespace mooncake {
+struct ClientMetric;
 class ThreadPool;
 }
 
@@ -51,6 +52,12 @@ using BatchReply = Reply<Batch<T>>;
 struct ChannelContext {
     UUID client_id;
     DfsLayout layout;
+    // Shared connections must account each call to its initiating client.
+    std::shared_ptr<ClientMetric> metrics{};
+
+    void Throttled(ClientRpcMethod method, const char* reason) const noexcept;
+    void NetworkThrottled(ClientRpcMethod method,
+                          RpcFailure failure) const noexcept;
 };
 
 // Background DFS requests own their payload across suspension. Capture the
@@ -199,9 +206,10 @@ class ServerRouter {
 
     template <auto Method, class... Args>
     auto CallBatch(const Handle& target, size_t count, Deadline deadline,
-                   const Args&... args) {
-        using Result = std::invoke_result_t<decltype(Method), Channel&,
-                                            Deadline, const Args&...>;
+                   const ChannelContext& client, const Args&... args) {
+        using Result =
+            std::invoke_result_t<decltype(Method), Channel&, Deadline,
+                                 const ChannelContext&, const Args&...>;
         RpcDrainGuard::ScopedCall call(drain_);
         if (auto failure = CheckTarget(call, target, deadline)) {
             Unsent<Method>(target, count, RpcOutcome::NotSent);
@@ -209,8 +217,8 @@ class ServerRouter {
         }
         auto send = [&]() -> Result {
             try {
-                auto reply =
-                    std::invoke(Method, *target->channel, deadline, args...);
+                auto reply = std::invoke(Method, *target->channel, deadline,
+                                         client, args...);
                 if (reply && reply->size() != count) {
                     return tl::unexpected(RpcFailure::InvalidResponse);
                 }
@@ -228,6 +236,8 @@ class ServerRouter {
         auto& network = *target->network;
         auto ticket = network.Begin(now_, report);
         if (!ticket) {
+            client.NetworkThrottled(ClientMethod<Channel, Method>(),
+                                    ticket.error());
             Unsent<Method>(target, count, RpcOutcome::Throttled);
             return Result(tl::unexpected(ticket.error()));
         }

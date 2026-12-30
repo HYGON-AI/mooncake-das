@@ -8,6 +8,7 @@
 #include <set>
 #include <xxhash.h>
 
+#include "client_metric.h"
 #include "route_rank.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "thread_pool.h"
@@ -1201,12 +1202,20 @@ TEST_F(Routing, BlockedGroupsBypassFullWorkerQueue) {
         });
     });
     for (int i = 0; i < 20; ++i) ASSERT_TRUE(entered.try_acquire_for(2s));
-    auto call = [&] { return client.BatchExistKey({"K3", "K4"}); };
+    auto metrics = std::make_shared<ClientMetric>();
+    MoonIndexClient measured(router, {1, 3}, 12288, 4096, 3000, "default",
+                             metrics);
+    auto call = [&] { return measured.BatchExistKey({"K3", "K4", "K4"}); };
     auto result = std::async(std::launch::async, call);
     EXPECT_EQ(result.wait_for(1s), std::future_status::ready);
     release.set_value();
     full.get();
     auto reply = result.get();
+    const std::string method = "MoonIndex.BatchExistKey";
+    EXPECT_EQ(metrics->dfs_metric.moonindex_throttled.value(
+                  {method, "network_disconnected"}),
+              2);
+    EXPECT_EQ(metrics->master_client_metric.rpc_count.value({method}), 0);
     EXPECT_EQ(reply[0].error(), E::RPC_FAIL);
     EXPECT_EQ(reply[1].error(), E::RPC_FAIL);
     EXPECT_EQ(left->exists, 1);

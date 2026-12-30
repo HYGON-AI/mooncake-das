@@ -3453,7 +3453,8 @@ PYBIND11_MODULE(_store, m) {
                 return self.store_->set_service_endpoint(endpoint);
             },
             py::arg("endpoint"),
-            "Enable master-reported service metrics for this immutable service endpoint.")
+            "Enable Master service metrics for this immutable endpoint. "
+            "MoonIndex validates the endpoint and uses local snapshots only.")
         .def("set_dfs_access_policy",
              &MooncakeStorePyWrapper::set_dfs_access_policy,
              py::arg("allow_read"), py::arg("allow_write"),

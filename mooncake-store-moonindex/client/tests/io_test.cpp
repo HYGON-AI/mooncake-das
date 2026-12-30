@@ -1382,6 +1382,9 @@ void CheckMissingL3(const auto& connect, int port, bool fail_write) {
     auto* io = fs.get();
     io->fail_write = fail_write;
     auto writer = connect(port, Setup(dir, peers.router, std::move(fs)));
+    Check(writer->SetServiceEndpoint("127.0.0.1:8000") == 0 &&
+              writer->SetServiceEndpoint("127.0.0.1:8001") == 0,
+          "mixed client retained a Master metrics endpoint");
     constexpr size_t size = 8 << 20;
     writer->SetUnifiedDfsBuffer(ClientBufferAllocator::create(size), size);
     const std::string key = fail_write ? "disk-failed" : "disk-ok";
@@ -1480,6 +1483,10 @@ void CheckDualFailures(Client& reader, const ReplicateConfig& dual,
             check_action(server->revoked);
             CheckWriteMetrics(*writer, "revoked");
         }
+        auto* metrics = writer->GetDfsMetricPtr();
+        Check(metrics && metrics->moonindex_write_timeouts.value(
+                             {"after_dispatch"}) == (fault == LateWrite),
+              "DFS write deadline confused with I/O or End error");
         // The channel signals on receipt. Drain the writer before checking
         // whether a lost End reply triggered a retry or a compensating revoke.
         writer.reset();
@@ -3653,6 +3660,13 @@ void CheckUnifiedBuffer() {
           "dedicated backend configuration");
     Check(real->client_->GetDedicatedDfsBackend() == opts.moonindex->backend,
           "dedicated backend replaced");
+    auto* dfs_metric = real->client_->GetDfsMetricPtr();
+    Check(dfs_metric && dfs_metric->moonindex_read_fds.value() == 0 &&
+              dfs_metric->moonindex_write_fds.value() == 0,
+          "unopened files counted in cache");
+    Check(real->set_service_endpoint("invalid") != 0 &&
+              real->set_service_endpoint("127.0.0.1:8000") == 0,
+          "L4-only service endpoint compatibility");
     Check(real->dfs_prefetch_arena_available(), "no prefetch arena");
     auto usage = real->file_storage_->UnifiedBufferUsageTracker();
     Check(usage && usage->Snapshot().total_bytes == 0, "arena not empty");
@@ -3663,6 +3677,9 @@ void CheckUnifiedBuffer() {
               completion.get().size() == 1 && io->writes == 1,
           "real completion");
     const auto after_put = usage->Snapshot();
+    Check(dfs_metric->moonindex_read_fds.value() == 0 &&
+              dfs_metric->moonindex_write_fds.value() == 1,
+          "write opened a read cache entry");
     Check(after_put.peak_total_bytes > 0 && !after_put.total_bytes,
           "write did not use and release the unified buffer");
     const std::vector<std::string> keys{"a"};
@@ -3702,6 +3719,28 @@ void CheckUnifiedBuffer() {
     Check(real->client_->BatchGet(keys, buffers).at(0) &&
               std::string(out, 3) == payload,
           "default L4 batch get");
+    const auto metrics = real->get_client_metrics();
+    Check(metrics.has_value(), "no embedded client metrics");
+    Check(dfs_metric->moonindex_read_fds.value() == 1 &&
+              dfs_metric->moonindex_write_fds.value() == 1,
+          "repeated reads must share one handle");
+    for (const auto* name : {"mooncake_dfs_read_latency_us_count",
+                             "mooncake_dfs_moonindex_read_fd_cache_size",
+                             "mooncake_dfs_moonindex_write_fd_cache_size",
+                             "mooncake_dfs_write_latency_us_count",
+                             "mooncake_dfs_read_batch_size_bytes_count",
+                             "mooncake_dfs_write_batch_size_bytes_count",
+                             "mooncake_dfs_posix_read_latency_us_count",
+                             "mooncake_dfs_posix_write_latency_us_count",
+                             "mooncake_dfs_posix_read_size_bytes_count",
+                             "mooncake_dfs_posix_write_size_bytes_count",
+                             "stage=\"buffer_wait\"", "stage=\"queue\""}) {
+        Check(metrics->find(name) != std::string::npos, name);
+    }
+    Check(dfs_metric->dfs_write_bytes.value() == 3 &&
+              dfs_metric->dfs_posix_write_bytes.value(
+                  {"buffered", "success"}) == 4096,
+          "logical payload and adapter request must stay distinct");
     Check(real->tearDownAll() == 0, "teardown");
     Check(real->health_check() == HC_NOT_INITIALIZED, "health after teardown");
 }
