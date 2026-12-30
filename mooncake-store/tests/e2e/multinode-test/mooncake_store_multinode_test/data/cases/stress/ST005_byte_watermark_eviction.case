@@ -1,0 +1,140 @@
+# ST005_byte_watermark_eviction Byte-watermark eviction with concurrent readers
+#
+# Goal: fill a 96GiB cluster (three 32GiB holders) with ~195GiB of 1MiB objects
+# (200,000 keys) from four writers while two dedicated readers on the
+# holder-less node keep probing the whole shared key range.
+#
+# Expected behavior:
+#   - the writers hit the byte watermark and continue writing through
+#     eviction; capacity-pressure put failures such as -200 are expected and
+#     are judged by the role-aware error_budget check;
+#   - the readers continuously call is_exist + get_into on the shared range,
+#     verify payload bytes when a key is present, and accept only MISS/-704
+#     for evicted keys; any -901 RPC_TIMEOUT or other forbidden code fails the
+#     case immediately;
+#   - the master must complete at least 3 eviction rounds while reader probes
+#     overlap the writes (reader_activity requires probes, MISS/success and
+#     activity duration, and catches a stalled reader);
+#   - master RSS, p99 and liveness stay bounded.
+#
+# Topology:
+#   node1 = master(:5001) + dedicated readers client-5/client-6 (no holder)
+#   node2 = holder-a1(:17800, 32GiB) + holder-a2(:17801, 32GiB)
+#           + writers client-1/client-2
+#   node3 = holder-b1(:17800, 32GiB) + writers client-3/client-4
+#   Total: 3 holders x 32GiB = 96GiB segments, 4 writers + 2 readers.
+#   keyspace = shared; four writers tile [0,200000) and readers probe the
+#   whole range concurrently.
+#
+# Concurrency: all six clients meet at the start barrier and run together;
+# 16 lanes per client (64 writer lanes + 32 reader lanes cluster-wide).
+# Writers exit after their write budget; the driver creates a per-reader
+# writers.done stop file (MCS_STOP_FILE) so readers stop cleanly.
+#
+# Cost: about 1-3 minutes (object-count bounded: 200,000 x 1MiB attempted
+# writes against 96GiB capacity, with concurrent 1MiB reads).
+
+[case]
+id       = ST005_byte_watermark_eviction
+title    = Byte-watermark eviction with concurrent dedicated readers
+description = Four writers attempt 200GiB of 1MiB objects into three 32GiB holders (96GiB total) while two dedicated readers on the holder-less node continuously probe the shared range with is_exist/get_into: capacity-pressure writer -200 and reader MISS/-704 are allowed, -901/-600/-601/-703/-801 are forbidden, >=3 eviction rounds, active reader probes, bounded RSS/p99 and live master are required.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = capacity-eviction
+engine   = store_kv_bench
+scenario = byte_watermark_eviction
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a1]
+node    = node2
+listen  = node2:17800
+segment = 32GiB
+
+[proc holder-a2]
+node    = node2
+listen  = node2:17801
+segment = 32GiB
+
+[proc holder-b1]
+node    = node3
+listen  = node3:17800
+segment = 32GiB
+
+[proc client-1]
+node   = node2
+listen = node2:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17814
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[proc client-4]
+node   = node3
+listen = node3:17814
+
+[proc client-5]
+node   = node1
+listen = node1:17813
+
+[proc client-6]
+node   = node1
+listen = node1:17814
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 4
+value_size         = 1048576
+local_buffer_size  = 256MiB
+memory_replica_num = 1
+nr_objects         = 200000
+shared_writers     = client-1,client-2,client-3,client-4
+duration_sec       = 0
+reader_timeout_sec = 1200
+round_timeout_sec  = 1800
+
+[round-1]
+name    = watermark
+numjobs = 4
+iodepth = 4
+
+[metrics]
+interval   = 1
+settle_sec = 2
+
+[check-1]
+type       = eviction_rounds
+min_rounds = 3
+min_drop   = 0.01
+
+[check-2]
+type          = error_budget
+allow_writer  = -200
+allow_reader  = MISS,-704
+forbid        = -901,-600,-601,-703,-801
+
+[check-3]
+type           = reader_activity
+min_probes     = 100
+min_active_sec = 5
+max_p99_ms     = 5000
+
+[check-4]
+type           = rss_limit
+max_mb         = 8192
+max_kb_per_key = 4.0
+
+[check-5]
+type     = max_latency
+limit_ms = 5000
+
+[check-6]
+type = master_alive

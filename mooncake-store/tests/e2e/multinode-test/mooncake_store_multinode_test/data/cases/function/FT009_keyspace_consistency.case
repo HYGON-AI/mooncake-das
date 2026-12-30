@@ -1,0 +1,76 @@
+# FT009_keyspace_consistency Master keyspace accounting after put + remove
+#
+# Goal: after three clients write 20k objects each and remove every key, the
+# master's key-count gauge must return exactly to zero -- no orphan key, no
+# stale mapping left behind.
+#
+# How it is judged: remove_perf writes a prepared dataset and removes each key
+# with is_exist == 0 verification on every operation (zero_error); metrics
+# samples master_key_count once per second and key_count_final asserts the
+# final sample is zero.
+#
+# Cost: about 2 minutes.
+
+[case]
+id       = FT009_keyspace_consistency
+title    = Keyspace accounting after remove
+description = remove_perf on three clients plus master /metrics: every key is removed and the final master_key_count must be zero.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = metadata
+engine   = store_kv_bench
+scenario = remove_perf
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol        = rdma
+io_api          = plain
+batch_size      = 8
+value_size      = 4096
+prepare_objects = 20000
+
+[round-1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval   = 1
+settle_sec = 2
+
+[check-1]
+type = zero_error
+
+[check-2]
+type      = key_count_final
+expect    = 0
+tolerance = 0
+
+[check-3]
+type     = max_latency
+limit_ms = 1000

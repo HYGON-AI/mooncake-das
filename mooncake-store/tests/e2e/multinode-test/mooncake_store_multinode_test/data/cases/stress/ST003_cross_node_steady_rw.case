@@ -1,0 +1,276 @@
+# ST003_cross_node_steady_rw 3-node all-to-all cross-node steady_rw (zcopy)
+#
+# Goal: 3-node full-mesh cross-node steady read/write with 12 holders
+# (node2/node3 x 6 x 16GiB = 192GiB) and 36 clients (12 per node, node1 has no
+# holders). Every client warms its own 4096-key disjoint slice of a shared
+# keyspace, then runs 16-lane zcopy steady_rw for 1800s (30min): 80% of reads pick a key
+# from another client's slice and verify payload bytes, forming many-to-many
+# RDMA fan-in/fan-out across all holder nodes.
+#
+# 3-node mapping from the original 10-node case: each node keeps the original
+# per-worker shape of 6 holders x 16GiB + 12 clients x 16 lanes (192 lanes/node);
+# node1 is master-only for holders but also runs 12 clients so all three nodes
+# participate in client_node_fairness and cross-node remote reads.
+#
+# Checks: zero_error, per-node client throughput fairness, max latency, master
+# RSS and liveness over the sustained run.
+
+[case]
+id          = ST003_cross_node_steady_rw
+title       = 3-node all-to-all cross-node steady_rw zcopy (12H/36C, 30min)
+description = 3 nodes, 12 holders x 16GiB (192GiB) and 36 clients (12 per node, 16 lanes each = 576 cluster lanes) run a shared-keyspace steady_rw zcopy workload for 1800s: each client warms its own 4096-key slice, 80% of reads explicitly target another client's slice and verify payload bytes, and zero errors, per-node throughput fairness, bounded max latency/RSS and master liveness are required.
+nodes       = node1,node2,node3
+gates       = nightly
+tags        = data-io
+engine      = store_kv_bench
+scenario    = cross_node_steady_rw
+keyspace    = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc client-1-1]
+node   = node1
+listen = node1:17813
+
+[proc client-1-2]
+node   = node1
+listen = node1:17814
+
+[proc client-1-3]
+node   = node1
+listen = node1:17815
+
+[proc client-1-4]
+node   = node1
+listen = node1:17816
+
+[proc client-1-5]
+node   = node1
+listen = node1:17817
+
+[proc client-1-6]
+node   = node1
+listen = node1:17818
+
+[proc client-1-7]
+node   = node1
+listen = node1:17819
+
+[proc client-1-8]
+node   = node1
+listen = node1:17820
+
+[proc client-1-9]
+node   = node1
+listen = node1:17821
+
+[proc client-1-10]
+node   = node1
+listen = node1:17822
+
+[proc client-1-11]
+node   = node1
+listen = node1:17823
+
+[proc client-1-12]
+node   = node1
+listen = node1:17824
+
+[proc holder-2-1]
+node   = node2
+listen = node2:17800
+segment = 16GiB
+
+[proc holder-2-2]
+node   = node2
+listen = node2:17801
+segment = 16GiB
+
+[proc holder-2-3]
+node   = node2
+listen = node2:17802
+segment = 16GiB
+
+[proc holder-2-4]
+node   = node2
+listen = node2:17803
+segment = 16GiB
+
+[proc holder-2-5]
+node   = node2
+listen = node2:17804
+segment = 16GiB
+
+[proc holder-2-6]
+node   = node2
+listen = node2:17805
+segment = 16GiB
+
+[proc client-2-1]
+node   = node2
+listen = node2:17813
+
+[proc client-2-2]
+node   = node2
+listen = node2:17814
+
+[proc client-2-3]
+node   = node2
+listen = node2:17815
+
+[proc client-2-4]
+node   = node2
+listen = node2:17816
+
+[proc client-2-5]
+node   = node2
+listen = node2:17817
+
+[proc client-2-6]
+node   = node2
+listen = node2:17818
+
+[proc client-2-7]
+node   = node2
+listen = node2:17819
+
+[proc client-2-8]
+node   = node2
+listen = node2:17820
+
+[proc client-2-9]
+node   = node2
+listen = node2:17821
+
+[proc client-2-10]
+node   = node2
+listen = node2:17822
+
+[proc client-2-11]
+node   = node2
+listen = node2:17823
+
+[proc client-2-12]
+node   = node2
+listen = node2:17824
+
+[proc holder-3-1]
+node   = node3
+listen = node3:17800
+segment = 16GiB
+
+[proc holder-3-2]
+node   = node3
+listen = node3:17801
+segment = 16GiB
+
+[proc holder-3-3]
+node   = node3
+listen = node3:17802
+segment = 16GiB
+
+[proc holder-3-4]
+node   = node3
+listen = node3:17803
+segment = 16GiB
+
+[proc holder-3-5]
+node   = node3
+listen = node3:17804
+segment = 16GiB
+
+[proc holder-3-6]
+node   = node3
+listen = node3:17805
+segment = 16GiB
+
+[proc client-3-1]
+node   = node3
+listen = node3:17813
+
+[proc client-3-2]
+node   = node3
+listen = node3:17814
+
+[proc client-3-3]
+node   = node3
+listen = node3:17815
+
+[proc client-3-4]
+node   = node3
+listen = node3:17816
+
+[proc client-3-5]
+node   = node3
+listen = node3:17817
+
+[proc client-3-6]
+node   = node3
+listen = node3:17818
+
+[proc client-3-7]
+node   = node3
+listen = node3:17819
+
+[proc client-3-8]
+node   = node3
+listen = node3:17820
+
+[proc client-3-9]
+node   = node3
+listen = node3:17821
+
+[proc client-3-10]
+node   = node3
+listen = node3:17822
+
+[proc client-3-11]
+node   = node3
+listen = node3:17823
+
+[proc client-3-12]
+node   = node3
+listen = node3:17824
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+rwmixread          = 70
+nr_objects         = 4096
+remote_read_ratio  = 0.8
+memory_replica_num = 1
+global_segment_size = 0
+local_buffer_size  = 128MiB
+duration_sec       = 1800
+round_timeout_sec  = 2400
+
+[round-1]
+name    = 16 lanes
+numjobs = 4
+iodepth = 4
+
+[metrics]
+interval   = 5
+settle_sec = 5
+
+[check-1]
+type = zero_error
+
+[check-2]
+type           = client_node_fairness
+min_node_ratio = 0.5
+
+[check-3]
+type     = max_latency
+limit_ms = 10000
+
+[check-4]
+type   = rss_limit
+max_mb = 16384
+
+[check-5]
+type = master_alive

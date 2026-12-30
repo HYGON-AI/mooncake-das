@@ -1,0 +1,5 @@
+[preset]
+name        = nightly
+description = Nightly: long-running / high-cost stress cases whose conclusion rarely changes
+gates       = nightly
+duration    = 3600

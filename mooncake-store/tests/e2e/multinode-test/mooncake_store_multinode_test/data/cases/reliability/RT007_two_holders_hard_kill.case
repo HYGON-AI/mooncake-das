@@ -1,0 +1,118 @@
+# RT007_two_holders_hard_kill Hard kill both holders simultaneously after writes
+#
+# Goal: write a fixed shared key range [0, 64) strictly with 2 replicas (one per
+# holder), reach the 'written' sync barrier, then SIGKILL holder-a and holder-b
+# simultaneously (two faults with at_sync = written, released together by the
+# barrier coordinator). After both holders are offboarded, every object's
+# metadata must be deleted: key_count = 0, total capacity drops from 128GiB to
+# 0 within 60s, every read reports MISS/-704 (no -703/-801, no dirty read),
+# replica metadata is empty, and the master stays alive.
+#
+# Checks:
+#   1) error_budget: allow MISS/-704, forbid -703/-801/-901/-600/-601;
+#   2) post_fault_read expect=absent allow=MISS,-704 (all 64 reads fail cleanly);
+#   3) key_count_final expect=0 tolerance=0;
+#   4) capacity_drop_total targets=holder-a,holder-b -> 0 within 60s;
+#   5) replica_audit expect_complete=0 max_processing=0 present=0;
+#   6) master_alive (master /metrics reachable and not stopping at round end).
+#
+# Cost: about 1.5 minutes (post-fault wait 65s).
+
+[case]
+id       = RT007_two_holders_hard_kill
+title    = Hard kill both holders simultaneously after write
+description = Write 64 x 64KiB keys with 2 replicas, then SIGKILL holder-a and holder-b simultaneously at the written barrier: both offboard, total capacity 128GiB drops to 0 within 60s, all object metadata is deleted (key_count=0), all reads return MISS/-704 with no -703/-801, and the master stays alive.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, metadata, capacity-eviction
+engine   = store_kv_bench
+scenario = write_verify_after_fault
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol            = rdma
+io_api              = zcopy
+batch_size          = 8
+value_size          = 65536
+memory_replica_num  = 2
+nr_objects          = 64
+shared_writers      = client-2
+post_fault_wait_sec = 65
+probe_interval_sec  = 0
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at_sync = written
+action  = kill
+target  = holder-a
+signal  = KILL
+
+[fault.2]
+at_sync = written
+action  = kill
+target  = holder-b
+signal  = KILL
+
+[check-1]
+type   = error_budget
+allow  = MISS,-704
+forbid = -703,-801,-901,-600,-601
+
+[check-2]
+type   = post_fault_read
+expect = absent
+allow  = MISS,-704
+
+[check-3]
+type      = key_count_final
+expect    = 0
+tolerance = 0
+
+[check-4]
+type      = capacity_drop_total
+targets   = holder-a,holder-b
+within    = 60s
+tolerance = 0.02
+
+[check-5]
+type            = replica_audit
+expect_complete = 0
+max_processing  = 0
+min_present     = 0
+max_present     = 0
+
+[check-6]
+type = master_alive

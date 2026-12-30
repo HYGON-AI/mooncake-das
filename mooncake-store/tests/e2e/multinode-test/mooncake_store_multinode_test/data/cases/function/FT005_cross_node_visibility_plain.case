@@ -1,0 +1,73 @@
+# FT005_cross_node_visibility_plain Cross-client, cross-node visibility via plain IO API
+#
+# Goal: an object written by one process must be readable, byte for byte, by a
+# different process on a different machine, checked through the plain copy API
+# (put_batch/get_batch), the counterpart of FT004_cross_node_visibility_zcopy.
+#
+# Shape (three clients on node1/node2/node3):
+#   writer A  client-2 (node2, holder-a)  writes ids [0, 30000)
+#   writer B  client-3 (node3, holder-b)  writes ids [30000, 60000)
+#   reader    client-1 (node1, no holder) reads  ids [0, 60000) and verifies payloads
+#
+# The reader sits on the holder-less machine, so every read crosses the network.
+# Writers and reader run in two phases synchronized by process exit; the driver
+# also verifies that all three processes agreed on prefix/key_size and that the
+# writer ranges tile [0, nr_objects).
+#
+# Cost: about 1.5 minutes at 4GiB segments (3.66GiB written + 3.66GiB read back).
+
+[case]
+id       = FT005_cross_node_visibility_plain
+title    = Cross-client, cross-node visibility (plain IO API)
+description = Plain IO API: two writers fill disjoint ranges under one prefix; a reader on a holder-less node reads the whole range and verifies every payload.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = data-io
+keyspace = shared
+engine   = store_kv_bench
+scenario = shared_verify
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol   = rdma
+io_api     = plain
+batch_size = 8
+value_size = 65536
+nr_objects = 60000
+
+[round-1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check-1]
+type = zero_error
+
+[check-2]
+type     = max_latency
+limit_ms = 1000

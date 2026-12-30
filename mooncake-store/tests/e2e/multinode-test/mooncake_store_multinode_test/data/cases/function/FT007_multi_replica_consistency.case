@@ -1,0 +1,87 @@
+# FT007_multi_replica_consistency Multi-replica write/read byte-for-byte consistency
+#
+# Goal: with memory_replica_num = 2, every key has two COMPLETE memory replicas
+# on two different holder nodes (node2 holder-a, node3 holder-b). All clients
+# read the writer's keys and verify every payload byte for byte; because the
+# holders carry readers on the same machines, the local-replica-preferring read
+# selector reads the holder-a copy on client-2 and the holder-b copy on
+# client-3, while client-1 on node1 (no holder) reads cross-node. Together with
+# the per-key placement check, both replicas of every object are really read and
+# validated, instead of only whichever single replica a reader happened to pick.
+#
+# Shape (shared keyspace):
+#   writer  client-2 (node2, holder-a) writes ids [0, 200000) with 2 replicas
+#   reader  client-1 (node1, no holder), client-2 (node2), client-3 (node3)
+#           each read ids [0, 200000) and verify every payload
+#   writer  after the read phase, batch_get_replica_desc over all keys asserts
+#           each key has 2 memory replicas on distinct holder endpoints.
+#
+# Cost: about 2 minutes.
+
+[case]
+id       = FT007_multi_replica_consistency
+title    = Multi-replica write/read byte-for-byte consistency
+description = Client-2 writes 200k x 64KiB objects with two replicas on two holder nodes; clients 1, 2 and 3 all read the whole range and verify every payload, and every key's two replicas are confirmed on distinct holder endpoints.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = data-protection, data-io
+keyspace = shared
+engine   = store_kv_bench
+scenario = replica_verify
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+nr_objects         = 200000
+memory_replica_num = 2
+shared_writers     = client-2
+
+[round-1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check-1]
+type = zero_error
+
+[check-2]
+type            = replica_distribution
+expect_replicas = 2
+min_endpoints   = 2
+min_share       = 0.4
+max_share       = 0.6
+
+[check-3]
+type = replica_verify
+
+[check-4]
+type     = max_latency
+limit_ms = 1000

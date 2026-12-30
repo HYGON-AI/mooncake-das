@@ -1,0 +1,151 @@
+# ST001_concurrency_ladder_zcopy Multi-node concurrency scaling and latency
+# SFMEA: S-10 (S-01 is Master RPC saturation; the two have swapped contents)
+#
+# Scope note: this case varies the lane count on ONE fixed topology; it does not
+# compare node counts, so it is not a "node linearity" measurement.
+#
+# Stress topology:
+#   node1 = master only (metadata traffic crosses the network, no client/holder)
+#   node2 = 3 holders x 64GiB (ports 17800/17801/17802) + 3 clients
+#           (ports 17813/17814/17815)
+#   node3 = 3 holders x 64GiB (ports 17800/17801/17802) + 3 clients
+#           (ports 17813/17814/17815)
+#   Total: 6 holders x 64GiB = 384GiB segments, 6 concurrent clients.
+#
+# Check design notes (why not "p99 must not exceed N times that of 1 lane"):
+#   When the lane count grows 64x, the queueing time of requests grows linearly
+#   with concurrency (Little's law), so absolute p99 growth is normal. What really
+#   indicates "system degradation" is the normalized p99/lane: it is roughly
+#   constant under pure queueing, and only explodes with lock/resource contention.
+#
+# Capacity constraint: 6 clients x (prepare_objects + nr_objects) x value_size
+# = 6 x 800000 x 64KiB = 300GiB of payload, below the 384GiB cluster segment
+# capacity with headroom for per-object metadata overhead.
+#
+# Cost: smoke ~3-4 minutes (4 cold-start rounds); release 30s per round.
+
+[case]
+id       = ST001_concurrency_ladder_zcopy
+title    = Multi-node concurrency scaling and latency
+description = 1/8/32/64-lane ladder on a 6-holder / 6-client three-node topology: concurrency must buy throughput and normalized p99 per lane must stay flat.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = data-io
+engine   = store_kv_bench
+scenario = mixed_rw
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a1]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-a2]
+node    = node2
+listen  = node2:17801
+segment = 64GiB
+
+[proc holder-a3]
+node    = node2
+listen  = node2:17802
+segment = 64GiB
+
+[proc holder-b1]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc holder-b2]
+node    = node3
+listen  = node3:17801
+segment = 64GiB
+
+[proc holder-b3]
+node    = node3
+listen  = node3:17802
+segment = 64GiB
+
+[proc client-1]
+node   = node2
+listen = node2:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17814
+
+[proc client-3]
+node   = node2
+listen = node2:17815
+
+[proc client-4]
+node   = node3
+listen = node3:17813
+
+[proc client-5]
+node   = node3
+listen = node3:17814
+
+[proc client-6]
+node   = node3
+listen = node3:17815
+
+[params]
+io_api              = zcopy
+batch_size          = 8
+value_size          = 65536
+rwmixread           = 70
+nr_objects          = 700000
+prepare_objects     = 100000
+global_segment_size = 0
+local_buffer_size   = 128MiB
+memory_replica_num  = 1
+protocol            = rdma
+
+[round-1]
+name    = 1 lane
+numjobs = 1
+iodepth = 1
+
+[round-2]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[round-3]
+name    = 32 lanes
+numjobs = 4
+iodepth = 8
+
+[round-4]
+name    = 64 lanes
+numjobs = 8
+iodepth = 8
+
+[metrics]
+interval = 2
+
+[check-1]
+type = zero_error
+
+[check-2]
+type           = throughput_scaling
+min_speedup    = 1.5
+max_regression = 0.85
+
+[check-3]
+type       = latency_per_lane
+max_growth = 3.0
+
+[check-4]
+type     = max_latency
+limit_ms = 5000
+
+[check-5]
+type    = rss_limit
+max_mb  = 8192
+
+[check-6]
+type = master_alive

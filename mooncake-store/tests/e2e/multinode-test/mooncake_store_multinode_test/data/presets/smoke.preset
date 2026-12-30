@@ -1,0 +1,5 @@
+[preset]
+name        = smoke
+description = Smoke: all cases whose individual runtime is under 5 minutes
+gates       = smoke
+duration    = 300

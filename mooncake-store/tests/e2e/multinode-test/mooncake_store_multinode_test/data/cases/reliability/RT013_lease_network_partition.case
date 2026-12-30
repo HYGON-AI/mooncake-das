@@ -1,0 +1,130 @@
+# RT013_lease_network_partition Lease holder network partition past lease TTL
+#
+# Goal: client-3 reads a fixed key and holds the master-granted read lease,
+# then is partitioned from the cluster (node3 has only client-3, no holder) for
+# 55s, longer than the 45s lease TTL (the TTL is deliberately generous so the
+# slow SSH-driven tc injection + barrier marker release cannot age the lease
+# out before the inside-TTL probe runs).  While the lease is alive a non-forced
+# remove from client-1 must return -706 OBJECT_HAS_LEASE and the key must stay
+# present and byte-verified.  Once the TTL expires the master must allow the
+# remove even though the lease holder is still partitioned (rm rc=0, key gone).
+# After the qdisc is removed client-3 reconnects; its read of the deleted key
+# must return MISS/-704, never the old/resurrected payload, and no stale lease,
+# metadata or refcount residue may remain.
+#
+# Topology: node1 = master + holder-a + client-1 (probe/remover);
+# node2 = holder-b + client-2 (writer); node3 = client-3 (lease holder, the
+# network-partition target).  Holders are never on node3 so tc only hits
+# client-3.
+#
+# Sync protocol (new scenario lease_network_partition, keyspace shared):
+#   start -> key_written -> lease_acquired -> lease_removed
+#   - writer client-2 writes the key, verifies it is readable, then waits out
+#     TTL+margin so its own read lease expires before key_written;
+#   - lease_holder client-3 reads the key after key_written and only then
+#     reports lease_acquired, so the lease is already granted;
+#   - the fault (at_sync = lease_acquired) installs network_partition on
+#     client-3.  barrier_wait = inject releases lease_acquired immediately
+#     after tc injection, while the fault worker keeps the partition active
+#     for 55s and restores it afterwards;
+#   - probe_remover client-1 then removes inside TTL (-706), verifies the key
+#     is still readable, waits its own TTL+margin and removes successfully;
+#   - lease_holder sleeps lease_partition_sec + lease_recovery_margin_sec for
+#     the qdisc restore, meets lease_removed, then reads: must be -704/MISS.
+#
+# The driver passes --default_kv_lease_ttl=45000 to the master; clients run
+# with MOONCAKE_STORE_CHECKSUM=1 so a false -801 would fail zero_error.
+#
+# Checks:
+#   1) zero_error: no unexpected error code anywhere (expected -706 and the
+#      post-removal -704/MISS are recorded as successful contract outcomes);
+#   2) lease_partition: writer put/read ok; inside-TTL remove=-706 with key
+#      present/readable; after-TTL remove=0 with key absent; post-recovery
+#      client-3 read absent with 0 stale reads;
+#   3) key_count_final expect=0 tolerance=0 (no metadata/lease residue);
+#   4) fault_survived: client-3 process is still alive after the fault;
+#   5) master_alive.
+#
+# Cost: about 2 minutes plus cluster startup.
+
+[case]
+id       = RT013_lease_network_partition
+title    = Lease holder network partition past lease TTL
+description = client-3 reads a key and holds the 45s read lease, then is network-partitioned from the master for 55s: inside TTL another client's non-forced remove returns -706 and the key remains readable; after TTL the remove succeeds and the key is gone; after restore client-3 reads MISS/-704 (never stale/resurrected data), key_count is 0, no error codes, and master/client-3 stay alive.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, data-protection
+engine   = store_kv_bench
+scenario = lease_network_partition
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node1
+listen  = node1:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol                  = rdma
+io_api                    = zcopy
+batch_size                = 1
+value_size                = 4096
+nr_objects                = 1
+memory_replica_num        = 2
+lease_ttl_ms              = 45000
+lease_partition_sec       = 55
+lease_recovery_margin_sec = 10
+round_timeout_sec         = 900
+
+[round-1]
+name    = lease-partition
+numjobs = 1
+iodepth = 1
+
+[metrics]
+interval = 1
+
+[fault.1]
+at_sync      = lease_acquired
+action       = network_partition
+target       = client-3
+duration     = 55s
+barrier_wait = inject
+
+[check-1]
+type = zero_error
+
+[check-2]
+type  = lease_partition
+allow = MISS,-704
+
+[check-3]
+type      = key_count_final
+expect    = 0
+tolerance = 0
+
+[check-4]
+type = fault_survived
+
+[check-5]
+type = master_alive

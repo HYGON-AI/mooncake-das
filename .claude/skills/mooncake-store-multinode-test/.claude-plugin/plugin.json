@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "mooncake-store-multinode-test",
+  "description": "Run the Mooncake Store multi-node test suite from a single node inventory and produce a report (functional/stress/reliability cases, smoke/release/nightly gates, per-round fault injection).",
+  "author": {
+    "name": "Mooncake Team"
+  },
+  "homepage": "https://kvcache-ai.github.io/Mooncake/skills/mooncake-store-multinode-test.html",
+  "repository": "https://github.com/kvcache-ai/Mooncake",
+  "license": "Apache-2.0",
+  "keywords": ["mooncake", "multinode", "load-test", "stress-test", "fault-injection"]
+}

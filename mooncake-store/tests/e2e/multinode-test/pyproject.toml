@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mooncake-store-multinode-test"
+version = "0.3.14"
+description = "Mooncake Store multi-node test toolkit (driver, runtime, bench, cases, skill)"
+requires-python = ">=3.8"
+dependencies = ["mooncake>=0.3.14,<0.4"]
+
+[project.scripts]
+mcs-ctl = "mooncake_store_multinode_test.driver.mcs_ctl:main"
+
+[tool.setuptools.packages.find]
+include = ["mooncake_store_multinode_test*"]
+
+[tool.setuptools.package-data]
+mooncake_store_multinode_test = [
+  "data/cases/*.md",
+  "data/cases/function/*.case",
+  "data/cases/reliability/*.case",
+  "data/cases/stress/*.case",
+  "data/presets/*.preset",
+  "data/conf/*.template",
+  "runtime/env.sh",
+  "skill/*.md",
+  "skill/examples/*.md",
+]

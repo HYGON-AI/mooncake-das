@@ -1,0 +1,107 @@
+# RT014_scale_out_in Holder scale-out then scale-in during mixed_rw
+#
+# Goal: start with two active holders (holder-a 64GiB on node2, holder-b 64GiB
+# on node3) and one not-started holder (holder-c 64GiB on node2, initial=false).
+# 10s in, scale out: start holder-c -> master capacity must rise by 64GiB
+# within 30s.  40s in, scale in: SIGTERM holder-b -> graceful unmount, capacity
+# must drop by 64GiB within 30s.  mixed_rw with memory_replica_num=2 keeps one
+# surviving replica while holder-b leaves; the service must keep working with
+# errors within budget.
+#
+# Checks: error_budget, capacity_rise (holder-c), capacity_drop (holder-b),
+# max_latency.
+#
+# Cost: about 1.7 minutes (duration 90s).
+
+[case]
+id       = RT014_scale_out_in
+title    = Holder scale-out and scale-in
+description = Start a third holder mid-round and stop one of the original holders: capacity rises then drops by exactly one 64GiB segment while mixed_rw keeps serving.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = elasticity, liveness-fault
+engine   = store_kv_bench
+scenario = mixed_rw
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc holder-c]
+node    = node2
+listen  = node2:17801
+segment = 64GiB
+initial = false
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+rwmixread          = 90
+nr_objects         = 200000
+prepare_objects    = 20000
+memory_replica_num = 2
+duration_sec       = 90
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[scale.1]
+at     = 10s
+action = start
+target = holder-c
+
+[scale.2]
+at     = 40s
+action = stop
+target = holder-b
+
+[check-1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703
+max_failed_ratio = 0.05
+
+[check-2]
+type      = capacity_rise
+target    = holder-c
+within    = 30s
+tolerance = 0.05
+
+[check-3]
+type      = capacity_drop
+target    = holder-b
+within    = 30s
+tolerance = 0.05
+
+[check-4]
+type     = max_latency
+limit_ms = 3000

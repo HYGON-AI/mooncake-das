@@ -1,0 +1,129 @@
+# RT017_scale_in_offload_client Graceful scale-in of an SSD-offload client
+#
+# Goal: all three clients own an 8GiB memory segment and a local SSD offload
+# directory (master --enable_offload=true --allocation_strategy=local_first,
+# clients --enable-ssd-offload, 1s offload heartbeat, partial-bucket flush).
+# Each client writes 300 x 4KiB keys in its own shared-range initial slice and
+# waits until every key reports a LOCAL_DISK replica (offload_ready).  After
+# the `offloaded` barrier all clients run continuous mixed read/write (reads
+# on the offloaded keys, writes over a 64-key write-only pool) and announce
+# `running`; the sync fault at_sync = running sends SIGUSR1 ONLY to client-3.
+# client-3 stops its lanes at a safe point, calls store.close() explicitly and
+# writes a normal summary (never SIGKILL).  client-1/client-2 keep serving.
+#
+# Checks:
+#   1) fault_executed: grace_close delivered SIGUSR1 and client-3 exited with
+#      a valid summary (implicit);
+#   2) error_budget: allow transient MISS/-704/-800, forbid
+#      -901/-600/-601/-703/-801, failed ratio <= 2%;
+#   3) capacity_drop: client-3's 8GiB memory segment unmounts within 20s
+#      (graceful close, not liveness TTL);
+#   4) offload_scale_in: client-3 had LOCAL_DISK replicas/offload files before
+#      close; after close the master has no LOCAL_DISK replica/metadata left
+#      for client-3's range, all client-3 keys read back as MISS/-704 within
+#      max_probe_ms, survivor keys verify byte-for-byte with no PROCESSING or
+#      other replica residue, master_total_file_capacity_bytes drops by the
+#      closed client's local-disk share, and master_allocated_file_size_bytes
+#      drops by at least the victim's offloaded bytes; if no LOCAL_DISK-only
+#      key can be exposed the boundary is recorded without faking it;
+#   5) max_latency <= 3000ms;
+#   6) master_alive.
+#
+# Product semantics note: RemoveAll only drops master metadata; physical SSD
+# bucket files may remain on disk.  This case checks master-side accounting
+# and metadata exposure, not deletion of leftover bucket files.
+#
+# Topology: node1 = master + client-1; node2 = client-2; node3 = client-3
+# (each client mounts its own 8GiB memory segment, 24GiB total baseline).
+#
+# Cost: about 1.5 minutes (duration 50s + offload wait + audit).
+
+[case]
+id       = RT017_scale_in_offload_client
+title    = Graceful scale-in of an SSD-offload client during mixed_rw
+description = Three clients each own an 8GiB memory segment and local SSD offload dir and produce LOCAL_DISK replicas; client-3 receives SIGUSR1 during continuous mixed_rw, stops lanes at a safe point and calls store.close(): its 8GiB memory segment drops within 20s, master cleans its LOCAL_DISK metadata/file capacity/allocated file bytes, client-3 keys read as MISS/-704, survivor keys stay byte-identical, errors/p99 stay bounded, and the master stays alive.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = elasticity, tiered-storage
+engine   = store_kv_bench
+scenario = offload_scale_in
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol                        = rdma
+io_api                          = plain
+batch_size                      = 8
+value_size                      = 4096
+rwmixread                       = 90
+nr_objects                      = 300
+write_objects                   = 64
+duration_sec                    = 50
+global_segment_size             = 8GiB
+memory_replica_num              = 1
+master_args                     = --enable_offload=true --allocation_strategy=local_first
+enable_ssd_offload              = true
+offload_heartbeat_interval_sec  = 1
+offload_flush_partial_buckets   = true
+post_audit_actor                = client-1
+post_audit_settle_sec           = 2
+bench_extra_args                = --offload-wait-sec 30
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at_sync = running
+action  = grace_close
+target  = client-3
+
+[check-1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703,-801
+max_failed_ratio = 0.02
+
+[check-2]
+type      = capacity_drop
+target    = client-3
+within    = 20s
+tolerance = 0.02
+
+[check-3]
+type          = offload_scale_in
+target        = client-3
+# Master metadata/file accounting cleanup is driven by client liveness
+# offboarding (~30s after the last heartbeat), not by the close RPC itself;
+# allow 45s while the memory segment itself still drops via capacity_drop/20s.
+within        = 45s
+tolerance     = 0.15
+allow         = MISS,-704
+min_offloaded = 1
+max_probe_ms  = 10000
+
+[check-4]
+type     = max_latency
+limit_ms = 3000
+
+[check-5]
+type = master_alive

@@ -1,0 +1,134 @@
+# RT015_scale_out_under_capacity_pressure Scale out while memory is evicting
+#
+# Goal: hold two 2GiB holders (holder-a on node2, holder-b on node3; 4GiB
+# baseline) and continuously write a bounded 3 x 25000 x 64KiB key pool
+# (~4.69GiB unique bytes, 1 memory replica, write_perf --write-wrap) so the
+# store really fills memory and evicts keys before scale-out.  At 25s start
+# holder-c (node2:17801, 2GiB, initial=false):
+#   - capacity rises by exactly 2GiB to 6GiB;
+#   - after the added capacity absorbs the bounded dataset, late evictions
+#     drop sharply compared with the pre-scale window (eviction_pressure_relief),
+#     and post-scale writes keep succeeding inside the error budget;
+#   - replica_audit proves no PROCESSING/other replica residue and
+#     key_count == audited present;
+#   - post_verify reads a deterministic sample of present keys and compares
+#     payload bytes (no dirty read);
+#   - capacity_final stays 6GiB (no duplicate segment / capacity leak) and the
+#     master is alive at round end.
+#
+# Topology: node1 = master + client-1; node2 = holder-a + holder-c (initial
+# false, node2:17801) + client-2; node3 = holder-b + client-3.
+#
+# Cost: about 1.5 minutes (duration 75s).
+
+[case]
+id       = RT015_scale_out_under_capacity_pressure
+title    = Scale out under memory capacity pressure
+description = Fill two 2GiB holders with write_perf --write-wrap until eviction is observed, then start holder-c (2GiB) mid-round: capacity rises exactly 2GiB to 6GiB, late eviction rate drops relative to the pre-scale window, errors stay within budget, readable keys verify byte-for-byte, replicas have no PROCESSING/stale residue, allocated bytes stay within capacity, and the master stays alive.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = elasticity, capacity-eviction
+engine   = store_kv_bench
+scenario = write_perf
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 2GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 2GiB
+
+[proc holder-c]
+node    = node2
+listen  = node2:17801
+segment = 2GiB
+initial = false
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+memory_replica_num = 1
+duration_sec       = 75
+nr_objects         = 25000
+write_wrap         = true
+post_audit         = true
+post_verify_keys   = 2000
+
+[round-1]
+name    = pressure
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[scale.1]
+at     = 25s
+action = start
+target = holder-c
+
+[check-1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703
+max_failed_ratio = 0.05
+
+[check-2]
+type      = capacity_rise
+target    = holder-c
+within    = 30s
+tolerance = 0.02
+
+[check-3]
+type                   = eviction_pressure_relief
+target                 = holder-c
+min_pre_evicted        = 1000
+min_alloc_ratio        = 0.5
+pre_window_sec         = 15
+settle_sec             = 10
+max_post_rate_ratio    = 0.25
+
+[check-4]
+type            = replica_audit
+max_processing  = 0
+max_other       = 0
+max_endpoints   = 3
+min_present     = 1000
+match_key_count = true
+
+[check-5]
+type         = post_verify
+min_verified = 100
+
+[check-6]
+type       = capacity_final
+expect_gib = 6
+tolerance  = 0.02
+
+[check-7]
+type     = max_latency
+limit_ms = 3000
+
+[check-8]
+type = master_alive

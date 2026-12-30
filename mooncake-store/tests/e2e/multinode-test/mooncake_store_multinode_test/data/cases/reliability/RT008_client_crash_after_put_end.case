@@ -1,0 +1,110 @@
+# RT008_client_crash_after_put_end Writer client killed after committed PutEnd
+#
+# Goal: write a fixed shared key range [0, 64) strictly with 2 memory replicas
+# on holder-a (node2) and holder-b (node3) (all clients have no local
+# segment), reach the 'written' sync barrier, then SIGKILL the writer client-3
+# (at_sync = written) before the barrier is released. PutEnd has already
+# committed every object, so the two holders keep 2 COMPLETE replicas:
+#   - surviving client-1/client-2 read and byte-verify all 64 keys with
+#     0 MISS / 0 verify failure (post_fault_read expect=present);
+#   - key_count stays 64 (key_count_final);
+#   - client-1 audits replica metadata: every key has exactly 2 COMPLETE
+#     memory replicas on exactly 2 distinct endpoints (replica_audit with
+#     min_endpoints=2 / max_endpoints=2, no PROCESSING residue, key_count ==
+#     present);
+#   - no error code occurs on survivors (zero_error);
+#   - the master is still alive at round end (master_alive).
+#
+# The killed writer produces no summary; its keyspace block is absent, so the
+# shared_keyspace check validates the surviving clients' ranges.
+#
+# Cost: about 1 minute.
+
+[case]
+id       = RT008_client_crash_after_put_end
+title    = Writer client killed after committed PutEnd
+description = Write 64 x 64KiB keys with 2 replicas, then SIGKILL writer client-3 at the written barrier after PutEnd: surviving clients read and verify every key with 0 misses, key_count stays 64, each key keeps 2 COMPLETE memory replicas on the two holders, no PROCESSING residue remains, and the master stays alive.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, data-protection, metadata
+engine   = store_kv_bench
+scenario = write_verify_after_fault
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol            = rdma
+io_api              = zcopy
+batch_size          = 8
+value_size          = 65536
+memory_replica_num  = 2
+nr_objects          = 64
+shared_writers      = client-3
+post_fault_wait_sec = 2
+probe_interval_sec  = 0
+post_audit          = true
+post_audit_actor    = client-1
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at_sync = written
+action  = kill
+target  = client-3
+signal  = KILL
+
+[check-1]
+type = zero_error
+
+[check-2]
+type   = post_fault_read
+expect = present
+
+[check-3]
+type      = key_count_final
+expect    = 64
+tolerance = 0
+
+[check-4]
+type             = replica_audit
+expect_complete  = 2
+max_processing   = 0
+min_endpoints    = 2
+max_endpoints    = 2
+min_present      = 64
+max_present      = 64
+match_key_count  = true
+
+[check-5]
+type = master_alive

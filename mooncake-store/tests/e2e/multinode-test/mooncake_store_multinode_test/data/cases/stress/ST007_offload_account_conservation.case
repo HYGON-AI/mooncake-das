@@ -1,0 +1,79 @@
+# ST007_offload_account_conservation SSD offload accounting: write, offload,
+# verify, upsert, delete, RemoveAll, master accounting conservation
+#
+# Goal: exercise the SSD offload lifecycle across three clients, each owning
+# its own memory segment and its own local SSD offload directory:
+#   1) write objects with client SSD offload enabled (master --enable_offload=true),
+#      allocation_strategy=local_first keeps each client's keys in its own
+#      segment so the same client offloads them to its own directory,
+#   2) wait until every key reports a LOCAL_DISK replica and read them back,
+#   3) upsert a key without blocking and verify it is still readable,
+#   4) remove one key and confirm it does not resurrect across heartbeats,
+#   5) client-1 calls remove_all(); after heartbeats master must have no key
+#      left and master_allocated_file_size_bytes must be back to 0.
+#
+# Product semantics note: RemoveAll removes master metadata only. Ordinary
+# object SSD buckets are reclaimed later at disk watermark eviction, so bucket
+# files retained in each client's offload directory after RemoveAll are
+# expected; only a live key left in the store (or leaked master file-size
+# accounting) fails.
+#
+# Heartbeat is shortened to 1s via MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS
+# and partial buckets are flushed each cycle (300 keys < default 500-key
+# bucket limit would otherwise stay in the ungrouped pool).
+#
+# Cost: about 2 minutes.
+
+[case]
+id       = ST007_offload_account_conservation
+title    = SSD offload account conservation
+description = Three clients (each owning an 8GiB segment and local SSD dir) offload 300 objects each, verify reads and upsert, delete one key, then RemoveAll and assert no master key or master SSD accounting remains.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = tiered-storage, capacity-eviction
+engine   = store_kv_bench
+scenario = offload_conservation
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol                        = rdma
+io_api                          = plain
+batch_size                      = 8
+value_size                      = 4096
+nr_objects                      = 300
+global_segment_size             = 8GiB
+master_args                     = --enable_offload=true --allocation_strategy=local_first
+enable_ssd_offload              = true
+offload_heartbeat_interval_sec  = 1
+offload_flush_partial_buckets   = true
+bench_extra_args                = --offload-wait-sec 30 --offload-settle-sec 5
+
+[round-1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+[check-1]
+type = zero_error
+
+[check-2]
+type = offload_conservation
+
+[check-3]
+type     = max_latency
+limit_ms = 3000

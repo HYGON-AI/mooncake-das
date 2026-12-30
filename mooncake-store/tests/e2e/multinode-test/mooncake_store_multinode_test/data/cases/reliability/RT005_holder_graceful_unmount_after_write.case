@@ -1,0 +1,106 @@
+# RT005_holder_graceful_unmount_after_write Graceful holder unmount after strict writes
+#
+# Goal: write a fixed shared key range [0, 64) strictly with 2 replicas, reach the
+# 'written' sync barrier, then SIGTERM holder-b before the barrier is released
+# (fault at_sync = written). After unmount settles, only reads are allowed:
+# every client must read and byte-verify every key (100% success), key_count
+# must stay 64, capacity must drop by holder-b's 64GiB within 20s, every key
+# must keep exactly one COMPLETE memory replica on the surviving holder-a
+# endpoint, and no PROCESSING replica may remain.
+#
+# Checks:
+#   1) zero_error (strict write + post-fault read have no error codes);
+#   2) post_fault_read expect=present (all clients verify 64/64 keys);
+#   3) key_count_final expect=64 tolerance=0;
+#   4) capacity_drop holder-b within 20s;
+#   5) replica_audit expect_complete=1 max_processing=0 max_endpoints=1.
+#
+# Cost: about 30-40 seconds plus cluster startup.
+
+[case]
+id       = RT005_holder_graceful_unmount_after_write
+title    = Graceful holder unmount after strict write
+description = Write 64 x 64KiB keys with 2 replicas, then SIGTERM holder-b at the written barrier: reads must be 100% successful, key_count stays 64, holder-b capacity drops within 20s, each key keeps one COMPLETE replica on holder-a, and no PROCESSING replica remains.
+nodes    = node1,node2,node3
+gates    = smoke, release
+tags     = liveness-fault, data-protection
+engine   = store_kv_bench
+scenario = write_verify_after_fault
+keyspace = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-a]
+node    = node2
+listen  = node2:17800
+segment = 64GiB
+
+[proc holder-b]
+node    = node3
+listen  = node3:17800
+segment = 64GiB
+
+[proc client-1]
+node   = node1
+listen = node1:17813
+
+[proc client-2]
+node   = node2
+listen = node2:17813
+
+[proc client-3]
+node   = node3
+listen = node3:17813
+
+[params]
+protocol            = rdma
+io_api              = zcopy
+batch_size          = 8
+value_size          = 65536
+memory_replica_num  = 2
+nr_objects          = 64
+shared_writers      = client-2
+post_fault_wait_sec = 15
+probe_interval_sec  = 0
+
+[round-1]
+name    = steady
+numjobs = 2
+iodepth = 4
+
+[metrics]
+interval = 1
+
+[fault.1]
+at_sync = written
+action  = kill
+target  = holder-b
+signal  = TERM
+
+[check-1]
+type = zero_error
+
+[check-2]
+type   = post_fault_read
+expect = present
+
+[check-3]
+type      = key_count_final
+expect    = 64
+tolerance = 0
+
+[check-4]
+type      = capacity_drop
+target    = holder-b
+within    = 20s
+tolerance = 0.02
+
+[check-5]
+type            = replica_audit
+expect_complete = 1
+max_processing  = 0
+max_endpoints   = 1
+min_present     = 64
+max_present     = 64

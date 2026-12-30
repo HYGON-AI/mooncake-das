@@ -1,0 +1,1848 @@
+# ST012_scale_wave_client_audit 3-node holder+client scale waves with data audit
+#
+# 3-node version replacing the retired 10-node scale-wave case: node1 is master-only;
+# node2/node3 each host 18 initial holders x 8GiB + 50 initial clients
+# (36H/288GiB, 100C).  Peak 63H/150C/504GiB is distributed 32H/31H and
+# 75C/75C across the two workers; each wave still adds/removes 9 holders
+# (+/-72GiB) and the original 10/20/20 dynamic client waves (154 scale
+# events total).  All checks are unchanged.
+
+[case]
+id          = ST012_scale_wave_client_audit
+title       = 3-node holder+client scale wave audit (node1 master, node2/3 workers; 100<->150C, 36<->63H, 45min)
+description = 3 nodes: node1 master-only; node2/node3 initially host 18 holders x 8GiB and 50 clients each (36H/288GiB, 100C). Three scale-out waves add 9 holders and 10/20/20 dynamic clients (node2/node3 split 5+4, 4+5, 5+4 holders and 5+5, 10+10, 10+10 clients) to 150C/63H/504GiB, then three scale-in waves gracefully close dynamic clients before stopping dynamic holders back to 100C/36H/288GiB. Capacity +72/-72GiB per holder wave, active client sequence 100->110->130->150->140->120->100, graceful summaries, verified cross-node data, bounded errors/p99/RSS and live master are required.
+nodes       = node1,node2,node3
+gates       = nightly
+tags        = elasticity
+engine      = store_kv_bench
+scenario    = scale_wave_audit
+keyspace    = shared
+
+[proc master]
+node   = node1
+listen = node1:5001
+
+[proc holder-2-1]
+node   = node2
+listen = node2:17800
+segment = 8GiB
+
+[proc holder-2-2]
+node   = node2
+listen = node2:17801
+segment = 8GiB
+
+[proc holder-2-3]
+node   = node2
+listen = node2:17802
+segment = 8GiB
+
+[proc holder-2-4]
+node   = node2
+listen = node2:17803
+segment = 8GiB
+
+[proc holder-2-5]
+node   = node2
+listen = node2:17804
+segment = 8GiB
+
+[proc holder-2-6]
+node   = node2
+listen = node2:17805
+segment = 8GiB
+
+[proc holder-2-7]
+node   = node2
+listen = node2:17806
+segment = 8GiB
+
+[proc holder-2-8]
+node   = node2
+listen = node2:17807
+segment = 8GiB
+
+[proc holder-2-9]
+node   = node2
+listen = node2:17808
+segment = 8GiB
+
+[proc holder-2-10]
+node   = node2
+listen = node2:17809
+segment = 8GiB
+
+[proc holder-2-11]
+node   = node2
+listen = node2:17810
+segment = 8GiB
+
+[proc holder-2-12]
+node   = node2
+listen = node2:17811
+segment = 8GiB
+
+[proc holder-2-13]
+node   = node2
+listen = node2:17812
+segment = 8GiB
+
+[proc holder-2-14]
+node   = node2
+listen = node2:17813
+segment = 8GiB
+
+[proc holder-2-15]
+node   = node2
+listen = node2:17814
+segment = 8GiB
+
+[proc holder-2-16]
+node   = node2
+listen = node2:17815
+segment = 8GiB
+
+[proc holder-2-17]
+node   = node2
+listen = node2:17816
+segment = 8GiB
+
+[proc holder-2-18]
+node   = node2
+listen = node2:17817
+segment = 8GiB
+
+[proc holder-3-1]
+node   = node3
+listen = node3:17800
+segment = 8GiB
+
+[proc holder-3-2]
+node   = node3
+listen = node3:17801
+segment = 8GiB
+
+[proc holder-3-3]
+node   = node3
+listen = node3:17802
+segment = 8GiB
+
+[proc holder-3-4]
+node   = node3
+listen = node3:17803
+segment = 8GiB
+
+[proc holder-3-5]
+node   = node3
+listen = node3:17804
+segment = 8GiB
+
+[proc holder-3-6]
+node   = node3
+listen = node3:17805
+segment = 8GiB
+
+[proc holder-3-7]
+node   = node3
+listen = node3:17806
+segment = 8GiB
+
+[proc holder-3-8]
+node   = node3
+listen = node3:17807
+segment = 8GiB
+
+[proc holder-3-9]
+node   = node3
+listen = node3:17808
+segment = 8GiB
+
+[proc holder-3-10]
+node   = node3
+listen = node3:17809
+segment = 8GiB
+
+[proc holder-3-11]
+node   = node3
+listen = node3:17810
+segment = 8GiB
+
+[proc holder-3-12]
+node   = node3
+listen = node3:17811
+segment = 8GiB
+
+[proc holder-3-13]
+node   = node3
+listen = node3:17812
+segment = 8GiB
+
+[proc holder-3-14]
+node   = node3
+listen = node3:17813
+segment = 8GiB
+
+[proc holder-3-15]
+node   = node3
+listen = node3:17814
+segment = 8GiB
+
+[proc holder-3-16]
+node   = node3
+listen = node3:17815
+segment = 8GiB
+
+[proc holder-3-17]
+node   = node3
+listen = node3:17816
+segment = 8GiB
+
+[proc holder-3-18]
+node   = node3
+listen = node3:17817
+segment = 8GiB
+
+[proc client-2-1]
+node   = node2
+listen = node2:18000
+
+[proc client-2-2]
+node   = node2
+listen = node2:18001
+
+[proc client-2-3]
+node   = node2
+listen = node2:18002
+
+[proc client-2-4]
+node   = node2
+listen = node2:18003
+
+[proc client-2-5]
+node   = node2
+listen = node2:18004
+
+[proc client-2-6]
+node   = node2
+listen = node2:18005
+
+[proc client-2-7]
+node   = node2
+listen = node2:18006
+
+[proc client-2-8]
+node   = node2
+listen = node2:18007
+
+[proc client-2-9]
+node   = node2
+listen = node2:18008
+
+[proc client-2-10]
+node   = node2
+listen = node2:18009
+
+[proc client-2-11]
+node   = node2
+listen = node2:18010
+
+[proc client-2-12]
+node   = node2
+listen = node2:18011
+
+[proc client-2-13]
+node   = node2
+listen = node2:18012
+
+[proc client-2-14]
+node   = node2
+listen = node2:18013
+
+[proc client-2-15]
+node   = node2
+listen = node2:18014
+
+[proc client-2-16]
+node   = node2
+listen = node2:18015
+
+[proc client-2-17]
+node   = node2
+listen = node2:18016
+
+[proc client-2-18]
+node   = node2
+listen = node2:18017
+
+[proc client-2-19]
+node   = node2
+listen = node2:18018
+
+[proc client-2-20]
+node   = node2
+listen = node2:18019
+
+[proc client-2-21]
+node   = node2
+listen = node2:18020
+
+[proc client-2-22]
+node   = node2
+listen = node2:18021
+
+[proc client-2-23]
+node   = node2
+listen = node2:18022
+
+[proc client-2-24]
+node   = node2
+listen = node2:18023
+
+[proc client-2-25]
+node   = node2
+listen = node2:18024
+
+[proc client-2-26]
+node   = node2
+listen = node2:18025
+
+[proc client-2-27]
+node   = node2
+listen = node2:18026
+
+[proc client-2-28]
+node   = node2
+listen = node2:18027
+
+[proc client-2-29]
+node   = node2
+listen = node2:18028
+
+[proc client-2-30]
+node   = node2
+listen = node2:18029
+
+[proc client-2-31]
+node   = node2
+listen = node2:18030
+
+[proc client-2-32]
+node   = node2
+listen = node2:18031
+
+[proc client-2-33]
+node   = node2
+listen = node2:18032
+
+[proc client-2-34]
+node   = node2
+listen = node2:18033
+
+[proc client-2-35]
+node   = node2
+listen = node2:18034
+
+[proc client-2-36]
+node   = node2
+listen = node2:18035
+
+[proc client-2-37]
+node   = node2
+listen = node2:18036
+
+[proc client-2-38]
+node   = node2
+listen = node2:18037
+
+[proc client-2-39]
+node   = node2
+listen = node2:18038
+
+[proc client-2-40]
+node   = node2
+listen = node2:18039
+
+[proc client-2-41]
+node   = node2
+listen = node2:18040
+
+[proc client-2-42]
+node   = node2
+listen = node2:18041
+
+[proc client-2-43]
+node   = node2
+listen = node2:18042
+
+[proc client-2-44]
+node   = node2
+listen = node2:18043
+
+[proc client-2-45]
+node   = node2
+listen = node2:18044
+
+[proc client-2-46]
+node   = node2
+listen = node2:18045
+
+[proc client-2-47]
+node   = node2
+listen = node2:18046
+
+[proc client-2-48]
+node   = node2
+listen = node2:18047
+
+[proc client-2-49]
+node   = node2
+listen = node2:18048
+
+[proc client-2-50]
+node   = node2
+listen = node2:18049
+
+[proc client-3-1]
+node   = node3
+listen = node3:18000
+
+[proc client-3-2]
+node   = node3
+listen = node3:18001
+
+[proc client-3-3]
+node   = node3
+listen = node3:18002
+
+[proc client-3-4]
+node   = node3
+listen = node3:18003
+
+[proc client-3-5]
+node   = node3
+listen = node3:18004
+
+[proc client-3-6]
+node   = node3
+listen = node3:18005
+
+[proc client-3-7]
+node   = node3
+listen = node3:18006
+
+[proc client-3-8]
+node   = node3
+listen = node3:18007
+
+[proc client-3-9]
+node   = node3
+listen = node3:18008
+
+[proc client-3-10]
+node   = node3
+listen = node3:18009
+
+[proc client-3-11]
+node   = node3
+listen = node3:18010
+
+[proc client-3-12]
+node   = node3
+listen = node3:18011
+
+[proc client-3-13]
+node   = node3
+listen = node3:18012
+
+[proc client-3-14]
+node   = node3
+listen = node3:18013
+
+[proc client-3-15]
+node   = node3
+listen = node3:18014
+
+[proc client-3-16]
+node   = node3
+listen = node3:18015
+
+[proc client-3-17]
+node   = node3
+listen = node3:18016
+
+[proc client-3-18]
+node   = node3
+listen = node3:18017
+
+[proc client-3-19]
+node   = node3
+listen = node3:18018
+
+[proc client-3-20]
+node   = node3
+listen = node3:18019
+
+[proc client-3-21]
+node   = node3
+listen = node3:18020
+
+[proc client-3-22]
+node   = node3
+listen = node3:18021
+
+[proc client-3-23]
+node   = node3
+listen = node3:18022
+
+[proc client-3-24]
+node   = node3
+listen = node3:18023
+
+[proc client-3-25]
+node   = node3
+listen = node3:18024
+
+[proc client-3-26]
+node   = node3
+listen = node3:18025
+
+[proc client-3-27]
+node   = node3
+listen = node3:18026
+
+[proc client-3-28]
+node   = node3
+listen = node3:18027
+
+[proc client-3-29]
+node   = node3
+listen = node3:18028
+
+[proc client-3-30]
+node   = node3
+listen = node3:18029
+
+[proc client-3-31]
+node   = node3
+listen = node3:18030
+
+[proc client-3-32]
+node   = node3
+listen = node3:18031
+
+[proc client-3-33]
+node   = node3
+listen = node3:18032
+
+[proc client-3-34]
+node   = node3
+listen = node3:18033
+
+[proc client-3-35]
+node   = node3
+listen = node3:18034
+
+[proc client-3-36]
+node   = node3
+listen = node3:18035
+
+[proc client-3-37]
+node   = node3
+listen = node3:18036
+
+[proc client-3-38]
+node   = node3
+listen = node3:18037
+
+[proc client-3-39]
+node   = node3
+listen = node3:18038
+
+[proc client-3-40]
+node   = node3
+listen = node3:18039
+
+[proc client-3-41]
+node   = node3
+listen = node3:18040
+
+[proc client-3-42]
+node   = node3
+listen = node3:18041
+
+[proc client-3-43]
+node   = node3
+listen = node3:18042
+
+[proc client-3-44]
+node   = node3
+listen = node3:18043
+
+[proc client-3-45]
+node   = node3
+listen = node3:18044
+
+[proc client-3-46]
+node   = node3
+listen = node3:18045
+
+[proc client-3-47]
+node   = node3
+listen = node3:18046
+
+[proc client-3-48]
+node   = node3
+listen = node3:18047
+
+[proc client-3-49]
+node   = node3
+listen = node3:18048
+
+[proc client-3-50]
+node   = node3
+listen = node3:18049
+
+[proc holder-2-d1-1]
+node   = node2
+listen = node2:17840
+segment = 8GiB
+initial = false
+
+[proc holder-2-d1-2]
+node   = node2
+listen = node2:17841
+segment = 8GiB
+initial = false
+
+[proc holder-2-d1-3]
+node   = node2
+listen = node2:17842
+segment = 8GiB
+initial = false
+
+[proc holder-2-d1-4]
+node   = node2
+listen = node2:17843
+segment = 8GiB
+initial = false
+
+[proc holder-2-d1-5]
+node   = node2
+listen = node2:17844
+segment = 8GiB
+initial = false
+
+[proc holder-3-d1-1]
+node   = node3
+listen = node3:17845
+segment = 8GiB
+initial = false
+
+[proc holder-3-d1-2]
+node   = node3
+listen = node3:17846
+segment = 8GiB
+initial = false
+
+[proc holder-3-d1-3]
+node   = node3
+listen = node3:17847
+segment = 8GiB
+initial = false
+
+[proc holder-3-d1-4]
+node   = node3
+listen = node3:17848
+segment = 8GiB
+initial = false
+
+[proc holder-2-d2-1]
+node   = node2
+listen = node2:17850
+segment = 8GiB
+initial = false
+
+[proc holder-2-d2-2]
+node   = node2
+listen = node2:17851
+segment = 8GiB
+initial = false
+
+[proc holder-2-d2-3]
+node   = node2
+listen = node2:17852
+segment = 8GiB
+initial = false
+
+[proc holder-2-d2-4]
+node   = node2
+listen = node2:17853
+segment = 8GiB
+initial = false
+
+[proc holder-3-d2-1]
+node   = node3
+listen = node3:17855
+segment = 8GiB
+initial = false
+
+[proc holder-3-d2-2]
+node   = node3
+listen = node3:17856
+segment = 8GiB
+initial = false
+
+[proc holder-3-d2-3]
+node   = node3
+listen = node3:17857
+segment = 8GiB
+initial = false
+
+[proc holder-3-d2-4]
+node   = node3
+listen = node3:17858
+segment = 8GiB
+initial = false
+
+[proc holder-3-d2-5]
+node   = node3
+listen = node3:17859
+segment = 8GiB
+initial = false
+
+[proc holder-2-d3-1]
+node   = node2
+listen = node2:17860
+segment = 8GiB
+initial = false
+
+[proc holder-2-d3-2]
+node   = node2
+listen = node2:17861
+segment = 8GiB
+initial = false
+
+[proc holder-2-d3-3]
+node   = node2
+listen = node2:17862
+segment = 8GiB
+initial = false
+
+[proc holder-2-d3-4]
+node   = node2
+listen = node2:17863
+segment = 8GiB
+initial = false
+
+[proc holder-2-d3-5]
+node   = node2
+listen = node2:17864
+segment = 8GiB
+initial = false
+
+[proc holder-3-d3-1]
+node   = node3
+listen = node3:17865
+segment = 8GiB
+initial = false
+
+[proc holder-3-d3-2]
+node   = node3
+listen = node3:17866
+segment = 8GiB
+initial = false
+
+[proc holder-3-d3-3]
+node   = node3
+listen = node3:17867
+segment = 8GiB
+initial = false
+
+[proc holder-3-d3-4]
+node   = node3
+listen = node3:17868
+segment = 8GiB
+initial = false
+
+[proc client-2-d1-1]
+node   = node2
+listen = node2:18100
+initial = false
+
+[proc client-2-d1-2]
+node   = node2
+listen = node2:18101
+initial = false
+
+[proc client-2-d1-3]
+node   = node2
+listen = node2:18102
+initial = false
+
+[proc client-2-d1-4]
+node   = node2
+listen = node2:18103
+initial = false
+
+[proc client-2-d1-5]
+node   = node2
+listen = node2:18104
+initial = false
+
+[proc client-3-d1-1]
+node   = node3
+listen = node3:18105
+initial = false
+
+[proc client-3-d1-2]
+node   = node3
+listen = node3:18106
+initial = false
+
+[proc client-3-d1-3]
+node   = node3
+listen = node3:18107
+initial = false
+
+[proc client-3-d1-4]
+node   = node3
+listen = node3:18108
+initial = false
+
+[proc client-3-d1-5]
+node   = node3
+listen = node3:18109
+initial = false
+
+[proc client-2-d2-1]
+node   = node2
+listen = node2:18110
+initial = false
+
+[proc client-2-d2-2]
+node   = node2
+listen = node2:18111
+initial = false
+
+[proc client-2-d2-3]
+node   = node2
+listen = node2:18112
+initial = false
+
+[proc client-2-d2-4]
+node   = node2
+listen = node2:18113
+initial = false
+
+[proc client-2-d2-5]
+node   = node2
+listen = node2:18114
+initial = false
+
+[proc client-2-d2-6]
+node   = node2
+listen = node2:18115
+initial = false
+
+[proc client-2-d2-7]
+node   = node2
+listen = node2:18116
+initial = false
+
+[proc client-2-d2-8]
+node   = node2
+listen = node2:18117
+initial = false
+
+[proc client-2-d2-9]
+node   = node2
+listen = node2:18118
+initial = false
+
+[proc client-2-d2-10]
+node   = node2
+listen = node2:18119
+initial = false
+
+[proc client-3-d2-1]
+node   = node3
+listen = node3:18115
+initial = false
+
+[proc client-3-d2-2]
+node   = node3
+listen = node3:18116
+initial = false
+
+[proc client-3-d2-3]
+node   = node3
+listen = node3:18117
+initial = false
+
+[proc client-3-d2-4]
+node   = node3
+listen = node3:18118
+initial = false
+
+[proc client-3-d2-5]
+node   = node3
+listen = node3:18119
+initial = false
+
+[proc client-3-d2-6]
+node   = node3
+listen = node3:18120
+initial = false
+
+[proc client-3-d2-7]
+node   = node3
+listen = node3:18121
+initial = false
+
+[proc client-3-d2-8]
+node   = node3
+listen = node3:18122
+initial = false
+
+[proc client-3-d2-9]
+node   = node3
+listen = node3:18123
+initial = false
+
+[proc client-3-d2-10]
+node   = node3
+listen = node3:18124
+initial = false
+
+[proc client-2-d3-1]
+node   = node2
+listen = node2:18120
+initial = false
+
+[proc client-2-d3-2]
+node   = node2
+listen = node2:18121
+initial = false
+
+[proc client-2-d3-3]
+node   = node2
+listen = node2:18122
+initial = false
+
+[proc client-2-d3-4]
+node   = node2
+listen = node2:18123
+initial = false
+
+[proc client-2-d3-5]
+node   = node2
+listen = node2:18124
+initial = false
+
+[proc client-2-d3-6]
+node   = node2
+listen = node2:18125
+initial = false
+
+[proc client-2-d3-7]
+node   = node2
+listen = node2:18126
+initial = false
+
+[proc client-2-d3-8]
+node   = node2
+listen = node2:18127
+initial = false
+
+[proc client-2-d3-9]
+node   = node2
+listen = node2:18128
+initial = false
+
+[proc client-2-d3-10]
+node   = node2
+listen = node2:18129
+initial = false
+
+[proc client-3-d3-1]
+node   = node3
+listen = node3:18125
+initial = false
+
+[proc client-3-d3-2]
+node   = node3
+listen = node3:18126
+initial = false
+
+[proc client-3-d3-3]
+node   = node3
+listen = node3:18127
+initial = false
+
+[proc client-3-d3-4]
+node   = node3
+listen = node3:18128
+initial = false
+
+[proc client-3-d3-5]
+node   = node3
+listen = node3:18129
+initial = false
+
+[proc client-3-d3-6]
+node   = node3
+listen = node3:18130
+initial = false
+
+[proc client-3-d3-7]
+node   = node3
+listen = node3:18131
+initial = false
+
+[proc client-3-d3-8]
+node   = node3
+listen = node3:18132
+initial = false
+
+[proc client-3-d3-9]
+node   = node3
+listen = node3:18133
+initial = false
+
+[proc client-3-d3-10]
+node   = node3
+listen = node3:18134
+initial = false
+
+[params]
+protocol           = rdma
+io_api             = zcopy
+batch_size         = 8
+value_size         = 65536
+rwmixread          = 70
+nr_objects         = 4096
+memory_replica_num = 2
+global_segment_size = 0
+local_buffer_size  = 128MiB
+duration_sec       = 2700
+round_timeout_sec  = 3300
+
+
+[round-1]
+name    = 8 lanes
+numjobs = 2
+iodepth = 4
+
+
+[metrics]
+interval   = 2
+settle_sec = 2
+
+
+[check-1]
+type             = error_budget
+allow            = MISS,-704,-800
+forbid           = -901,-600,-601,-703,-801
+max_failed_ratio = 0.1
+
+
+[check-2]
+type     = max_latency
+limit_ms = 10000
+
+
+[check-3]
+type   = rss_limit
+max_mb = 16384
+
+
+[check-4]
+type = master_alive
+
+
+[check-5]
+type             = scale_wave_capacity
+within           = 60s
+tolerance        = 0.02
+
+
+[check-6]
+type             = client_scale_wave
+initial_clients  = 100
+expected         = 100,110,130,150,140,120,100
+
+
+[check-7]
+type             = wave_data_audit
+min_read_success = 500000
+
+
+[scale-001]
+action = start
+target = holder-2-d1-1
+at     = 60s
+
+[scale-002]
+action = start
+target = holder-2-d1-2
+at     = 60s
+
+[scale-003]
+action = start
+target = holder-2-d1-3
+at     = 60s
+
+[scale-004]
+action = start
+target = holder-2-d1-4
+at     = 60s
+
+[scale-005]
+action = start
+target = holder-2-d1-5
+at     = 60s
+
+[scale-006]
+action = start
+target = holder-3-d1-1
+at     = 60s
+
+[scale-007]
+action = start
+target = holder-3-d1-2
+at     = 60s
+
+[scale-008]
+action = start
+target = holder-3-d1-3
+at     = 60s
+
+[scale-009]
+action = start
+target = holder-3-d1-4
+at     = 60s
+
+[scale-010]
+action = start
+target = client-2-d1-1
+at     = 60s
+
+[scale-011]
+action = start
+target = client-2-d1-2
+at     = 60s
+
+[scale-012]
+action = start
+target = client-2-d1-3
+at     = 60s
+
+[scale-013]
+action = start
+target = client-2-d1-4
+at     = 60s
+
+[scale-014]
+action = start
+target = client-2-d1-5
+at     = 60s
+
+[scale-015]
+action = start
+target = client-3-d1-1
+at     = 60s
+
+[scale-016]
+action = start
+target = client-3-d1-2
+at     = 60s
+
+[scale-017]
+action = start
+target = client-3-d1-3
+at     = 60s
+
+[scale-018]
+action = start
+target = client-3-d1-4
+at     = 60s
+
+[scale-019]
+action = start
+target = client-3-d1-5
+at     = 60s
+
+[scale-020]
+action = start
+target = holder-2-d2-1
+at     = 300s
+
+[scale-021]
+action = start
+target = holder-2-d2-2
+at     = 300s
+
+[scale-022]
+action = start
+target = holder-2-d2-3
+at     = 300s
+
+[scale-023]
+action = start
+target = holder-2-d2-4
+at     = 300s
+
+[scale-024]
+action = start
+target = holder-3-d2-1
+at     = 300s
+
+[scale-025]
+action = start
+target = holder-3-d2-2
+at     = 300s
+
+[scale-026]
+action = start
+target = holder-3-d2-3
+at     = 300s
+
+[scale-027]
+action = start
+target = holder-3-d2-4
+at     = 300s
+
+[scale-028]
+action = start
+target = holder-3-d2-5
+at     = 300s
+
+[scale-029]
+action = start
+target = client-2-d2-1
+at     = 300s
+
+[scale-030]
+action = start
+target = client-2-d2-10
+at     = 300s
+
+[scale-031]
+action = start
+target = client-2-d2-2
+at     = 300s
+
+[scale-032]
+action = start
+target = client-2-d2-3
+at     = 300s
+
+[scale-033]
+action = start
+target = client-2-d2-4
+at     = 300s
+
+[scale-034]
+action = start
+target = client-2-d2-5
+at     = 300s
+
+[scale-035]
+action = start
+target = client-2-d2-6
+at     = 300s
+
+[scale-036]
+action = start
+target = client-2-d2-7
+at     = 300s
+
+[scale-037]
+action = start
+target = client-2-d2-8
+at     = 300s
+
+[scale-038]
+action = start
+target = client-2-d2-9
+at     = 300s
+
+[scale-039]
+action = start
+target = client-3-d2-1
+at     = 300s
+
+[scale-040]
+action = start
+target = client-3-d2-10
+at     = 300s
+
+[scale-041]
+action = start
+target = client-3-d2-2
+at     = 300s
+
+[scale-042]
+action = start
+target = client-3-d2-3
+at     = 300s
+
+[scale-043]
+action = start
+target = client-3-d2-4
+at     = 300s
+
+[scale-044]
+action = start
+target = client-3-d2-5
+at     = 300s
+
+[scale-045]
+action = start
+target = client-3-d2-6
+at     = 300s
+
+[scale-046]
+action = start
+target = client-3-d2-7
+at     = 300s
+
+[scale-047]
+action = start
+target = client-3-d2-8
+at     = 300s
+
+[scale-048]
+action = start
+target = client-3-d2-9
+at     = 300s
+
+[scale-049]
+action = start
+target = holder-2-d3-1
+at     = 540s
+
+[scale-050]
+action = start
+target = holder-2-d3-2
+at     = 540s
+
+[scale-051]
+action = start
+target = holder-2-d3-3
+at     = 540s
+
+[scale-052]
+action = start
+target = holder-2-d3-4
+at     = 540s
+
+[scale-053]
+action = start
+target = holder-2-d3-5
+at     = 540s
+
+[scale-054]
+action = start
+target = holder-3-d3-1
+at     = 540s
+
+[scale-055]
+action = start
+target = holder-3-d3-2
+at     = 540s
+
+[scale-056]
+action = start
+target = holder-3-d3-3
+at     = 540s
+
+[scale-057]
+action = start
+target = holder-3-d3-4
+at     = 540s
+
+[scale-058]
+action = start
+target = client-2-d3-1
+at     = 540s
+
+[scale-059]
+action = start
+target = client-2-d3-10
+at     = 540s
+
+[scale-060]
+action = start
+target = client-2-d3-2
+at     = 540s
+
+[scale-061]
+action = start
+target = client-2-d3-3
+at     = 540s
+
+[scale-062]
+action = start
+target = client-2-d3-4
+at     = 540s
+
+[scale-063]
+action = start
+target = client-2-d3-5
+at     = 540s
+
+[scale-064]
+action = start
+target = client-2-d3-6
+at     = 540s
+
+[scale-065]
+action = start
+target = client-2-d3-7
+at     = 540s
+
+[scale-066]
+action = start
+target = client-2-d3-8
+at     = 540s
+
+[scale-067]
+action = start
+target = client-2-d3-9
+at     = 540s
+
+[scale-068]
+action = start
+target = client-3-d3-1
+at     = 540s
+
+[scale-069]
+action = start
+target = client-3-d3-10
+at     = 540s
+
+[scale-070]
+action = start
+target = client-3-d3-2
+at     = 540s
+
+[scale-071]
+action = start
+target = client-3-d3-3
+at     = 540s
+
+[scale-072]
+action = start
+target = client-3-d3-4
+at     = 540s
+
+[scale-073]
+action = start
+target = client-3-d3-5
+at     = 540s
+
+[scale-074]
+action = start
+target = client-3-d3-6
+at     = 540s
+
+[scale-075]
+action = start
+target = client-3-d3-7
+at     = 540s
+
+[scale-076]
+action = start
+target = client-3-d3-8
+at     = 540s
+
+[scale-077]
+action = start
+target = client-3-d3-9
+at     = 540s
+
+[scale-078]
+action = stop
+target = client-2-d1-1
+at     = 1400s
+
+[scale-079]
+action = stop
+target = client-2-d1-2
+at     = 1400s
+
+[scale-080]
+action = stop
+target = client-2-d1-3
+at     = 1400s
+
+[scale-081]
+action = stop
+target = client-2-d1-4
+at     = 1400s
+
+[scale-082]
+action = stop
+target = client-2-d1-5
+at     = 1400s
+
+[scale-083]
+action = stop
+target = client-3-d1-1
+at     = 1400s
+
+[scale-084]
+action = stop
+target = client-3-d1-2
+at     = 1400s
+
+[scale-085]
+action = stop
+target = client-3-d1-3
+at     = 1400s
+
+[scale-086]
+action = stop
+target = client-3-d1-4
+at     = 1400s
+
+[scale-087]
+action = stop
+target = client-3-d1-5
+at     = 1400s
+
+[scale-088]
+action = stop
+target = holder-2-d1-1
+at     = 1470s
+
+[scale-089]
+action = stop
+target = holder-2-d1-2
+at     = 1470s
+
+[scale-090]
+action = stop
+target = holder-2-d1-3
+at     = 1470s
+
+[scale-091]
+action = stop
+target = holder-2-d1-4
+at     = 1470s
+
+[scale-092]
+action = stop
+target = holder-2-d1-5
+at     = 1470s
+
+[scale-093]
+action = stop
+target = holder-3-d1-1
+at     = 1470s
+
+[scale-094]
+action = stop
+target = holder-3-d1-2
+at     = 1470s
+
+[scale-095]
+action = stop
+target = holder-3-d1-3
+at     = 1470s
+
+[scale-096]
+action = stop
+target = holder-3-d1-4
+at     = 1470s
+
+[scale-097]
+action = stop
+target = client-2-d2-1
+at     = 1700s
+
+[scale-098]
+action = stop
+target = client-2-d2-10
+at     = 1700s
+
+[scale-099]
+action = stop
+target = client-2-d2-2
+at     = 1700s
+
+[scale-100]
+action = stop
+target = client-2-d2-3
+at     = 1700s
+
+[scale-101]
+action = stop
+target = client-2-d2-4
+at     = 1700s
+
+[scale-102]
+action = stop
+target = client-2-d2-5
+at     = 1700s
+
+[scale-103]
+action = stop
+target = client-2-d2-6
+at     = 1700s
+
+[scale-104]
+action = stop
+target = client-2-d2-7
+at     = 1700s
+
+[scale-105]
+action = stop
+target = client-2-d2-8
+at     = 1700s
+
+[scale-106]
+action = stop
+target = client-2-d2-9
+at     = 1700s
+
+[scale-107]
+action = stop
+target = client-3-d2-1
+at     = 1700s
+
+[scale-108]
+action = stop
+target = client-3-d2-10
+at     = 1700s
+
+[scale-109]
+action = stop
+target = client-3-d2-2
+at     = 1700s
+
+[scale-110]
+action = stop
+target = client-3-d2-3
+at     = 1700s
+
+[scale-111]
+action = stop
+target = client-3-d2-4
+at     = 1700s
+
+[scale-112]
+action = stop
+target = client-3-d2-5
+at     = 1700s
+
+[scale-113]
+action = stop
+target = client-3-d2-6
+at     = 1700s
+
+[scale-114]
+action = stop
+target = client-3-d2-7
+at     = 1700s
+
+[scale-115]
+action = stop
+target = client-3-d2-8
+at     = 1700s
+
+[scale-116]
+action = stop
+target = client-3-d2-9
+at     = 1700s
+
+[scale-117]
+action = stop
+target = holder-2-d2-1
+at     = 1770s
+
+[scale-118]
+action = stop
+target = holder-2-d2-2
+at     = 1770s
+
+[scale-119]
+action = stop
+target = holder-2-d2-3
+at     = 1770s
+
+[scale-120]
+action = stop
+target = holder-2-d2-4
+at     = 1770s
+
+[scale-121]
+action = stop
+target = holder-3-d2-1
+at     = 1770s
+
+[scale-122]
+action = stop
+target = holder-3-d2-2
+at     = 1770s
+
+[scale-123]
+action = stop
+target = holder-3-d2-3
+at     = 1770s
+
+[scale-124]
+action = stop
+target = holder-3-d2-4
+at     = 1770s
+
+[scale-125]
+action = stop
+target = holder-3-d2-5
+at     = 1770s
+
+[scale-126]
+action = stop
+target = client-2-d3-1
+at     = 2000s
+
+[scale-127]
+action = stop
+target = client-2-d3-10
+at     = 2000s
+
+[scale-128]
+action = stop
+target = client-2-d3-2
+at     = 2000s
+
+[scale-129]
+action = stop
+target = client-2-d3-3
+at     = 2000s
+
+[scale-130]
+action = stop
+target = client-2-d3-4
+at     = 2000s
+
+[scale-131]
+action = stop
+target = client-2-d3-5
+at     = 2000s
+
+[scale-132]
+action = stop
+target = client-2-d3-6
+at     = 2000s
+
+[scale-133]
+action = stop
+target = client-2-d3-7
+at     = 2000s
+
+[scale-134]
+action = stop
+target = client-2-d3-8
+at     = 2000s
+
+[scale-135]
+action = stop
+target = client-2-d3-9
+at     = 2000s
+
+[scale-136]
+action = stop
+target = client-3-d3-1
+at     = 2000s
+
+[scale-137]
+action = stop
+target = client-3-d3-10
+at     = 2000s
+
+[scale-138]
+action = stop
+target = client-3-d3-2
+at     = 2000s
+
+[scale-139]
+action = stop
+target = client-3-d3-3
+at     = 2000s
+
+[scale-140]
+action = stop
+target = client-3-d3-4
+at     = 2000s
+
+[scale-141]
+action = stop
+target = client-3-d3-5
+at     = 2000s
+
+[scale-142]
+action = stop
+target = client-3-d3-6
+at     = 2000s
+
+[scale-143]
+action = stop
+target = client-3-d3-7
+at     = 2000s
+
+[scale-144]
+action = stop
+target = client-3-d3-8
+at     = 2000s
+
+[scale-145]
+action = stop
+target = client-3-d3-9
+at     = 2000s
+
+[scale-146]
+action = stop
+target = holder-2-d3-1
+at     = 2070s
+
+[scale-147]
+action = stop
+target = holder-2-d3-2
+at     = 2070s
+
+[scale-148]
+action = stop
+target = holder-2-d3-3
+at     = 2070s
+
+[scale-149]
+action = stop
+target = holder-2-d3-4
+at     = 2070s
+
+[scale-150]
+action = stop
+target = holder-2-d3-5
+at     = 2070s
+
+[scale-151]
+action = stop
+target = holder-3-d3-1
+at     = 2070s
+
+[scale-152]
+action = stop
+target = holder-3-d3-2
+at     = 2070s
+
+[scale-153]
+action = stop
+target = holder-3-d3-3
+at     = 2070s
+
+[scale-154]
+action = stop
+target = holder-3-d3-4
+at     = 2070s
