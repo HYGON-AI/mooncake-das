@@ -37,6 +37,7 @@
 #include "buffer_range_index.h"
 #include "common.h"
 #include "config.h"
+#include "cuda_alike.h"
 #include "hip_device_guard.h"
 #include "memory_location.h"
 #include "topology.h"
@@ -71,30 +72,24 @@ static bool MCIbRelaxedOrderingEnabled = false;
 static int MCIbRelaxedOrderingMode = 2;
 
 static std::string resolveBufferLocation(
-    const TransferMetadata::BufferDesc &buffer, uint64_t offset) {
-    std::string location = buffer.name;
-    SegmentsLocationInfo seg_info;
-    if (parseSegmentsLocation(buffer.name, seg_info)) {
-        location = resolveSegmentsLocation(seg_info, buffer.length,
-                                           offset - buffer.addr);
-    }
-    return location;
-}
+    const TransferMetadata::BufferDesc &buffer, uint64_t offset,
+    uint64_t *region_remaining = nullptr) {
+    if (!buffer.name.starts_with(kSegmentsLocationPrefix)) return buffer.name;
 
-int RdmaTransport::selectDestinationNic(SegmentDesc *peer, uint64_t offset,
-                                        size_t length, std::string_view &nic,
-                                        int &buffer_id, int &device_id,
-                                        int hint_buffer_id,
-                                        int hint_device_id) {
-    nic = {};
-    const int rc = selectDevice(peer, offset, length, buffer_id, device_id, 0,
-                                hint_buffer_id, hint_device_id);
-    if (rc) return rc;
-    const auto &hcas = peer->topology.getHcaList();
-    if (peer->buffers[buffer_id].name.starts_with(GPU_PREFIX) &&
-        static_cast<size_t>(device_id) < hcas.size())
-        nic = hcas[device_id];
-    return 0;
+    // Alternating local and destination lookups must not evict each other's
+    // map on every slice. Cache by value and recompute each buffer's boundary.
+    thread_local std::pair<std::string, SegmentsLocationInfo> maps[2];
+    auto &[cached_name, segments] = maps[region_remaining != nullptr];
+    if (cached_name != buffer.name) {
+        cached_name.clear();
+        if (!parseSegmentsLocation(buffer.name, segments)) return buffer.name;
+        cached_name = buffer.name;
+    }
+    const auto relative = offset - buffer.addr;
+    if (region_remaining)
+        *region_remaining =
+            segments.bytesUntilRegionEnd(buffer.length, relative);
+    return resolveSegmentsLocation(segments, buffer.length, relative);
 }
 
 // The last-hit shortcut and the index lookup both assume the MR covering an
@@ -586,6 +581,19 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         alignment = getpagesize();
     }
 #endif
+    // A segments: map describes the original allocation. Repeating it on
+    // shorter MRs would restart the mapping at its first NUMA node. Keep
+    // single-MR mappings intact and split oversized mappings at both limits.
+    SegmentsLocationInfo segments;
+    const bool split_segments = chunk_limit && length > chunk_limit &&
+                                parseSegmentsLocation(name, segments) &&
+                                segments.bytesUntilRegionEnd(length, 0) > 0;
+    if (split_segments && buffer_page_size > base_page_size &&
+        segments.bytesUntilRegionEnd(length, 0) % buffer_page_size != 0) {
+        LOG(ERROR) << "NUMA region is not aligned to the HugeTLB page size";
+        return ERR_INVALID_ARGUMENT;
+    }
+
     std::vector<std::pair<void *, size_t>> chunks;
     if (chunk_limit > 0) {
         size_t offset = 0;
@@ -598,6 +606,9 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
                 return ERR_INVALID_ARGUMENT;
             }
             size_t chunk_len = std::min(chunk_limit - prefix, length - offset);
+            if (split_segments)
+                chunk_len = std::min<uint64_t>(
+                    chunk_len, segments.bytesUntilRegionEnd(length, offset));
             chunks.emplace_back(chunk_addr, chunk_len);
             offset += chunk_len;
         } while (offset < length);
@@ -770,7 +781,9 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
             if (remote_accessible)
                 buffer_desc.rkey.push_back(context->rkey(chunk_addr));
         }
-        buffer_desc.name = resolved_name;
+        buffer_desc.name = split_segments ? resolveSegmentsLocation(
+                                                segments, length, chunk_offset)
+                                          : resolved_name;
         buffer_desc.addr = (uint64_t)chunk_addr;
         buffer_desc.length = chunk_len;
 #ifdef ENABLE_MULTI_PROTOCOL
@@ -1386,12 +1399,13 @@ Status RdmaTransport::submitTransferTask(
             last_remote_device_buffer_id = -1;
             last_remote_target_id = request.target_id;
         }
-        // MC_RDMA_WRITE_PREFER_DEST_NIC: a WRITE into the peer's GPU memory
-        // starts from the HCA the peer's topology picks for that GPU.
+        // For WRITEs, follow the HCA selected for the destination GPU or
+        // host NUMA node when MC_RDMA_WRITE_PREFER_DEST_NIC is enabled.
         const bool write_dest_nic =
             prefer_dest_nic && request.opcode == TransferRequest::WRITE;
         auto destination_nic = [&](uint64_t offset, size_t length,
-                                   std::string_view &nic) {
+                                   std::string_view &nic,
+                                   uint64_t *remaining = nullptr) {
             int buffer_id = -1, device_id = -1;
             const int hint_device_id =
                 last_remote_device_buffer_id == last_remote_buffer_id
@@ -1399,7 +1413,7 @@ Status RdmaTransport::submitTransferTask(
                     : -1;
             const int rc = selectDestinationNic(
                 target_segment_desc.get(), offset, length, nic, buffer_id,
-                device_id, last_remote_buffer_id, hint_device_id);
+                device_id, last_remote_buffer_id, hint_device_id, remaining);
             if (rc == 0) {
                 last_remote_buffer_id = buffer_id;
                 last_remote_device_id = device_id;
@@ -1416,9 +1430,8 @@ Status RdmaTransport::submitTransferTask(
         bool select_per_slice = false;
         if (request.advise_retry_cnt == 0) {
             request_hint = nic_hint_name(request.nic_hint);
-            // A destination range that no single remote MR covers may span
-            // two GPUs; its slices end at remote MR boundaries, so each one
-            // selects with its own destination.
+            // A single MR can span multiple NUMA regions. Use per-slice
+            // selection if either boundary falls inside this WRITE.
             if (request_hint.empty() && write_dest_nic)
                 select_per_slice =
                     destination_nic(request.target_offset, request.length,
@@ -1495,9 +1508,13 @@ Status RdmaTransport::submitTransferTask(
                 std::string_view slice_hint;
                 if (retry_cnt == 0) {
                     slice_hint = nic_hint_name(request.nic_hint);
-                    if (slice_hint.empty() && write_dest_nic)
+                    uint64_t remaining = 0;
+                    if (slice_hint.empty() && write_dest_nic &&
                         destination_nic(slice->rdma.dest_addr, slice->length,
-                                        slice_hint);
+                                        slice_hint, &remaining) == 0 &&
+                        remaining)
+                        slice->length =
+                            std::min<uint64_t>(slice->length, remaining);
                 }
                 const int slice_hint_device_id =
                     slice_hint.empty() &&
@@ -1799,9 +1816,19 @@ int pickTopologyDevice(RdmaTransport::SegmentDesc *desc,
                        const TransferMetadata::BufferDesc &buffer,
                        uint64_t offset, std::string_view hint,
                        std::string_view local_hca, int retry_count,
-                       bool by_local_hca) {
+                       bool by_local_hca, uint64_t *dest_remaining,
+                       size_t required_length) {
+    const auto location = resolveBufferLocation(buffer, offset, dest_remaining);
+    if (dest_remaining) {
+        // Do not consume a round-robin pick for a request that needs splitting.
+        if (*dest_remaining && required_length > *dest_remaining) return -1;
+        if (!(location.starts_with(GPU_PREFIX) ||
+              location.starts_with("cpu:")) ||
+            !desc->topology.hasPreferredHca(location))
+            return -1;
+        return desc->topology.selectDevice(location);
+    }
     if (by_local_hca) {
-        const auto location = resolveBufferLocation(buffer, offset);
         int device_id = desc->topology.selectDeviceByLocalHca(
             location, local_hca, retry_count);
         if (device_id >= 0) return device_id;
@@ -1809,12 +1836,6 @@ int pickTopologyDevice(RdmaTransport::SegmentDesc *desc,
                                                      local_hca, retry_count);
     }
 
-    std::string location = buffer.name;
-    SegmentsLocationInfo seg_info;
-    if (parseSegmentsLocation(buffer.name, seg_info)) {
-        location = resolveSegmentsLocation(seg_info, buffer.length,
-                                           offset - buffer.addr);
-    }
     // A named hint is an explicit override: try the buffer location first,
     // then the global HCA set. Do not call the hint-taking selectDevice()
     // overload here because it applies normal selection immediately on a
@@ -1835,7 +1856,9 @@ int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
                      size_t length, std::string_view hint,
                      std::string_view local_hca, bool by_local_hca,
                      int &buffer_id, int &device_id, int retry_count,
-                     int hint_buffer_id, int hint_device_id) {
+                     int hint_buffer_id, int hint_device_id,
+                     uint64_t *dest_remaining = nullptr,
+                     size_t required_length = 0) {
     if (desc == nullptr) return ERR_ADDRESS_NOT_REGISTERED;
     const auto &buffers = desc->buffers;
 
@@ -1863,9 +1886,11 @@ int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
         }
         if (selected < 0) {
             selected = pickTopologyDevice(desc, buffer, offset, hint, local_hca,
-                                          retry_count, by_local_hca);
+                                          retry_count, by_local_hca,
+                                          dest_remaining, required_length);
         }
-        if (selected < 0) return false;
+        // An MR without a preferred destination still supplies its boundary.
+        if (selected < 0 && !dest_remaining) return false;
         buffer_id = candidate;
         device_id = selected;
         return true;
@@ -1886,6 +1911,29 @@ int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
 }
 
 }  // namespace
+
+int RdmaTransport::selectDestinationNic(SegmentDesc *peer, uint64_t offset,
+                                        size_t length, std::string_view &nic,
+                                        int &buffer_id, int &device_id,
+                                        int hint_buffer_id, int hint_device_id,
+                                        uint64_t *region_remaining) {
+    nic = {};
+    uint64_t remaining = 0;
+    const int rc =
+        selectDeviceImpl(peer, offset, length, {}, {}, false, buffer_id,
+                         device_id, 0, hint_buffer_id, hint_device_id,
+                         &remaining, region_remaining ? 0 : length);
+    if (region_remaining) *region_remaining = remaining;
+    if (rc) return rc;
+    if (!region_remaining && remaining && length > remaining) {
+        buffer_id = device_id = -1;
+        return ERR_INVALID_ARGUMENT;
+    }
+    const auto &hcas = peer->topology.getHcaList();
+    if (device_id >= 0 && static_cast<size_t>(device_id) < hcas.size())
+        nic = hcas[device_id];
+    return 0;
+}
 
 int RdmaTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
                                 size_t length, std::string_view hint,

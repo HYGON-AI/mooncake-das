@@ -70,6 +70,15 @@ const static std::string kSegmentsLocationPrefix = "segments:";
 struct SegmentsLocationInfo {
     size_t page_size;
     std::vector<int> numa_nodes;
+
+    // The last region owns any remainder after equal division.
+    uint64_t bytesUntilRegionEnd(uint64_t length, uint64_t offset) const {
+        if (offset >= length || numa_nodes.empty()) return 0;
+        const uint64_t size = length / numa_nodes.size();
+        if (!size) return 0;
+        if (offset / size >= numa_nodes.size() - 1) return length - offset;
+        return size - offset % size;
+    }
 };
 
 // Build a segments location string for buffer registration.

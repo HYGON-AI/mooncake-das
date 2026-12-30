@@ -80,7 +80,7 @@ class RdmaMemoryLocationTest : public ::testing::Test {
         auto context = std::make_shared<RdmaContext>(*transport_, "test-nic");
         RdmaContextTestPeer::bindProtectionDomain(*context, &test_pd);
         RdmaTransportTestPeer::addContext(*transport_, std::move(context));
-        buffer_ = mmap(nullptr, 2 * pagesize, PROT_READ | PROT_WRITE,
+        buffer_ = mmap(nullptr, 6 * pagesize, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         ASSERT_NE(buffer_, MAP_FAILED);
     }
@@ -88,7 +88,7 @@ class RdmaMemoryLocationTest : public ::testing::Test {
     void TearDown() override {
         if (buffer_ != MAP_FAILED) {
             transport_->unregisterLocalMemory(buffer_, false);
-            munmap(buffer_, 2 * pagesize);
+            munmap(buffer_, 6 * pagesize);
         }
         EXPECT_EQ(registered_regions, 0);
         transport_.reset();
@@ -122,6 +122,39 @@ TEST_F(RdmaMemoryLocationTest, ChunksReuseResolvedOriginalLocation) {
     for (const auto &buffer : desc->buffers) EXPECT_EQ(buffer.name, "cpu:1");
     EXPECT_EQ(location_queries, 1);
     EXPECT_EQ(registered_regions, 2);
+}
+
+TEST_F(RdmaMemoryLocationTest, SplitMrPreservesOriginalNumaRegions) {
+    // Two three-page regions, with an MR limit that cuts across them.
+    globalConfig().max_mr_size = 2 * pagesize;
+    ASSERT_EQ(transport_->registerLocalMemory(
+                  buffer_, 6 * pagesize,
+                  buildSegmentsLocation(pagesize, {0, 5}), true, false),
+              0);
+    auto desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_EQ(desc->buffers.size(), 4u);
+    EXPECT_EQ(registered_regions, 4);
+    const auto base = reinterpret_cast<uintptr_t>(buffer_);
+    for (const auto &buffer : desc->buffers) {
+        const auto offset = buffer.addr - base;
+        EXPECT_EQ(buffer.name, offset < 3 * pagesize ? "cpu:0" : "cpu:5");
+        EXPECT_EQ(buffer.length,
+                  offset % (3 * pagesize) == 0 ? 2 * pagesize : pagesize);
+    }
+    EXPECT_EQ(location_queries, 0);
+    // TearDown unregisters the original base and checks for leaked MRs.
+}
+
+TEST_F(RdmaMemoryLocationTest, SegmentSplitFailureRollsBackEveryChunk) {
+    globalConfig().max_mr_size = 2 * pagesize;
+    fail_registration = 4;
+    EXPECT_NE(transport_->registerLocalMemory(
+                  buffer_, 6 * pagesize,
+                  buildSegmentsLocation(pagesize, {0, 5}), true, false),
+              0);
+    EXPECT_TRUE(
+        metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID)->buffers.empty());
+    EXPECT_EQ(registered_regions, 0);
 }
 
 TEST_F(RdmaMemoryLocationTest, ExplicitLocationIsPreserved) {
