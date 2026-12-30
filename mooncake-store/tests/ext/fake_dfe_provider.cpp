@@ -70,11 +70,14 @@ int FakeAlignBatchOffset(void* /*user_data*/, uint64_t append_offset,
     if (out_offset == nullptr || out_alignment == nullptr || fits == nullptr) {
         return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
     }
-    *out_alignment = kFakeAlignment;
+    const auto* setting = std::getenv("MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT");
+    const bool compact = setting && std::strcmp(setting, "0") == 0;
+    *out_alignment = compact ? 0 : kFakeAlignment;
     // Pure geometry: a bucket is full only when the object does not fit at the
     // aligned start. The real provider no longer rejects placements once the
     // bucket is over half full, so the fake must not reintroduce that rule.
-    const uint64_t aligned = AlignUp(append_offset, kFakeAlignment);
+    const uint64_t aligned =
+        compact ? append_offset : AlignUp(append_offset, kFakeAlignment);
     *out_offset = aligned;
     *fits = (aligned + object_size <= capacity) ? 1u : 0u;
     return MOONCAKE_EXT_STATUS_OK;

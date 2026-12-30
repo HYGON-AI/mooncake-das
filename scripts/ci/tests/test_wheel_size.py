@@ -17,7 +17,9 @@ def script_block(start, end):
     lines = BUILD_SCRIPT.splitlines()
     for marker in (start, end):
         if lines.count(marker) != 1:
-            raise AssertionError(f"Expected exactly one script line matching {marker!r}")
+            raise AssertionError(
+                f"Expected exactly one script line matching {marker!r}"
+            )
     start_index = lines.index(start)
     end_index = lines.index(end)
     if start_index >= end_index:
@@ -152,8 +154,7 @@ class WheelSizeTest(unittest.TestCase):
 
     def test_bundled_client_prefers_sibling_store_before_auditwheel(self):
         (self.package / "libmooncake_store.so").touch()
-        result = self.run_block(
-            """
+        source = """
 patchelf() {
     case "$1" in
         --print-rpath) printf '%s\n' '/build/store:/opt/dtk/hip/lib' ;;
@@ -161,20 +162,22 @@ patchelf() {
         *) return 1 ;;
     esac
 }
-"""
-            + script_block(
-                "# Keep the client's Store dependency inside the wheel "
-                "during auditwheel repair.",
-                "# Keep repaired wheels from this invocation isolated, "
-                "including on retries.",
-            ),
-            BUNDLE_PRIVATE_EXT="1",
+""" + script_block(
+            "# Resolve the bundled Store, Asio and etcd libraries "
+            "before external copies.",
+            "REPAIRED_DIR=$(mktemp -d)",
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            result.stdout.splitlines(),
-            ["$ORIGIN:/build/store:/opt/dtk/hip/lib", "mooncake_client"],
-        )
+        rpath = "$ORIGIN:/build/store:/opt/dtk/hip/lib"
+        for mode in ("OFF", "ON"):
+            with self.subTest(moonindex=mode):
+                result = self.run_block(
+                    source, BUNDLE_PRIVATE_EXT="1", WITH_MOONINDEX=mode
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = [rpath, "mooncake_client"]
+                if mode == "ON":
+                    expected = [rpath, "moonindex_server", *expected]
+                self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_bundle_rejects_client_linked_to_copied_store(self):
         (self.package / "libmooncake_store.so").touch()
@@ -232,7 +235,7 @@ patchelf() { printf '%s\n' "$TEST_STORE_NEEDED"; }
             (plugins / artifact).write_bytes(b"stub")
         (plugins / "verify_release.sh").write_text(
             "#!/usr/bin/env bash\n"
-            'printf "release gate args: %s %s\\n" "$1" "$REQUIRE_ABI_SMOKE"\n'
+            'printf "%s\\n" "$1" "$REQUIRE_ABI_SMOKE" "$EXPECT_PROVIDERS"\n'
         )
 
         result = self.run_block(
@@ -241,10 +244,12 @@ patchelf() { printf '%s\n' "$TEST_STORE_NEEDED"; }
                 "# Ensure LD_LIBRARY_PATH includes /usr/local/lib",
             ),
             BUNDLE_PRIVATE_EXT="1",
+            OUTPUT_DIR="dist",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("release gate args:", result.stdout)
-        self.assertIn("REQUIRE_ABI_SMOKE=1", result.stdout)
+        self.assertEqual(
+            result.stdout.splitlines(), [str(plugins.resolve()), "1", "all"]
+        )
 
     def test_empty_output_is_rejected(self):
         result = self.check_size()

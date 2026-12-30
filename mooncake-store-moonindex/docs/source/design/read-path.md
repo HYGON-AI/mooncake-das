@@ -341,7 +341,9 @@ flowchart LR
   本地查找总耗时用 `moonindex_index_lookup_ns_total`，
   分方法的排队、执行、总耗时使用 Server 的 RPC 直方图。
 - [Client 指标](client-modes.md#6-观察指标和联调范围)给出包含网络的 RPC 延迟、
-  批次读取量、底层块大小和带宽。CRC 错误沿用 `mooncake_dfs_read_errors_total`。
+  批次读取量、底层块大小和带宽。后端成功读取的 key 和字节在 CRC 校验前累计。
+  CRC 失败时该项向业务返回错误，并增加 `mooncake_dfs_read_errors_total`，
+  已计入的读取量、批次大小和延迟仍保留。
   读节点因超时或断连进入冷却后，后续被拦截的子批单独计入
   `mooncake_dfs_moonindex_throttled_total`，不增加已发 RPC 次数。
   `mooncake_dfs_moonindex_read_fd_cache_size` 统计当前读缓存条目，

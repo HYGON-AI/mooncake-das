@@ -7,6 +7,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -21,6 +22,7 @@
 #include "environment_variables.h"
 #include "real_client.h"
 #include "storage/distributed/fs_adapter.h"
+#include "storage/distributed/posix_fs_adapter.h"
 #include "test_server_helpers.h"
 #include "version.h"
 
@@ -335,6 +337,31 @@ TEST_F(ClientMetricsTest, PosixIoPathLabelsAreStable) {
     EXPECT_STREQ(FsIoPathName(FsIoPath::kBuffered), "buffered");
 }
 
+TEST_F(ClientMetricsTest, PosixIoScopesShareOneCallback) {
+    struct Adapter : PosixFsAdapter {
+        using FileSystemAdapter::IoScope;
+    } adapter;
+    auto calls = std::make_shared<int>(0);
+    adapter.SetIoObserver([calls](const FsIoObservation& sample) {
+        EXPECT_EQ(sample.bytes, 4096u);
+        EXPECT_TRUE(sample.success);
+        ++*calls;
+    });
+    const auto installed = calls.use_count();
+    for (bool write : {false, true}) {
+        Adapter::IoScope scope(&adapter, write, FsIoPath::kDirect, 4096);
+        // A copy of the callable would also copy its captured shared_ptr.
+        EXPECT_EQ(calls.use_count(), installed);
+        scope.MarkSuccess(true);
+    }
+    adapter.SetIoObserver(nullptr);
+    EXPECT_EQ(calls.use_count(), 1);
+    {
+        Adapter::IoScope disabled(&adapter, false, FsIoPath::kBuffered, 1);
+    }
+    EXPECT_EQ(*calls, 2);
+}
+
 // Regression for the teardown race: a timed-out BatchGet keeps reading on a
 // detached thread, so its IoScope can outlive whoever installed the observer.
 // The observer must therefore own the state it reports to instead of pointing
@@ -345,6 +372,8 @@ TEST_F(ClientMetricsTest, PosixIoPathLabelsAreStable) {
 TEST_F(ClientMetricsTest, PosixIoObserverOutlivesItsInstaller) {
     class BlockingAdapter : public FileSystemAdapter {
        public:
+        std::atomic<bool> entered{false};
+
         void ReadWhileBlocked(
             const std::shared_ptr<std::atomic<bool>>& release) {
             iovec iov{nullptr, 4096};
@@ -352,6 +381,8 @@ TEST_F(ClientMetricsTest, PosixIoObserverOutlivesItsInstaller) {
             // already past IoScope construction when the owner goes away.
             IoScope scope(this, /*write=*/false, FsIoPath::kDirect,
                           TotalIovBytes(&iov, 1));
+            entered.store(true);
+            entered.notify_one();
             while (!release->load()) std::this_thread::yield();
             scope.MarkSuccess(true);
         }
@@ -392,17 +423,22 @@ TEST_F(ClientMetricsTest, PosixIoObserverOutlivesItsInstaller) {
     std::thread reader(
         [&adapter, release] { adapter.ReadWhileBlocked(release); });
 
-    // Give the reader time to enter IoScope, then drop the owner's reference.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    adapter.entered.wait(false);
     std::weak_ptr<ClientMetric> probe = metric;
     metric.reset();
 
-    // The observer's copy must be what keeps the metric alive now. This is the
-    // property the fix buys: the reporting target outlives its installer.
+    // The shared observer keeps the reporting target alive.
     EXPECT_FALSE(probe.expired());
 
     release->store(true);
     reader.join();
+    {
+        const auto alive = probe.lock();
+        ASSERT_TRUE(alive);
+        EXPECT_EQ(
+            alive->dfs_metric.dfs_posix_read_ops.value({"direct", "success"}),
+            1);
+    }
 
     // The late observation ran against the captured metric without touching
     // the destroyed owner. The adapter still holds the observer, so the metric

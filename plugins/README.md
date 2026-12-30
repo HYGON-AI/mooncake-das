@@ -7,7 +7,7 @@ Stage these files next to this README in the private Mooncake checkout:
 - `mc_copy_kernel.co`
 - `verify_release.sh` (release gate invoked by the wheel build)
 
-Build the providers against this checkout's Store ABI headers in the target
+Build the providers against this checkout's shared ABI header in the target
 Linux/HIP build environment. From the root of the transition branch:
 
 ```bash
@@ -44,12 +44,20 @@ failures: the AHE `RUNPATH` (missing or not pointing at a device runtime only
 warns) and the glibc/GLIBCXX floor (printed, not compared against a
 threshold). Read those as information, not as a pass/fail verdict.
 
+`EXPECT_PROVIDERS=all` (the default) requires both libraries and
+`mc_copy_kernel.co`. Use `dfe` or `ahe` to check a single-provider package.
+The gate checks every library present. AHE always requires the kernel file.
+The ABI smoke test checks the same four required AHE callbacks as the loader
+(`create`, `submit`, `sync`, `destroy`) without submitting device work.
+Mapped host allocation callbacks remain optional.
+
 Three gaps are worth knowing about:
 
-- **ABI header source.** The handshake compiles a small C program against
-  `mooncake-store/include/ext/mooncake_private_ext_abi.h` from this working
-  tree (`private/verify_release.sh`, `find_abi_header`), while the host
-  binaries are copied out of `BUILD_DIR` (`scripts/build_wheel.sh`). A stale
+- **ABI header source.** The C smoke test in `plugins/verify_release.sh`
+  uses the DFE and AHE version macros and struct sizes directly from
+  `mooncake-common/include/ext/mooncake_private_ext_abi.h`. The Store include
+  path remains available for compatibility. The gate uses the working tree
+  header while `scripts/build_wheel.sh` copies binaries from `BUILD_DIR`. A stale
   build directory can therefore pass the handshake and still ship a host that
   was compiled against an older ABI. Rebuild `BUILD_DIR` from the same revision
   before bundling, or load the plugin with the host that actually ends up in

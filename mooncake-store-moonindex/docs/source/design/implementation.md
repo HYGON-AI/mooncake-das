@@ -452,6 +452,13 @@ flowchart TB
 返回前还要复核注册租约，失效时整批不能继续发放位置。
 
 Server 创建 Lane 时初始化进程共享的 [DFE 加载器](../../../../mooncake-common/src/ext/dfe_loader.cpp)。
+[插件发布检查](../../../../plugins/verify_release.sh)与加载器使用同一份
+[公共 ABI 头文件](../../../../mooncake-common/include/ext/mooncake_private_ext_abi.h)。
+检查程序编译时直接引用 DFE 和 AHE 的版本宏与结构体大小。Store 旧路径保留转发头。
+完整包必须同时提供 DFE、AHE 和 `mc_copy_kernel.co`。单插件包需显式指定
+`EXPECT_PROVIDERS=dfe` 或 `ahe`。AHE 握手成功后还会核对
+`create`、`submit`、`sync`、`destroy` 四个必要回调，无需启动设备任务。
+
 判重并取得目标桶准入后，首次分配才调用 `AlignBatchOffset`，传入对象对齐后的长度。
 批首粒度必须为 2 的幂、不小于对象粒度且能整除桶容量。返回的起点须不小于桶尾、
 符合对象对齐并能放下完整对象。插件拒绝、粒度或偏移无效时按原桶尾紧凑追加。
@@ -463,6 +470,8 @@ Server 创建 Lane 时初始化进程共享的 [DFE 加载器](../../../../moonc
 第二个 A 返回 -703，B 需要 4096 B 触发切桶。若等不到新桶，
 A 的首项可以继续提交，B 和后续项返回失败。若成功切桶，B 要再次判重，
 因为等待期间另一条 Lane 可能已为 B 分配了位置。
+因空间不足封桶后，Lane 在锁内保留待切桶状态。即使中间多次取桶失败，
+也只在新桶激活时增加一次切桶计数。首次激活、外部退役后的补桶和退出封桶均不计。
 
 ### 6.3 Client 写盘结果与终态
 
@@ -959,6 +968,9 @@ curl -fsS http://127.0.0.1:9104/metrics/summary
 curl -fsS http://127.0.0.1:9104/metrics
 ```
 
+- [jemalloc 启动检查](server-environment.md#jemalloc-构建与启动检查)只在启动时读取一次。
+  Linux 下桶记录的 Slab 仍由 `mmap` 和 `munmap` 管理。
+  本机内存自保继续取 RSS 与逻辑用量的较大值。
 - [配置管理](server-config.md)可查询 77 项，其中 27 项可在线修改。
   在线更新按名称单项校验，仅发布本进程内存快照，不写启动 JSON，
   不向其他 Server 广播。省略 `--value` 即恢复内置默认值。
@@ -971,8 +983,8 @@ curl -fsS http://127.0.0.1:9104/metrics
   [撤销和覆盖空洞](write-path.md)按原占位对齐后的长度累计。Client 的
   [限流与读写句柄](client-modes.md#6-观察指标和联调范围)随本地快照导出。
   读写缓存分别在各自锁内更新数量，采集快照时无需遍历缓存。
-  DFS 有效带宽、I/O 大小和延迟由[内嵌 Client 快照](client-modes.md#6-观察指标和联调范围)
-  提供。Server 只掌握元数据请求和桶分配情况。
+  DFS 后端读写带宽、I/O 大小和延迟由[内嵌 Client 快照](client-modes.md#6-观察指标和联调范围)
+  提供。读取量按后端完成结果累计，后续 CRC 失败单独计错。Server 只掌握元数据请求和桶分配情况。
 
 ### 完整指标和摘要的采集开销
 
