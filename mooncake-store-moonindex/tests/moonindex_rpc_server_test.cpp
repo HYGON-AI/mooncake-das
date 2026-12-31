@@ -1262,44 +1262,38 @@ TEST(MoonIndexReadGroups, BusyHomeFullDrainAndCancel) {
     }
 }
 
-TEST(MoonIndexPackedRpc, RequiresHandlersAndNonZeroByteLimit) {
+TEST(MoonIndexPackedRpc, RequiresPackedHandlers) {
     auto config = MakeTestConfig();
     auto legacy_only = MakeOkHandlers();
     RpcServer missing(config, kLocalEpoch, {"127.0.0.1", 0, true},
                       legacy_only);
     EXPECT_EQ(missing.Start(/*mark_ready=*/true), ErrorCode::INVALID_PARAMS);
 
-    auto packed_ready = legacy_only;
-    packed_ready.packed_batch_put_start =
+    RpcServiceHandlers packed_only;
+    packed_only.packed_batch_put_start =
         [](const RpcCallContext&, const packed::Owned<packed::Start>&) {
             return BatchPutStartResponse{ErrorCode::OK, 4096, {}, {}};
         };
-    packed_ready.packed_batch_put_end =
+    packed_only.packed_batch_put_end =
         [](const RpcCallContext&, const packed::Owned<packed::Terminal>& req) {
             return BatchPutEndResponse{
                 ErrorCode::OK, std::vector(req.items.size(), ErrorCode::OK)};
         };
-    packed_ready.packed_batch_get_replica_list =
+    packed_only.packed_batch_get_replica_list =
         [](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
             BatchGetReplicaListResponse resp;
             resp.status = ErrorCode::OK;
             resp.items.resize(req.keys.size());
             return resp;
         };
-    packed_ready.packed_batch_exist_key =
+    packed_only.packed_batch_exist_key =
         [](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
             return BatchExistKeyResponse{
                 ErrorCode::OK, std::vector<uint8_t>(req.keys.size(), 1)};
         };
-    auto missing_legacy = packed_ready;
-    missing_legacy.batch_get_replica_list = {};
-    RpcServer no_legacy(config, kLocalEpoch, {"127.0.0.1", 0, true},
-                        missing_legacy);
-    EXPECT_EQ(no_legacy.Start(/*mark_ready=*/true), ErrorCode::INVALID_PARAMS);
-
-    RpcServerOptions bad_limit{"127.0.0.1", 0, true, 0};
-    RpcServer zero_limit(config, kLocalEpoch, bad_limit, packed_ready);
-    EXPECT_EQ(zero_limit.Start(/*mark_ready=*/true), ErrorCode::INVALID_PARAMS);
+    RpcServer ok(config, kLocalEpoch, {"127.0.0.1", 0, true}, packed_only);
+    EXPECT_EQ(ok.Start(/*mark_ready=*/true), ErrorCode::OK);
+    ok.Stop();
 }
 
 TEST(MoonIndexPackedRpc, FallbackUsesLegacyHandlers) {
@@ -1432,7 +1426,7 @@ TEST(MoonIndexPackedRpc, QueueWaitExcludesPreEnqueueDelayAndKeepsDeadline) {
     // 1. Pre-enqueue delay must appear in total latency, not queue_wait.
     std::promise<BatchGetReplicaListResponse> first_reply;
     dispatcher.DispatchPackedBatchGetReplicaList(
-        packed::Read{"c1", {"k1"}, 0}, packed::kDefaultMaxPackedBatchKeyBytes,
+        packed::Read{"c1", {"k1"}, 0},
         [&](BatchGetReplicaListResponse resp) {
             first_reply.set_value(std::move(resp));
         });
@@ -1447,7 +1441,7 @@ TEST(MoonIndexPackedRpc, QueueWaitExcludesPreEnqueueDelayAndKeepsDeadline) {
     delay_next.store(1);
     std::promise<BatchGetReplicaListResponse> second_reply;
     dispatcher.DispatchPackedBatchGetReplicaList(
-        packed::Read{"c1", {"k2"}, 20}, packed::kDefaultMaxPackedBatchKeyBytes,
+        packed::Read{"c1", {"k2"}, 20},
         [&](BatchGetReplicaListResponse resp) {
             second_reply.set_value(std::move(resp));
         });
@@ -1460,7 +1454,7 @@ TEST(MoonIndexPackedRpc, QueueWaitExcludesPreEnqueueDelayAndKeepsDeadline) {
     dispatcher.Stop();
 }
 
-TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
+TEST(MoonIndexPackedRpc, ValidationLargeBatchMixedEndAndAdmission) {
     using Contract = MoonIndexRpcContract;
     auto config = MakeTestConfig();
     config.read_pool_groups = 2;
@@ -1558,8 +1552,8 @@ TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
                 ErrorCode::OK, std::vector<uint8_t>(req.keys.size(), 1)};
         };
 
-    // Threshold 100000 B: exact fit stays packed; 100001 B falls back to legacy.
-    RpcServerOptions opts{"127.0.0.1", 0, true, 100000};
+    // No 16 MiB fallback threshold: all valid batches stay packed.
+    RpcServerOptions opts{"127.0.0.1", 0, true};
     RpcServer server(config, kLocalEpoch, opts, handlers,
                      {[] { return true; },
                       [&] { return hard_reject.load(); }});
@@ -1569,8 +1563,6 @@ TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
     const std::string bin_key("k\0bin\0end", 9);
     const std::string one_byte("z");
     const std::string max_key(kMaxObjectKeyLength, 'm');
-    const std::string exact_fill(100000 - kMaxObjectKeyLength, 'e');
-    const std::string over_fill(100001 - kMaxObjectKeyLength, 'o');
     const std::string too_long_key(kMaxObjectKeyLength + 1, 'x');
 
     // Valid binary, 1 B, and 65535 B keys succeed on the packed path.
@@ -1594,38 +1586,43 @@ TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
     EXPECT_EQ(exist_ok->status, ErrorCode::OK);
     EXPECT_EQ(exist_ok->exists, (std::vector<uint8_t>{1, 1, 1}));
 
-    // Exact threshold (100000 B) stays on the packed path for all 5 routes.
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchPutStart>(
-            port,
-            BatchPutStartRequest{"c1", {{max_key, 4}, {exact_fill, 4}}, 5000})
-            ->status,
-        ErrorCode::OK);
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchGetReplicaList>(
-            port, BatchGetReplicaListRequest{"c1", {max_key, exact_fill}, 5000})
-            ->status,
-        ErrorCode::OK);
-    EXPECT_EQ(CallRpc<&Contract::BatchExistKey>(
-                  port, BatchExistKeyRequest{"c1", {max_key, exact_fill}, 5000})
-                  ->status,
-              ErrorCode::OK);
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchPutEndV2>(
-            port, BatchPutEndV2Request{
-                      "c1",
-                      kLocalEpoch,
-                      {{max_key, 1, 0, 0}, {exact_fill, 1, 4096, 0}}})
-            ->status,
-        ErrorCode::OK);
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchPutRevokeV2>(
-            port, BatchPutRevokeV2Request{
-                      "c1",
-                      kLocalEpoch,
-                      {{max_key, 1, 0}, {exact_fill, 1, 4096}}})
-            ->status,
-        ErrorCode::OK);
+    // Batches exceeding 16 MiB (257 * 65535 B = 16,842,495 B) stay packed on
+    // all 5 routes without falling back to legacy handlers.
+    constexpr size_t kLargeCount = 257;
+    {
+        std::vector<std::string> big_keys(kLargeCount, max_key);
+        BatchPutStartRequest big_start{"c1", {}, 5000};
+        BatchPutEndV2Request big_end{"c1", kLocalEpoch, {}};
+        BatchPutRevokeV2Request big_revoke{"c1", kLocalEpoch, {}};
+        big_start.items.reserve(kLargeCount);
+        big_end.items.reserve(kLargeCount);
+        big_revoke.items.reserve(kLargeCount);
+        for (size_t i = 0; i < kLargeCount; ++i) {
+            big_start.items.push_back({max_key, 4});
+            big_end.items.push_back({max_key, 1, 0, 0});
+            big_revoke.items.push_back({max_key, 1, 0});
+        }
+        auto bs = CallRpc<&Contract::BatchPutStart>(port, big_start);
+        ASSERT_TRUE(bs.has_value());
+        EXPECT_EQ(bs->status, ErrorCode::OK);
+        EXPECT_EQ(bs->allocated_items.size(), kLargeCount);
+        auto bg = CallRpc<&Contract::BatchGetReplicaList>(
+            port, BatchGetReplicaListRequest{"c1", big_keys, 5000});
+        ASSERT_TRUE(bg.has_value());
+        EXPECT_EQ(bg->status, ErrorCode::OK);
+        EXPECT_EQ(bg->items.size(), kLargeCount);
+        auto bex = CallRpc<&Contract::BatchExistKey>(
+            port, BatchExistKeyRequest{"c1", std::move(big_keys), 5000});
+        ASSERT_TRUE(bex.has_value());
+        EXPECT_EQ(bex->status, ErrorCode::OK);
+        EXPECT_EQ(bex->exists.size(), kLargeCount);
+        auto be = CallRpc<&Contract::BatchPutEndV2>(port, big_end);
+        ASSERT_TRUE(be.has_value());
+        EXPECT_EQ(be->status, ErrorCode::OK);
+        auto br = CallRpc<&Contract::BatchPutRevokeV2>(port, big_revoke);
+        ASSERT_TRUE(br.has_value());
+        EXPECT_EQ(br->status, ErrorCode::OK);
+    }
     EXPECT_EQ(packed_starts.load(), 2);
     EXPECT_EQ(packed_gets.load(), 2);
     EXPECT_EQ(packed_exists.load(), 2);
@@ -1634,47 +1631,6 @@ TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
     EXPECT_EQ(legacy_gets.load(), 0);
     EXPECT_EQ(legacy_exists.load(), 0);
     EXPECT_EQ(legacy_ends.load(), 0);
-
-    // Over threshold (100001 B) falls back to legacy owning requests cleanly.
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchPutStart>(
-            port,
-            BatchPutStartRequest{"c1", {{max_key, 4}, {over_fill, 4}}, 5000})
-            ->status,
-        ErrorCode::OK);
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchGetReplicaList>(
-            port, BatchGetReplicaListRequest{"c1", {max_key, over_fill}, 5000})
-            ->status,
-        ErrorCode::OK);
-    EXPECT_EQ(CallRpc<&Contract::BatchExistKey>(
-                  port, BatchExistKeyRequest{"c1", {max_key, over_fill}, 5000})
-                  ->status,
-              ErrorCode::OK);
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchPutEndV2>(
-            port, BatchPutEndV2Request{
-                      "c1",
-                      kLocalEpoch,
-                      {{max_key, 1, 0, 0}, {over_fill, 1, 4096, 0}}})
-            ->status,
-        ErrorCode::OK);
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchPutRevokeV2>(
-            port, BatchPutRevokeV2Request{
-                      "c1",
-                      kLocalEpoch,
-                      {{max_key, 1, 0}, {over_fill, 1, 4096}}})
-            ->status,
-        ErrorCode::OK);
-    EXPECT_EQ(legacy_starts.load(), 1);
-    EXPECT_EQ(legacy_gets.load(), 1);
-    EXPECT_EQ(legacy_exists.load(), 1);
-    EXPECT_EQ(legacy_ends.load(), 2);
-    EXPECT_EQ(packed_starts.load(), 2);
-    EXPECT_EQ(packed_gets.load(), 2);
-    EXPECT_EQ(packed_exists.load(), 2);
-    EXPECT_EQ(packed_ends.load(), 2);
 
     // BatchPutStart preserves prefix truncation on empty/oversized keys.
     for (const auto& bad : {std::string(""), too_long_key}) {
@@ -1695,11 +1651,9 @@ TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
     const int ok_packed_gets = packed_gets.load();
     const int ok_packed_exists = packed_exists.load();
     const int ok_packed_ends = packed_ends.load();
-    const int ok_legacy_gets = legacy_gets.load();
-    const int ok_legacy_exists = legacy_exists.load();
 
-    // Empty, oversized, and invalid-after-threshold read keys are rejected
-    // before copying or calling either handler.
+    // Empty and oversized read keys are rejected before copying or calling
+    // either handler.
     for (const auto& bad : {std::string(""), too_long_key}) {
         EXPECT_EQ(
             CallRpc<&Contract::BatchGetReplicaList>(
@@ -1715,15 +1669,14 @@ TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
     EXPECT_EQ(CallRpc<&Contract::BatchGetReplicaList>(
                   port,
                   BatchGetReplicaListRequest{
-                      "c1", {max_key, over_fill, too_long_key}, 5000})
+                      "c1", {max_key, max_key, too_long_key}, 5000})
                   ->status,
               ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(
-        CallRpc<&Contract::BatchExistKey>(
-            port,
-            BatchExistKeyRequest{"c1", {max_key, over_fill, ""}, 5000})
-            ->status,
-        ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(CallRpc<&Contract::BatchExistKey>(
+                  port,
+                  BatchExistKeyRequest{"c1", {max_key, max_key, ""}, 5000})
+                  ->status,
+              ErrorCode::INVALID_PARAMS);
 
     // Wrong epoch and empty client_id rejected before packing.
     EXPECT_EQ(
@@ -1750,8 +1703,10 @@ TEST(MoonIndexPackedRpc, ValidationThresholdFallbackMixedEndAndAdmission) {
     EXPECT_EQ(packed_gets.load(), ok_packed_gets);
     EXPECT_EQ(packed_exists.load(), ok_packed_exists);
     EXPECT_EQ(packed_ends.load(), ok_packed_ends);
-    EXPECT_EQ(legacy_gets.load(), ok_legacy_gets);
-    EXPECT_EQ(legacy_exists.load(), ok_legacy_exists);
+    EXPECT_EQ(legacy_starts.load(), 0);
+    EXPECT_EQ(legacy_gets.load(), 0);
+    EXPECT_EQ(legacy_exists.load(), 0);
+    EXPECT_EQ(legacy_ends.load(), 0);
 
     // Mixed valid and invalid items on EndV2/RevokeV2 preserve original indices
     // and never copy oversized keys.

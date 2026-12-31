@@ -152,7 +152,7 @@ TEST(MoonIndexConfig, RequiredCapacityAndDerivedPoolSize) {
     EXPECT_EQ(config.rpc_io_threads, 8u);
     EXPECT_EQ(config.read_pool_queue_size, 2048u);
     EXPECT_EQ(config.read_pool_groups, 1u);
-    EXPECT_FALSE(config.rpc_packed_keys);
+    EXPECT_TRUE(config.rpc_packed_keys);
     EXPECT_EQ(config.write_lane_queue_size, 2048u);
     EXPECT_EQ(config.write_end_queue_size, 2048u);
     EXPECT_EQ(config.invalidate_queue_size, 512u);

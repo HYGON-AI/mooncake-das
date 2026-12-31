@@ -17,10 +17,6 @@
 
 namespace mooncake::moonindex::packed {
 
-// Soft packing threshold on total key bytes per RPC batch. Valid requests
-// exceeding this threshold fall back to the legacy owning request layout.
-constexpr size_t kDefaultMaxPackedBatchKeyBytes = 16ULL * 1024 * 1024;
-
 // Overflow- and limit-checked byte accumulation for batch key lengths.
 inline bool CheckedAddKeyBytes(size_t current, size_t len, size_t max_key_bytes,
                                size_t* out) noexcept {
@@ -88,7 +84,7 @@ template <class Layout>
 class Owned final : public Layout {
    public:
     explicit Owned(Layout input,
-                   size_t max_key_bytes = kDefaultMaxPackedBatchKeyBytes)
+                   size_t max_key_bytes = std::numeric_limits<size_t>::max())
         : Layout(std::move(input)) {
         size_t total = 0;
         Visit([&](std::string_view key) {

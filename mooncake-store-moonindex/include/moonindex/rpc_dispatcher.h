@@ -166,8 +166,7 @@ class RpcDispatcher {
     void DispatchBatchPutStart(Request request,
                                ReplyCallback<BatchPutStartResponse> reply);
     void DispatchPackedBatchPutStart(
-        packed::Start request, size_t max_key_bytes,
-        ReplyCallback<BatchPutStartResponse> reply);
+        packed::Start request, ReplyCallback<BatchPutStartResponse> reply);
     // Only the RPC handler knows the wire method, including for empty calls.
     // Direct callers can mix actions and contribute only to the total.
     template <class Request = BatchPutEndRequest>
@@ -176,21 +175,20 @@ class RpcDispatcher {
         std::optional<PutAction> wire_action = std::nullopt);
     template <class Item>
     void DispatchPackedBatchPutEnd(
-        packed::TerminalWire<Item> request, size_t max_key_bytes,
+        packed::TerminalWire<Item> request,
         ReplyCallback<BatchPutEndResponse> reply,
         std::optional<PutAction> wire_action = std::nullopt);
     template <class Request = BatchGetReplicaListRequest>
     void DispatchBatchGetReplicaList(
         Request request, ReplyCallback<BatchGetReplicaListResponse> reply);
     void DispatchPackedBatchGetReplicaList(
-        packed::Read request, size_t max_key_bytes,
+        packed::Read request,
         ReplyCallback<BatchGetReplicaListResponse> reply);
     template <class Request = BatchExistKeyRequest>
     void DispatchBatchExistKey(Request request,
                                ReplyCallback<BatchExistKeyResponse> reply);
     void DispatchPackedBatchExistKey(
-        packed::Read request, size_t max_key_bytes,
-        ReplyCallback<BatchExistKeyResponse> reply);
+        packed::Read request, ReplyCallback<BatchExistKeyResponse> reply);
     void DispatchBatchInvalidateDfsBuckets(
         BatchInvalidateDfsBucketsRequest request,
         ReplyCallback<BatchInvalidateDfsBucketsResponse> reply);

@@ -127,21 +127,21 @@ TEST_F(ServerSettingsTest, RegistryMatchesFlagsAndMasksSecrets) {
 
 TEST_F(ServerSettingsTest, ReadGroupsAndPackedKeysAtStartup) {
     EXPECT_EQ(settings->Startup().read_pool_groups, 1u);
-    EXPECT_FALSE(settings->Startup().rpc_packed_keys);
+    EXPECT_TRUE(settings->Startup().rpc_packed_keys);
     EXPECT_EQ(Read("read_pool_groups")["parameters"][0]["dynamic"], false);
     EXPECT_EQ(Read("rpc_packed_keys")["parameters"][0]["dynamic"], false);
 
     SetFlag("read_pool_groups", "8");
-    SetFlag("rpc_packed_keys", "true");
+    SetFlag("rpc_packed_keys", "false");
     auto loaded = ServerSettings::Load(false);
     ASSERT_TRUE(loaded);
     EXPECT_EQ(loaded->Startup().read_pool_groups, 8u);
-    EXPECT_TRUE(loaded->Startup().rpc_packed_keys);
+    EXPECT_FALSE(loaded->Startup().rpc_packed_keys);
 
     ASSERT_NO_FATAL_FAILURE(
-        UseFile(R"({"read_pool_groups":4,"rpc_packed_keys":true})"));
+        UseFile(R"({"read_pool_groups":4,"rpc_packed_keys":false})"));
     EXPECT_EQ(settings->Startup().read_pool_groups, 4u);
-    EXPECT_TRUE(settings->Startup().rpc_packed_keys);
+    EXPECT_FALSE(settings->Startup().rpc_packed_keys);
 
     for (auto bad : {R"({"read_pool_groups":0})",
                      R"({"read_pool_groups":33})",

@@ -21,7 +21,6 @@ struct RpcServerOptions {
     std::string listen_address = "0.0.0.0";
     uint16_t listen_port = 50051;
     bool packed_keys = false;
-    size_t packed_max_batch_key_bytes = packed::kDefaultMaxPackedBatchKeyBytes;
 };
 
 // coro_rpc listener wiring MoonIndexRpcContract routes to RpcDispatcher.

@@ -647,9 +647,9 @@ TEST(DataHandlersPackedTest, EndToEndBinaryLengthsDuplicatesEndRevoke) {
                         .rpc_io_threads = 2,
                         .read_pool_threads = 4,
                         .read_pool_groups = 2,
-                        .rpc_packed_keys = true,
                         .write_end_pool_threads = 1,
                         .read_protection_window_ms = 12345};
+    EXPECT_TRUE(config.rpc_packed_keys);
     ScopedTempDir root;
     ASSERT_FALSE(root.path().empty());
     PosixBucketFiles files{root.path().string()};
@@ -774,7 +774,7 @@ TEST(DataHandlersPackedTest, EndToEndBinaryLengthsDuplicatesEndRevoke) {
     EXPECT_EQ(service.Stop(Clock::now() + 5s, 0ms), kOk);
 }
 
-TEST(DataHandlersPackedTest, StartPrefixTruncationAndThresholdParity) {
+TEST(DataHandlersPackedTest, StartPrefixTruncationAndLargeBatchParity) {
     for (bool packed : {false, true}) {
         SCOPED_TRACE(packed);
         ServerConfig config{.bucket_capacity = 65536,
@@ -806,7 +806,7 @@ TEST(DataHandlersPackedTest, StartPrefixTruncationAndThresholdParity) {
         auto handlers = MakeDataHandlers(pool, index, {&left, &right});
         RpcServer rpc{config,
                       kEpoch,
-                      {"127.0.0.1", 0, packed, 100},
+                      {"127.0.0.1", 0, packed},
                       handlers,
                       {[&] { return pool.LeaseValidForAllocation(); }, {}}};
         auto confirm = [](ServerLifecycle::Stage, Clock::time_point) {
@@ -853,7 +853,7 @@ TEST(DataHandlersPackedTest, StartPrefixTruncationAndThresholdParity) {
             EXPECT_EQ(exist->exists, (std::vector<uint8_t>{1, 0}));
         }
 
-        // Exact threshold (100 B) and over threshold (101 B) succeed identically.
+        // Batches of 100 B and 101 B succeed identically in both modes.
         for (size_t second_len : {size_t{50}, size_t{51}}) {
             const std::string a(50, static_cast<char>('a' + (second_len - 50)));
             const std::string b(second_len,

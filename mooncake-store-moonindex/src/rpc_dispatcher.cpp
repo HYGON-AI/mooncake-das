@@ -45,29 +45,21 @@ bool ValidateReadKeys(const auto& keys) {
     return true;
 }
 
-struct ReadKeyScan {
+struct PackedKeyScan {
     bool valid = false;
-    bool fits = true;
     size_t total = 0;
 };
 
-struct PackedPrefixScan {
-    bool fits = true;
-    size_t total = 0;
-};
-
-ReadKeyScan ValidateAndSumReadKeys(const auto& keys, size_t max_key_bytes) {
-    ReadKeyScan scan;
+PackedKeyScan ValidateAndSumReadKeys(const auto& keys) {
+    PackedKeyScan scan;
     if (keys.empty()) return scan;
+    constexpr size_t kMaxBytes = std::numeric_limits<size_t>::max();
     for (const auto& key : keys) {
         const size_t len = key.size();
-        if (len == 0 || len > kMaxObjectKeyLength) {
+        if (len == 0 || len > kMaxObjectKeyLength ||
+            !packed::CheckedAddKeyBytes(scan.total, len, kMaxBytes,
+                                        &scan.total)) {
             return {};
-        }
-        if (scan.fits) {
-            scan.fits =
-                packed::CheckedAddKeyBytes(scan.total, len, max_key_bytes,
-                                           &scan.total);
         }
     }
     scan.valid = true;
@@ -77,9 +69,10 @@ ReadKeyScan ValidateAndSumReadKeys(const auto& keys, size_t max_key_bytes) {
 // Clear the first invalid key and its entire suffix before allocation so
 // AllocationLane keeps its prefix-truncation semantics without copying invalid
 // tail entries.
-PackedPrefixScan PrepareStartKeys(packed::Start& request,
-                                  size_t max_key_bytes) {
-    PackedPrefixScan scan;
+PackedKeyScan PrepareStartKeys(packed::Start& request) {
+    PackedKeyScan scan;
+    scan.valid = true;
+    constexpr size_t kMaxBytes = std::numeric_limits<size_t>::max();
     const size_t n = request.items.size();
     for (size_t i = 0; i < n; ++i) {
         const size_t len = request.items[i].key.size();
@@ -89,10 +82,9 @@ PackedPrefixScan PrepareStartKeys(packed::Start& request,
             }
             break;
         }
-        if (scan.fits) {
-            scan.fits =
-                packed::CheckedAddKeyBytes(scan.total, len, max_key_bytes,
-                                           &scan.total);
+        if (!packed::CheckedAddKeyBytes(scan.total, len, kMaxBytes,
+                                        &scan.total)) {
+            return {};
         }
     }
     return scan;
@@ -101,66 +93,22 @@ PackedPrefixScan PrepareStartKeys(packed::Start& request,
 // Clear invalid-length keys before packing so oversized keys are never copied,
 // while CompleteBatch still reports INVALID_PARAMS at their original indices.
 template <class Item>
-PackedPrefixScan PrepareTerminalKeys(packed::TerminalWire<Item>& request,
-                                     size_t max_key_bytes) {
-    PackedPrefixScan scan;
+PackedKeyScan PrepareTerminalKeys(packed::TerminalWire<Item>& request) {
+    PackedKeyScan scan;
+    scan.valid = true;
+    constexpr size_t kMaxBytes = std::numeric_limits<size_t>::max();
     for (auto& item : request.items) {
         const size_t len = item.key.size();
         if (len == 0 || len > kMaxObjectKeyLength) {
             item.key = {};
             continue;
         }
-        if (scan.fits) {
-            scan.fits =
-                packed::CheckedAddKeyBytes(scan.total, len, max_key_bytes,
-                                           &scan.total);
+        if (!packed::CheckedAddKeyBytes(scan.total, len, kMaxBytes,
+                                        &scan.total)) {
+            return {};
         }
     }
     return scan;
-}
-
-BatchPutStartRequest ToLegacyStart(packed::Start input) {
-    BatchPutStartRequest out;
-    out.client_id = std::move(input.client_id);
-    out.rpc_timeout_ms = input.rpc_timeout_ms;
-    out.items.reserve(input.items.size());
-    for (const auto& item : input.items) {
-        out.items.push_back(
-            BatchPutStartItem{ObjectKey(item.key), item.object_size});
-    }
-    return out;
-}
-
-template <class Item>
-BatchPutEndRequest ToLegacyTerminal(packed::TerminalWire<Item> input) {
-    BatchPutEndRequest out;
-    out.client_id = std::move(input.client_id);
-    out.items.reserve(input.items.size());
-    for (const auto& item : input.items) {
-        if constexpr (std::is_same_v<Item, packed::EndItem>) {
-            out.items.push_back(BatchPutEndItem{
-                ObjectKey(item.key), input.server_epoch, item.bucket_id,
-                item.offset, PutAction::END, item.object_checksum});
-        } else {
-            static_assert(std::is_same_v<Item, packed::RevokeItem>);
-            out.items.push_back(BatchPutEndItem{
-                ObjectKey(item.key), input.server_epoch, item.bucket_id,
-                item.offset, PutAction::REVOKE, std::nullopt});
-        }
-    }
-    return out;
-}
-
-template <class LegacyRequest>
-LegacyRequest ToLegacyRead(packed::Read input) {
-    LegacyRequest out;
-    out.client_id = std::move(input.client_id);
-    out.rpc_timeout_ms = input.rpc_timeout_ms;
-    out.keys.reserve(input.keys.size());
-    for (const auto& key : input.keys) {
-        out.keys.emplace_back(key);
-    }
-    return out;
 }
 
 RpcMethod TerminalMethod(std::optional<PutAction> wire_action) {
@@ -544,8 +492,7 @@ void RpcDispatcher::DispatchBatchPutStart(
 }
 
 void RpcDispatcher::DispatchPackedBatchPutStart(
-    packed::Start request, size_t max_key_bytes,
-    ReplyCallback<BatchPutStartResponse> reply) {
+    packed::Start request, ReplyCallback<BatchPutStartResponse> reply) {
     const auto received_at = Clock::now();
     if (!AdmitState(/*allow_draining=*/false)) {
         metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
@@ -565,15 +512,11 @@ void RpcDispatcher::DispatchPackedBatchPutStart(
             ErrorCode::INVALID_PARAMS));
         return;
     }
-    const auto scan = PrepareStartKeys(request, max_key_bytes);
-    if (!scan.fits) {
-        std::optional<BatchPutStartRequest> legacy;
-        if (!TryPackRequest(
-                metrics_, RpcMethod::kBatchPutStart, received_at, reply,
-                [&] { return ToLegacyStart(std::move(request)); }, legacy)) {
-            return;
-        }
-        EnqueueBatchPutStart(std::move(*legacy), std::move(reply), received_at);
+    const auto scan = PrepareStartKeys(request);
+    if (!scan.valid) {
+        metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchPutStart);
+        reply(MakeErrorResponse<BatchPutStartResponse>(
+            ErrorCode::INVALID_PARAMS));
         return;
     }
     std::optional<packed::Owned<packed::Start>> owned;
@@ -730,7 +673,7 @@ void RpcDispatcher::DispatchBatchPutEnd(
 
 template <class Item>
 void RpcDispatcher::DispatchPackedBatchPutEnd(
-    packed::TerminalWire<Item> request, size_t max_key_bytes,
+    packed::TerminalWire<Item> request,
     ReplyCallback<BatchPutEndResponse> reply,
     std::optional<PutAction> wire_action) {
     const auto received_at = Clock::now();
@@ -758,16 +701,10 @@ void RpcDispatcher::DispatchPackedBatchPutEnd(
         reply({ErrorCode::INVALID_WRITE, {}});
         return;
     }
-    const auto scan = PrepareTerminalKeys(request, max_key_bytes);
-    if (!scan.fits) {
-        std::optional<BatchPutEndRequest> legacy;
-        if (!TryPackRequest(
-                metrics_, method, received_at, reply,
-                [&] { return ToLegacyTerminal(std::move(request)); }, legacy)) {
-            return;
-        }
-        EnqueueBatchPutEnd(std::move(*legacy), std::move(reply), method,
-                           received_at);
+    const auto scan = PrepareTerminalKeys(request);
+    if (!scan.valid) {
+        metrics_.RecordRejectedInvalidParams(method);
+        reply({ErrorCode::INVALID_PARAMS, {}});
         return;
     }
     std::optional<packed::Owned<packed::Terminal>> owned;
@@ -889,8 +826,7 @@ void RpcDispatcher::DispatchBatchGetReplicaList(
 }
 
 void RpcDispatcher::DispatchPackedBatchGetReplicaList(
-    packed::Read request, size_t max_key_bytes,
-    ReplyCallback<BatchGetReplicaListResponse> reply) {
+    packed::Read request, ReplyCallback<BatchGetReplicaListResponse> reply) {
     const auto received_at = Clock::now();
     if (!AdmitState(/*allow_draining=*/false)) {
         metrics_.RecordRejectedUnavailable(RpcMethod::kBatchGetReplicaList);
@@ -898,26 +834,11 @@ void RpcDispatcher::DispatchPackedBatchGetReplicaList(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    const auto scan = ValidateAndSumReadKeys(request.keys, max_key_bytes);
+    const auto scan = ValidateAndSumReadKeys(request.keys);
     if (!scan.valid) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchGetReplicaList);
         reply(MakeErrorResponse<BatchGetReplicaListResponse>(
             ErrorCode::INVALID_PARAMS));
-        return;
-    }
-    if (!scan.fits) {
-        std::optional<BatchGetReplicaListRequest> legacy;
-        if (!TryPackRequest(
-                metrics_, RpcMethod::kBatchGetReplicaList, received_at, reply,
-                [&] {
-                    return ToLegacyRead<BatchGetReplicaListRequest>(
-                        std::move(request));
-                },
-                legacy)) {
-            return;
-        }
-        EnqueueBatchGetReplicaList(std::move(*legacy), std::move(reply),
-                                   received_at);
         return;
     }
     std::optional<packed::Owned<packed::Read>> owned;
@@ -1059,8 +980,7 @@ void RpcDispatcher::DispatchBatchExistKey(
 }
 
 void RpcDispatcher::DispatchPackedBatchExistKey(
-    packed::Read request, size_t max_key_bytes,
-    ReplyCallback<BatchExistKeyResponse> reply) {
+    packed::Read request, ReplyCallback<BatchExistKeyResponse> reply) {
     const auto received_at = Clock::now();
     if (!AdmitState(/*allow_draining=*/false)) {
         metrics_.RecordRejectedUnavailable(RpcMethod::kBatchExistKey);
@@ -1068,25 +988,11 @@ void RpcDispatcher::DispatchPackedBatchExistKey(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    const auto scan = ValidateAndSumReadKeys(request.keys, max_key_bytes);
+    const auto scan = ValidateAndSumReadKeys(request.keys);
     if (!scan.valid) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchExistKey);
         reply(MakeErrorResponse<BatchExistKeyResponse>(
             ErrorCode::INVALID_PARAMS));
-        return;
-    }
-    if (!scan.fits) {
-        std::optional<BatchExistKeyRequest> legacy;
-        if (!TryPackRequest(
-                metrics_, RpcMethod::kBatchExistKey, received_at, reply,
-                [&] {
-                    return ToLegacyRead<BatchExistKeyRequest>(
-                        std::move(request));
-                },
-                legacy)) {
-            return;
-        }
-        EnqueueBatchExistKey(std::move(*legacy), std::move(reply), received_at);
         return;
     }
     std::optional<packed::Owned<packed::Read>> owned;
@@ -1551,10 +1457,10 @@ template void RpcDispatcher::DispatchBatchPutEnd(
     packed::Owned<packed::Terminal>, ReplyCallback<BatchPutEndResponse>,
     std::optional<PutAction>);
 template void RpcDispatcher::DispatchPackedBatchPutEnd(
-    packed::TerminalWire<packed::EndItem>, size_t,
-    ReplyCallback<BatchPutEndResponse>, std::optional<PutAction>);
+    packed::TerminalWire<packed::EndItem>, ReplyCallback<BatchPutEndResponse>,
+    std::optional<PutAction>);
 template void RpcDispatcher::DispatchPackedBatchPutEnd(
-    packed::TerminalWire<packed::RevokeItem>, size_t,
+    packed::TerminalWire<packed::RevokeItem>,
     ReplyCallback<BatchPutEndResponse>, std::optional<PutAction>);
 template void RpcDispatcher::DispatchBatchGetReplicaList(
     BatchGetReplicaListRequest, ReplyCallback<BatchGetReplicaListResponse>);

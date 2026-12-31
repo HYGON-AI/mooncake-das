@@ -42,7 +42,7 @@ struct ServerConfig {
     uint32_t read_pool_threads = 32;
     uint32_t read_pool_queue_size = 2048;
     uint32_t read_pool_groups = 1;  // Divide both read budgets among groups.
-    bool rpc_packed_keys = false;   // Pack incoming RPC batch keys per request.
+    bool rpc_packed_keys = true;    // Pack incoming RPC batch keys per request.
     // Shared bounded BatchPutStart queue capacity.
     uint32_t write_lane_queue_size = 2048;
     uint32_t write_end_pool_threads = 4;

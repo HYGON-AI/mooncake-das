@@ -28,10 +28,7 @@ RpcServer::RpcServer(const ServerConfig& config, const ServerEpoch& local_epoch,
     : config_(config),
       local_epoch_(local_epoch),
       options_(std::move(options)),
-      packed_ready_(handlers.batch_put_start && handlers.batch_put_end &&
-                    handlers.batch_get_replica_list &&
-                    handlers.batch_exist_key &&
-                    handlers.packed_batch_put_start &&
+      packed_ready_(handlers.packed_batch_put_start &&
                     handlers.packed_batch_put_end &&
                     handlers.packed_batch_get_replica_list &&
                     handlers.packed_batch_exist_key),
@@ -47,8 +44,7 @@ ErrorCode RpcServer::Start(bool mark_ready) {
     }
     if (!config_.Validate() || !FormatServerEpoch(local_epoch_) ||
         options_.listen_address.empty() ||
-        (options_.packed_keys &&
-         (!packed_ready_ || options_.packed_max_batch_key_bytes == 0))) {
+        (options_.packed_keys && !packed_ready_)) {
         return ErrorCode::INVALID_PARAMS;
     }
 
@@ -240,39 +236,32 @@ void RpcServer::HandleApplyEvictionPolicy(
 void RpcServer::PackedBatchPutStart(
     coro_rpc::context<BatchPutStartResponse> ctx, packed::Start request) {
     dispatcher_.DispatchPackedBatchPutStart(std::move(request),
-                                            options_.packed_max_batch_key_bytes,
                                             MakeReply(std::move(ctx)));
 }
 
 void RpcServer::PackedBatchPutEndV2(
     coro_rpc::context<BatchPutEndResponse> ctx,
     packed::TerminalWire<packed::EndItem> request) {
-    dispatcher_.DispatchPackedBatchPutEnd(std::move(request),
-                                          options_.packed_max_batch_key_bytes,
-                                          MakeReply(std::move(ctx)),
-                                          PutAction::END);
+    dispatcher_.DispatchPackedBatchPutEnd(
+        std::move(request), MakeReply(std::move(ctx)), PutAction::END);
 }
 
 void RpcServer::PackedBatchPutRevokeV2(
     coro_rpc::context<BatchPutEndResponse> ctx,
     packed::TerminalWire<packed::RevokeItem> request) {
-    dispatcher_.DispatchPackedBatchPutEnd(std::move(request),
-                                          options_.packed_max_batch_key_bytes,
-                                          MakeReply(std::move(ctx)),
-                                          PutAction::REVOKE);
+    dispatcher_.DispatchPackedBatchPutEnd(
+        std::move(request), MakeReply(std::move(ctx)), PutAction::REVOKE);
 }
 
 void RpcServer::PackedBatchGetReplicaList(
     coro_rpc::context<BatchGetReplicaListResponse> ctx, packed::Read request) {
-    dispatcher_.DispatchPackedBatchGetReplicaList(
-        std::move(request), options_.packed_max_batch_key_bytes,
-        MakeReply(std::move(ctx)));
+    dispatcher_.DispatchPackedBatchGetReplicaList(std::move(request),
+                                                  MakeReply(std::move(ctx)));
 }
 
 void RpcServer::PackedBatchExistKey(
     coro_rpc::context<BatchExistKeyResponse> ctx, packed::Read request) {
     dispatcher_.DispatchPackedBatchExistKey(std::move(request),
-                                            options_.packed_max_batch_key_bytes,
                                             MakeReply(std::move(ctx)));
 }
 
