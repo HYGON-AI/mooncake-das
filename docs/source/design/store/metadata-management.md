@@ -31,10 +31,14 @@ Object metadata is organized per tenant (`master_service.h`,
 ```text
 namespaces_.Lookup(tenant_id)                // level 1: one namespace per tenant
    -> Namespace.objects (route::ObjectRoute)
-   -> stripe = hash(key) % 1024              // a stripe of the route's slot map
+   -> stripe = hash(key) % stripe_count      // a stripe of the route's slot map
    -> KeySlot{lock, record}                  // level 2: one slot per key
    -> {generation, ObjectMetadata, ObjectState}  // level 3: the publication
 ```
+
+The build sets `stripe_count`, with a default of `1024`. Each tenant's route
+uses that count for both L3 memory and L4 DFS replica metadata. See the
+{ref}`dfs-configuration-reference` for the build options.
 
 A namespace is created on a tenant's first write and stays for as long as the
 service runs. Its route keeps one `KeySlot` per key, holding that key's lock

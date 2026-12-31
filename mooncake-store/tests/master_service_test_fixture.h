@@ -152,8 +152,10 @@ class MasterServiceTest : public ::testing::Test {
     }
 
     // The stripe of the tenant's route that `key` lives in.
-    size_t RouteStripeIndex(const std::string& key) {
-        return ObjectRouteTestPeer::StripeIndex(key);
+    size_t RouteStripeIndex(MasterService& service, const std::string& key) {
+        return MasterServiceTestPeer::Namespaces(service)
+            .GetOrCreate(TenantId::Default())
+            .objects.StripeIndex(key);
     }
 
     // The bucket count of one stripe of the tenant's route; zero when the

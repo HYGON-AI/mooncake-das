@@ -1416,13 +1416,22 @@ class MasterService {
     // the namespaces so that it outlives them.
     NamespacePolicy* policy_ = nullptr;
 
+    // The test peer uses a small route for tests that need many colliding keys.
+    MasterService(const MasterServiceConfig& config,
+                  size_t metadata_stripe_count);
+    const size_t metadata_stripe_count_;
+    // Test injection before the namespace is allocated.
+    std::function<void()> before_namespace_create_hook_;
+
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable).
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
+        if (before_namespace_create_hook_) before_namespace_create_hook_();
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id));
+                               : policy_->OnNamespaceCreated(tenant_id),
+            nullptr, metadata_stripe_count_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,

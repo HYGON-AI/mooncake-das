@@ -1113,6 +1113,7 @@ issuing DFS reads or writes. Reads and writes use the DFS descriptor carried by
 the current query or start-operation response; no client-side descriptor cache
 is required.
 
+(dfs-configuration-reference)=
 #### DFS configuration reference
 
 | Variable | Scope | Default | Description |
@@ -1131,6 +1132,18 @@ is required.
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
 | `MOONCAKE_DFS_EVICTION_CONCURRENCY` | Master | `8` | Number of worker threads for parallel per-key validation and metadata erasure during DFS bucket eviction (set to `0` or `1` to run inline on the eviction thread). |
+
+Set the number of hash stripes per tenant for the shared L3 memory and L4 DFS
+metadata route at build time with CMake
+`-DMOONCAKE_DFS_HASH_STRIPE_COUNT=N` or
+`bash scripts/variant_build.sh --dfs-hash-count N`. The default is `16384`.
+The build accepts decimal powers of two from `2` through `524288` and warns
+and uses `16384` for an invalid value. To change the count, build a new master
+binary and restart the master with it. Each tenant allocates its full stripe
+table when its namespace is created, so larger counts increase the master's
+memory use.
+`MOONCAKE_DFS_SHARD_COUNT` configures physical shard files for the shard
+allocator separately.
 
 #### Growing DFS capacity online
 
