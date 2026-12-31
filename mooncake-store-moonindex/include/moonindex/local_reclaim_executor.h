@@ -189,7 +189,7 @@ class LocalReclaimExecutor {
     std::mutex arena_mutex_;
     std::condition_variable arena_cv_;
     std::deque<ArenaTask> arena_queue_;
-    std::thread arena_worker_;
+    std::vector<std::thread> arena_workers_;
 
     std::mutex disk_mutex_;
     std::condition_variable disk_cv_;
