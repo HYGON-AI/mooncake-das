@@ -124,6 +124,7 @@ bool ServerConfig::Validate() const {
         summary_report_interval_ms >= max_snapshot_age_ms ||
         gc_push_threads == 0 || gc_push_queue_size == 0 ||
         gc_peer_timeout_ms < 2 || worker_reclaim_concurrency == 0 ||
+        arena_reclaim_concurrency == 0 || arena_reclaim_concurrency > 4 ||
         cleaning_retry_min_ms == 0 ||
         cleaning_retry_max_ms < cleaning_retry_min_ms ||
         online_reconcile_interval_ms == 0 ||

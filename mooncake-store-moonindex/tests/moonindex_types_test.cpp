@@ -387,9 +387,17 @@ TEST(MoonIndexConfig, LeaseProtectionMemoryAndGcInvariants) {
     cfg = base;
     cfg.cleaning_retry_max_ms = cfg.cleaning_retry_min_ms - 1;
     EXPECT_FALSE(cfg.Validate());
+    EXPECT_EQ(base.arena_reclaim_concurrency, 2u);
     cfg = base;
     cfg.worker_reclaim_concurrency = 0;
     EXPECT_FALSE(cfg.Validate());
+    cfg = base;
+    cfg.arena_reclaim_concurrency = 0;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.arena_reclaim_concurrency = 5;
+    EXPECT_FALSE(cfg.Validate());
+    cfg.arena_reclaim_concurrency = 4;
+    EXPECT_TRUE(cfg.Validate());
     cfg = base;
     cfg.online_reconcile_interval_ms = 0;
     EXPECT_FALSE(cfg.Validate());

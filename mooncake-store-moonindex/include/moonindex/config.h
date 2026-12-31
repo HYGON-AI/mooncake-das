@@ -96,6 +96,8 @@ struct ServerConfig {
     uint32_t gc_push_queue_size = 32;
     uint32_t gc_peer_timeout_ms = 2000;
     uint32_t worker_reclaim_concurrency = 4;
+    // Local arena cleanup workers in [1, 4]; separate from disk unlink workers.
+    uint32_t arena_reclaim_concurrency = 2;
     uint32_t cleaning_retry_min_ms = 5000;
     uint32_t cleaning_retry_max_ms = 300000;
     uint32_t online_reconcile_interval_ms = 1800000;

@@ -98,14 +98,17 @@ ErrorCode LocalReclaimExecutor::Start() {
     }
     stopping_ = false;
     try {
-        arena_worker_ = std::thread(&LocalReclaimExecutor::ArenaWorkerLoop,
-                                    this);
+        arena_workers_.reserve(config_.arena_reclaim_concurrency);
+        for (uint32_t i = 0; i < config_.arena_reclaim_concurrency; ++i) {
+            arena_workers_.emplace_back(&LocalReclaimExecutor::ArenaWorkerLoop,
+                                        this);
+        }
         disk_workers_.reserve(config_.worker_reclaim_concurrency);
         for (uint32_t i = 0; i < config_.worker_reclaim_concurrency; ++i) {
             disk_workers_.emplace_back(&LocalReclaimExecutor::DiskWorkerLoop,
                                        this);
         }
-    } catch (const std::system_error& e) {
+    } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to start LocalReclaimExecutor threads: "
                    << e.what();
         {
@@ -114,9 +117,12 @@ ErrorCode LocalReclaimExecutor::Start() {
         }
         arena_cv_.notify_all();
         disk_cv_.notify_all();
-        if (arena_worker_.joinable()) {
-            arena_worker_.join();
+        for (auto& w : arena_workers_) {
+            if (w.joinable()) {
+                w.join();
+            }
         }
+        arena_workers_.clear();
         for (auto& w : disk_workers_) {
             if (w.joinable()) {
                 w.join();
@@ -130,7 +136,7 @@ ErrorCode LocalReclaimExecutor::Start() {
 }
 
 void LocalReclaimExecutor::Stop() {
-    std::thread arena_to_join;
+    std::vector<std::thread> arena_to_join;
     std::vector<std::thread> disk_to_join;
     {
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
@@ -142,14 +148,16 @@ void LocalReclaimExecutor::Stop() {
             std::lock_guard<std::mutex> d_lock(disk_mutex_);
             stopping_ = true;
         }
-        arena_to_join = std::move(arena_worker_);
+        arena_to_join.swap(arena_workers_);
         disk_to_join.swap(disk_workers_);
         started_ = false;
     }
     arena_cv_.notify_all();
     disk_cv_.notify_all();
-    if (arena_to_join.joinable()) {
-        arena_to_join.join();
+    for (auto& w : arena_to_join) {
+        if (w.joinable()) {
+            w.join();
+        }
     }
     for (auto& w : disk_to_join) {
         if (w.joinable()) {

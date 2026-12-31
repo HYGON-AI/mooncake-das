@@ -94,7 +94,7 @@ TEST_F(ServerSettingsTest, RegistryMatchesFlagsAndMasksSecrets) {
     EXPECT_EQ(root["bound_metrics_port"], 5678);
     const auto& params = root["parameters"];
     ASSERT_TRUE(params.isArray());
-    ASSERT_EQ(params.size(), 79u);
+    ASSERT_EQ(params.size(), 80u);
     std::set<std::string> names;
     int live = 0;
     for (const auto& p : params) {
@@ -127,26 +127,34 @@ TEST_F(ServerSettingsTest, RegistryMatchesFlagsAndMasksSecrets) {
 
 TEST_F(ServerSettingsTest, ReadGroupsAndPackedKeysAtStartup) {
     EXPECT_EQ(settings->Startup().read_pool_groups, 1u);
+    EXPECT_EQ(settings->Startup().arena_reclaim_concurrency, 2u);
     EXPECT_TRUE(settings->Startup().rpc_packed_keys);
     EXPECT_EQ(Read("read_pool_groups")["parameters"][0]["dynamic"], false);
+    EXPECT_EQ(Read("arena_reclaim_concurrency")["parameters"][0]["dynamic"],
+              false);
     EXPECT_EQ(Read("rpc_packed_keys")["parameters"][0]["dynamic"], false);
 
     SetFlag("read_pool_groups", "8");
+    SetFlag("arena_reclaim_concurrency", "3");
     SetFlag("rpc_packed_keys", "false");
     auto loaded = ServerSettings::Load(false);
     ASSERT_TRUE(loaded);
     EXPECT_EQ(loaded->Startup().read_pool_groups, 8u);
+    EXPECT_EQ(loaded->Startup().arena_reclaim_concurrency, 3u);
     EXPECT_FALSE(loaded->Startup().rpc_packed_keys);
 
-    ASSERT_NO_FATAL_FAILURE(
-        UseFile(R"({"read_pool_groups":4,"rpc_packed_keys":false})"));
+    ASSERT_NO_FATAL_FAILURE(UseFile(
+        R"({"read_pool_groups":4,"arena_reclaim_concurrency":4,"rpc_packed_keys":false})"));
     EXPECT_EQ(settings->Startup().read_pool_groups, 4u);
+    EXPECT_EQ(settings->Startup().arena_reclaim_concurrency, 4u);
     EXPECT_FALSE(settings->Startup().rpc_packed_keys);
 
     for (auto bad : {R"({"read_pool_groups":0})",
                      R"({"read_pool_groups":33})",
                      R"({"read_pool_groups":3,"read_pool_queue_size":2})",
                      R"({"read_pool_groups":"bad"})",
+                     R"({"arena_reclaim_concurrency":0})",
+                     R"({"arena_reclaim_concurrency":5})",
                      R"({"rpc_packed_keys":"yes"})",
                      R"({"rpc_packed_keys":1})"}) {
         std::ofstream(file) << bad;
