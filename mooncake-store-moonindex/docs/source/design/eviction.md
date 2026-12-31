@@ -115,7 +115,10 @@ GC 与淘汰子系统的所有状态跃迁、清理与对账逻辑必须严格�
   本机也排队，由工作线程直接调用本机处理器。决策线程只尝试投递，不等整轮回包。
 - 发送池默认 4 个工作线程、32 个等待位置。队满时记录被拒目标并跳过。
   出队时复核任期和报告时效。失主、过期、停机均停止发起新调用。
-  远端请求建连和调用共用 2 秒预算。建连后再次确认授权和报告时效。
+  跨机上报和策略下发共用本进程独立的两个 I/O 线程。
+  按地址和目标 epoch 独占借用连接，每地址至多缓存一条空闲连接，
+  总共保留最近使用的 128 条。换代、关闭、超时或传输失败后不再复用旧连接。
+  建连和调用共用 2 秒预算。无论是否复用，策略发出前都再次确认授权和报告时效。
   收件人在进入远端策略执行时向 etcd 复核任期，无法确认则拒绝。每个桶在
   进入 RETIRING 前持锁复查本机授权和冻结快照时效，锁内不做网络请求。
   远端任期复核只反映查询当时的状态。执行中一旦本机观察到切主或快照过期，
@@ -281,7 +284,7 @@ struct ReportBucketSummaryRequest {
 每轮固定成员与报告版本，每台只取一份有效快照。占用量 T 与待清理量 P
 都加上决策时读取的 `offline_uncleaned_buckets`。该数值可能只覆盖部分目录，
 不会等待本次巡检结束，也不以离线巡检成功时间为准。
-Leader 读取同一份配置快照，以集群最大桶数 C 计算触发水位 H 和每轮目标 R。
+Leader 读取同一份配置快照，以集群最大桶数 C 计算触发水位 H 和基础目标 R。
 
 ```text
 T = sum(active_count + sealed_count + retiring_count + cleaning_count)
@@ -291,14 +294,18 @@ H = floor(C × gc_high_watermark_pct / 100)
 R = ceil(C × gc_eviction_ratio_pct / 100)
 M = sum(eligible_count)
 P = sum(retiring_count + cleaning_count) + offline_uncleaned_buckets
-D0 = 0 if T == 0 or T < H else (T if C == 0 else R)
+D0 = 0 if T == 0 or T < H else (T if C == 0 else R + min(T - H, R))
 D = max(0, D0 - P)
 K = min(M, D)
 ```
 
-占用达到水位时，按固定比例计算初始目标 D0。显式配置 C 为 0 时，D0 等于当前占用量。
+达到水位时取基础目标 R。超过水位后按超出桶数追加，初始目标 D0 最多为 2R，
+避免一次调低额度就集中淘汰全部超额缓存。显式配置 C 为 0 时，D0 等于当前占用量。
 扣除待清理的 P 个桶后得到新增退役目标 D。待清理数量已覆盖目标时，本轮暂停新增淘汰。
-全局策略近似选出 K 个桶。若 D 大于 M，记录缺额 `D - M` 并告警。
+例如 C 为 200、H 为 170、R 为 20，T 为 370 且 P 为 15，
+初始目标取 40，新增目标取 25。全局策略近似选出 K 个桶。
+上限约束计算目标，分组采样可能使实际数量偏离目标。容量水位不限制写入准入。
+若 D 大于 M，记录缺额 `D - M` 并告警。
 后续报告按实际状态重新计算，待删文件计入占用，但不会再次成为候选。
 
 | 普通候选条件 | 模式 | 属主处理 |
@@ -609,7 +616,7 @@ flowchart TD
 | 全局策略 | `eviction_check_interval_ms` | 30000 | 决策与离线巡检周期 |
 | 全局策略 | `max_cluster_buckets` | 未设置 | 集群最大桶数，未配置则关闭全局淘汰 |
 | 全局策略 | `gc_high_watermark_pct` | 85% | 以最大容量计算触发水位，向下取整 |
-| 全局策略 | `gc_eviction_ratio_pct` | 10% | 以最大容量计算每轮淘汰目标，向上取整 |
+| 全局策略 | `gc_eviction_ratio_pct` | 10% | 以最大容量计算每轮基础目标，向上取整，超水位最多追加一份基础目标 |
 | 本机回收 | `low_utilization_threshold_pct` | 5% | 有效字节占比低于阈值时主动回收，0 关闭 |
 | 本机回收 | `low_utilization_check_interval_ms` | 30000 ms | 无内存压力时的扫描间隔下限，支持在线修改，最小 1000 ms |
 | 本机回收 | `low_utilization_evict_batch_size` | 4 | 每轮主动退役的低利用率桶数上限 |
@@ -707,7 +714,7 @@ Server 启动完成后默认每 10 秒打印一条 `MoonIndex overview` 信息�
 | `gc_running`、`reconcile_running` | 后台调度器成功启动且未请求停止。与当选 Leader 分开判断 |
 | `offline_uncleaned_buckets` | 当前 Leader 最近发布的离线残留估计，未配置全局容量时也可见。可能只包含部分目录，见 §6.2 |
 | `gc_max_cluster_buckets` | 当前 Leader 配置的集群最大桶数，未配置时省略，显式配置 0 时导出 0 |
-| `gc_round_eviction_buckets` | 按最大桶数和比例计算的每轮初始目标，未配置容量时省略。零容量时该值为 0，扣除待清理桶后的目标看 `gc_deficit_buckets` |
+| `gc_round_eviction_buckets` | 按最大桶数和比例计算的每轮基础目标，未配置容量时省略。零容量时该值为 0，超水位追加并扣除待清理桶后的目标看 `gc_deficit_buckets` |
 | `gc_retiring_buckets` | Leader 最近一次有效决策中参与上报、处于 RETIRING 且尚未删盘的桶数 |
 | `gc_cleaning_buckets` | 同一决策中参与上报、处于 CLEANING 且尚未删盘的桶数 |
 | `gc_summary_negative_age_total` | 普通候选的命中秒晚于本机报告秒而作废的摘要数 |

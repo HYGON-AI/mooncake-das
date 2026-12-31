@@ -61,8 +61,9 @@ class AllocationLane {
     // dedup (-703), existing/unexpired pending dedup (-705), 30s pending
     // overwrite, automatic bucket seal+rollover, prefix truncation on fatal
     // allocation errors, and pre-reply lease recheck.
+    template <class Request = BatchPutStartRequest>
     BatchPutStartResponse BatchPutStart(
-        const BatchPutStartRequest& request,
+        const Request& request,
         Clock::time_point rpc_deadline = Clock::time_point::max());
 
     // Seals the lane's current ACTIVE bucket (e.g., during DRAINING shutdown)
@@ -107,9 +108,10 @@ class AllocationLane {
 
 // Executes V2 BatchPutEnd (END / REVOKE) after enforcing strict local-epoch
 // verification and per-item offset/alignment checks.
+template <class Request = BatchPutEndRequest>
 BatchPutEndResponse HandleBatchPutEnd(
     const ServerConfig& config, const ServerEpoch& local_epoch,
-    ObjectIndex& object_index, const BatchPutEndRequest& request,
+    ObjectIndex& object_index, const Request& request,
     const std::function<bool()>& lease_valid = {});
 
 }  // namespace mooncake::moonindex

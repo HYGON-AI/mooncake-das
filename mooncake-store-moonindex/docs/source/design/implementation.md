@@ -187,12 +187,22 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    participant S as ServerLifecycle
+    participant S as MoonIndex Server
+    participant D as 共享 DFS
     participant E as etcd
     participant H as HTTP
     participant P as BucketPool
     participant L as 8 条 Lane
-    S->>S: 检查挂载和根标识，生成 UUID，RPC 暂停业务准入
+    S->>D: 校验挂载和根标识，持有根目录描述符
+    loop 依次检查两个读探针
+        S->>D: 校验目录和探针内容
+        opt 文件不存在
+            S->>D: 写临时文件并同步，复核身份后用硬链接发布
+            S->>D: 清理临时文件，回读并校验最终文件
+        end
+    end
+    S->>D: 复核原挂载和根标识
+    S->>S: 生成 UUID，RPC 暂停业务准入
     S->>E: 申请注册租约，占用 epochs/U
     E-->>S: 确认归属，开始续租
     S->>S: 校验并准备本代目录，记录共享路径身份
@@ -213,6 +223,26 @@ sequenceDiagram
 本机回收线程和内存监控在 RPC 开放前启动。GC 调度和目录对账在发布后启动，
 启动失败会记警告。无法确认原共享目录身份时禁止在线修复。
 `/health` 只检查就绪、退出、注册租约和挂载，判断后台是否运行还应查看指标。
+
+#### 共享读探针的初始化与恢复
+
+每台 [Server](../../../src/server_mount.cpp) 都在申请注册租约前独立检查，
+无需 Master、GC Leader 或引擎参与。部署方须预先准备共享根目录和
+`.mooncake_dfs_root_identity`。Server 校验集群标识和挂载，不生成或改写根标识。
+
+1. Server 与原 Master 共用[探针生成算法](../../../../mooncake-common/include/dfs_read_probe.h)
+   和[文件发布逻辑](../../../../mooncake-common/include/dfs_root_file.h)。
+   `.health1/.mooncake_dfs_read_probe` 和 `.health2/.mooncake_dfs_read_probe`
+   各占 1 MiB，按根标识内容、探针序号和 4 KiB 块号生成，所有实例期望相同的两份内容。
+2. 通过已打开的目录描述符访问，拒绝符号链接和异常文件类型。
+   仅在明确缺失时创建目录或文件。已有文件必须逐字节匹配，正常重启不改写。
+3. 同目录独占创建临时文件，写完并执行 `fsync`，复核根和目录后用
+   `linkat` 发布，避免覆盖同名文件。发布成功或遇到 `EEXIST` 都清理本次临时文件，
+   回读最终文件并校验，随后同步目录。每份探针独立发布，启动中断后可补齐缺少的那份。
+4. 挂载变化、根标识异常、内容不符或读写错误均阻止注册，保留已有探针供排查。
+   启动完成后，Server 的挂载巡检不再读写这两份文件。运行中若丢失，
+   应先确认挂载和根标识正确，再重启任一新版 Server 补建。
+   Client 的读超时保护仍由[原生读探测](client-modes.md)解除。
 
 ### 4.2 入站线程池与后台任务
 
@@ -694,7 +724,7 @@ flowchart TB
     A{"是否已配置容量 C？"} -->|"否"| N["不下发全局策略"]
     A -->|"是"| B{"T 大于 0 且达到 H？"}
     B -->|"否"| N
-    B -->|"是"| D["C 为 0 时初始目标取 T，否则取 R"]
+    B -->|"是"| D["C 为 0 时取 T，否则取 R + min(T - H, R)"]
     D --> P["扣除 P，得到新增目标 D，最低为 0"]
     P --> K["K 取 D 和 M 的较小值"]
     K -->|"K 为 0"| N
@@ -703,9 +733,10 @@ flowchart TB
 ```
 
 **容量例子**　假设 C 为 1000，T 为 870，其中 20 个 RETIRING、
-10 个 CLEANING 和 15 个离线残留。水位是 850，初始目标取 100，
-扣除 45 后需要新增退役 55 个。若只有 40 个候选，本轮发 ALL，缺额 15。
-若待清理数已达到 100，即使仍处在水位以上也不新增退役。
+10 个 CLEANING 和 15 个离线残留。水位是 850，基础目标为 100，
+超出水位的 20 桶也计入初始目标。扣除 45 后需要新增退役 75 个。
+若只有 40 个候选，本轮发 ALL，缺额 35。若 T 不变且待清理数已达 120，
+本轮不新增退役。超水位的追加量至多为 R，实际选中数受采样影响。
 显式配置 C 为 0 会尽量回收全部可选桶，和省略配置的效果相反。
 
 **边界例子**　假设两个属主的最冷组各有 16 个候选，甲的首组代表命中秒为

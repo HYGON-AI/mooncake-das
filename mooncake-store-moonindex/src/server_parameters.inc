@@ -31,6 +31,11 @@ MI_PARAM(uint32, read_pool_threads, restart, server, "count", ">0",
          "Read workers")
 MI_PARAM(uint32, read_pool_queue_size, restart, server, "count", ">0",
          "Pending read batches")
+MI_PARAM(uint32, read_pool_groups, restart, server, "count",
+         "1..min(read_pool_threads, read_pool_queue_size)",
+         "Read queue groups sharing total read threads and pending slots")
+MI_PARAM(bool, rpc_packed_keys, restart, server, "-", "true/false",
+         "Pack incoming RPC batch keys into one contiguous buffer per request")
 MI_PARAM(uint32, write_lane_queue_size, restart, server, "count", ">0",
          "Pending write start batches")
 MI_PARAM(uint32, write_end_pool_threads, restart, server, "count", ">0",
@@ -98,7 +103,7 @@ MI_PARAM(uint64, max_cluster_buckets, live, leader, "count", "unset or >=0",
 MI_PARAM(uint32, gc_high_watermark_pct, live, leader, "pct", "1..100",
          "Cluster capacity percentage that triggers global GC")
 MI_PARAM(uint32, gc_eviction_ratio_pct, live, leader, "pct", "1..100",
-         "Cluster capacity percentage to evict per GC round")
+         "Base percentage per GC round, up to twice this under pressure")
 MI_PARAM(uint32, gc_push_threads, restart, server, "count", ">0",
          "GC policy sender threads")
 MI_PARAM(uint32, gc_push_queue_size, restart, server, "count", ">0",

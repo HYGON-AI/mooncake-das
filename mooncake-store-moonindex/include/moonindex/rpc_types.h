@@ -77,8 +77,9 @@ struct BatchPutRevokeV2Request {
 // Private to the existing terminal queue. The RPC route sets the action.
 enum class PutAction : uint8_t { END = 0, REVOKE = 1 };
 
-struct BatchPutEndItem {
-    ObjectKey key;
+template <typename Key>
+struct BasicBatchPutEndItem {
+    Key key;
     ServerEpoch server_epoch{};  // Original allocating server's epoch.
     uint32_t bucket_id = 0;
     uint64_t offset = 0;
@@ -96,6 +97,8 @@ struct BatchPutEndItem {
                    : ErrorCode::INVALID_WRITE;
     }
 };
+
+using BatchPutEndItem = BasicBatchPutEndItem<ObjectKey>;
 
 struct BatchPutEndRequest {
     std::vector<BatchPutEndItem> items;

@@ -253,7 +253,12 @@ ErrorCode ComputeEvictionPolicy(std::span<const HeatSummary* const> reports,
     if (budget.round_eviction_buckets > 0) {
         if (next.total_count > 0 &&
             next.total_count >= budget.high_watermark_buckets) {
-            raw_deficit = budget.round_eviction_buckets;
+            // Catch up with sustained writes without draining a large quota
+            // reduction in one round. Deduct pending work only once below.
+            const auto base = budget.round_eviction_buckets;
+            const auto excess =
+                next.total_count - budget.high_watermark_buckets;
+            raw_deficit = base + std::min({excess, base, UINT64_MAX - base});
         }
     } else if (next.total_count > budget.high_watermark_buckets) {
         raw_deficit = next.total_count - budget.high_watermark_buckets;
