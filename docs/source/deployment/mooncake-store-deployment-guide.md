@@ -1136,9 +1136,9 @@ is required.
 Set the number of hash stripes per tenant for the shared L3 memory and L4 DFS
 metadata route at build time with CMake
 `-DMOONCAKE_DFS_HASH_STRIPE_COUNT=N` or
-`bash scripts/variant_build.sh --dfs-hash-count N`. The default is `16384`.
+`bash scripts/variant_build.sh --memory-hash-count N`. The default is `1024`.
 The build accepts decimal powers of two from `2` through `524288` and warns
-and uses `16384` for an invalid value. To change the count, build a new master
+and uses `1024` for an invalid value. To change the count, build a new master
 binary and restart the master with it. Each tenant allocates its full stripe
 table when its namespace is created, so larger counts increase the master's
 memory use.
