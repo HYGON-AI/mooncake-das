@@ -98,7 +98,7 @@ MI_PARAM(uint64, max_cluster_buckets, live, leader, "count", "unset or >=0",
 MI_PARAM(uint32, gc_high_watermark_pct, live, leader, "pct", "1..100",
          "Cluster capacity percentage that triggers global GC")
 MI_PARAM(uint32, gc_eviction_ratio_pct, live, leader, "pct", "1..100",
-         "Cluster capacity percentage to evict per GC round")
+         "Base percentage per GC round, up to twice this under pressure")
 MI_PARAM(uint32, gc_push_threads, restart, server, "count", ">0",
          "GC policy sender threads")
 MI_PARAM(uint32, gc_push_queue_size, restart, server, "count", ">0",

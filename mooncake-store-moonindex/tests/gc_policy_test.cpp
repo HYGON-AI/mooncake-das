@@ -295,7 +295,7 @@ TEST(EvictionPolicyTest, BudgetVectorsAndZeroTarget) {
     EXPECT_FALSE(policy.cutoff);
 }
 
-TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
+TEST(EvictionPolicyTest, AddsBoundedExcessAtHighWatermark) {
     using enum OrdinaryMode;
     // max_cluster_buckets = 1000, high = 850 (85%), round = 100 (10%).
     const EvictionBudget budget{
@@ -313,16 +313,16 @@ TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
         bool send;
     };
     const Example examples[] = {
-        // Below high watermark: no global eviction even if legacy low field set.
+        // Below high watermark: no global eviction even if legacy low field
+        // set.
         {849, 30, 500, 0, 0, 0, NONE, false},
         // Exactly at high watermark: evict full fixed batch (100), not 0.
         {850, 0, 500, 100, 100, 0, CUTOFF, true},
-        // Slightly above high watermark: evict fixed batch (100), not 5.
-        {855, 0, 500, 100, 100, 0, CUTOFF, true},
-        // Far above high watermark: still evict fixed batch (100) per round.
-        {980, 0, 500, 100, 100, 0, CUTOFF, true},
-        // Above high watermark: evicts fixed batch independent of legacy low.
-        {860, 30, 500, 100, 100, 0, CUTOFF, true},
+        {855, 0, 500, 105, 105, 0, CUTOFF, true},
+        {950, 0, 500, 200, 200, 0, CUTOFF, true},
+        {980, 0, 500, 200, 200, 0, CUTOFF, true},
+        {860, 30, 500, 110, 110, 0, CUTOFF, true},
+        {980, 0, 40, 200, 40, 160, ALL, true},
         // Eligible fewer than fixed batch -> ALL with shortfall.
         {850, 0, 40, 100, 40, 60, ALL, true},
     };
@@ -349,6 +349,32 @@ TEST(EvictionPolicyTest, FixedRatioEvictionTriggersAtHighWatermark) {
               ErrorCode::OK);
     EXPECT_EQ(policy.deficit, 0u);
     EXPECT_FALSE(policy.ShouldSend());
+}
+
+TEST(EvictionPolicyTest, LiveQuotaReductionAccountsForPendingUnlinks) {
+    // Two servers, 370 occupied, 15 pending, capacity 200. Previously the
+    // target was 5 while the workload produced about 15 buckets per round.
+    auto a = OwnerReport(1, 175);
+    auto b = OwnerReport(2, 180);
+    a.retiring_count = 10;
+    b.cleaning_count = 3;
+    const HeatSummary* reports[]{&a, &b};
+    EvictionBudget budget{170, 20, 2};
+    EvictionPolicy policy;
+    ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.total_count, 370u);
+    EXPECT_EQ(policy.ordinary_target, 25u);
+    EXPECT_EQ(policy.reclaiming_count, 15u);
+    budget.offline_uncleaned_buckets = 27;
+    ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
+              ErrorCode::OK);
+    EXPECT_FALSE(policy.ShouldSend());
+
+    budget = {170, UINT64_MAX, 0};
+    ASSERT_EQ(ComputeEvictionPolicy(reports, kLeader, budget, policy),
+              ErrorCode::OK);
+    EXPECT_EQ(policy.deficit, UINT64_MAX - 13);
 }
 
 TEST_F(HeatSummaryTest, ExcludesDiskUnlinkedReclaimingBuckets) {

@@ -75,8 +75,8 @@ struct HeatReportContext {
 
 struct EvictionBudget {
     uint64_t high_watermark_buckets = 0;
-    // When non-zero, reaching high_watermark_buckets evicts this fixed count
-    // per round instead of only the excess above high_watermark_buckets.
+    // At the watermark start with this batch. Above it add the excess,
+    // capped at one extra batch. Zero keeps excess-only eviction.
     uint64_t round_eviction_buckets = 0;
     // Uncleaned bucket files belonging to offline epochs (still occupy DFS).
     uint64_t offline_uncleaned_buckets = 0;

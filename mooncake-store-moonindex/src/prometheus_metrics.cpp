@@ -78,7 +78,7 @@ void Decisions(Text& out, const GcCoordinatorMetrics& gc) {
     out.Gauge("gc_max_cluster_buckets", gc.max_cluster_buckets);
     out.Gauge("gc_high_watermark_buckets", *gc.high_watermark);
     out.Help("gc_round_eviction_buckets",
-             "Fixed eviction batch derived from configured capacity.");
+             "Base eviction batch before excess and pending adjustments.");
     out.Gauge("gc_round_eviction_buckets", gc.round_eviction_buckets);
     out.Help("gc_decision_age_seconds",
              "Seconds since election or last decision with valid input.");
