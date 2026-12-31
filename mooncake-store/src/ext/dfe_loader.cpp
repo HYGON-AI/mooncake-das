@@ -1,6 +1,7 @@
 #include "ext/dfe_loader.h"
 
 #include <glog/logging.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <mutex>
@@ -35,11 +36,11 @@ const char* PublicGetEnv(void*, const char* name) {
 void PublicLog(void*, uint32_t level, const char* message) {
     if (message == nullptr) return;
     if (level >= MOONCAKE_EXT_LOG_ERROR) {
-        LOG(ERROR) << "[private-ext] " << message;
+        LOG(ERROR) << "[private-ext] " << message << " pid=" << ::getpid();
     } else if (level == MOONCAKE_EXT_LOG_WARNING) {
-        LOG(WARNING) << "[private-ext] " << message;
+        LOG(WARNING) << "[private-ext] " << message << " pid=" << ::getpid();
     } else {
-        LOG(INFO) << "[private-ext] " << message;
+        LOG(INFO) << "[private-ext] " << message << " pid=" << ::getpid();
     }
 }
 
@@ -69,21 +70,23 @@ void Load() {
     if (!ExtensionsEnabled()) {
         state.state = "disabled";
         state.detail = "MOONCAKE_ENABLE_EXT=0";
-        LOG(INFO) << "dfe_provider=disabled reason=not_enabled";
+        LOG(INFO) << "dfe_provider=disabled reason=not_enabled pid="
+                  << ::getpid();
         return;
     }
     const std::string path = ResolveProviderPath(kDfeFileName);
     if (path.empty()) {
         state.state = "absent";
         state.detail = kDfeFileName;
-        LOG(INFO) << "dfe_provider=absent file=" << kDfeFileName;
+        LOG(INFO) << "dfe_provider=absent file=" << kDfeFileName
+                  << " pid=" << ::getpid();
         return;
     }
     if (!state.library.Open(path)) {
         state.state = "load_failed";
         state.detail = state.library.error();
         LOG(WARNING) << "dfe_provider=disabled reason=load_failed path=" << path
-                     << " detail=" << state.detail;
+                     << " detail=" << state.detail << " pid=" << ::getpid();
         return;
     }
 
@@ -94,7 +97,7 @@ void Load() {
         state.state = "symbol_not_found";
         state.detail = kDfeSymbol;
         LOG(WARNING) << "dfe_provider=disabled reason=symbol_not_found path="
-                     << path;
+                     << path << " pid=" << ::getpid();
         return;
     }
 
@@ -111,7 +114,8 @@ void Load() {
                            ? "missing_required_callback"
                            : StatusName(rc);
         LOG(WARNING) << "dfe_provider=disabled reason=abi_mismatch path="
-                     << path << " status=" << state.detail;
+                     << path << " status=" << state.detail
+                     << " pid=" << ::getpid();
         return;
     }
 
@@ -122,14 +126,14 @@ void Load() {
         state.detail = StatusName(init_rc);
         LOG(WARNING)
             << "dfe_provider=disabled reason=invalid_configuration path="
-            << path << " status=" << state.detail;
+            << path << " status=" << state.detail << " pid=" << ::getpid();
         return;
     }
 
     state.loaded = true;
     state.state = "loaded";
     state.detail = path;
-    LOG(INFO) << "dfe_provider=loaded path=" << path;
+    LOG(INFO) << "dfe_provider=loaded path=" << path << " pid=" << ::getpid();
 }
 
 }  // namespace

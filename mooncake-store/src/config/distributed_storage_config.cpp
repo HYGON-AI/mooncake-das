@@ -1,6 +1,7 @@
 #include "config/distributed_storage_config.h"
 
 #include <glog/logging.h>
+#include <unistd.h>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -282,39 +283,73 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
 }
 
 std::string DistributedStorageConfig::FormatStr() const {
+    return FormatForLog(LogScope::kAll);
+}
+
+std::string DistributedStorageConfig::FormatForLog(LogScope scope) const {
+    const bool all = scope == LogScope::kAll;
+    const bool include_master = scope != LogScope::kClient;
+    const bool include_client = scope != LogScope::kMaster;
     std::ostringstream oss;
-    oss << "fsdir=" << fsdir << ", fs_adapter_type=" << fs_adapter_type
-        << ", enable_health_check=" << enable_health_check
-        << ", shard_count=" << shard_count
-        << ", shard_capacity=" << shard_capacity << ", alignment=" << alignment
-        << ", single_tenant=" << single_tenant
-        << ", eviction_enabled=" << eviction_enabled
-        << ", eviction_high_watermark=" << eviction_high_watermark
-        << ", eviction_low_watermark=" << eviction_low_watermark
-        << ", low_utilization_threshold=" << low_utilization_threshold
-        << ", low_utilization_evictions_per_tick="
-        << low_utilization_evictions_per_tick
-        << ", low_utilization_eviction_attempts_per_tick="
-        << low_utilization_eviction_attempts_per_tick
-        << ", deferred_free_seconds=" << deferred_free_duration.count()
-        << ", eviction_check_interval_seconds="
-        << eviction_check_interval.count()
-        << ", allocator_type=" << ToString(allocator_type)
-        << ", bucket_capacity=" << bucket_capacity
-        << ", bucket_recovery_enabled=" << bucket_recovery_enabled
-        << ", max_bucket_count=" << max_bucket_count
-        << ", ready_bucket_target=" << ready_bucket_target
-        << ", bucket_create_concurrency=" << bucket_create_concurrency
-        << ", bucket_delete_concurrency=" << bucket_delete_concurrency
-        << ", eviction_concurrency=" << eviction_concurrency
-        << ", bucket_allocation_timeout_ms=" << bucket_allocation_timeout_ms
-        << ", direct_read_enabled=" << direct_read_enabled
-        << ", direct_write_enabled=" << direct_write_enabled
-        << ", batch_get_timeout_ms=" << batch_get_timeout_ms
-        << ", batch_timeout_fixed_ms=" << batch_timeout_fixed_ms
-        << ", batch_get_max_inflight_batches=" << batch_get_max_inflight_batches
-        << ", object_storage_config_path=" << object_storage_config_path
-        << ", batch_get_max_inflight_bytes=" << batch_get_max_inflight_bytes;
+    if (!all) {
+        oss << "role=" << (include_master ? "master" : "client")
+            << " pid=" << ::getpid() << " ";
+    }
+    oss << "fs_adapter_type=" << fs_adapter_type
+        << ", single_tenant=" << single_tenant;
+    if (include_master) {
+        oss << ", eviction_enabled=" << eviction_enabled
+            << ", eviction_high_watermark=" << eviction_high_watermark
+            << ", eviction_low_watermark=" << eviction_low_watermark
+            << ", eviction_check_interval_seconds="
+            << eviction_check_interval.count();
+    }
+    if (all || UsesKvcs()) {
+        oss << ", object_storage_config_path=" << object_storage_config_path;
+        if (include_client)
+            oss << ", enable_health_check=" << enable_health_check;
+        if (!all) return oss.str();
+    }
+    oss << ", fsdir=" << fsdir << ", alignment=" << alignment
+        << ", allocator_type=" << ToString(allocator_type);
+    if (all || allocator_type == DfsAllocatorType::SHARD) {
+        oss << ", shard_count=" << shard_count
+            << ", shard_capacity=" << shard_capacity;
+        if (include_master)
+            oss << ", deferred_free_seconds=" << deferred_free_duration.count();
+    }
+    if (all || allocator_type == DfsAllocatorType::BUCKET) {
+        oss << ", bucket_capacity=" << bucket_capacity;
+        if (include_master) {
+            oss << ", bucket_recovery_enabled=" << bucket_recovery_enabled
+                << ", max_bucket_count=" << max_bucket_count
+                << ", ready_bucket_target=" << ready_bucket_target
+                << ", bucket_create_concurrency=" << bucket_create_concurrency
+                << ", bucket_delete_concurrency=" << bucket_delete_concurrency
+                << ", eviction_concurrency=" << eviction_concurrency
+                << ", bucket_allocation_timeout_ms="
+                << bucket_allocation_timeout_ms
+                << ", low_utilization_threshold=" << low_utilization_threshold
+                << ", low_utilization_evictions_per_tick="
+                << low_utilization_evictions_per_tick
+                << ", low_utilization_eviction_attempts_per_tick="
+                << low_utilization_eviction_attempts_per_tick;
+        }
+    }
+    if (all || (include_client && fs_adapter_type == "posix")) {
+        oss << ", direct_read_enabled=" << direct_read_enabled
+            << ", direct_write_enabled=" << direct_write_enabled;
+    }
+    if (include_client || allocator_type == DfsAllocatorType::BUCKET) {
+        oss << ", batch_timeout_fixed_ms=" << batch_timeout_fixed_ms;
+    }
+    if (include_client) {
+        oss << ", batch_get_timeout_ms=" << batch_get_timeout_ms
+            << ", batch_get_max_inflight_batches="
+            << batch_get_max_inflight_batches
+            << ", batch_get_max_inflight_bytes="
+            << batch_get_max_inflight_bytes;
+    }
     return oss.str();
 }
 

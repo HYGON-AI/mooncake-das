@@ -639,7 +639,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             config.fsdir != root) {
             LOG(ERROR) << "DFS configuration changed during root recovery, "
                           "root="
-                       << root << ", config={" << config.FormatStr() << "}";
+                       << root << " role=master pid=" << ::getpid()
+                       << ", config={" << config.FormatStr() << "}";
             return false;
         }
         replacement_allocator =
@@ -963,7 +964,8 @@ uint64_t MasterService::SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms) {
     const uint64_t old_timeout_ms = dfs_batch_timeout_fixed_ms_.exchange(
         new_timeout_ms, std::memory_order_acq_rel);
     LOG(INFO) << "Updated DFS batch timeout fixed budget from "
-              << old_timeout_ms << "ms to " << new_timeout_ms << "ms";
+              << old_timeout_ms << "ms to " << new_timeout_ms
+              << "ms role=master pid=" << ::getpid();
     return old_timeout_ms;
 }
 

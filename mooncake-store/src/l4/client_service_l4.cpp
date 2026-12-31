@@ -31,6 +31,7 @@
 #include <span>
 #include <string_view>
 #include <sched.h>
+#include <unistd.h>
 #include <thread>
 #include <set>
 #include <utility>
@@ -977,7 +978,8 @@ void Client::SetDfsBatchTimeoutFixedMs(uint64_t timeout_ms) {
     }
     if (old_timeout_ms != timeout_ms) {
         LOG(INFO) << "Updated DFS batch timeout fixed budget from "
-                  << old_timeout_ms << "ms to " << timeout_ms << "ms";
+                  << old_timeout_ms << "ms to " << timeout_ms
+                  << "ms role=client pid=" << ::getpid();
     }
 }
 

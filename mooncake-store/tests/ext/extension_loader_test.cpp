@@ -4,6 +4,7 @@
 // child: the parent never touches the provider, and every child starts from an
 // unloaded state with its own environment.
 
+#include <glog/logging.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -51,10 +52,27 @@ int RunInChild(void (*body)()) {
     return -1;
 }
 
+const DfeProvider& LoadAndCheckLogs() {
+    FLAGS_minloglevel = google::GLOG_INFO;
+    ::testing::internal::CaptureStderr();
+    const DfeProvider& provider = DfeProvider::Instance();
+    const auto logs = ::testing::internal::GetCapturedStderr();
+    const auto pid = " pid=" + std::to_string(::getpid());
+    const auto start = logs.find("dfe_provider=");
+    CHILD_CHECK(start != std::string::npos);
+    const auto status = logs.substr(start, logs.find('\n', start) - start);
+    CHILD_CHECK(status.ends_with(pid));
+    if (provider.available()) {
+        CHILD_CHECK(logs.find("[private-ext] fake provider initialized" + pid +
+                              "\n") != std::string::npos);
+    }
+    return provider;
+}
+
 // Exercises every helper the public side may call when a real provider loads.
 void LoadedScenario() {
     PrepareEnv();
-    const DfeProvider& provider = DfeProvider::Instance();
+    const DfeProvider& provider = LoadAndCheckLogs();
     CHILD_CHECK(provider.available());
     CHILD_CHECK(provider.state() == "loaded");
 
@@ -106,7 +124,7 @@ void LoadedScenario() {
 void AbsentScenario() {
     PrepareEnv();
     ::setenv("MOONCAKE_EXT_DIR", FAKE_DFE_PROVIDER_DIR, 1);
-    const DfeProvider& provider = DfeProvider::Instance();
+    const DfeProvider& provider = LoadAndCheckLogs();
     CHILD_CHECK(!provider.available());
     CHILD_CHECK(provider.state() == "absent");
 
@@ -133,7 +151,7 @@ void AbsentScenario() {
 void InvalidConfigurationScenario() {
     PrepareEnv();
     ::setenv("FAKE_DFE_BAD_INIT", "1", 1);
-    const DfeProvider& provider = DfeProvider::Instance();
+    const DfeProvider& provider = LoadAndCheckLogs();
     CHILD_CHECK(!provider.available());
     CHILD_CHECK(provider.state() == "invalid_configuration");
 
@@ -151,7 +169,7 @@ void InvalidConfigurationScenario() {
 void EnvironmentForwardedScenario() {
     PrepareEnv();
     ::setenv("FAKE_DFE_PROBE", "forwarded-value", 1);
-    const DfeProvider& provider = DfeProvider::Instance();
+    const DfeProvider& provider = LoadAndCheckLogs();
     CHILD_CHECK(provider.available());
     CHILD_CHECK(provider.state() == "loaded");
 }
@@ -161,7 +179,7 @@ void EnvironmentForwardedScenario() {
 void MissingRequiredCallbackScenario() {
     PrepareEnv();
     ::setenv("FAKE_DFE_NO_INITIALIZE", "1", 1);
-    const DfeProvider& provider = DfeProvider::Instance();
+    const DfeProvider& provider = LoadAndCheckLogs();
     CHILD_CHECK(!provider.available());
     CHILD_CHECK(provider.state() == "abi_mismatch");
     CHILD_CHECK(provider.detail() == "missing_required_callback");
@@ -170,7 +188,7 @@ void MissingRequiredCallbackScenario() {
 void DisabledScenario() {
     PrepareEnv();
     ::setenv("MOONCAKE_ENABLE_EXT", "0", 1);
-    const DfeProvider& provider = DfeProvider::Instance();
+    const DfeProvider& provider = LoadAndCheckLogs();
     CHILD_CHECK(!provider.available());
     CHILD_CHECK(provider.state() == "disabled");
 }
@@ -178,7 +196,7 @@ void DisabledScenario() {
 void AbiMismatchScenario() {
     PrepareEnv();
     ::setenv("FAKE_DFE_BAD_ABI", "1", 1);
-    const DfeProvider& provider = DfeProvider::Instance();
+    const DfeProvider& provider = LoadAndCheckLogs();
     CHILD_CHECK(!provider.available());
     CHILD_CHECK(provider.state() == "abi_mismatch");
 }

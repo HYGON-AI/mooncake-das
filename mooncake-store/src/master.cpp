@@ -4,6 +4,7 @@
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
+#include <unistd.h>
 
 #include <algorithm>  // For std::max, std::min
 #include <atomic>  // For std::atomic
@@ -1459,7 +1460,7 @@ int main(int argc, char* argv[]) {
     mooncake::InstallAllocatorStatsCollector();
 
     LOG(INFO) << "Mooncake master version: "
-              << mooncake::MOONCAKE_DISPLAY_VERSION;
+              << mooncake::MOONCAKE_DISPLAY_VERSION << " pid=" << ::getpid();
 
     // Initialize the master configuration
     mooncake::MasterConfig master_config;
