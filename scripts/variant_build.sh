@@ -19,7 +19,7 @@ USE_ETCD=OFF
 PYPROJECT_BACKUP=""
 BUILD_TYPE="Release"
 BUNDLE_PRIVATE_EXT=0
-DFS_HASH_COUNT=1024
+DFS_HASH_COUNT=16384
 
 usage() {
     cat <<'EOF'
@@ -41,7 +41,7 @@ Options:
                 Include plugins/ in an internal HIP wheel
   --dfs-hash-count N
                 Set the L3/DFS master metadata hash stripe count
-                (power of two from 2 to 524288, default 1024)
+                (power of two from 2 to 524288, default 16384)
   --skip-deps   Skip `bash dependencies.sh`
   --dry-run     Print commands without executing them
   --jobs N      Override build parallelism
@@ -272,8 +272,8 @@ while [ $# -gt 0 ]; do
                     DFS_HASH_COUNT="$2"
                     ;;
                 *)
-                    echo "Warning: invalid --dfs-hash-count '$2', expected a power of two from 2 to 524288. Using default 1024." >&2
-                    DFS_HASH_COUNT=1024
+                    echo "Warning: invalid --dfs-hash-count '$2', expected a power of two from 2 to 524288. Using default 16384." >&2
+                    DFS_HASH_COUNT=16384
                     ;;
             esac
             shift
