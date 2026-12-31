@@ -582,6 +582,91 @@ TEST(LocalReclaimExecutorTest,
     EXPECT_EQ(table.Size(), 0u);
 }
 
+TEST(LocalReclaimExecutorTest,
+     ConcurrentArenaWorkersDrainAndProtectRewrittenKeys) {
+    BucketSlabPool slabs(BucketSlabPool::Options{.max_cached_slabs = 0});
+    LocalBucketTable table(slabs, 16);
+    ObjectIndex index(table, 16);
+    FakeClock clock;
+
+    auto config = MakeTestConfig();
+    config.arena_reclaim_concurrency = 2;
+
+    std::mutex event_mutex;
+    std::condition_variable event_cv;
+    int arrived = 0;
+    int in_flight = 0;
+    int max_in_flight = 0;
+
+    LocalReclaimExecutor executor(
+        config, kLocalEpoch, table, index,
+        {.unlink_bucket_file =
+             [](const BucketKey&) { return BucketUnlinkResult::kUnlinked; },
+         .on_event =
+             [&](const ReclaimEvent& ev) {
+                 if (ev.stage != ReclaimEventStage::kArenaCleaned) {
+                     return;
+                 }
+                 std::unique_lock<std::mutex> lock(event_mutex);
+                 ++arrived;
+                 ++in_flight;
+                 if (in_flight > max_in_flight) {
+                     max_in_flight = in_flight;
+                 }
+                 event_cv.notify_all();
+                 event_cv.wait_for(lock, 5000ms, [&] { return arrived >= 2; });
+                 --in_flight;
+             },
+         .now_mono = [&] { return clock.Now(); }});
+    ASSERT_EQ(executor.Start(), ErrorCode::OK);
+
+    constexpr uint32_t kRetiredBuckets = 8;
+    for (uint32_t id = 1; id <= kRetiredBuckets; ++id) {
+        auto b = table.RegisterActive(id, kBucketCapacity, 100);
+        ASSERT_NE(b, nullptr);
+        if (id <= 2) {
+            PutAndCommit(index, b, "shared-" + std::to_string(id % 2), 100);
+        }
+        PutAndCommit(index, b, "old-" + std::to_string(id), 100);
+        ASSERT_TRUE(table.Seal(id, 101, clock.Now(), false));
+    }
+
+    clock.Advance(33000ms);
+    RetireRequest req;
+    req.now_mono = clock.Now();
+    for (uint32_t id = 1; id <= kRetiredBuckets; ++id) {
+        ASSERT_EQ(table.TryRetire(id, req), RetireResult::kRetired);
+    }
+    auto survivor = table.RegisterActive(100, kBucketCapacity, 200);
+    ASSERT_NE(survivor, nullptr);
+    PutAndCommit(index, survivor, "shared-0", 200);
+    PutAndCommit(index, survivor, "shared-1", 200);
+
+    for (uint32_t id = 1; id <= kRetiredBuckets; ++id) {
+        ASSERT_TRUE(executor.SubmitAlreadyRetired(
+            id, clock.Now(), ReclaimTrigger::kGlobalPolicy, {},
+            /*skip_disk_unlink=*/true));
+    }
+
+    executor.Stop();
+
+    EXPECT_GE(max_in_flight, 2);
+    const auto m = executor.MetricsSnapshot();
+    EXPECT_EQ(m.arena_cleaned_total, kRetiredBuckets);
+    EXPECT_EQ(m.entries_removed_total, kRetiredBuckets);
+    EXPECT_EQ(m.entries_skipped_superseded_total, 2u);
+    EXPECT_EQ(m.arena_backlog, 0u);
+    EXPECT_EQ(index.EntryCount(), 2u);
+    const auto s0 = index.Lookup("shared-0", 201);
+    const auto s1 = index.Lookup("shared-1", 201);
+    ASSERT_TRUE(s0.has_value());
+    ASSERT_TRUE(s1.has_value());
+    EXPECT_EQ(s0->bucket_id, 100u);
+    EXPECT_EQ(s1->bucket_id, 100u);
+    EXPECT_EQ(slabs.ActiveSlabBytes(), survivor->Arena().SlabBytes());
+    EXPECT_EQ(table.Size(), 1u);
+}
+
 #ifdef __linux__
 namespace fs = std::filesystem;
 

@@ -720,14 +720,19 @@ BucketCleanupStats ObjectIndex::CleanupRetiredBucketImpl(
                 };
 
                 // Traverse only touched shards when sparse; scan sequentially
-                // when dense for hardware-prefetch friendly shard access.
+                // from a bucket-staggered start when dense to keep prefetch
+                // locality while reducing lockstep contention across workers.
                 if (scratch.touched_shards.size() * 4 < shard_count_) {
                     for (uint32_t shard_id : scratch.touched_shards) {
                         clean_shard(shard_id);
                     }
                 } else {
-                    for (size_t shard_id = 0; shard_id < shard_count_;
-                         ++shard_id) {
+                    const size_t start = static_cast<size_t>(
+                        (uint64_t{bucket.BucketId() * 2654435761u} *
+                         shard_count_) >>
+                        32);
+                    for (size_t i = 0; i < shard_count_; ++i) {
+                        const size_t shard_id = (start + i) & shard_mask_;
                         if (scratch.head[shard_id] != CleanupScratch::kNoLink) {
                             clean_shard(static_cast<uint32_t>(shard_id));
                         }

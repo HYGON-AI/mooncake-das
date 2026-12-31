@@ -112,6 +112,8 @@ MI_PARAM(uint32, gc_peer_timeout_ms, live, server, "ms", ">=2",
          "Peer RPC deadline including connect")
 MI_PARAM(uint32, worker_reclaim_concurrency, restart, server, "count", ">0",
          "Local disk cleanup workers")
+MI_PARAM(uint32, arena_reclaim_concurrency, restart, server, "count", "1..4",
+         "Local arena cleanup workers")
 MI_PARAM(uint32, cleaning_retry_min_ms, live, server, "ms", ">0",
          "Initial local deletion retry delay")
 MI_PARAM(uint32, cleaning_retry_max_ms, live, server, "ms", ">=retry min",
