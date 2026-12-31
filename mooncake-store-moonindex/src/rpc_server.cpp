@@ -28,7 +28,10 @@ RpcServer::RpcServer(const ServerConfig& config, const ServerEpoch& local_epoch,
     : config_(config),
       local_epoch_(local_epoch),
       options_(std::move(options)),
-      packed_ready_(handlers.packed_batch_put_start &&
+      packed_ready_(handlers.batch_put_start && handlers.batch_put_end &&
+                    handlers.batch_get_replica_list &&
+                    handlers.batch_exist_key &&
+                    handlers.packed_batch_put_start &&
                     handlers.packed_batch_put_end &&
                     handlers.packed_batch_get_replica_list &&
                     handlers.packed_batch_exist_key),

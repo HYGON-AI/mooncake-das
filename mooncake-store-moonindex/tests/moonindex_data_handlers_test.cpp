@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "moonindex/allocation_lane.h"
@@ -771,6 +772,120 @@ TEST(DataHandlersPackedTest, EndToEndBinaryLengthsDuplicatesEndRevoke) {
               ErrorCode::INVALID_PARAMS);
 
     EXPECT_EQ(service.Stop(Clock::now() + 5s, 0ms), kOk);
+}
+
+TEST(DataHandlersPackedTest, StartPrefixTruncationAndThresholdParity) {
+    for (bool packed : {false, true}) {
+        SCOPED_TRACE(packed);
+        ServerConfig config{.bucket_capacity = 65536,
+                            .write_lanes_per_server = 2,
+                            .bucket_create_concurrency = 1,
+                            .object_index_shards = 16,
+                            .rpc_io_threads = 2,
+                            .read_pool_threads = 4,
+                            .read_pool_groups = 2,
+                            .rpc_packed_keys = packed,
+                            .write_end_pool_threads = 1,
+                            .read_protection_window_ms = 12345};
+        ScopedTempDir root;
+        ASSERT_FALSE(root.path().empty());
+        PosixBucketFiles files{root.path().string()};
+        std::atomic<bool> lease{true};
+        std::atomic<bool> mounted{true};
+        BucketPool pool{
+            config,
+            kEpoch,
+            files,
+            {[&] { return lease.load(); }, [&] { return mounted.load(); },
+             [](BucketPool::FatalError) {}}};
+        BucketSlabPool slabs;
+        LocalBucketTable table{slabs, 8};
+        ObjectIndex index{table, config.object_index_shards};
+        AllocationLane left{pool, table, index};
+        AllocationLane right{pool, table, index};
+        auto handlers = MakeDataHandlers(pool, index, {&left, &right});
+        RpcServer rpc{config,
+                      kEpoch,
+                      {"127.0.0.1", 0, packed, 100},
+                      handlers,
+                      {[&] { return pool.LeaseValidForAllocation(); }, {}}};
+        auto confirm = [](ServerLifecycle::Stage, Clock::time_point) {
+            return ServerLifecycle::Result::Confirmed;
+        };
+        ServerLifecycle service{
+            rpc, pool, {&left, &right}, {confirm, confirm, {}, [&] {
+                                             return lease.load();
+                                         }}};
+        ASSERT_EQ(service.Start(Clock::now() + 5s), kOk);
+
+        coro_rpc::coro_rpc_client client;
+        ASSERT_FALSE(syncAwait(
+            client.connect("127.0.0.1", std::to_string(rpc.port()))));
+
+        const std::string too_long(kMaxObjectKeyLength + 1, 'x');
+        for (const auto& [prefix, bad, suffix] :
+             std::vector<std::tuple<std::string, std::string, std::string>>{
+                 {"p1", "", "p3"}, {"q1", too_long, "q3"}}) {
+            auto start = syncAwait(client.call<&Contract::BatchPutStart>(
+                BatchPutStartRequest{
+                    "c1", {{prefix, 16}, {bad, 16}, {suffix, 16}}, 5000}));
+            ASSERT_TRUE(start.has_value());
+            EXPECT_EQ(start->status, kOk);
+            EXPECT_EQ(start->key_status,
+                      (std::vector{kOk, ErrorCode::INVALID_PARAMS,
+                                   ErrorCode::INVALID_PARAMS}));
+            ASSERT_EQ(start->allocated_items.size(), 1u);
+            const auto& alloc = start->allocated_items[0];
+            EXPECT_EQ(alloc.input_index, 0u);
+            auto end = syncAwait(client.call<&Contract::BatchPutEndV2>(
+                BatchPutEndV2Request{
+                    "c1",
+                    kEpoch,
+                    {{prefix, static_cast<uint32_t>(alloc.shard_idx),
+                      alloc.offset, std::nullopt}}}));
+            ASSERT_TRUE(end.has_value());
+            EXPECT_EQ(end->status, kOk);
+            EXPECT_EQ(end->key_status, (std::vector{kOk}));
+            auto exist = syncAwait(client.call<&Contract::BatchExistKey>(
+                BatchExistKeyRequest{"c1", {prefix, suffix}, 5000}));
+            ASSERT_TRUE(exist.has_value());
+            EXPECT_EQ(exist->status, kOk);
+            EXPECT_EQ(exist->exists, (std::vector<uint8_t>{1, 0}));
+        }
+
+        // Exact threshold (100 B) and over threshold (101 B) succeed identically.
+        for (size_t second_len : {size_t{50}, size_t{51}}) {
+            const std::string a(50, static_cast<char>('a' + (second_len - 50)));
+            const std::string b(second_len,
+                                static_cast<char>('m' + (second_len - 50)));
+            auto st = syncAwait(client.call<&Contract::BatchPutStart>(
+                BatchPutStartRequest{"c1", {{a, 8}, {b, 8}}, 5000}));
+            ASSERT_TRUE(st.has_value());
+            ASSERT_EQ(st->status, kOk);
+            ASSERT_EQ(st->allocated_items.size(), 2u);
+            const std::string ks[] = {a, b};
+            BatchPutEndV2Request end{"c1", kEpoch, {}};
+            for (const auto& alloc : st->allocated_items) {
+                end.items.push_back({ks[alloc.input_index],
+                                     static_cast<uint32_t>(alloc.shard_idx),
+                                     alloc.offset, std::nullopt});
+            }
+            auto end_res =
+                syncAwait(client.call<&Contract::BatchPutEndV2>(end));
+            ASSERT_TRUE(end_res.has_value());
+            EXPECT_EQ(end_res->status, kOk);
+            EXPECT_EQ(end_res->key_status, (std::vector{kOk, kOk}));
+            auto get = syncAwait(client.call<&Contract::BatchGetReplicaList>(
+                BatchGetReplicaListRequest{"c1", {a, b}, 5000}));
+            ASSERT_TRUE(get.has_value());
+            ASSERT_EQ(get->status, kOk);
+            ASSERT_EQ(get->items.size(), 2u);
+            EXPECT_EQ(get->items[0].status, kOk);
+            EXPECT_EQ(get->items[1].status, kOk);
+        }
+
+        EXPECT_EQ(service.Stop(Clock::now() + 5s, 0ms), kOk);
+    }
 }
 
 }  // namespace

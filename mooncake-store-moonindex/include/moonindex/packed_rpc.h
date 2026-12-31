@@ -17,8 +17,25 @@
 
 namespace mooncake::moonindex::packed {
 
-// Default upper bound on total key bytes copied for a single packed RPC batch.
+// Soft packing threshold on total key bytes per RPC batch. Valid requests
+// exceeding this threshold fall back to the legacy owning request layout.
 constexpr size_t kDefaultMaxPackedBatchKeyBytes = 16ULL * 1024 * 1024;
+
+// Overflow- and limit-checked byte accumulation for batch key lengths.
+inline bool CheckedAddKeyBytes(size_t current, size_t len, size_t max_key_bytes,
+                               size_t* out) noexcept {
+    if (len > std::numeric_limits<size_t>::max() - current ||
+        current + len > max_key_bytes) {
+        return false;
+    }
+    *out = current + len;
+    return true;
+}
+
+// Tag carrying a pre-validated total key byte count for Owned construction.
+struct PrevalidatedBytes {
+    size_t total = 0;
+};
 
 // Receive-only layouts mirror the existing contract. The client still owns
 // its strings. These transient views never travel through the worker queue.
@@ -75,25 +92,18 @@ class Owned final : public Layout {
         : Layout(std::move(input)) {
         size_t total = 0;
         Visit([&](std::string_view key) {
-            if (key.size() > std::numeric_limits<size_t>::max() - total ||
-                total + key.size() > max_key_bytes) {
+            if (!CheckedAddKeyBytes(total, key.size(), max_key_bytes, &total)) {
                 throw std::length_error("RPC key byte count exceeds limit");
             }
-            total += key.size();
         });
-        if (total != 0) {
-            bytes_.reset(new char[total]);
-        }
-        char* p = bytes_.get();
-        Visit([&](std::string_view& key) {
-            if (key.empty()) {
-                key = {};
-                return;
-            }
-            std::memcpy(p, key.data(), key.size());
-            key = std::string_view(p, key.size());
-            p += key.size();
-        });
+        PackBytes(total);
+    }
+
+    // Internal fast path when the caller already validated lengths and summed
+    // total key bytes in a single pass.
+    Owned(Layout input, PrevalidatedBytes validated)
+        : Layout(std::move(input)) {
+        PackBytes(validated.total);
     }
 
     Owned(Owned&& other) noexcept
@@ -118,6 +128,22 @@ class Owned final : public Layout {
     const char* Data() const noexcept { return bytes_.get(); }
 
    private:
+    void PackBytes(size_t total) {
+        if (total != 0) {
+            bytes_.reset(new char[total]);
+        }
+        char* p = bytes_.get();
+        Visit([&](std::string_view& key) {
+            if (key.empty()) {
+                key = {};
+                return;
+            }
+            std::memcpy(p, key.data(), key.size());
+            key = std::string_view(p, key.size());
+            p += key.size();
+        });
+    }
+
     template <class Fn>
     void Visit(Fn fn) {
         if constexpr (requires { this->keys; }) {

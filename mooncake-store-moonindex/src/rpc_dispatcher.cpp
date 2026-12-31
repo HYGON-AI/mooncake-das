@@ -45,59 +45,122 @@ bool ValidateReadKeys(const auto& keys) {
     return true;
 }
 
-bool CheckKeyBytesLimit(const auto& entries, size_t max_key_bytes) {
+struct ReadKeyScan {
+    bool valid = false;
+    bool fits = true;
     size_t total = 0;
-    for (const auto& entry : entries) {
-        size_t len = 0;
-        if constexpr (requires { entry.key; }) {
-            len = entry.key.size();
-        } else {
-            len = entry.size();
+};
+
+struct PackedPrefixScan {
+    bool fits = true;
+    size_t total = 0;
+};
+
+ReadKeyScan ValidateAndSumReadKeys(const auto& keys, size_t max_key_bytes) {
+    ReadKeyScan scan;
+    if (keys.empty()) return scan;
+    for (const auto& key : keys) {
+        const size_t len = key.size();
+        if (len == 0 || len > kMaxObjectKeyLength) {
+            return {};
         }
-        if (len > std::numeric_limits<size_t>::max() - total ||
-            total + len > max_key_bytes) {
-            return false;
+        if (scan.fits) {
+            scan.fits =
+                packed::CheckedAddKeyBytes(scan.total, len, max_key_bytes,
+                                           &scan.total);
         }
-        total += len;
     }
-    return true;
+    scan.valid = true;
+    return scan;
 }
 
-bool ValidateStartKeysAndBytes(const packed::Start& request,
-                               size_t max_key_bytes) {
-    if (request.items.empty()) return false;
-    size_t total = 0;
-    for (const auto& item : request.items) {
-        const size_t len = item.key.size();
-        if (len == 0 || len > kMaxObjectKeyLength ||
-            len > std::numeric_limits<size_t>::max() - total ||
-            total + len > max_key_bytes) {
-            return false;
+// Clear the first invalid key and its entire suffix before allocation so
+// AllocationLane keeps its prefix-truncation semantics without copying invalid
+// tail entries.
+PackedPrefixScan PrepareStartKeys(packed::Start& request,
+                                  size_t max_key_bytes) {
+    PackedPrefixScan scan;
+    const size_t n = request.items.size();
+    for (size_t i = 0; i < n; ++i) {
+        const size_t len = request.items[i].key.size();
+        if (len == 0 || len > kMaxObjectKeyLength) {
+            for (size_t j = i; j < n; ++j) {
+                request.items[j].key = {};
+            }
+            break;
         }
-        total += len;
+        if (scan.fits) {
+            scan.fits =
+                packed::CheckedAddKeyBytes(scan.total, len, max_key_bytes,
+                                           &scan.total);
+        }
     }
-    return true;
+    return scan;
 }
 
 // Clear invalid-length keys before packing so oversized keys are never copied,
 // while CompleteBatch still reports INVALID_PARAMS at their original indices.
 template <class Item>
-bool SanitizeAndCheckTerminalKeyBytes(packed::TerminalWire<Item>& request,
-                                      size_t max_key_bytes) {
-    size_t total = 0;
+PackedPrefixScan PrepareTerminalKeys(packed::TerminalWire<Item>& request,
+                                     size_t max_key_bytes) {
+    PackedPrefixScan scan;
     for (auto& item : request.items) {
         const size_t len = item.key.size();
         if (len == 0 || len > kMaxObjectKeyLength) {
             item.key = {};
             continue;
         }
-        if (len > std::numeric_limits<size_t>::max() - total ||
-            total + len > max_key_bytes) {
-            return false;
+        if (scan.fits) {
+            scan.fits =
+                packed::CheckedAddKeyBytes(scan.total, len, max_key_bytes,
+                                           &scan.total);
         }
-        total += len;
     }
-    return true;
+    return scan;
+}
+
+BatchPutStartRequest ToLegacyStart(packed::Start input) {
+    BatchPutStartRequest out;
+    out.client_id = std::move(input.client_id);
+    out.rpc_timeout_ms = input.rpc_timeout_ms;
+    out.items.reserve(input.items.size());
+    for (const auto& item : input.items) {
+        out.items.push_back(
+            BatchPutStartItem{ObjectKey(item.key), item.object_size});
+    }
+    return out;
+}
+
+template <class Item>
+BatchPutEndRequest ToLegacyTerminal(packed::TerminalWire<Item> input) {
+    BatchPutEndRequest out;
+    out.client_id = std::move(input.client_id);
+    out.items.reserve(input.items.size());
+    for (const auto& item : input.items) {
+        if constexpr (std::is_same_v<Item, packed::EndItem>) {
+            out.items.push_back(BatchPutEndItem{
+                ObjectKey(item.key), input.server_epoch, item.bucket_id,
+                item.offset, PutAction::END, item.object_checksum});
+        } else {
+            static_assert(std::is_same_v<Item, packed::RevokeItem>);
+            out.items.push_back(BatchPutEndItem{
+                ObjectKey(item.key), input.server_epoch, item.bucket_id,
+                item.offset, PutAction::REVOKE, std::nullopt});
+        }
+    }
+    return out;
+}
+
+template <class LegacyRequest>
+LegacyRequest ToLegacyRead(packed::Read input) {
+    LegacyRequest out;
+    out.client_id = std::move(input.client_id);
+    out.rpc_timeout_ms = input.rpc_timeout_ms;
+    out.keys.reserve(input.keys.size());
+    for (const auto& key : input.keys) {
+        out.keys.emplace_back(key);
+    }
+    return out;
 }
 
 RpcMethod TerminalMethod(std::optional<PutAction> wire_action) {
@@ -496,18 +559,29 @@ void RpcDispatcher::DispatchPackedBatchPutStart(
             ErrorCode::NO_AVAILABLE_HANDLE));
         return;
     }
-    if (!ValidateStartKeysAndBytes(request, max_key_bytes)) {
+    if (request.items.empty()) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchPutStart);
         reply(MakeErrorResponse<BatchPutStartResponse>(
             ErrorCode::INVALID_PARAMS));
+        return;
+    }
+    const auto scan = PrepareStartKeys(request, max_key_bytes);
+    if (!scan.fits) {
+        std::optional<BatchPutStartRequest> legacy;
+        if (!TryPackRequest(
+                metrics_, RpcMethod::kBatchPutStart, received_at, reply,
+                [&] { return ToLegacyStart(std::move(request)); }, legacy)) {
+            return;
+        }
+        EnqueueBatchPutStart(std::move(*legacy), std::move(reply), received_at);
         return;
     }
     std::optional<packed::Owned<packed::Start>> owned;
     if (!TryPackRequest(
             metrics_, RpcMethod::kBatchPutStart, received_at, reply,
             [&] {
-                return packed::Owned<packed::Start>(std::move(request),
-                                                    max_key_bytes);
+                return packed::Owned<packed::Start>(
+                    std::move(request), packed::PrevalidatedBytes{scan.total});
             },
             owned)) {
         return;
@@ -521,6 +595,7 @@ void RpcDispatcher::EnqueueBatchPutStart(
     Clock::time_point received_at) {
     struct State {
         RpcCallContext call_ctx;
+        Clock::time_point enqueued_at{};
         Request request;
         ReplyCallback<BatchPutStartResponse> reply;
     };
@@ -528,7 +603,9 @@ void RpcDispatcher::EnqueueBatchPutStart(
         State{RpcCallContext{
                   received_at,
                   ComputeDeadline(received_at, request.rpc_timeout_ms), 0},
-              std::move(request), std::move(reply)});
+              {},
+              std::move(request),
+              std::move(reply)});
 
     BoundedWorkerPool::Task task{
         .run =
@@ -536,7 +613,7 @@ void RpcDispatcher::EnqueueBatchPutStart(
                 state->call_ctx.lane_index = lane_index;
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
-                    ElapsedUs(state->call_ctx.received_at, dequeued_at);
+                    ElapsedUs(state->enqueued_at, dequeued_at);
                 if (!LeaseValid() ||
                     GetServingState() == ServingState::STOPPED) {
                     metrics_.RecordRejectedUnavailable(
@@ -602,6 +679,7 @@ void RpcDispatcher::EnqueueBatchPutStart(
             },
     };
 
+    state->enqueued_at = Clock::now();
     if (!write_start_pool_ || !write_start_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
             metrics_.RecordRejectedUnavailable(RpcMethod::kBatchPutStart);
@@ -680,9 +758,16 @@ void RpcDispatcher::DispatchPackedBatchPutEnd(
         reply({ErrorCode::INVALID_WRITE, {}});
         return;
     }
-    if (!SanitizeAndCheckTerminalKeyBytes(request, max_key_bytes)) {
-        metrics_.RecordRejectedInvalidParams(method);
-        reply({ErrorCode::INVALID_PARAMS, {}});
+    const auto scan = PrepareTerminalKeys(request, max_key_bytes);
+    if (!scan.fits) {
+        std::optional<BatchPutEndRequest> legacy;
+        if (!TryPackRequest(
+                metrics_, method, received_at, reply,
+                [&] { return ToLegacyTerminal(std::move(request)); }, legacy)) {
+            return;
+        }
+        EnqueueBatchPutEnd(std::move(*legacy), std::move(reply), method,
+                           received_at);
         return;
     }
     std::optional<packed::Owned<packed::Terminal>> owned;
@@ -690,7 +775,8 @@ void RpcDispatcher::DispatchPackedBatchPutEnd(
             metrics_, method, received_at, reply,
             [&] {
                 return packed::Owned<packed::Terminal>(
-                    packed::Convert(std::move(request)), max_key_bytes);
+                    packed::Convert(std::move(request)),
+                    packed::PrevalidatedBytes{scan.total});
             },
             owned)) {
         return;
@@ -705,19 +791,22 @@ void RpcDispatcher::EnqueueBatchPutEnd(
     Clock::time_point received_at) {
     struct State {
         RpcCallContext call_ctx;
+        Clock::time_point enqueued_at{};
         Request request;
         ReplyCallback<BatchPutEndResponse> reply;
     };
     auto state = std::make_shared<State>(
         State{RpcCallContext{received_at, Clock::time_point::max(), 0},
-              std::move(request), std::move(reply)});
+              {},
+              std::move(request),
+              std::move(reply)});
 
     BoundedWorkerPool::Task task{
         .run =
             [this, state, method](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
-                    ElapsedUs(state->call_ctx.received_at, dequeued_at);
+                    ElapsedUs(state->enqueued_at, dequeued_at);
                 if (!AdmitState(/*allow_draining=*/true)) {
                     metrics_.RecordRejectedUnavailable(method);
                     state->reply(MakeErrorResponse<BatchPutEndResponse>(
@@ -765,6 +854,7 @@ void RpcDispatcher::EnqueueBatchPutEnd(
             },
     };
 
+    state->enqueued_at = Clock::now();
     if (!write_end_pool_ || !write_end_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
             metrics_.RecordRejectedUnavailable(method);
@@ -808,19 +898,34 @@ void RpcDispatcher::DispatchPackedBatchGetReplicaList(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    if (!ValidateReadKeys(request.keys) ||
-        !CheckKeyBytesLimit(request.keys, max_key_bytes)) {
+    const auto scan = ValidateAndSumReadKeys(request.keys, max_key_bytes);
+    if (!scan.valid) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchGetReplicaList);
         reply(MakeErrorResponse<BatchGetReplicaListResponse>(
             ErrorCode::INVALID_PARAMS));
+        return;
+    }
+    if (!scan.fits) {
+        std::optional<BatchGetReplicaListRequest> legacy;
+        if (!TryPackRequest(
+                metrics_, RpcMethod::kBatchGetReplicaList, received_at, reply,
+                [&] {
+                    return ToLegacyRead<BatchGetReplicaListRequest>(
+                        std::move(request));
+                },
+                legacy)) {
+            return;
+        }
+        EnqueueBatchGetReplicaList(std::move(*legacy), std::move(reply),
+                                   received_at);
         return;
     }
     std::optional<packed::Owned<packed::Read>> owned;
     if (!TryPackRequest(
             metrics_, RpcMethod::kBatchGetReplicaList, received_at, reply,
             [&] {
-                return packed::Owned<packed::Read>(std::move(request),
-                                                   max_key_bytes);
+                return packed::Owned<packed::Read>(
+                    std::move(request), packed::PrevalidatedBytes{scan.total});
             },
             owned)) {
         return;
@@ -835,6 +940,7 @@ void RpcDispatcher::EnqueueBatchGetReplicaList(
     Clock::time_point received_at) {
     struct State {
         RpcCallContext call_ctx;
+        Clock::time_point enqueued_at{};
         Request request;
         ReplyCallback<BatchGetReplicaListResponse> reply;
     };
@@ -842,14 +948,16 @@ void RpcDispatcher::EnqueueBatchGetReplicaList(
         State{RpcCallContext{
                   received_at,
                   ComputeDeadline(received_at, request.rpc_timeout_ms), 0},
-              std::move(request), std::move(reply)});
+              {},
+              std::move(request),
+              std::move(reply)});
 
     BoundedWorkerPool::Task task{
         .run =
             [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
-                    ElapsedUs(state->call_ctx.received_at, dequeued_at);
+                    ElapsedUs(state->enqueued_at, dequeued_at);
                 if (!LeaseValid() ||
                     GetServingState() == ServingState::STOPPED) {
                     metrics_.RecordRejectedUnavailable(
@@ -917,6 +1025,7 @@ void RpcDispatcher::EnqueueBatchGetReplicaList(
             },
     };
 
+    state->enqueued_at = Clock::now();
     if (!read_pool_ || !read_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
             metrics_.RecordRejectedUnavailable(RpcMethod::kBatchGetReplicaList);
@@ -959,19 +1068,33 @@ void RpcDispatcher::DispatchPackedBatchExistKey(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    if (!ValidateReadKeys(request.keys) ||
-        !CheckKeyBytesLimit(request.keys, max_key_bytes)) {
+    const auto scan = ValidateAndSumReadKeys(request.keys, max_key_bytes);
+    if (!scan.valid) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchExistKey);
         reply(MakeErrorResponse<BatchExistKeyResponse>(
             ErrorCode::INVALID_PARAMS));
+        return;
+    }
+    if (!scan.fits) {
+        std::optional<BatchExistKeyRequest> legacy;
+        if (!TryPackRequest(
+                metrics_, RpcMethod::kBatchExistKey, received_at, reply,
+                [&] {
+                    return ToLegacyRead<BatchExistKeyRequest>(
+                        std::move(request));
+                },
+                legacy)) {
+            return;
+        }
+        EnqueueBatchExistKey(std::move(*legacy), std::move(reply), received_at);
         return;
     }
     std::optional<packed::Owned<packed::Read>> owned;
     if (!TryPackRequest(
             metrics_, RpcMethod::kBatchExistKey, received_at, reply,
             [&] {
-                return packed::Owned<packed::Read>(std::move(request),
-                                                   max_key_bytes);
+                return packed::Owned<packed::Read>(
+                    std::move(request), packed::PrevalidatedBytes{scan.total});
             },
             owned)) {
         return;
@@ -985,6 +1108,7 @@ void RpcDispatcher::EnqueueBatchExistKey(
     Clock::time_point received_at) {
     struct State {
         RpcCallContext call_ctx;
+        Clock::time_point enqueued_at{};
         Request request;
         ReplyCallback<BatchExistKeyResponse> reply;
     };
@@ -992,14 +1116,16 @@ void RpcDispatcher::EnqueueBatchExistKey(
         State{RpcCallContext{
                   received_at,
                   ComputeDeadline(received_at, request.rpc_timeout_ms), 0},
-              std::move(request), std::move(reply)});
+              {},
+              std::move(request),
+              std::move(reply)});
 
     BoundedWorkerPool::Task task{
         .run =
             [this, state](uint32_t) {
                 const auto dequeued_at = Clock::now();
                 const uint64_t queue_wait_us =
-                    ElapsedUs(state->call_ctx.received_at, dequeued_at);
+                    ElapsedUs(state->enqueued_at, dequeued_at);
                 if (!LeaseValid() ||
                     GetServingState() == ServingState::STOPPED) {
                     metrics_.RecordRejectedUnavailable(
@@ -1063,6 +1189,7 @@ void RpcDispatcher::EnqueueBatchExistKey(
             },
     };
 
+    state->enqueued_at = Clock::now();
     if (!read_pool_ || !read_pool_->TryEnqueue(std::move(task))) {
         if (GetServingState() == ServingState::STOPPED) {
             metrics_.RecordRejectedUnavailable(RpcMethod::kBatchExistKey);
