@@ -19,7 +19,8 @@ USE_ETCD=OFF
 PYPROJECT_BACKUP=""
 BUILD_TYPE="Release"
 BUNDLE_PRIVATE_EXT=0
-DFS_HASH_COUNT=16384
+DEFAULT_MEMORY_HASH_COUNT=1024
+MEMORY_HASH_COUNT="${DEFAULT_MEMORY_HASH_COUNT}"
 
 usage() {
     cat <<'EOF'
@@ -39,9 +40,9 @@ Options:
   --etcd        Enable USE_ETCD and STORE_USE_ETCD together
   --bundle-private-ext
                 Include plugins/ in an internal HIP wheel
-  --dfs-hash-count N
+  --memory-hash-count N
                 Set the L3/DFS master metadata hash stripe count
-                (power of two from 2 to 524288, default 16384)
+                (power of two from 2 to 524288, default 1024)
   --skip-deps   Skip `bash dependencies.sh`
   --dry-run     Print commands without executing them
   --jobs N      Override build parallelism
@@ -220,7 +221,7 @@ build_variant() {
     esac
     cmake_args+=(-DUSE_SHCA="${use_shca}" -DUSE_HYLINK="${USE_HYLINK}"
                  -DUSE_HIP="${USE_HIP}" -DUSE_CUDA=OFF
-                 "-DMOONCAKE_DFS_HASH_STRIPE_COUNT=${DFS_HASH_COUNT}")
+                 "-DMOONCAKE_DFS_HASH_STRIPE_COUNT=${MEMORY_HASH_COUNT}")
 
     if [ "${DRY_RUN}" -eq 0 ] && \
         { [ "${nic_type}" != standard ] || [ "${GPU_BACKEND}" != hylink ]; }; then
@@ -232,7 +233,7 @@ build_variant() {
 
     echo "==> Building ${package_name} (${nic_description}, ${gpu_description})"
     echo "==> Wheel output: ${FINAL_DIST_DIR}"
-    echo "==> Master metadata hash stripe count: ${DFS_HASH_COUNT}"
+    echo "==> Master metadata hash stripe count: ${MEMORY_HASH_COUNT}"
     run_cmd mkdir -p "${REPO_ROOT}/${BUILD_DIR}" "${FINAL_DIST_DIR}"
     unset VERBOSE || true
     run_cmd cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/${BUILD_DIR}" \
@@ -262,18 +263,18 @@ while [ $# -gt 0 ]; do
         --bundle-private-ext)
             BUNDLE_PRIVATE_EXT=1
             ;;
-        --dfs-hash-count)
+        --memory-hash-count)
             if [ $# -lt 2 ] || [[ "$2" == --* || "$2" == -h ]]; then
-                echo "Error: --dfs-hash-count requires a value." >&2
+                echo "Error: --memory-hash-count requires a value." >&2
                 exit 1
             fi
             case "$2" in
                 2|4|8|16|32|64|128|256|512|1024|2048|4096|8192|16384|32768|65536|131072|262144|524288)
-                    DFS_HASH_COUNT="$2"
+                    MEMORY_HASH_COUNT="$2"
                     ;;
                 *)
-                    echo "Warning: invalid --dfs-hash-count '$2', expected a power of two from 2 to 524288. Using default 16384." >&2
-                    DFS_HASH_COUNT=16384
+                    echo "Warning: invalid --memory-hash-count '$2', expected a power of two from 2 to 524288. Using default ${DEFAULT_MEMORY_HASH_COUNT}." >&2
+                    MEMORY_HASH_COUNT="${DEFAULT_MEMORY_HASH_COUNT}"
                     ;;
             esac
             shift

@@ -429,7 +429,7 @@ class ObjectRoute {
     // small stripes keep each stall short. Every namespace allocates its
     // stripe table up front, and a larger table costs more memory.
 #ifndef MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT
-#define MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT 16384
+#define MOONCAKE_DEFAULT_DFS_HASH_STRIPE_COUNT 1024
 #endif
     static constexpr size_t kMinStripeCount = 2;
     static constexpr size_t kMaxStripeCount = 524288;

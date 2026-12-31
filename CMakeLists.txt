@@ -45,14 +45,14 @@ option(MOONCAKE_ENABLE_OPLOG_PERF_METRICS
        "Enable detailed batch OpLog performance metrics" OFF)
 
 # Compile-time stripe count for the master metadata route shared by memory and DFS.
-set(MOONCAKE_DFS_HASH_STRIPE_COUNT "16384" CACHE STRING
+set(MOONCAKE_DFS_HASH_STRIPE_COUNT "1024" CACHE STRING
     "Number of L3/DFS master metadata hash stripes (power of two, 2 to 524288)")
 set(_mooncake_valid_stripe_counts
     2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288)
 if(NOT "${MOONCAKE_DFS_HASH_STRIPE_COUNT}" IN_LIST _mooncake_valid_stripe_counts)
   message(WARNING
-          "Invalid MOONCAKE_DFS_HASH_STRIPE_COUNT='${MOONCAKE_DFS_HASH_STRIPE_COUNT}', expected a power of two from 2 to 524288. Using default 16384.")
-  set(MOONCAKE_DFS_HASH_STRIPE_COUNT "16384" CACHE STRING
+          "Invalid MOONCAKE_DFS_HASH_STRIPE_COUNT='${MOONCAKE_DFS_HASH_STRIPE_COUNT}', expected a power of two from 2 to 524288. Using default 1024.")
+  set(MOONCAKE_DFS_HASH_STRIPE_COUNT "1024" CACHE STRING
       "Number of L3/DFS master metadata hash stripes (power of two, 2 to 524288)" FORCE)
 endif()
 message(STATUS "Master metadata hash stripe count: ${MOONCAKE_DFS_HASH_STRIPE_COUNT}")
