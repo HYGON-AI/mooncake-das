@@ -9,6 +9,7 @@
 #include "ext/dfe_loader.h"
 #include "moonindex/bucket_entry_layout.h"
 #include "moonindex/bucket_pool.h"
+#include "moonindex/packed_rpc.h"
 
 namespace mooncake::moonindex {
 namespace {
@@ -187,8 +188,9 @@ ErrorCode AllocationLane::ActivateInitialBucket(Clock::time_point deadline) {
     return AcquireAndActivateLocked(deadline, NowUnixSec());
 }
 
+template <class Request>
 BatchPutStartResponse AllocationLane::BatchPutStart(
-    const BatchPutStartRequest& request, Clock::time_point rpc_deadline) {
+    const Request& request, Clock::time_point rpc_deadline) {
     if (!valid_init_) {
         return MakeStartBatchError(ErrorCode::INVALID_PARAMS);
     }
@@ -345,9 +347,10 @@ uint32_t AllocationLane::ActiveBucketId() const {
     return active_bucket_ != nullptr ? active_bucket_->BucketId() : 0;
 }
 
+template <class Request>
 BatchPutEndResponse HandleBatchPutEnd(
     const ServerConfig& config, const ServerEpoch& local_epoch,
-    ObjectIndex& object_index, const BatchPutEndRequest& request,
+    ObjectIndex& object_index, const Request& request,
     const std::function<bool()>& lease_valid) {
     if (!config.Validate() || !FormatServerEpoch(local_epoch)) {
         return {ErrorCode::INVALID_PARAMS, {}};
@@ -412,5 +415,16 @@ BatchPutEndResponse HandleBatchPutEnd(
     }
     return response;
 }
+
+template BatchPutStartResponse AllocationLane::BatchPutStart(
+    const BatchPutStartRequest&, Clock::time_point);
+template BatchPutEndResponse HandleBatchPutEnd(
+    const ServerConfig&, const ServerEpoch&, ObjectIndex&,
+    const BatchPutEndRequest&, const std::function<bool()>&);
+template BatchPutStartResponse AllocationLane::BatchPutStart(
+    const packed::Owned<packed::Start>&, Clock::time_point);
+template BatchPutEndResponse HandleBatchPutEnd(
+    const ServerConfig&, const ServerEpoch&, ObjectIndex&,
+    const packed::Owned<packed::Terminal>&, const std::function<bool()>&);
 
 }  // namespace mooncake::moonindex

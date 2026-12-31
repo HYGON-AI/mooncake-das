@@ -7,13 +7,18 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "moonindex/config.h"
+#include "moonindex/packed_rpc.h"
+#include "moonindex/read_groups.h"
 #include "moonindex/rpc_contract.h"
 #include "moonindex/rpc_metrics.h"
 #include "moonindex/rpc_server.h"
@@ -1207,6 +1212,591 @@ TEST(MoonIndexRpcServer, StagedLatencyMetricsAndSafeStopWithQueuedWork) {
     if (r2.has_value()) {
         EXPECT_EQ(r2->status, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+}
+
+TEST(MoonIndexReadGroups, BusyHomeFullDrainAndCancel) {
+    for (bool cancel : {false, true}) {
+        auto cfg = MakeTestConfig();
+        cfg.read_pool_groups = 2;
+        cfg.read_pool_queue_size = 3;
+        std::promise<void> release;
+        auto go = release.get_future().share();
+        std::atomic<int> ran{0}, cancelled{0};
+        std::promise<void> first, second;
+        ReadGroups groups(cfg);
+        ASSERT_TRUE(groups.Start());
+        auto slow = [&](std::promise<void>& started) {
+            return BoundedWorkerPool::Task{
+                [&](uint32_t) {
+                    started.set_value();
+                    go.wait_for(5s);
+                },
+                [] {}};
+        };
+        // First task occupies the caller's home group; the second must spill
+        // over to the other group because each group has width 1.
+        ASSERT_TRUE(groups.TryEnqueue(slow(first)));
+        ASSERT_EQ(first.get_future().wait_for(2s), std::future_status::ready);
+        ASSERT_TRUE(groups.TryEnqueue(slow(second)));
+        ASSERT_EQ(second.get_future().wait_for(2s), std::future_status::ready);
+        auto task = [&] {
+            return BoundedWorkerPool::Task{
+                [&](uint32_t) { ++ran; },
+                [&] {
+                    if (++cancelled == 3) release.set_value();
+                }};
+        };
+        for (int i = 0; i < 3; ++i) ASSERT_TRUE(groups.TryEnqueue(task()));
+        auto rejected = task();
+        ASSERT_FALSE(groups.TryEnqueue(std::move(rejected)));
+        EXPECT_TRUE(rejected.run && rejected.cancel);
+        EXPECT_EQ(groups.QueueDepth(), 3u);
+        EXPECT_EQ(groups.InFlight(), 2u);
+        if (!cancel) release.set_value();
+        groups.Stop(cancel);
+        EXPECT_EQ(ran.load(), cancel ? 0 : 3);
+        EXPECT_EQ(cancelled.load(), cancel ? 3 : 0);
+        EXPECT_EQ(groups.InFlight() + groups.QueueDepth(), 0u);
+        EXPECT_FALSE(groups.TryEnqueue(std::move(rejected)));
+        EXPECT_TRUE(rejected.run && rejected.cancel);
+    }
+}
+
+TEST(MoonIndexPackedRpc, RequiresPackedHandlers) {
+    auto config = MakeTestConfig();
+    auto legacy_only = MakeOkHandlers();
+    RpcServer missing(config, kLocalEpoch, {"127.0.0.1", 0, true},
+                      legacy_only);
+    EXPECT_EQ(missing.Start(/*mark_ready=*/true), ErrorCode::INVALID_PARAMS);
+
+    RpcServiceHandlers packed_only;
+    packed_only.packed_batch_put_start =
+        [](const RpcCallContext&, const packed::Owned<packed::Start>&) {
+            return BatchPutStartResponse{ErrorCode::OK, 4096, {}, {}};
+        };
+    packed_only.packed_batch_put_end =
+        [](const RpcCallContext&, const packed::Owned<packed::Terminal>& req) {
+            return BatchPutEndResponse{
+                ErrorCode::OK, std::vector(req.items.size(), ErrorCode::OK)};
+        };
+    packed_only.packed_batch_get_replica_list =
+        [](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
+            BatchGetReplicaListResponse resp;
+            resp.status = ErrorCode::OK;
+            resp.items.resize(req.keys.size());
+            return resp;
+        };
+    packed_only.packed_batch_exist_key =
+        [](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
+            return BatchExistKeyResponse{
+                ErrorCode::OK, std::vector<uint8_t>(req.keys.size(), 1)};
+        };
+    RpcServer ok(config, kLocalEpoch, {"127.0.0.1", 0, true}, packed_only);
+    EXPECT_EQ(ok.Start(/*mark_ready=*/true), ErrorCode::OK);
+    ok.Stop();
+}
+
+TEST(MoonIndexPackedRpc, FallbackUsesLegacyHandlers) {
+    auto config = MakeTestConfig();
+    std::atomic<int> legacy_calls{0}, packed_calls{0};
+    auto handlers = MakeOkHandlers();
+    handlers.batch_get_replica_list =
+        [&](const RpcCallContext&, const BatchGetReplicaListRequest& req) {
+            ++legacy_calls;
+            BatchGetReplicaListResponse resp;
+            resp.status = ErrorCode::OK;
+            resp.items.resize(req.keys.size());
+            return resp;
+        };
+    handlers.packed_batch_get_replica_list =
+        [&](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
+            ++packed_calls;
+            BatchGetReplicaListResponse resp;
+            resp.status = ErrorCode::OK;
+            resp.items.resize(req.keys.size());
+            return resp;
+        };
+    RpcServer server(config, kLocalEpoch, {"127.0.0.1", 0, false}, handlers);
+    ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
+    auto res = CallRpc<&MoonIndexRpcContract::BatchGetReplicaList>(
+        server.port(), BatchGetReplicaListRequest{"c1", {"k1"}, 5000});
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->status, ErrorCode::OK);
+    EXPECT_EQ(legacy_calls.load(), 1);
+    EXPECT_EQ(packed_calls.load(), 0);
+    server.Stop();
+}
+
+TEST(MoonIndexPackedRpc, OwnershipMoveCancelAndLengthErrors) {
+    using Batch = packed::Owned<packed::Read>;
+    static_assert(!std::is_copy_constructible_v<Batch>);
+    static_assert(std::is_nothrow_move_constructible_v<Batch>);
+    static_assert(std::is_nothrow_move_assignable_v<Batch>);
+
+    std::vector<std::string> ref;
+    for (int i = 0; i < 64; ++i) {
+        std::string key(i % 19 + 1, '\0');
+        for (size_t j = 1; j < key.size(); ++j) {
+            key[j] = static_cast<char>((i * 31 + j) & 0xff);
+        }
+        ref.push_back(std::move(key));
+    }
+    auto source = ref;
+    packed::Read wire{"c1", {}, 5000};
+    for (auto& k : source) wire.keys.push_back(k);
+    Batch first(std::move(wire));
+    const char* const buf = first.Data();
+    ASSERT_NE(buf, nullptr);
+    for (auto& k : source) std::fill(k.begin(), k.end(), 'x');
+
+    Batch moved(std::move(first));
+    EXPECT_EQ(moved.Data(), buf);
+    EXPECT_TRUE(first.keys.empty());
+    EXPECT_EQ(first.Data(), nullptr);
+    auto q = std::make_shared<Batch>(std::move(moved));
+    EXPECT_EQ(q->Data(), buf);
+    std::weak_ptr<Batch> weak = q;
+
+    BoundedWorkerPool pool(1, 2);
+    ASSERT_TRUE(pool.Start());
+    std::promise<void> started, release, cancelled;
+    auto go = release.get_future();
+    ASSERT_TRUE(pool.TryEnqueue({[&](uint32_t) {
+                                     started.set_value();
+                                     go.wait_for(5s);
+                                 },
+                                 {}}));
+    ASSERT_EQ(started.get_future().wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(pool.TryEnqueue({[](uint32_t) { FAIL(); },
+                                 [q, &ref, &cancelled] {
+                                     ASSERT_EQ(q->keys.size(), ref.size());
+                                     for (size_t i = 0; i < ref.size(); ++i) {
+                                         EXPECT_EQ(q->keys[i], ref[i]);
+                                     }
+                                     cancelled.set_value();
+                                 }}));
+    q.reset();
+    EXPECT_FALSE(weak.expired());
+    auto stopper = std::async(std::launch::async, [&] { pool.Stop(true); });
+    ASSERT_EQ(cancelled.get_future().wait_for(5s), std::future_status::ready);
+    release.set_value();
+    stopper.get();
+    EXPECT_TRUE(weak.expired());
+
+    size_t out = 0;
+    const size_t max_size = std::numeric_limits<size_t>::max();
+    EXPECT_TRUE(packed::CheckedAddKeyBytes(max_size - 1, 1, max_size, &out));
+    EXPECT_EQ(out, max_size);
+    EXPECT_FALSE(packed::CheckedAddKeyBytes(max_size - 1, 2, max_size, &out));
+    EXPECT_TRUE(packed::CheckedAddKeyBytes(4, 1, 5, &out));
+    EXPECT_EQ(out, 5u);
+    EXPECT_FALSE(packed::CheckedAddKeyBytes(4, 2, 5, &out));
+
+    packed::Read over_limit;
+    over_limit.keys = {"abcdef"};
+    EXPECT_THROW((Batch(std::move(over_limit), 5)), std::length_error);
+}
+
+TEST(MoonIndexPackedRpc, QueueWaitExcludesPreEnqueueDelayAndKeepsDeadline) {
+    auto config = MakeTestConfig();
+    config.read_pool_threads = 1;
+    config.read_pool_queue_size = 4;
+    std::atomic<int> delay_next{1};
+    auto hooks = RpcRuntimeHooks{
+        .lease_valid =
+            [&] {
+                if (delay_next.exchange(0) == 1) {
+                    std::this_thread::sleep_for(40ms);
+                }
+                return true;
+            },
+    };
+    auto handlers = MakeOkHandlers();
+    handlers.packed_batch_get_replica_list =
+        [](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
+            BatchGetReplicaListResponse resp;
+            resp.status = ErrorCode::OK;
+            resp.items.resize(req.keys.size());
+            return resp;
+        };
+    RpcDispatcher dispatcher(config, kLocalEpoch, handlers, hooks);
+    ASSERT_EQ(dispatcher.Start(), ErrorCode::OK);
+    dispatcher.SetServingState(ServingState::READY);
+
+    // 1. Pre-enqueue delay must appear in total latency, not queue_wait.
+    std::promise<BatchGetReplicaListResponse> first_reply;
+    dispatcher.DispatchPackedBatchGetReplicaList(
+        packed::Read{"c1", {"k1"}, 0},
+        [&](BatchGetReplicaListResponse resp) {
+            first_reply.set_value(std::move(resp));
+        });
+    const auto r1 = first_reply.get_future().get();
+    EXPECT_EQ(r1.status, ErrorCode::OK);
+    const auto m1 =
+        dispatcher.MetricsSnapshot().Method(RpcMethod::kBatchGetReplicaList);
+    EXPECT_GE(m1.total.max_us, 30000u);
+    EXPECT_LT(m1.queue_wait.max_us, 20000u);
+
+    // 2. Pre-enqueue delay still consumes the original RPC timeout budget.
+    delay_next.store(1);
+    std::promise<BatchGetReplicaListResponse> second_reply;
+    dispatcher.DispatchPackedBatchGetReplicaList(
+        packed::Read{"c1", {"k2"}, 20},
+        [&](BatchGetReplicaListResponse resp) {
+            second_reply.set_value(std::move(resp));
+        });
+    const auto r2 = second_reply.get_future().get();
+    EXPECT_EQ(r2.status, ErrorCode::DFS_NETWORK_TIMEOUT);
+    const auto m2 =
+        dispatcher.MetricsSnapshot().Method(RpcMethod::kBatchGetReplicaList);
+    EXPECT_EQ(m2.expired_in_queue_total, 1u);
+    EXPECT_LT(m2.queue_wait.max_us, 20000u);
+    dispatcher.Stop();
+}
+
+TEST(MoonIndexPackedRpc, ValidationLargeBatchMixedEndAndAdmission) {
+    using Contract = MoonIndexRpcContract;
+    auto config = MakeTestConfig();
+    config.read_pool_groups = 2;
+    std::atomic<bool> hard_reject{false};
+    std::atomic<int> legacy_starts{0}, packed_starts{0};
+    std::atomic<int> legacy_ends{0}, packed_ends{0};
+    std::atomic<int> legacy_gets{0}, packed_gets{0};
+    std::atomic<int> legacy_exists{0}, packed_exists{0};
+    std::vector<std::string> seen_end_keys;
+    std::vector<PutAction> seen_actions;
+    std::mutex mu;
+
+    RpcServiceHandlers handlers;
+    auto start_impl = [&](const auto& req) {
+        BatchPutStartResponse resp{ErrorCode::OK, 4096, {}, {}};
+        resp.key_status.assign(req.items.size(), ErrorCode::OK);
+        for (size_t i = 0; i < req.items.size(); ++i) {
+            if (req.items[i].key.empty() ||
+                req.items[i].key.size() > kMaxObjectKeyLength) {
+                for (size_t j = i; j < req.items.size(); ++j) {
+                    resp.key_status[j] = ErrorCode::INVALID_PARAMS;
+                }
+                break;
+            }
+            resp.allocated_items.push_back(BatchPutStartResult{
+                static_cast<uint32_t>(i), kLocalEpochStr, 1,
+                static_cast<uint64_t>(i) * 4096, req.items[i].object_size, 4096,
+                100});
+        }
+        return resp;
+    };
+    handlers.batch_put_start = [&](const RpcCallContext&,
+                                   const BatchPutStartRequest& req) {
+        ++legacy_starts;
+        return start_impl(req);
+    };
+    handlers.packed_batch_put_start =
+        [&](const RpcCallContext&, const packed::Owned<packed::Start>& req) {
+            ++packed_starts;
+            return start_impl(req);
+        };
+    auto end_impl = [&](const auto& req) {
+        std::lock_guard<std::mutex> lock(mu);
+        seen_end_keys.clear();
+        seen_actions.clear();
+        for (const auto& item : req.items) {
+            seen_end_keys.emplace_back(item.key);
+            seen_actions.push_back(item.action);
+        }
+        return BatchPutEndResponse{
+            ErrorCode::OK, std::vector(req.items.size(), ErrorCode::OK)};
+    };
+    handlers.batch_put_end = [&](const RpcCallContext&,
+                                 const BatchPutEndRequest& req) {
+        ++legacy_ends;
+        return end_impl(req);
+    };
+    handlers.packed_batch_put_end =
+        [&](const RpcCallContext&, const packed::Owned<packed::Terminal>& req) {
+            ++packed_ends;
+            return end_impl(req);
+        };
+    auto get_impl = [&](const auto& req) {
+        BatchGetReplicaListResponse resp;
+        resp.status = ErrorCode::OK;
+        resp.read_protection_window_ms = 25000;
+        resp.items.resize(req.keys.size());
+        for (auto& item : resp.items) {
+            item.status = ErrorCode::OK;
+            item.file_path = kLocalEpochStr;
+            item.shard_idx = 1;
+        }
+        return resp;
+    };
+    handlers.batch_get_replica_list =
+        [&](const RpcCallContext&, const BatchGetReplicaListRequest& req) {
+            ++legacy_gets;
+            return get_impl(req);
+        };
+    handlers.packed_batch_get_replica_list =
+        [&](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
+            ++packed_gets;
+            return get_impl(req);
+        };
+    handlers.batch_exist_key = [&](const RpcCallContext&,
+                                   const BatchExistKeyRequest& req) {
+        ++legacy_exists;
+        return BatchExistKeyResponse{
+            ErrorCode::OK, std::vector<uint8_t>(req.keys.size(), 1)};
+    };
+    handlers.packed_batch_exist_key =
+        [&](const RpcCallContext&, const packed::Owned<packed::Read>& req) {
+            ++packed_exists;
+            return BatchExistKeyResponse{
+                ErrorCode::OK, std::vector<uint8_t>(req.keys.size(), 1)};
+        };
+
+    // No 16 MiB fallback threshold: all valid batches stay packed.
+    RpcServerOptions opts{"127.0.0.1", 0, true};
+    RpcServer server(config, kLocalEpoch, opts, handlers,
+                     {[] { return true; },
+                      [&] { return hard_reject.load(); }});
+    ASSERT_EQ(server.Start(/*mark_ready=*/true), ErrorCode::OK);
+    const uint16_t port = server.port();
+
+    const std::string bin_key("k\0bin\0end", 9);
+    const std::string one_byte("z");
+    const std::string max_key(kMaxObjectKeyLength, 'm');
+    const std::string too_long_key(kMaxObjectKeyLength + 1, 'x');
+
+    // Valid binary, 1 B, and 65535 B keys succeed on the packed path.
+    auto start_ok = CallRpc<&Contract::BatchPutStart>(
+        port, BatchPutStartRequest{
+                  "c1", {{one_byte, 4}, {bin_key, 8}, {max_key, 16}}, 5000});
+    ASSERT_TRUE(start_ok.has_value());
+    EXPECT_EQ(start_ok->status, ErrorCode::OK);
+    EXPECT_EQ(start_ok->allocated_items.size(), 3u);
+
+    auto get_ok = CallRpc<&Contract::BatchGetReplicaList>(
+        port,
+        BatchGetReplicaListRequest{"c1", {one_byte, bin_key, max_key}, 5000});
+    ASSERT_TRUE(get_ok.has_value());
+    EXPECT_EQ(get_ok->status, ErrorCode::OK);
+    EXPECT_EQ(get_ok->items.size(), 3u);
+
+    auto exist_ok = CallRpc<&Contract::BatchExistKey>(
+        port, BatchExistKeyRequest{"c1", {one_byte, bin_key, max_key}, 5000});
+    ASSERT_TRUE(exist_ok.has_value());
+    EXPECT_EQ(exist_ok->status, ErrorCode::OK);
+    EXPECT_EQ(exist_ok->exists, (std::vector<uint8_t>{1, 1, 1}));
+
+    // Batches exceeding 16 MiB (257 * 65535 B = 16,842,495 B) stay packed on
+    // all 5 routes without falling back to legacy handlers.
+    constexpr size_t kLargeCount = 257;
+    {
+        std::vector<std::string> big_keys(kLargeCount, max_key);
+        BatchPutStartRequest big_start{"c1", {}, 5000};
+        BatchPutEndV2Request big_end{"c1", kLocalEpoch, {}};
+        BatchPutRevokeV2Request big_revoke{"c1", kLocalEpoch, {}};
+        big_start.items.reserve(kLargeCount);
+        big_end.items.reserve(kLargeCount);
+        big_revoke.items.reserve(kLargeCount);
+        for (size_t i = 0; i < kLargeCount; ++i) {
+            big_start.items.push_back({max_key, 4});
+            big_end.items.push_back({max_key, 1, 0, 0});
+            big_revoke.items.push_back({max_key, 1, 0});
+        }
+        auto bs = CallRpc<&Contract::BatchPutStart>(port, big_start);
+        ASSERT_TRUE(bs.has_value());
+        EXPECT_EQ(bs->status, ErrorCode::OK);
+        EXPECT_EQ(bs->allocated_items.size(), kLargeCount);
+        auto bg = CallRpc<&Contract::BatchGetReplicaList>(
+            port, BatchGetReplicaListRequest{"c1", big_keys, 5000});
+        ASSERT_TRUE(bg.has_value());
+        EXPECT_EQ(bg->status, ErrorCode::OK);
+        EXPECT_EQ(bg->items.size(), kLargeCount);
+        auto bex = CallRpc<&Contract::BatchExistKey>(
+            port, BatchExistKeyRequest{"c1", std::move(big_keys), 5000});
+        ASSERT_TRUE(bex.has_value());
+        EXPECT_EQ(bex->status, ErrorCode::OK);
+        EXPECT_EQ(bex->exists.size(), kLargeCount);
+        auto be = CallRpc<&Contract::BatchPutEndV2>(port, big_end);
+        ASSERT_TRUE(be.has_value());
+        EXPECT_EQ(be->status, ErrorCode::OK);
+        auto br = CallRpc<&Contract::BatchPutRevokeV2>(port, big_revoke);
+        ASSERT_TRUE(br.has_value());
+        EXPECT_EQ(br->status, ErrorCode::OK);
+    }
+    EXPECT_EQ(packed_starts.load(), 2);
+    EXPECT_EQ(packed_gets.load(), 2);
+    EXPECT_EQ(packed_exists.load(), 2);
+    EXPECT_EQ(packed_ends.load(), 2);
+    EXPECT_EQ(legacy_starts.load(), 0);
+    EXPECT_EQ(legacy_gets.load(), 0);
+    EXPECT_EQ(legacy_exists.load(), 0);
+    EXPECT_EQ(legacy_ends.load(), 0);
+
+    // BatchPutStart preserves prefix truncation on empty/oversized keys.
+    for (const auto& bad : {std::string(""), too_long_key}) {
+        auto trunc = CallRpc<&Contract::BatchPutStart>(
+            port,
+            BatchPutStartRequest{
+                "c1", {{one_byte, 4}, {bad, 4}, {bin_key, 4}}, 5000});
+        ASSERT_TRUE(trunc.has_value());
+        EXPECT_EQ(trunc->status, ErrorCode::OK);
+        EXPECT_EQ(trunc->key_status,
+                  (std::vector{ErrorCode::OK, ErrorCode::INVALID_PARAMS,
+                               ErrorCode::INVALID_PARAMS}));
+        EXPECT_EQ(trunc->allocated_items.size(), 1u);
+        EXPECT_EQ(trunc->allocated_items[0].input_index, 0u);
+    }
+
+    const int ok_packed_starts = packed_starts.load();
+    const int ok_packed_gets = packed_gets.load();
+    const int ok_packed_exists = packed_exists.load();
+    const int ok_packed_ends = packed_ends.load();
+
+    // Empty and oversized read keys are rejected before copying or calling
+    // either handler.
+    for (const auto& bad : {std::string(""), too_long_key}) {
+        EXPECT_EQ(
+            CallRpc<&Contract::BatchGetReplicaList>(
+                port, BatchGetReplicaListRequest{"c1", {bad}, 5000})
+                ->status,
+            ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(
+            CallRpc<&Contract::BatchExistKey>(
+                port, BatchExistKeyRequest{"c1", {bad}, 5000})
+                ->status,
+            ErrorCode::INVALID_PARAMS);
+    }
+    EXPECT_EQ(CallRpc<&Contract::BatchGetReplicaList>(
+                  port,
+                  BatchGetReplicaListRequest{
+                      "c1", {max_key, max_key, too_long_key}, 5000})
+                  ->status,
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(CallRpc<&Contract::BatchExistKey>(
+                  port,
+                  BatchExistKeyRequest{"c1", {max_key, max_key, ""}, 5000})
+                  ->status,
+              ErrorCode::INVALID_PARAMS);
+
+    // Wrong epoch and empty client_id rejected before packing.
+    EXPECT_EQ(
+        CallRpc<&Contract::BatchPutEndV2>(
+            port, BatchPutEndV2Request{"c1", kOtherEpoch, {{bin_key, 1, 0, 0}}})
+            ->status,
+        ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(
+        CallRpc<&Contract::BatchPutRevokeV2>(
+            port, BatchPutRevokeV2Request{"", kLocalEpoch, {{bin_key, 1, 0}}})
+            ->status,
+        ErrorCode::INVALID_PARAMS);
+
+    // Hard memory limit rejects PutStart pre-pack without invoking handler.
+    hard_reject = true;
+    EXPECT_EQ(
+        CallRpc<&Contract::BatchPutStart>(
+            port, BatchPutStartRequest{"c1", {{one_byte, 4}}, 5000})
+            ->status,
+        ErrorCode::NO_AVAILABLE_HANDLE);
+    hard_reject = false;
+
+    EXPECT_EQ(packed_starts.load(), ok_packed_starts);
+    EXPECT_EQ(packed_gets.load(), ok_packed_gets);
+    EXPECT_EQ(packed_exists.load(), ok_packed_exists);
+    EXPECT_EQ(packed_ends.load(), ok_packed_ends);
+    EXPECT_EQ(legacy_starts.load(), 0);
+    EXPECT_EQ(legacy_gets.load(), 0);
+    EXPECT_EQ(legacy_exists.load(), 0);
+    EXPECT_EQ(legacy_ends.load(), 0);
+
+    // Mixed valid and invalid items on EndV2/RevokeV2 preserve original indices
+    // and never copy oversized keys.
+    auto mixed_end = CallRpc<&Contract::BatchPutEndV2>(
+        port, BatchPutEndV2Request{"c1",
+                                   kLocalEpoch,
+                                   {{"", 1, 0, 0},
+                                    {bin_key, 1, 4096, 0},
+                                    {too_long_key, 1, 8192, 0},
+                                    {"bad-id", 0, 0, 0},
+                                    {one_byte, 1, 12288, std::nullopt}}});
+    ASSERT_TRUE(mixed_end.has_value());
+    EXPECT_EQ(mixed_end->status, ErrorCode::OK);
+    const auto bad = ErrorCode::INVALID_PARAMS;
+    EXPECT_EQ(mixed_end->key_status,
+              (std::vector{bad, ErrorCode::OK, bad, bad, ErrorCode::OK}));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        EXPECT_EQ(seen_end_keys, (std::vector{bin_key, one_byte}));
+        EXPECT_EQ(seen_actions, (std::vector{PutAction::END, PutAction::END}));
+    }
+
+    auto mixed_rev = CallRpc<&Contract::BatchPutRevokeV2>(
+        port, BatchPutRevokeV2Request{"c1",
+                                      kLocalEpoch,
+                                      {{too_long_key, 1, 0},
+                                       {bin_key, 1, 4096},
+                                       {"unaligned", 1, 3}}});
+    ASSERT_TRUE(mixed_rev.has_value());
+    EXPECT_EQ(mixed_rev->status, ErrorCode::OK);
+    EXPECT_EQ(mixed_rev->key_status, (std::vector{bad, ErrorCode::OK, bad}));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        EXPECT_EQ(seen_end_keys, (std::vector{bin_key}));
+        EXPECT_EQ(seen_actions, (std::vector{PutAction::REVOKE}));
+    }
+
+    // DRAINING rejects new Start/Get/Exist while still accepting EndV2.
+    const int before_drain_starts = packed_starts.load();
+    const int before_drain_gets = packed_gets.load();
+    const int before_drain_exists = packed_exists.load();
+    ASSERT_TRUE(server.BeginDraining());
+    EXPECT_EQ(
+        CallRpc<&Contract::BatchPutStart>(
+            port, BatchPutStartRequest{"c1", {{one_byte, 4}}, 5000})
+            ->status,
+        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(
+        CallRpc<&Contract::BatchGetReplicaList>(
+            port, BatchGetReplicaListRequest{"c1", {one_byte}, 5000})
+            ->status,
+        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(
+        CallRpc<&Contract::BatchExistKey>(
+            port, BatchExistKeyRequest{"c1", {one_byte}, 5000})
+            ->status,
+        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(packed_starts.load(), before_drain_starts);
+    EXPECT_EQ(packed_gets.load(), before_drain_gets);
+    EXPECT_EQ(packed_exists.load(), before_drain_exists);
+
+    auto drain_end = CallRpc<&Contract::BatchPutEndV2>(
+        port, BatchPutEndV2Request{"c1", kLocalEpoch, {{bin_key, 1, 0, 0}}});
+    ASSERT_TRUE(drain_end.has_value());
+    EXPECT_EQ(drain_end->status, ErrorCode::OK);
+
+    const auto snap = server.MetricsSnapshot();
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutStart)
+                  .rejected_invalid_params_total,
+              0u);
+    EXPECT_EQ(
+        snap.Method(RpcMethod::kBatchPutStart).rejected_mem_hard_limit_total,
+        1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchGetReplicaList)
+                  .rejected_invalid_params_total,
+              3u);
+    EXPECT_EQ(
+        snap.Method(RpcMethod::kBatchExistKey).rejected_invalid_params_total,
+        3u);
+    EXPECT_EQ(
+        snap.Method(RpcMethod::kBatchPutEndV2).rejected_invalid_params_total,
+        0u);
+    EXPECT_EQ(
+        snap.Method(RpcMethod::kBatchPutEndV2).rejected_epoch_mismatch_total,
+        1u);
+    EXPECT_EQ(snap.Method(RpcMethod::kBatchPutRevokeV2)
+                  .rejected_invalid_params_total,
+              1u);
+    server.FinishDraining();
+    server.Stop();
 }
 
 }  // namespace
